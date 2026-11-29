@@ -20,6 +20,7 @@ from .android_validation import TARGETS, audit_android_elf, compiler_environment
 from .linux_containers import LinuxDocker, _builder_user, run_owned_container
 
 APPLICATION_ID = "org.emulebb.android"
+APK_PACKAGE_SCHEMA = "emulebb.android.apk-package/2"
 MIN_SDK = 31
 TARGET_SDK = 37
 SIGNING_ENV = ("EMULEBB_ANDROID_KEYSTORE", "EMULEBB_ANDROID_KEY_ALIAS",
@@ -404,7 +405,7 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
                 name=f"eMuleBB Rust {release_version} Android application",
                 namespace=f"https://github.com/emulebb/emulebb-rust/releases/download/rust-v{release_version}/{names['sbom']}",
                 package_name=f"emulebb-rust-android-{debug_abi or 'universal'}", package_version=release_version,
-                package_license="GPL-2.0-only", package_comment="Experimental Android application; device qualification remains separate.",
+                package_license="GPL-2.0-only", package_comment="Signed Android application. Device qualification is recorded separately.",
                 package_root=sbom_root, release_root=root,
                 components=[*release._emulebb_rust_sbom_components(layout, rust), *spdx_components(runtime)])
             if any(report["native"][abi]["runtimeDependencies"]["bundled"] for abi in abis):
@@ -415,9 +416,9 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
                 sbom["relationships"].append({"spdxElementId": "SPDXRef-Package", "relationshipType": "DEPENDS_ON",
                                                "relatedSpdxElement": component["SPDXID"]})
             _write_json(root / names["sbom"], sbom)
-            manifest = {**provenance, "schema": "emulebb.android.apk-package/1", "status": "passed",
+            manifest = {**provenance, "schema": APK_PACKAGE_SCHEMA, "status": "passed",
                 "applicationId": APPLICATION_ID, "minSdk": MIN_SDK, "targetSdk": TARGET_SDK,
-                "versionCode": version_code, "experimental": True, "debug": debug,
+                "versionCode": version_code, "debug": debug,
                 "source": provenance["source"], "buildIdentity": {"sourceRevision": expected_source_sha,
                 "version": release_version, "channel": channel}, "signerSha256": signer,
                 "runtimeExecution": "not-run", "abis": list(abis), "toolInputs": tool_inputs(),

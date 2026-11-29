@@ -12,7 +12,7 @@ from uuid import uuid4
 import zipfile
 
 from . import android_package, release
-from .android_apk import public_names
+from .android_apk import APK_PACKAGE_SCHEMA, public_names
 from .android_apk_candidate import APIS, apk_contract, validate_guest
 from .android_inputs import APK_IMAGES, tool_inputs
 from .image_security import _material_commits
@@ -35,7 +35,8 @@ def qualification_context(layout, *, version: str, source_sha: str, signer_sha25
         release_validator_build_sha=build_ref, apk_harness_root=layout.tests_repo_root.resolve(), apk_version_code=version_code).checked()
 
 
-def admitted_apk(payload: Path, *, manifest_name: str, manifest_sha256: str, context: CandidateContext) -> dict:
+def admitted_apk(payload: Path, *, manifest_name: str, manifest_sha256: str, context: CandidateContext,
+                 legacy_metadata: bool = False) -> dict:
     names = public_names(context.version)
     if manifest_name != names["manifest"] or not isinstance(manifest_sha256, str) or re.fullmatch(r"[0-9a-f]{64}", manifest_sha256) is None:
         raise RuntimeError("APK qualification requires the canonical independently hashed producer receipt")
@@ -44,7 +45,11 @@ def admitted_apk(payload: Path, *, manifest_name: str, manifest_sha256: str, con
         raise RuntimeError("APK producer receipt differs from its caller-bound hash")
     value = _read(path)
     _hosted(value, context, "APK qualification producer")
-    _fields(value, {"schema": "emulebb.android.apk-package/1", "status": "passed", "debug": False, "sourceDirty": False,
+    schema = "emulebb.android.apk-package/1" if legacy_metadata else APK_PACKAGE_SCHEMA
+    if (legacy_metadata and value.get("experimental") is not True
+            or not legacy_metadata and "experimental" in value):
+        raise RuntimeError("APK producer qualification metadata does not match its schema")
+    _fields(value, {"schema": schema, "status": "passed", "debug": False, "sourceDirty": False, "runtimeExecution": "not-run",
         "signerSha256": context.apk_signer_sha256, "versionCode": context.apk_version_code,
         "buildIdentity": {"sourceRevision": context.source["emulebbRust"], "version": context.version, "channel": "nightly"}}, "APK qualification producer")
     _same(_material_commits(value.get("source")), context.apk_materials, "APK qualification materials")
@@ -56,7 +61,7 @@ def admitted_apk(payload: Path, *, manifest_name: str, manifest_sha256: str, con
 
 
 def prepare_peer(layout, *, artifacts: Path, abi: str, version: str, source_sha: str, peer_build_ref: str,
-                 producer_context: CandidateContext | None = None) -> Path:
+                 producer_context: CandidateContext | None = None, legacy_metadata: bool = False) -> Path:
     """Flatten only an already canonically inspected native archive, without compilation."""
     android_package.identity(version, "nightly", source_sha)
     if abi not in android_package.TARGETS or re.fullmatch(r"[0-9a-f]{40}", peer_build_ref) is None:
@@ -68,7 +73,13 @@ def prepare_peer(layout, *, artifacts: Path, abi: str, version: str, source_sha:
     names = android_package.names(version, abi)
     archive = artifacts / names["archive"]
     metadata = _read(artifacts / names["manifest"])
-    _fields(metadata, {"schema": "emulebb.rust.package/2", "version": version, "channel": "nightly", "abi": abi,
+    schema = "emulebb.rust.package/2" if legacy_metadata else android_package.NATIVE_PACKAGE_SCHEMA
+    if legacy_metadata:
+        _fields(metadata, {"experimental": True}, "Diagnostic original peer")
+    elif "experimental" in metadata:
+        raise RuntimeError("APK native peer receipt uses retired qualification metadata")
+    _fields(metadata, {"schema": schema, "version": version, "channel": "nightly", "abi": abi,
+        "distribution": "developer-daemon" if legacy_metadata else "native-shell", "runtimeExecution": "not-run",
         "target": android_package.TARGETS[abi][0], "sourceDirty": False, "asset": names["archive"],
         "sha256": release._sha256(archive), "sbom": names["sbom"], "sbomSha256": release._sha256(artifacts / names["sbom"])}, "APK native peer archive")
     _same(_material_commits(metadata.get("source")), expected, "APK native peer source authority")
@@ -194,12 +205,17 @@ def diagnose(layout, *, producer_run_id: str, producer_source_sha: str, manifest
             or type(run.get("run_attempt")) is not int or run["run_attempt"] <= 0):
         raise RuntimeError("Diagnostic producer must be a completed exact-source official Nightly run")
     jobs = _github_json(f"repos/{repository}/actions/runs/{producer_run_id}/jobs?filter=all&per_page=100")
-    required_jobs = {"Build and optionally publish nightly / Signed universal Android application",
-        "Build and optionally publish nightly / Experimental Android developer bundle (x86_64)"}
+    successful_jobs = {job.get("name") for job in jobs.get("jobs", [])
+        if job.get("status") == "completed" and job.get("conclusion") == "success"}
+    peer_jobs = successful_jobs & {
+        "Build and optionally publish nightly / Android native shell archive (x86_64)",
+        "Build and optionally publish nightly / Experimental Android developer bundle (x86_64)",
+    }
     if (type(jobs.get("total_count")) is not int or jobs["total_count"] > 100
-            or not required_jobs <= {job.get("name") for job in jobs.get("jobs", [])
-                if job.get("status") == "completed" and job.get("conclusion") == "success"}):
+            or "Build and optionally publish nightly / Signed universal Android application" not in successful_jobs
+            or len(peer_jobs) != 1):
         raise RuntimeError("Diagnostic original APK and peer producer jobs must have succeeded")
+    legacy_metadata = "Build and optionally publish nightly / Android native shell archive (x86_64)" not in peer_jobs
     listing = _github_json(f"repos/{repository}/actions/runs/{producer_run_id}/artifacts?per_page=100")
     if type(listing.get("total_count")) is not int or listing["total_count"] > 100:
         raise RuntimeError("Diagnostic artifact inventory exceeds its bound")
@@ -237,17 +253,20 @@ def diagnose(layout, *, producer_run_id: str, producer_source_sha: str, manifest
         apk_sources=ApkSourceContext(pins["apkBuild"], pins["emulebbBuildTests"]),
         apk_signer_sha256=signer_sha256, apk_version_code=metadata.get("versionCode"),
         release_validator_build_sha=build_ref, apk_harness_root=layout.tests_repo_root.resolve()).checked()
-    admitted_apk(payload, manifest_name=names["manifest"], manifest_sha256=manifest_sha256, context=original)
+    admitted_apk(payload, manifest_name=names["manifest"], manifest_sha256=manifest_sha256, context=original,
+                 legacy_metadata=legacy_metadata)
     _fields(metadata, {"sbom": names["sbom"], "sbomSha256": release._sha256(payload / names["sbom"])}, "Diagnostic original SPDX bytes")
     native_names = android_package.names(version, "x86_64")
     native = root / "peer"
     authority.append(_download_diagnostic_artifact(selected["emulebb-rust-android-developer-payload-x86_64"], native,
         repository=repository, source_sha=producer_source_sha, run_id=producer_run_id, names=set(native_names.values())))
     peer = prepare_peer(layout, artifacts=native, abi="x86_64", version=version,
-        source_sha=producer_source_sha, peer_build_ref=pins["emulebbBuild"], producer_context=original)
+        source_sha=producer_source_sha, peer_build_ref=pins["emulebbBuild"], producer_context=original,
+        legacy_metadata=legacy_metadata)
     executor = qualification_context(layout, version=version, source_sha=producer_source_sha,
         signer_sha256=signer_sha256, version_code=metadata["versionCode"], build_ref=build_ref, harness_ref=harness_ref)
     return probe_emulator_guest(layout, image=image, apk_payload={"context": executor, "producerContext": original,
+        "legacyPackageMetadata": legacy_metadata,
         "diagnosticReplay": {"producerWorkflow": original_workflow, "producerSources": original.apk_materials,
             "executorWorkflow": executor.workflow, "executorSources": {"build": build_ref, "harness": harness_ref},
             "artifacts": authority, "publicationEligible": False}, "metadata": metadata,

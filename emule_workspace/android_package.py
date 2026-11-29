@@ -1,4 +1,4 @@
-"""Source-bound experimental Android daemon archives, never APK qualification."""
+"""Source-bound native Android shell archives."""
 from __future__ import annotations
 
 import hashlib
@@ -19,8 +19,10 @@ from .android_validation import MIN_API, PAGE_SIZE, TARGETS, audit_android_elf, 
 MAX_ARCHIVE_BYTES = 512 * 1024 * 1024
 MAX_UNPACKED_BYTES = 768 * 1024 * 1024
 MAX_FILES = 20_000
+NATIVE_PACKAGE_SCHEMA = "emulebb.android.native-package/1"
+COMPILE_ELF_SCHEMA = "emulebb.android.compile-elf/2"
 LIMITATIONS = (
-    "Experimental developer daemon, not an APK or supported Android application.",
+    "Native shell archive with compilation and ELF checks.",
     "Runtime execution, completed-file delivery, routing and VPN behavior are unqualified.",
 )
 
@@ -31,7 +33,7 @@ def identity(version: str, channel: str, source_sha: str) -> None:
     if (channel != "nightly" or not release._is_release_version(version)
             or re.fullmatch(r"[0-9a-f]{40}", source_sha) is None
             or match is None or not source_sha.startswith(match[2])):
-        raise ValueError("Android developer bundles require a source-bound nightly identity")
+        raise ValueError("Android native shell archives require a source-bound nightly identity")
 
 
 def names(version: str, abi: str) -> dict[str, str]:
@@ -101,7 +103,7 @@ def write_bundle(layout, *, root: Path, scratch: Path, binary: Path, webui: Path
     if report.get("status") != "passed" or report.get("runtimeExecution") != "not-run":
         raise RuntimeError("Android export requires passed compile-only evidence")
     if not webui.is_dir() or not (webui / "index.html").is_file():
-        raise RuntimeError("Android developer bundle requires the built WebUI")
+        raise RuntimeError("Android native shell archive requires the built WebUI")
     public = names(version, abi)
     for name in (*public.values(), "SHA256SUMS"):
         target = root / name
@@ -141,9 +143,9 @@ def write_bundle(layout, *, root: Path, scratch: Path, binary: Path, webui: Path
         'exec "$bundle_dir/emulebb-rust" "$@"\n', encoding="utf-8", newline="\n",
     )
     (stage / "README.txt").write_text(
-        f"eMuleBB Rust {version}, Android {abi}, API {MIN_API}+, 16KB-compatible ELF.\n"
+        f"eMuleBB Rust {version}, Android {abi}, API {MIN_API} compile target, 16 KiB-compatible ELF.\n"
         + "\n".join(LIMITATIONS) + "\n"
-        "For controlled developer/ADB use only; this is not an installable application.\n"
+        "Run from a native Android shell. See the signed APK for the Android app.\n"
         "Use ./run-developer.sh so any bundled pinned runtime is found before Android system libraries.\n"
         "Run ./run-developer.sh from this writable unpacked directory (or add --profile .).\n"
         "The default profile is the executable directory; --profile paths resolve from the shell working directory.\n"
@@ -166,7 +168,7 @@ def write_bundle(layout, *, root: Path, scratch: Path, binary: Path, webui: Path
             comment="Pinned Android NDK archive; exact SHA-256 and NOTICE are bound in the package manifest.",
         ))
     sbom = release._build_spdx_sbom(
-        name=f"eMuleBB Rust {version} Android {abi} developer bundle",
+        name=f"eMuleBB Rust {version} Android {abi} native shell archive",
         namespace=f"https://github.com/emulebb/emulebb-rust/releases/download/rust-v{version}/{public['archive']}.sbom",
         package_name=f"emulebb-rust-android-{abi}", package_version=version,
         package_license="GPL-2.0-only", package_comment=" ".join(LIMITATIONS),
@@ -179,7 +181,7 @@ def write_bundle(layout, *, root: Path, scratch: Path, binary: Path, webui: Path
     release._write_emulebb_rust_portable_archive(stage, archive)
     common = {**provenance, "version": version, "channel": channel, "abi": abi,
               "target": TARGETS[abi][0], "minApi": MIN_API, "pageSize": PAGE_SIZE,
-              "experimental": True, "distribution": "developer-daemon",
+              "distribution": "native-shell",
               "runtimeExecution": "not-run", "testCompilation": "workspace",
               "testExecution": "not-run", "buildExecution": "cross",
               "limitations": list(LIMITATIONS), "elfAudit": audit,
@@ -187,11 +189,11 @@ def write_bundle(layout, *, root: Path, scratch: Path, binary: Path, webui: Path
                          "sizeBytes": record["sizeBytes"]},
               "toolInputs": report["inputs"]}
     common["runtimeDependencies"] = runtime
-    proof = {**common, "schema": "emulebb.android.compile-elf/1", "status": "passed",
+    proof = {**common, "schema": COMPILE_ELF_SCHEMA, "status": "passed",
              "checks": [{key: item[key] for key in ("label", "command", "status")}
                         for item in report["checks"]]}
     _write_json(root / public["proof"], proof)
-    manifest = {**common, "package": "emulebb-rust", "platform": f"android-{abi}",
+    manifest = {**common, "schema": NATIVE_PACKAGE_SCHEMA, "package": "emulebb-rust", "platform": f"android-{abi}",
                 "asset": archive.name, "sha256": release._sha256(archive),
                 "sbom": public["sbom"], "sbomSha256": release._sha256(root / public["sbom"]),
                 "compileProof": public["proof"], "compileProofSha256": release._sha256(root / public["proof"]),

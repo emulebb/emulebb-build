@@ -19,6 +19,7 @@ from .android_validation import MIN_API, PAGE_SIZE, TARGETS, SYSTEM_LIBRARIES, n
 SHA = re.compile(r"[0-9a-f]{40}")
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 HASH = re.compile(r"[0-9a-f]{64}")
+CANDIDATE_FORMAT_VERSION = 5
 SOURCE_NAMES = frozenset({
     "emulebbRust", "emulebbBuild", "emulebbBuildTests", "emulebbTooling",
     "emulebbMiniupnp", "emulebbLibpcpnatpmp",
@@ -245,17 +246,17 @@ def public_names(context: CandidateContext) -> set[str]:
 
 
 def _android_packages(root: Path, context: CandidateContext) -> list[dict]:
-    """Verify experimental Android builds separately from native runtime proof."""
+    """Verify the Android shell archives and their compile and ELF evidence."""
     if context.channel != "nightly":
         return []
     android_package.identity(context.version, context.channel, context.source["emulebbRust"])
     producer_root = context.producer_build_root
     if producer_root is None:
         if context.release_validator_build_sha not in (None, context.source["emulebbBuild"]):
-            raise RuntimeError("Android developer packages require the independently pinned producer toolchain")
+            raise RuntimeError("Android shell archives require the independently pinned producer toolchain")
         inputs = tool_inputs()
     else:
-        producer = _checked_checkout(producer_root, context.source["emulebbBuild"], "Android developer producer")
+        producer = _checked_checkout(producer_root, context.source["emulebbBuild"], "Android native shell producer")
         inputs = tool_inputs(producer / "emule_workspace/release_assets/android/toolchain.json")
     result = []
     for abi, (target, _machine) in TARGETS.items():
@@ -263,21 +264,23 @@ def _android_packages(root: Path, context: CandidateContext) -> list[dict]:
         metadata, proof = _read(root / names["manifest"]), _read(root / names["proof"])
         common = {"version": context.version, "channel": "nightly", "abi": abi,
                   "target": target, "minApi": MIN_API, "pageSize": PAGE_SIZE,
-                  "experimental": True, "distribution": "developer-daemon",
+                  "distribution": "native-shell",
                   "runtimeExecution": "not-run", "testCompilation": "workspace",
                   "testExecution": "not-run", "buildExecution": "cross", "sourceDirty": False,
                   "limitations": list(android_package.LIMITATIONS), "toolInputs": inputs}
         for value, label in ((metadata, names["manifest"]), (proof, names["proof"])):
             _hosted(value, context, label)
+            if "experimental" in value:
+                raise RuntimeError(f"{label} uses retired qualification metadata")
             _fields(value, common, label)
             _same(_material_commits(value.get("source")), context.materials, label + " source")
-        _fields(metadata, {"schema": "emulebb.rust.package/2", "package": "emulebb-rust",
+        _fields(metadata, {"schema": android_package.NATIVE_PACKAGE_SCHEMA, "package": "emulebb-rust",
                           "platform": "android-" + abi, "asset": names["archive"],
                           "sha256": _sha256(root / names["archive"]), "sbom": names["sbom"],
                           "sbomSha256": _sha256(root / names["sbom"]),
                           "compileProof": names["proof"],
                           "compileProofSha256": _sha256(root / names["proof"])}, names["manifest"])
-        _fields(proof, {"schema": "emulebb.android.compile-elf/1", "status": "passed"}, names["proof"])
+        _fields(proof, {"schema": android_package.COMPILE_ELF_SCHEMA, "status": "passed"}, names["proof"])
         _fields(_read(root / names["sbom"]), {"spdxVersion": "SPDX-2.3"}, names["sbom"])
         for key in ("binary", "elfAudit", "runtimeDependencies"):
             _same(proof.get(key), metadata.get(key), names["proof"] + " " + key)
@@ -627,16 +630,16 @@ def candidate_manifest(*, release_dir: Path, archives_dir: Path, context: Candid
     smoke = _package_smoke(release_dir, context, packages)
     images = _images(release_dir, archives_dir, context, packages, archive_identity)
     _sums(release_dir, "SHA256SUMS", names - {"SHA256SUMS"})
-    result = {"formatVersion": 4, "releaseVersion": context.version, "channel": context.channel,
+    result = {"formatVersion": CANDIDATE_FORMAT_VERSION, "releaseVersion": context.version, "channel": context.channel,
             "platformProfile": context.platform_profile,
             "source": context.source, "workflow": context.workflow,
             "packageSmoke": smoke, "images": images, "artifacts": _records(release_dir, names)}
     if context.channel == "nightly":
-        result["experimentalAndroid"] = _android_packages(release_dir, context)
+        result["androidNativePackages"] = _android_packages(release_dir, context)
     result.update(_authority_record(context))
     if context.apk_sources is not None:
         from .android_apk_candidate import verify_apk
-        result["experimentalAndroidApk"] = verify_apk(release_dir, context)
+        result["androidApk"] = verify_apk(release_dir, context)
     return result
 
 
@@ -654,7 +657,7 @@ def write_candidate(*, release_dir: Path, archives_dir: Path, context: Candidate
 def _original_context(saved: dict, context: CandidateContext) -> CandidateContext:
     context.checked()
     _checked_reader(context)
-    _fields(saved, {"formatVersion": 4, "releaseVersion": context.version,
+    _fields(saved, {"formatVersion": CANDIDATE_FORMAT_VERSION, "releaseVersion": context.version,
                     "channel": context.channel, "platformProfile": context.platform_profile}, "Saved candidate")
     _same(saved.get("source"), context.source, "Saved candidate source")
     for key in ("releaseValidatorBuild", "apkSources", "apkSignerSha256", "apkVersionCode"):

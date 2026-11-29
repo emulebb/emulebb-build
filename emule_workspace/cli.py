@@ -654,7 +654,7 @@ def validate_rust_android_ci(*, abis: tuple[str, ...]) -> None:
 @click.option("--channel", required=True, type=click.Choice(["nightly"]))
 @click.option("--expected-source-sha", required=True)
 def package_rust_android_ci(*, abi: str, release_version: str, channel: str, expected_source_sha: str) -> None:
-    """Build source-bound experimental Android daemon archives; never an APK."""
+    """Build source-bound native Android shell archives."""
     from .android_package import package_android
 
     options, layout = _android_ci_layout()
@@ -662,7 +662,7 @@ def package_rust_android_ci(*, abi: str, release_version: str, channel: str, exp
     def package(**kwargs: Any) -> None:
         archive = package_android(kwargs["layout"], abi=abi, release_version=release_version,
                                   channel=channel, expected_source_sha=expected_source_sha)
-        print(f"Experimental Android developer bundle: {archive}")
+        print(f"Android native shell archive: {archive}")
 
     _locked("package-rust-android-ci", package)(workspace_options=options, layout=layout)
 

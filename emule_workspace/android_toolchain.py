@@ -865,7 +865,8 @@ def probe_emulator_guest(layout, *, image: str, wsl_distro: str = "Ubuntu", tls_
                     apk_sha256=metadata["apk"]["sha256"], manifest_sha256=apk_payload["manifestSha256"], api=api,
                     contract=apk_contract(apk_payload["context"]))
             admitted_apk(apk_payload["payload"], manifest_name=apk_payload["manifestName"],
-                manifest_sha256=apk_payload["manifestSha256"], context=apk_payload.get("producerContext", apk_payload["context"]))
+                manifest_sha256=apk_payload["manifestSha256"], context=apk_payload.get("producerContext", apk_payload["context"]),
+                legacy_metadata=apk_payload.get("legacyPackageMetadata", False))
             _assert_emulebb_rust_package_provenance(layout, layout.emulebb_rust_repo_root, apk_payload["provenance"])
         if tls_startup:
             from .release import _assert_emulebb_rust_package_provenance, _sha256

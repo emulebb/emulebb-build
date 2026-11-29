@@ -275,7 +275,7 @@ def test_complete_candidate_covers_all_native_and_musl_cpus_and_both_images(evid
     path = candidate.write_candidate(**args(evidence))
     saved = candidate.verify_candidate(**args(evidence))
     assert len(saved["artifacts"]) == 73
-    assert saved["formatVersion"] == 4
+    assert saved["formatVersion"] == 5
     assert saved["platformProfile"] == "full"
     assert {item["platform"] for item in saved["packageSmoke"]} == set(PAYLOADS)
     assert set(saved["images"]) == {"ubuntu", "alpine"}
@@ -571,7 +571,7 @@ def test_expected_context_must_pin_every_source_and_the_workflow(evidence, fault
         candidate.write_candidate(**{**args(evidence), "context": context})
 
 
-@pytest.mark.parametrize("old_format", [2, 3])
+@pytest.mark.parametrize("old_format", [2, 3, 4])
 def test_old_candidate_format_cannot_be_verified(evidence, old_format):
     path = candidate.write_candidate(**args(evidence))
     data = evidence["read"](path.name)
