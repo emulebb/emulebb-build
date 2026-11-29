@@ -7,7 +7,7 @@ import re
 import runpy
 import tempfile
 
-from .android_apk import APPLICATION_ID, MIN_SDK, TARGET_SDK, public_names
+from .android_apk import APK_PACKAGE_SCHEMA, APPLICATION_ID, MIN_SDK, TARGET_SDK, public_names
 from .android_apk_notices import APACHE_SHA, KOTLIN_NOTICES, audit_packaged_notices, spdx_components
 from .android_inputs import emulator_inputs, emulator_subset, tool_inputs
 from .android_validation import TARGETS, SYSTEM_LIBRARIES, audit_android_elf, needed_libraries
@@ -168,8 +168,10 @@ def verify_apk(root: Path, context: CandidateContext) -> dict:
     apk_hash, manifest_hash = _sha256(apk), _sha256(root / names["manifest"])
     identity = {"sourceRevision": context.source["emulebbRust"], "version": context.version, "channel": "nightly"}
     _hosted(metadata, context, "APK producer")
-    _fields(metadata, {"schema": "emulebb.android.apk-package/1", "status": "passed", "debug": False,
-        "applicationId": APPLICATION_ID, "minSdk": MIN_SDK, "targetSdk": TARGET_SDK, "sourceDirty": False, "experimental": True,
+    if "experimental" in metadata:
+        raise RuntimeError("APK producer receipt uses retired qualification metadata")
+    _fields(metadata, {"schema": APK_PACKAGE_SCHEMA, "status": "passed", "debug": False,
+        "applicationId": APPLICATION_ID, "minSdk": MIN_SDK, "targetSdk": TARGET_SDK, "sourceDirty": False,
         "signerSha256": context.apk_signer_sha256, "versionCode": context.apk_version_code,
         "buildIdentity": identity, "runtimeExecution": "not-run",
         "toolInputs": tool_inputs(), "abis": list(TARGETS), "sbom": names["sbom"],
@@ -245,4 +247,5 @@ def verify_apk(root: Path, context: CandidateContext) -> dict:
     return {"asset": names["apk"], "sha256": apk_hash, "manifest": names["manifest"],
             "manifestSha256": manifest_hash, "qualification": names["proof"],
             "qualificationSha256": _sha256(root / names["proof"]), "androidApis": sorted(APIS),
-            "signerSha256": context.apk_signer_sha256, "versionCode": context.apk_version_code, "runtimeExecution": "executed"}
+            "signerSha256": context.apk_signer_sha256, "versionCode": context.apk_version_code,
+            "runtimeExecution": qualification["runtimeExecution"], "deviceQualification": qualification["deviceQualification"]}

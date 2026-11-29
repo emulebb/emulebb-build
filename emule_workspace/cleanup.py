@@ -91,6 +91,15 @@ class CleanupFailedError(RuntimeError):
 def cleanup_workspace(layout: WorkspaceLayout, options: CleanupOptions) -> CleanupRunSummary:
     """Plans or applies generated-artifact cleanup for one workspace."""
 
+    if options.profile == "storage":
+        from .storage import maintain_storage
+
+        if any((options.include_build_outputs, options.include_release_state,
+                options.include_product_family_outputs, options.include_root_legacy_state,
+                options.include_legacy_root_logs)):
+            raise ValueError("Storage cleanup cannot be combined with broader cleanup flags.")
+        return maintain_storage(_output_root(layout), apply=options.apply)
+
     candidates = plan_cleanup(layout, options)
     action = "Applying" if options.apply else "Dry run"
     print(f"{action} cleanup profile '{options.profile}' for {layout.emule_workspace_root}")

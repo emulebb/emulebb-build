@@ -44,13 +44,17 @@ def test_artifact_envelope_digest_and_flat_inventory_are_verified_before_use(tmp
         assert {path.name for path in directory.iterdir()} == {"one", "two", "three"}
 
 
-@pytest.mark.parametrize("fault", [None, "original-run", "producer-job", "manifest", "support-pin"])
-def test_replay_admits_original_authority_then_calls_existing_guest_with_distinct_executor(apk_evidence, tmp_path, monkeypatch, fault):
+@pytest.mark.parametrize("legacy_metadata", [False, True])
+@pytest.mark.parametrize("fault", [None, "original-run", "producer-job", "manifest", "support-pin", "schema-generation"])
+def test_replay_admits_original_authority_then_calls_existing_guest_with_distinct_executor(
+        apk_evidence, tmp_path, monkeypatch, fault, legacy_metadata):
     root, original, metadata, _proof, _save = apk_evidence
     repository = "emulebb/emulebb-rust"
     original = replace(original, workflow={**original.workflow, "repository": repository,
         "workflowSha": original.source["emulebbRust"]})
     metadata["workflow"] = dict(original.workflow)
+    if legacy_metadata != (fault == "schema-generation"):
+        metadata.update(schema="emulebb.android.apk-package/1", experimental=True)
     names = public_names(original.version)
     (root / names["manifest"]).write_text(json.dumps(metadata))
     checksum = release._sha256(root / names["manifest"])
@@ -67,11 +71,12 @@ def test_replay_admits_original_authority_then_calls_existing_guest_with_distinc
     monkeypatch.setattr(release, "_emulebb_rust_package_provenance", lambda *args: {"source": {name: {"commit": sha} for name, sha in current_materials.items()}})
     monkeypatch.setattr(release, "_emulebb_rust_workspace_version", lambda _: original.version.split(".nightly.")[0])
     artifacts = [{"name": name} for name in ("emulebb-rust-android-apk-payload", "emulebb-rust-android-developer-payload-x86_64")]
+    peer_name = "Experimental Android developer bundle" if legacy_metadata else "Android native shell archive"
     def github(endpoint):
         if "/jobs?" in endpoint:
             return {"total_count": 2, "jobs": [{"name": name, "status": "completed", "conclusion": "failure" if fault == "producer-job" else "success"}
                 for name in ("Build and optionally publish nightly / Signed universal Android application",
-                             "Build and optionally publish nightly / Experimental Android developer bundle (x86_64)")]}
+                             f"Build and optionally publish nightly / {peer_name} (x86_64)")]}
         if "/artifacts?" in endpoint: return {"total_count": 2, "artifacts": artifacts}
         return {"head_sha": "0" * 40 if fault == "original-run" else source_sha,
             "repository": {"full_name": repository}, "head_repository": {"full_name": repository},
@@ -87,6 +92,7 @@ def test_replay_admits_original_authority_then_calls_existing_guest_with_distinc
     def peer(_layout, **kwargs):
         assert kwargs["producer_context"].workflow == original.workflow
         assert kwargs["peer_build_ref"] == pins["emulebbBuild"]
+        assert kwargs["legacy_metadata"] is legacy_metadata
         path = tmp_path / "flattened-peer"
         path.mkdir()
         (path / "manifest.json").write_text("{}")
@@ -99,6 +105,7 @@ def test_replay_admits_original_authority_then_calls_existing_guest_with_distinc
         payload = kwargs["apk_payload"]
         assert payload["context"] is executor and payload["producerContext"].workflow == original.workflow
         assert payload["diagnosticReplay"]["publicationEligible"] is False
+        assert payload["legacyPackageMetadata"] is legacy_metadata
         assert payload["diagnosticReplay"]["producerWorkflow"] != payload["diagnosticReplay"]["executorWorkflow"]
         assert payload["metadata"]["apk"]["sha256"] == metadata["apk"]["sha256"]
         return tmp_path / "diagnostic.json"

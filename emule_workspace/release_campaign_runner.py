@@ -36,6 +36,7 @@ from .process import get_python_invocation, run_native
 from .python_tests import invoke_python_tests
 from .release import create_release_package
 from .test_runs import (
+    current_multi_client_inputs,
     invoke_community_core_coverage,
     invoke_live_e2e_suite,
     invoke_protocol_parity,
@@ -531,6 +532,12 @@ def _dispatch_supported_command(
     if tokens[:2] == ["python", "scripts/multi-client-p2p-matrix.py"]:
         env = _release_command_environment(layout)
         expanded_tokens = _expand_release_command_tokens(tokens, env)
+        server_override = _option_value(expanded_tokens, "--ed2k-server-exe")
+        server_path = (layout.tests_repo_root / server_override).resolve() if server_override else None
+        server, amule_revision = current_multi_client_inputs(layout, server_path)
+        if server_override is None:
+            expanded_tokens.extend(["--ed2k-server-exe", str(server)])
+        expanded_tokens.extend(["--amule-revision", amule_revision])
         python = get_python_invocation()
         run_native(
             python.command([layout.tests_repo_root / expanded_tokens[1], *expanded_tokens[2:]]),
@@ -1284,7 +1291,7 @@ def _workspace_repo_heads(layout: WorkspaceLayout) -> dict[str, dict[str, Any]]:
         "emulebb-tooling": layout.tooling_repo_root,
         "emulebb-rust": layout.emulebb_rust_repo_root,
         "ed2k-server": layout.ed2k_server_repo_root,
-        "amule": layout.amule_stable_repo_root,
+        "amule": layout.amule_repo_root,
     }
     return {name: _repo_head_payload(path) for name, path in repos.items() if _is_git_worktree(path)}
 

@@ -149,6 +149,42 @@ def test_fast_python_owners_do_not_fall_back_to_a_whole_suite_and_use_unique_scr
     assert commands[0] != commands[1]
 
 
+def test_harness_push_selects_declared_consumers_on_source_only_change(tmp_path):
+    repo = tmp_path / "repos/emulebb-build-tests"
+    (repo / "tests/python").mkdir(parents=True)
+    for name in ("test_shared.py", "test_consumer.py", "test_unrelated.py"):
+        (repo / "tests/python" / name).touch()
+    (repo / "pyproject.toml").write_text(
+        '[tool.emulebb.local-check.python-owners]\n'
+        '"emule_test_harness/shared.py" = ["test_shared.py", "test_consumer.py"]\n'
+        '"scripts/unrelated.py" = ["test_unrelated.py"]\n',
+        encoding="utf-8",
+    )
+    paths = {"emule_test_harness/shared.py"}
+    plan = check_plan(repo, paths, "push", tmp_path, tmp_path / "out")
+
+    command = next(command for cwd, command in plan if cwd == repo and "pytest" in command)
+    assert [argument for argument in command if argument.startswith("tests/python")] == [
+        "tests/python/test_consumer.py", "tests/python/test_shared.py",
+    ]
+    docs_plan = check_plan(repo, {"README.md"}, "push", tmp_path, tmp_path / "out")
+    assert all("pytest" not in command for _, command in docs_plan)
+
+
+@pytest.mark.parametrize("filename", ["../test_outside.py", "--collect-only", "test_missing.py"])
+def test_harness_push_rejects_invalid_declared_consumer(tmp_path, filename):
+    repo = tmp_path / "repos/emulebb-build-tests"
+    repo.mkdir(parents=True)
+    (repo / "pyproject.toml").write_text(
+        '[tool.emulebb.local-check.python-owners]\n'
+        f'"emule_test_harness/shared.py" = ["{filename}"]\n',
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="Harness local-check test"):
+        check_plan(repo, {"emule_test_harness/shared.py"}, "push", tmp_path, tmp_path / "out")
+
+
 def test_fast_rust_runner_never_fences_or_stages_shared_cargo_outputs(tmp_path, monkeypatch):
     from emule_workspace import linux_containers, rust_source_cache
     root, output, _build, snapshots = _synthetic_check_runner(tmp_path, monkeypatch, {"Cargo.lock"})

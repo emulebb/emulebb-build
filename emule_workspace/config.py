@@ -16,7 +16,7 @@ BuildOutputMode = Literal["Full", "Warnings", "ErrorsOnly"]
 PackageFlavor = Literal["standard", "diagnostics"]
 ClientBuildTarget = Literal["amule", "emulebb-rust"]
 RustTargetOs = Literal["windows", "linux", "macos"]
-RustLinuxPackageFormat = Literal["deb", "appimage"]
+RustLinuxPackageFormat = Literal["deb", "appimage", "rpm"]
 ACTIVE_EMULEBB_RELEASE_VERSION = "0.7.3-rc.2"
 WORKSPACE_ROOT_ENV = "EMULEBB_WORKSPACE_ROOT"
 WORKSPACE_OUTPUT_ROOT_ENV = "EMULEBB_WORKSPACE_OUTPUT_ROOT"
@@ -405,7 +405,7 @@ class CleanupOptions(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     apply: bool = False
-    profile: Literal["routine", "deep"] = "routine"
+    profile: Literal["routine", "deep", "storage"] = "routine"
     report_payload_retention_hours: float = 24.0
     report_run_retention_days: float = 3.0
     arr_acquisition_retention_hours: float = 24.0

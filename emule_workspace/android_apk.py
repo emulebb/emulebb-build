@@ -20,6 +20,7 @@ from .android_validation import TARGETS, audit_android_elf, compiler_environment
 from .linux_containers import LinuxDocker, _builder_user, run_owned_container
 
 APPLICATION_ID = "org.emulebb.android"
+APK_PACKAGE_SCHEMA = "emulebb.android.apk-package/2"
 MIN_SDK = 31
 TARGET_SDK = 37
 SIGNING_ENV = ("EMULEBB_ANDROID_KEYSTORE", "EMULEBB_ANDROID_KEY_ALIAS",
@@ -199,7 +200,7 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
                 retained_signing: bool = False, author_gradle_verification: bool = False,
                 kotlin_only: bool = False, lint_only: bool = False,
                 expected_cert_sha256: str | None = None, debug_abi: str | None = None,
-                cargo_jobs: int | None = None) -> Path:
+                cargo_jobs: int | None = None, reproducibility_input: bool = False) -> Path:
     """Build the selected JNI ABIs, bundled SPA and APK from immutable sources.
 
     Debug builds are explicit local test inputs. Nightly publication always
@@ -212,6 +213,8 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
         raise ValueError("Gradle verification authoring requires debug; retained signing requires release")
     if kotlin_only and lint_only:
         raise ValueError("Select one Gradle-only validation scope")
+    if reproducibility_input and (debug or retained_signing or kotlin_only or lint_only):
+        raise ValueError("APK reproducibility input requires a complete unsigned release build.")
     if debug_abi is not None and (not debug or debug_abi not in TARGETS or kotlin_only or lint_only):
         raise ValueError("Select one supported ABI only for a debug APK build")
     abis = tuple(TARGETS) if debug_abi is None else (debug_abi,)
@@ -219,7 +222,7 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
     if retained_signing:
         from .android_signing import retained_signing_inputs
         selected_signing, retained_certificate = retained_signing_inputs()
-    if not debug:
+    if not debug and not reproducibility_input:
         signing_inputs(selected_signing if selected_signing is not None else dict(os.environ))
         expected_cert_sha256 = _expected_certificate(expected_cert_sha256)
         if retained_certificate is not None and retained_certificate != expected_cert_sha256:
@@ -236,7 +239,11 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
     run_id = uuid4().hex
     scratch = output / "tmp/android-apk" / run_id
     report_root = output / "reports/android-apk" / run_id
-    root = output / ("packages/rust-android-apk-debug" if debug else "packages/rust-android-apk") / release_version
+    package_lane = ("rust-android-apk-reproduction" if reproducibility_input
+                    else "rust-android-apk-debug" if debug else "rust-android-apk")
+    root = output / "packages" / package_lane / release_version
+    if reproducibility_input:
+        root /= run_id
     if debug_abi is not None:
         root /= debug_abi
     for directory in (scratch, report_root, root):
@@ -377,6 +384,18 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
             gradle(task, "gradle")
             flavor = "debug" if debug else "release"
             unsigned = scratch / "gradle-build/app/outputs/apk" / flavor / ("app-debug.apk" if debug else "app-release-unsigned.apk")
+            if reproducibility_input:
+                tools = "/opt/android-tools/sdk/build-tools/" + tool_inputs()["assets"]["build-tools"]["version"]
+                execute("zip-alignment", [tools + "/zipalign", "-c", "-P", "16", "4", path(unsigned)])
+                badging = execute("apk-manifest", [tools + "/aapt2", "dump", "badging", path(unsigned)], capture=True)
+                audit_badging(badging, version=release_version, version_code=version_code, abis=abis)
+                audit_packaged_notices(unsigned, notice_inventory(notices))
+                release._assert_emulebb_rust_package_provenance(layout, rust, provenance)
+                candidate = root / "app-release-unsigned.apk"
+                shutil.copy2(unsigned, candidate)
+                report.update(status="passed", scope="unsigned-reproduction-input",
+                              unsignedSha256=release._sha256(candidate), versionCode=version_code)
+                return candidate
             names = public_names(release_version)
             signed = root / names["apk"]
             if signed.is_symlink():
@@ -404,7 +423,7 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
                 name=f"eMuleBB Rust {release_version} Android application",
                 namespace=f"https://github.com/emulebb/emulebb-rust/releases/download/rust-v{release_version}/{names['sbom']}",
                 package_name=f"emulebb-rust-android-{debug_abi or 'universal'}", package_version=release_version,
-                package_license="GPL-2.0-only", package_comment="Experimental Android application; device qualification remains separate.",
+                package_license="GPL-2.0-only", package_comment="Signed Android application. Device qualification is recorded separately.",
                 package_root=sbom_root, release_root=root,
                 components=[*release._emulebb_rust_sbom_components(layout, rust), *spdx_components(runtime)])
             if any(report["native"][abi]["runtimeDependencies"]["bundled"] for abi in abis):
@@ -415,9 +434,9 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
                 sbom["relationships"].append({"spdxElementId": "SPDXRef-Package", "relationshipType": "DEPENDS_ON",
                                                "relatedSpdxElement": component["SPDXID"]})
             _write_json(root / names["sbom"], sbom)
-            manifest = {**provenance, "schema": "emulebb.android.apk-package/1", "status": "passed",
+            manifest = {**provenance, "schema": APK_PACKAGE_SCHEMA, "status": "passed",
                 "applicationId": APPLICATION_ID, "minSdk": MIN_SDK, "targetSdk": TARGET_SDK,
-                "versionCode": version_code, "experimental": True, "debug": debug,
+                "versionCode": version_code, "debug": debug,
                 "source": provenance["source"], "buildIdentity": {"sourceRevision": expected_source_sha,
                 "version": release_version, "channel": channel}, "signerSha256": signer,
                 "runtimeExecution": "not-run", "abis": list(abis), "toolInputs": tool_inputs(),

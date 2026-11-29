@@ -1,4 +1,4 @@
-"""Experimental Android archives retain exact bytes and honest compile-only claims."""
+"""Native Android archives retain exact bytes and compile-only claims."""
 from dataclasses import replace
 import json
 import shutil
@@ -31,6 +31,15 @@ def test_android_both_abis_are_bound_without_claiming_runtime(tmp_path, monkeypa
     assert {item["abi"] for item in result} == set(package.TARGETS)
     assert all(item["runtimeExecution"] == "not-run" for item in result)
     assert all(item["asset"].endswith(".tar.zst") for item in result)
+    for abi in package.TARGETS:
+        names = package.names(VERSION, abi)
+        for key, schema in (("manifest", "emulebb.android.native-package/1"),
+                            ("proof", "emulebb.android.compile-elf/2")):
+            record = json.loads((root / names[key]).read_text(encoding="utf-8"))
+            assert record["schema"] == schema
+            assert record["distribution"] == "native-shell"
+            assert record["runtimeExecution"] == "not-run"
+            assert "experimental" not in record
 
 
 def test_android_developer_toolchain_follows_its_checked_producer_checkout(tmp_path, monkeypatch):
@@ -53,12 +62,13 @@ def test_android_developer_toolchain_follows_its_checked_producer_checkout(tmp_p
     monkeypatch.setattr(candidate, "_checked_checkout", check)
     selected = replace(validator, producer_build_root=producer_root)
     assert len(candidate._android_packages(root, selected)) == 2
-    assert checked == [(producer_root, SOURCE["emulebbBuild"], "Android developer producer")]
+    assert checked == [(producer_root, SOURCE["emulebbBuild"], "Android native shell producer")]
 
 
 @pytest.mark.parametrize("field,value", [
     ("minApi", 27), ("pageSize", 4096), ("channel", "development"),
-    ("runtimeExecution", "passed"), ("abi", "armeabi-v7a"), ("experimental", False),
+    ("runtimeExecution", "passed"), ("abi", "armeabi-v7a"), ("experimental", True),
+    ("schema", "emulebb.rust.package/2"),
 ])
 def test_android_rejects_false_platform_and_runtime_claims(tmp_path, monkeypatch, field, value):
     root = stage_pair(tmp_path, monkeypatch)

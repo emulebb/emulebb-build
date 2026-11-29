@@ -14,7 +14,7 @@ from .config import (
     resolve_required_cargo_target_dir,
     resolve_required_workspace_roots,
 )
-from .topology import BUILD_MANIFEST_NAME, WORKSPACE_MANIFEST_NAME, load_json
+from .topology import AMULE_REPO_PATH, BUILD_MANIFEST_NAME, WORKSPACE_MANIFEST_NAME, load_json
 
 
 @dataclass(frozen=True)
@@ -56,8 +56,7 @@ class WorkspaceLayout:
     tests_repo_root: Path
     tooling_repo_root: Path
     ed2k_server_repo_root: Path
-    amule_stable_repo_root: Path
-    amule_head_repo_root: Path
+    amule_repo_root: Path
     seed_repo_path: Path
     seed_repo_branch: str
     dependencies: tuple[Dependency, ...]
@@ -237,8 +236,7 @@ def build_ci_layout(*, output_root: Path, toolset_override_variable: str = "") -
         tests_repo_root=sentinel,
         tooling_repo_root=sentinel,
         ed2k_server_repo_root=sentinel,
-        amule_stable_repo_root=sentinel,
-        amule_head_repo_root=sentinel,
+        amule_repo_root=sentinel,
         seed_repo_path=sentinel,
         seed_repo_branch="",
         dependencies=(),
@@ -302,8 +300,8 @@ def load_layout(emule_workspace_root: Path, workspace_name: str | None = None, *
         tests_repo_root=_resolve_workspace_manifest_path(workspace_root, repos["tests"]),
         tooling_repo_root=_resolve_workspace_manifest_path(workspace_root, repos["tooling"]),
         ed2k_server_repo_root=_resolve_workspace_manifest_path(workspace_root, repos["ed2k_server"]),
-        amule_stable_repo_root=_resolve_workspace_manifest_path(workspace_root, repos["amule_stable"]),
-        amule_head_repo_root=_resolve_workspace_manifest_path(workspace_root, repos["amule_head"]),
+        # Use the selected Builder's source topology while testing a cutover.
+        amule_repo_root=_resolve_workspace_manifest_path(emule_workspace_root, AMULE_REPO_PATH),
         emulebb_rust_repo_root=_resolve_workspace_manifest_path(workspace_root, repos["emulebb_rust"]),
         emulebb_pages_repo_root=_optional_workspace_manifest_path(workspace_root, optional_repos, "pages"),
         emulebb_org_profile_repo_root=_optional_workspace_manifest_path(workspace_root, optional_repos, "org_profile"),

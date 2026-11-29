@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from types import SimpleNamespace
 import os
@@ -45,7 +46,11 @@ def test_rust_unit_prunes_runnable_cargo_artifacts_even_after_failure(
         environment = _kwargs["env"]
         scratch = Path(environment["TEMP"])
         assert scratch.is_dir() and scratch.is_relative_to(layout.output_root / "tmp/rust-unit")
-        assert environment["TMP"] == environment["TMPDIR"] == str(scratch)
+        assert environment["EMULEBB_RUST_TEST_SCRATCH"] == environment["TMP"] == environment["TMPDIR"] == str(scratch)
+        assert json.loads((scratch / ".run.json").read_text(encoding="utf-8")) == {
+            "status": "running", "pid": os.getpid(),
+        }
+        (scratch / "fixture").write_bytes(b"run payload")
         assert all(environment[key] == value for key, value in protected.items())
         scratch_paths.append(scratch)
         if fail:
@@ -69,7 +74,14 @@ def test_rust_unit_prunes_runnable_cargo_artifacts_even_after_failure(
     assert calls == [expected]
     assert guarded == [(layout, {"prefetch": True})]
     assert not executable.exists()
-    assert len(scratch_paths) == 1 and scratch_paths[0].is_dir()
+    scratch, = scratch_paths
+    if fail:
+        assert (scratch / "fixture").read_bytes() == b"run payload"
+        assert json.loads((scratch / ".run.json").read_text(encoding="utf-8")) == {
+            "status": "failed", "pid": os.getpid(),
+        }
+    else:
+        assert not scratch.exists()
     assert set(os.environ) == set(parent_environment)
     assert all(os.environ[key] == value for key, value in parent_environment.items())
 
@@ -102,7 +114,7 @@ def test_explicit_author_refresh_is_workspace_scoped_and_cannot_mask_a_failure(t
     assert not executable.exists()
     assert all(item["TEMP"] == item["TMP"] == item["TMPDIR"] for item in child_environments)
     assert len({item["TEMP"] for item in child_environments}) == 1
-    assert Path(child_environments[0]["TEMP"]).is_dir()
+    assert Path(child_environments[0]["TEMP"]).is_dir() == refresh_fails
     assert set(os.environ) == set(parent_environment)
     assert all(os.environ[key] == value for key, value in parent_environment.items())
 
@@ -113,10 +125,14 @@ def test_rust_unit_runs_have_distinct_owned_scratch_without_changing_parent_temp
     observed = []
     monkeypatch.setattr(test_runs, "_workspace_env", lambda _layout: {})
     monkeypatch.setattr(test_runs, "ensure_rust_source_cache", lambda *args, **kwargs: None)
-    monkeypatch.setattr(test_runs, "run_native", lambda args, **kwargs: observed.append(Path(kwargs["env"]["TEMP"])))
+    def observe_scratch(_args, **kwargs):
+        scratch = Path(kwargs["env"]["TEMP"])
+        assert scratch.is_dir()
+        observed.append(scratch)
+    monkeypatch.setattr(test_runs, "run_native", observe_scratch)
     for _ in range(2):
         test_runs.invoke_rust_unit_tests(layout, package="emulebb-metadata")
     assert len(set(observed)) == 2
-    assert all(path.is_dir() and path.is_relative_to(layout.output_root / "tmp/rust-unit") for path in observed)
+    assert all(not path.exists() and path.is_relative_to(layout.output_root / "tmp/rust-unit") for path in observed)
     assert set(os.environ) == set(parent_environment)
     assert all(os.environ[key] == value for key, value in parent_environment.items())

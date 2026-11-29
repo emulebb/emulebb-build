@@ -72,9 +72,9 @@ def evidence(tmp_path, monkeypatch):
         {"group": "org.jetbrains", "name": "annotations", "version": "13.0", "license": "Apache-2.0",
          "artifacts": [{"path": "annotations.jar", "sha256": "b" * 64, "sizeBytes": 100}]}]}
     identity = {"sourceRevision": SOURCE["emulebbRust"], "version": VERSION, "channel": "nightly"}
-    metadata = {"schema": "emulebb.android.apk-package/1", "status": "passed", "debug": False,
+    metadata = {"schema": "emulebb.android.apk-package/2", "status": "passed", "debug": False,
         "applicationId": apk.APPLICATION_ID, "minSdk": 31, "targetSdk": 37, "versionCode": 2,
-        "sourceDirty": False, "experimental": True, "source": {key: {"commit": value} for key, value in context.apk_materials.items()},
+        "sourceDirty": False, "source": {key: {"commit": value} for key, value in context.apk_materials.items()},
         "origin": "github-actions", "workflow": WORKFLOW, "signerSha256": context.apk_signer_sha256,
         "buildIdentity": identity, "runtimeExecution": "not-run", "toolInputs": apk.tool_inputs(), "abis": list(apk.TARGETS),
         "apk": {"path": names["apk"], "sha256": release._sha256(root / names["apk"]), "sizeBytes": (root / names["apk"]).stat().st_size},
@@ -124,6 +124,8 @@ def test_apk_binds_seven_guest_proofs_to_distinct_producer_and_native_authoritie
     root, context, _metadata, _proof, _save = evidence
     result = apk.verify_apk(root, context)
     assert result["androidApis"] == [31, 32, 33, 34, 35, 36, 37] and result["signerSha256"] == "c" * 64
+    assert result["runtimeExecution"] == "executed"
+    assert result["deviceQualification"] == "emulator-only"
     assert context.source["emulebbBuild"] != context.apk_materials["emulebbBuild"]
     assert set(candidate.public_names(context)) - candidate.public_names(replace(context,
         apk_sources=None, apk_signer_sha256=None, apk_harness_root=None, apk_version_code=None)) == set(public_names(VERSION).values())
@@ -158,7 +160,8 @@ def test_incomplete_or_substituted_runtime_evidence_cannot_publish(evidence, fau
         apk.verify_apk(root, context)
 
 
-@pytest.mark.parametrize("fault", ["native-producer", "local-origin", "unsigned-debug", "wrong-workflow", "native-hash", "version-code"])
+@pytest.mark.parametrize("fault", ["native-producer", "local-origin", "unsigned-debug", "wrong-workflow", "native-hash", "version-code",
+    "legacy-schema", "retired-label", "producer-runtime"])
 def test_changed_producer_authority_or_native_bytes_cannot_be_hidden_by_new_receipt_hash(evidence, fault):
     root, context, metadata, proof, save = evidence
     if fault == "native-producer": metadata["source"]["emulebbBuild"] = {"commit": context.source["emulebbBuild"]}
@@ -167,6 +170,9 @@ def test_changed_producer_authority_or_native_bytes_cannot_be_hidden_by_new_rece
     elif fault == "wrong-workflow": metadata["workflow"] = {**WORKFLOW, "workflowSha": "b" * 40}
     elif fault == "native-hash": metadata["native"]["arm64-v8a"]["sha256"] = "b" * 64
     elif fault == "version-code": metadata["versionCode"] = 3
+    elif fault == "legacy-schema": metadata["schema"] = "emulebb.android.apk-package/1"
+    elif fault == "retired-label": metadata["experimental"] = True
+    elif fault == "producer-runtime": metadata["runtimeExecution"] = "executed"
     save(public_names(VERSION)["manifest"], metadata)
     digest = release._sha256(root / public_names(VERSION)["manifest"])
     proof["apkManifestSha256"] = digest

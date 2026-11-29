@@ -1,7 +1,8 @@
 # emulebb-build
 
-`emulebb-build` is the canonical build and test orchestration layer for the
-workspace rooted at `EMULEBB_WORKSPACE_ROOT`.
+`emulebb-build` owns workspace setup, builds, validation, and packaging for
+[eMuleBB Rust](https://github.com/emulebb/emulebb-rust), the universal eMule daemon.
+It also orchestrates interoperability and MFC diagnostics in the managed workspace.
 
 `emulebb-build` owns workspace materialization, generated workspace topology, and
 build/test orchestration. It is responsible for:
@@ -47,8 +48,7 @@ In practice this repo needs:
 - `repos\emulebb-build`
 - `repos\emulebb-build-tests`
 - `repos\emulebb-tooling`
-- `repos\amule-stable`
-- `repos\amule` (upstream HEAD analysis only)
+- `repos\amule`
 - `repos\emule-stock`
 - `repos\ed2k-server`
 - `repos\emulebb-rust`
@@ -146,8 +146,14 @@ Pages requires a renderer advertising the safe external-staging protocol; an old
 renderer blocks the check instead of writing into a source `.local` directory.
 
 `build clients` defaults to the materialized `emulebb-rust` client. The
-`--client amule` build always uses the exact frozen `repos\amule-stable` 3.0.1
-revision. Moving `repos\amule` HEAD is source-analysis input only.
+`--client amule` build fetches the official aMule default branch and builds
+the resolved commit in a detached worktree using MSYS2 CLANG64 and wxWidgets 3.3.
+The staged runtime records its source revision, build target, and executable
+digests in a receipt.
+
+`build ed2k-server` checks that the published fork contains the current official
+upstream tip and stages a receipt with both revisions. Build both dependencies
+before running `test live-e2e --profile multi-client-p2p-required`.
 
 ## Suite Installer Examples
 
@@ -254,6 +260,22 @@ superseded release rehearsal state require explicit flags:
 python -m emule_workspace cleanup --include-build-outputs
 python -m emule_workspace cleanup --include-release-state
 ```
+
+### Workspace storage
+
+`python -B -m emule_workspace cleanup --profile storage` inventories the
+configured output root and previews eligible removals. At a batch checkpoint
+and after merge, run it with `--apply` under the workspace lock. It reclaims
+stale generated scratch when logical output exceeds 250 GiB or the drive has
+less than 150 GiB free.
+
+Rust test scratch is eligible after 72 hours. The storage profile also selects
+verified synthetic fixture copies in recognized successful harness reports
+older than seven days, preserving the newest two completed runs per suite and
+the `latest` snapshot. Put an empty `.retain` file in a generated run tree to
+hold it. Profiles, installed tools, signing material, build caches, release
+packages, and archives are protected. Results and compressed path inventories
+are written under `EMULEBB_WORKSPACE_OUTPUT_ROOT/reports/storage`.
 
 ## Build Scope
 
