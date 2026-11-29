@@ -24,7 +24,17 @@ from .config import (
     VariantComparisonOptions,
     WorkspaceOptions,
 )
-from .build import APP_EXE_NAME, app_build_binary_path, build_apps, remove_rust_target_runtime_artifacts
+from .build import (
+    APP_EXE_NAME,
+    ED2K_SERVER_BINARY,
+    app_build_binary_path,
+    build_apps,
+    fetch_current_amule_revision,
+    remove_rust_target_runtime_artifacts,
+    resolve_current_ed2k_server,
+    staged_ed2k_server_root,
+    verify_managed_ed2k_server,
+)
 from .cleanup import run_pre_test_cleanup
 from .hide_me_split_tunnel import ensure_split_tunnel_apps, restart_hide_me_after_upnp_failure_if_requested
 from .layout import WorkspaceLayout, get_test_build_tag
@@ -365,13 +375,35 @@ def invoke_community_core_coverage(
     )
 
 
+def current_multi_client_inputs(layout: WorkspaceLayout, server: Path | None = None) -> tuple[Path, str]:
+    """Select the run's managed server and current aMule source revision."""
+
+    server = server or staged_ed2k_server_root(layout) / ED2K_SERVER_BINARY
+    fork_revision, upstream_tip = resolve_current_ed2k_server(layout)
+    verify_managed_ed2k_server(server, fork_revision=fork_revision, upstream_tip=upstream_tip)
+    return server, fetch_current_amule_revision(layout.amule_repo_root)
+
+
 def invoke_live_e2e_suite(layout: WorkspaceLayout, options: WorkspaceOptions, live_options: LiveE2eOptions) -> None:
     """Runs the aggregate live E2E suite."""
 
     _assert_live_e2e_execution_platform_supported(options)
+    effective_test_network = _live_e2e_effective_test_network(live_options)
+    amule_revision = None
+    ed2k_server = (
+        Path(_resolve_workspace_path_argument(layout, live_options.ed2k_server_exe))
+        if live_options.ed2k_server_exe else None
+    )
+    runs_multi_client_matrix = bool(
+        {"multi-client-p2p-matrix", "native-ed2k-file-metadata"}.intersection(live_options.suites)
+        if live_options.suites
+        else live_options.profile in {"multi-client-p2p", "multi-client-p2p-required"}
+    )
+    if runs_multi_client_matrix and effective_test_network in {"default", "lan", "all"} and not live_options.plan_only:
+        ed2k_server, amule_revision = current_multi_client_inputs(layout, ed2k_server)
+
     if live_options.pre_run_cleanup:
         run_pre_test_cleanup(layout)
-    effective_test_network = _live_e2e_effective_test_network(live_options)
     materialize_test_install = _live_e2e_materialize_test_install(live_options)
     lan_bind_address = _pre_materialize_lan_bind_address(
         layout,
@@ -601,8 +633,10 @@ def invoke_live_e2e_suite(layout: WorkspaceLayout, options: WorkspaceOptions, li
         args.extend(["--radarr-exe", _resolve_workspace_path_argument(layout, live_options.radarr_exe)])
     if live_options.sonarr_exe:
         args.extend(["--sonarr-exe", _resolve_workspace_path_argument(layout, live_options.sonarr_exe)])
-    if live_options.ed2k_server_exe:
-        args.extend(["--ed2k-server-exe", _resolve_workspace_path_argument(layout, live_options.ed2k_server_exe)])
+    if ed2k_server is not None:
+        args.extend(["--ed2k-server-exe", ed2k_server])
+    if amule_revision is not None:
+        args.extend(["--amule-revision", amule_revision])
     _append_optional_flag(args, live_options.preference_ui_directories_tree_stress, "--preference-ui-directories-tree-stress")
     for scenario_name in live_options.shared_files_ui_scenarios:
         args.extend(["--shared-files-ui-scenario", scenario_name])
@@ -986,7 +1020,7 @@ def invoke_rust_native_peer_browse(
     ed2k_server_exe: Path,
     artifacts_dir: Path | None = None,
 ) -> None:
-    """Run the Harness-owned local stock eMule and stable aMule browse scenarios."""
+    """Run the Harness-owned stock eMule and current aMule native browse scenarios."""
     from .rust_runtime_stage import verify_stage
     from .workstreams import _safe_path, resolve_workstream
 
@@ -1011,7 +1045,7 @@ def invoke_rust_native_peer_browse(
     receipt = _safe_path(output, server.parent.parent / "build-receipt.json")
     if (server.name != "ed2k-server" or server.parent.name != "bin"
             or not server.is_file() or not receipt.is_file()):
-        raise RuntimeError("Rust native peer browse requires a receipt-backed upstream ED2K server.")
+        raise RuntimeError("Rust native peer browse requires a receipt-backed managed ED2K server.")
     if artifacts_dir is not None:
         artifacts_dir = _safe_path(output, artifacts_dir)
         if artifacts_dir.exists():
@@ -1024,12 +1058,14 @@ def invoke_rust_native_peer_browse(
     if harness_entry is None or Path(harness_entry["path"]) != harness:
         raise RuntimeError("The Harness must share the selected registered Rust workstream.")
     verify_stage(layout, diagnostics=True)
+    server, amule_revision = current_multi_client_inputs(layout, server)
 
     arguments = [
         "-B", script, "--configuration", options.configuration,
         "--lan-bind-addr", lan_ip, "--ed2k-server-exe", server,
+        "--amule-revision", amule_revision,
         "--require-scenario", "rust-downloads-from-stock-emule",
-        "--require-scenario", "rust-downloads-from-amule-stable",
+        "--require-scenario", "rust-downloads-from-amule",
         "--verify-peer-browse", "--native-browse-buckets", "27",
         "--native-reverse-browse-buckets", "27", "--fixture-size-bytes", "33554432",
     ]

@@ -47,8 +47,7 @@ In practice this repo needs:
 - `repos\emulebb-build`
 - `repos\emulebb-build-tests`
 - `repos\emulebb-tooling`
-- `repos\amule-stable`
-- `repos\amule` (upstream HEAD analysis only)
+- `repos\amule`
 - `repos\emule-stock`
 - `repos\ed2k-server`
 - `repos\emulebb-rust`
@@ -146,8 +145,14 @@ Pages requires a renderer advertising the safe external-staging protocol; an old
 renderer blocks the check instead of writing into a source `.local` directory.
 
 `build clients` defaults to the materialized `emulebb-rust` client. The
-`--client amule` build always uses the exact frozen `repos\amule-stable` 3.0.1
-revision. Moving `repos\amule` HEAD is source-analysis input only.
+`--client amule` build fetches the official aMule default branch and builds
+the resolved commit in a detached worktree using MSYS2 CLANG64 and wxWidgets 3.3.
+The staged runtime records its source revision, build target, and executable
+digests in a receipt.
+
+`build ed2k-server` checks that the published fork contains the current official
+upstream tip and stages a receipt with both revisions. Build both dependencies
+before running `test live-e2e --profile multi-client-p2p-required`.
 
 ## Suite Installer Examples
 

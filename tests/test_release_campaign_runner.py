@@ -36,8 +36,7 @@ def make_layout(tmp_path: Path) -> WorkspaceLayout:
         tests_repo_root=tests_repo_root,
         tooling_repo_root=emule_workspace_root / "repos" / "emulebb-tooling",
         ed2k_server_repo_root=emule_workspace_root / "repos" / "ed2k-server",
-        amule_stable_repo_root=emule_workspace_root / "repos" / "amule-stable",
-        amule_head_repo_root=emule_workspace_root / "repos" / "amule",
+        amule_repo_root=emule_workspace_root / "repos" / "amule",
         emulebb_rust_repo_root=rust_repo_root,
         seed_repo_path=emule_workspace_root / "repos" / "emulebb",
         seed_repo_branch="main",
@@ -548,8 +547,10 @@ def test_campaign_execute_dispatches_multi_client_matrix_script(
     ]
     write_campaign(layout, campaign)
     calls: list[tuple[list[str], str, Path, dict[str, str]]] = []
+    server = layout.output_root / "tools" / "ed2k-server" / "bin" / "ed2k-server"
 
     monkeypatch.setenv("X_LOCAL_IP", "192.0.2.44")
+    monkeypatch.setattr(release_campaign_runner, "current_multi_client_inputs", lambda *_: (server, "a" * 40))
     monkeypatch.setattr(
         release_campaign_runner,
         "run_pre_test_cleanup",
@@ -605,6 +606,10 @@ def test_campaign_execute_dispatches_multi_client_matrix_script(
                 ),
                 "--require-scenario",
                 "cl-emulebb-001-cl-emulebb-rust-005-bidirectional-exchange",
+                "--ed2k-server-exe",
+                str(server),
+                "--amule-revision",
+                "a" * 40,
             ],
             "release multi-client P2P matrix",
             layout.tests_repo_root,

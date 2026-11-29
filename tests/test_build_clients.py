@@ -22,21 +22,21 @@ def test_resolve_msys2_root_honors_explicit_override(tmp_path: Path, monkeypatch
     assert build.resolve_msys2_root() == root.resolve()
 
 
-def test_msys2_mingw64_environment_prefers_mingw_tools(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_msys2_clang64_environment_prefers_clang_tools(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("PATH", "C:\\Windows\\System32")
 
-    env = build.msys2_mingw64_environment(tmp_path / "msys64")
+    env = build.msys2_clang64_environment(tmp_path / "msys64")
 
-    assert env["MSYSTEM"] == "MINGW64"
-    assert env["WINDOWS_MSYSTEM"] == "MINGW64"
-    assert env["PATH"].startswith(str(tmp_path / "msys64" / "mingw64" / "bin"))
+    assert env["MSYSTEM"] == "CLANG64"
+    assert env["WINDOWS_MSYSTEM"] == "CLANG64"
+    assert env["PATH"].startswith(str(tmp_path / "msys64" / "clang64" / "bin"))
 
 
-def test_msys2_mingw64_environment_forwards_workspace_roots(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_msys2_clang64_environment_forwards_workspace_roots(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("PATH", "C:\\Windows\\System32")
     layout = make_layout(tmp_path, monkeypatch)
 
-    env = build.msys2_mingw64_environment(tmp_path / "msys64", layout)
+    env = build.msys2_clang64_environment(tmp_path / "msys64", layout)
 
     assert env["EMULEBB_WORKSPACE_ROOT"] == str(layout.emule_workspace_root)
     assert env["EMULEBB_WORKSPACE_OUTPUT_ROOT"] == str(layout.output_root)
@@ -49,38 +49,54 @@ def test_build_amule_msys2_command_enters_repo_and_runs_windows_recipe(tmp_path:
     command = build.build_amule_msys2_command(repo)
 
     assert "pacman -Q" in command
-    assert "mingw-w64-x86_64-wxwidgets3.2-msw" in command
+    assert "mingw-w64-clang-x86_64-wxwidgets3.3-msw" in command
     assert "./packaging/windows/build.sh" in command
     assert build.windows_path_to_msys(repo) in command
 
 
-def test_stage_amule_runtime_uses_output_root_portable_tree(tmp_path: Path) -> None:
-    layout = make_layout(tmp_path)
-    daemon = build.amule_build_output_root(layout) / "amule-portable-x64" / "bin" / "amuled.exe"
-    control = daemon.parent / "amulecmd.exe"
-    for executable in (daemon, control):
-        executable.parent.mkdir(parents=True, exist_ok=True)
-        executable.write_bytes(b"")
+def test_fetch_current_amule_revision_tracks_the_advertised_default_branch(monkeypatch: pytest.MonkeyPatch) -> None:
+    revision = "a" * 40
+    calls = {
+        ("remote", "get-url", "origin"): build.AMULE_UPSTREAM_URL,
+        ("ls-remote", "--symref", "origin", "HEAD"): f"ref: refs/heads/main\tHEAD\n{revision}\tHEAD",
+        ("fetch", "--no-tags", "origin", "+refs/heads/main:refs/remotes/origin/main"): "",
+        ("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"): "",
+        ("rev-parse", "--verify", "refs/remotes/origin/main^{commit}"): revision,
+    }
+    monkeypatch.setattr(build, "git_output", lambda _repo, *args: calls.pop(args))
 
-    build.stage_amule_runtime(layout)
-
-    assert (layout.output_tools_root / "amule" / "bin" / "amuled.exe").is_file()
-    assert (layout.output_tools_root / "amule" / "bin" / "amulecmd.exe").is_file()
+    assert build.fetch_current_amule_revision(Path("amule")) == revision
+    assert not calls
 
 
-def test_stage_amule_runtime_uses_temporary_worktree_portable_tree(tmp_path: Path) -> None:
+def test_stage_amule_runtime_receipt_matches_built_executables(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     layout = make_layout(tmp_path)
     source_root = build.amule_build_source_root(layout)
     daemon = source_root / "amule-portable-x64" / "bin" / "amuled.exe"
     control = daemon.parent / "amulecmd.exe"
-    for executable in (daemon, control):
+    gui = daemon.parent / "amule.exe"
+    for executable in (daemon, control, gui):
         executable.parent.mkdir(parents=True, exist_ok=True)
-        executable.write_bytes(b"")
+        executable.write_bytes(executable.name.encode())
+    revision = "a" * 40
+    monkeypatch.setattr(build, "git_output", lambda _repo, *_args: revision)
 
-    build.stage_amule_runtime(layout, source_root=source_root)
+    with pytest.raises(RuntimeError, match="does not match"):
+        build.stage_amule_runtime(layout, source_root=source_root, revision="b" * 40)
 
-    assert (layout.output_tools_root / "amule" / "bin" / "amuled.exe").is_file()
-    assert (layout.output_tools_root / "amule" / "bin" / "amulecmd.exe").is_file()
+    build.stage_amule_runtime(layout, source_root=source_root, revision=revision)
+
+    stage = layout.output_tools_root / "amule" / "bin"
+    assert json.loads((stage / "amule-build.json").read_text(encoding="utf-8")) == {
+        "schema": "emulebb.amule-build/1",
+        "source_url": "https://github.com/amule-org/amule.git",
+        "revision": revision,
+        "target": "x86_64-pc-windows-gnu",
+        "binaries": {
+            executable.name: hashlib.sha256((stage / executable.name).read_bytes()).hexdigest()
+            for executable in (daemon, control, gui)
+        },
+    }
 
 
 def test_amule_build_source_root_is_output_owned(tmp_path: Path) -> None:
@@ -89,12 +105,12 @@ def test_amule_build_source_root_is_output_owned(tmp_path: Path) -> None:
     source_root = build.amule_build_source_root(layout)
 
     assert source_root.is_relative_to(layout.output_root)
-    assert not source_root.is_relative_to(layout.amule_stable_repo_root)
+    assert not source_root.is_relative_to(layout.amule_repo_root)
 
 
 def test_amule_build_worktree_is_removed_after_use(tmp_path: Path) -> None:
     layout = make_layout(tmp_path)
-    repo = layout.amule_stable_repo_root
+    repo = layout.amule_repo_root
     repo.mkdir(parents=True)
     subprocess.run(["git", "init", "--initial-branch=master", str(repo)], check=True, capture_output=True)
     subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test User"], check=True)
@@ -103,7 +119,8 @@ def test_amule_build_worktree_is_removed_after_use(tmp_path: Path) -> None:
     subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True)
     subprocess.run(["git", "-C", str(repo), "commit", "-m", "initial"], check=True, capture_output=True)
 
-    source_root = build.prepare_amule_build_worktree(layout)
+    revision = build.git_output(repo, "rev-parse", "HEAD").strip()
+    source_root = build.prepare_amule_build_worktree(layout, revision=revision)
 
     assert source_root.is_dir()
     assert (source_root / "README.md").is_file()
@@ -709,8 +726,7 @@ def make_layout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch | None = None) -
         tests_repo_root=emule_workspace_root / "repos" / "emulebb-build-tests",
         tooling_repo_root=emule_workspace_root / "repos" / "emulebb-tooling",
         ed2k_server_repo_root=emule_workspace_root / "repos" / "ed2k-server",
-        amule_stable_repo_root=emule_workspace_root / "repos" / "amule-stable",
-        amule_head_repo_root=emule_workspace_root / "repos" / "amule",
+        amule_repo_root=emule_workspace_root / "repos" / "amule",
         seed_repo_path=emule_workspace_root / "repos" / "emulebb",
         seed_repo_branch="main",
         dependencies=(),

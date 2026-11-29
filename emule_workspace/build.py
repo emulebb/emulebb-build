@@ -28,7 +28,7 @@ from .layout import WorkspaceLayout, file_token
 from .msbuild import env_override, invoke_msbuild_project
 from .process import find_tool
 from .toolchain import get_cmake_path, get_dumpbin_path, get_perl_path
-from .topology import write_json
+from .topology import AMULE_UPSTREAM_URL, ED2K_SERVER_FORK_URL, ED2K_SERVER_UPSTREAM_URL, load_json, write_json
 
 APP_EXE_NAME = "emulebb.exe"
 DIAGNOSTICS_APP_EXE_NAME = "emulebb-diagnostics.exe"
@@ -264,7 +264,7 @@ def build_clients(layout: WorkspaceLayout, options: WorkspaceOptions, build_opti
 def build_ed2k_server(
     layout: WorkspaceLayout, options: WorkspaceOptions, *, clean: bool, upstream_revision: str | None = None,
 ) -> None:
-    """Build and stage the managed Linux ed2k-server Service/Lab fork."""
+    """Build the published fork containing the current upstream server."""
 
     if options.configuration != "Release":
         raise RuntimeError("build ed2k-server supports only --config Release.")
@@ -273,7 +273,7 @@ def build_ed2k_server(
     session = BuildSession(layout=layout, options=options, command_name="build ed2k-server", clean=clean)
     try:
         if upstream_revision is None:
-            build_ed2k_server_service(session, clean=clean)
+            build_managed_ed2k_server(session, clean=clean)
         else:
             build_upstream_ed2k_server(session, upstream_revision)
     finally:
@@ -281,6 +281,132 @@ def build_ed2k_server(
 
 
 ED2K_SERVER_LINUX_TARGET = "x86_64-unknown-linux-gnu"
+ED2K_SERVER_MANAGED_BUILD = "emulebb.ed2k-server-managed-build/1"
+ED2K_SERVER_BINARY = "bin/ed2k-server"
+
+
+def _remote_head(repo: Path, remote: str, expected_url: str) -> str:
+    if git_output(repo, "remote", "get-url", remote).strip() != expected_url:
+        raise RuntimeError(f"ed2k-server {remote} must point to {expected_url}.")
+    revision, separator, ref = git_output(repo, "ls-remote", "--exit-code", remote, "HEAD").strip().partition("\t")
+    if not separator or ref != "HEAD" or not re.fullmatch(r"[0-9a-f]{40}", revision):
+        raise RuntimeError(f"Could not resolve ed2k-server {remote} HEAD.")
+    # WHY: qualify the advertised commits even if a remote moves after discovery.
+    # Leave the canonical checkout, its tracking refs and FETCH_HEAD independent.
+    git_output(repo, "fetch", "--no-tags", "--no-write-fetch-head", "--refmap=", remote, revision)
+    return revision
+
+
+def resolve_current_ed2k_server(layout: WorkspaceLayout) -> tuple[str, str]:
+    """Resolve the published fork and official default HEAD and require their ancestry."""
+    repo = layout.ed2k_server_repo_root
+    upstream_tip = _remote_head(repo, "upstream", ED2K_SERVER_UPSTREAM_URL)
+    fork_revision = _remote_head(repo, "origin", ED2K_SERVER_FORK_URL)
+    if git_output(repo, "merge-base", fork_revision, upstream_tip).strip() != upstream_tip:
+        raise RuntimeError(
+            f"The published ed2k-server fork at {fork_revision} does not contain official upstream "
+            f"{upstream_tip}. Integrate the upstream update before current-source qualification."
+        )
+    return fork_revision, upstream_tip
+
+
+def verify_managed_ed2k_server(
+    server: Path, *, fork_revision: str, upstream_tip: str,
+) -> dict[str, object]:
+    """Verify the staged bytes against the selected fork and upstream revisions."""
+    receipt_path = server.parent.parent / "build-receipt.json"
+    if server.name != "ed2k-server" or server.parent.name != "bin" or not server.is_file():
+        raise RuntimeError(f"Invalid managed ed2k-server executable path: {server}")
+    if not receipt_path.is_file():
+        raise RuntimeError(f"Missing managed ed2k-server build receipt: {receipt_path}")
+    try:
+        receipt = load_json(receipt_path)
+    except ValueError as error:
+        raise RuntimeError(f"Invalid managed ed2k-server build receipt: {receipt_path}") from error
+    if (
+        receipt.get("schema") != ED2K_SERVER_MANAGED_BUILD
+        or receipt.get("sourceUrl") != ED2K_SERVER_FORK_URL
+        or receipt.get("sourceRevision") != fork_revision
+        or receipt.get("upstreamUrl") != ED2K_SERVER_UPSTREAM_URL
+        or receipt.get("upstreamTip") != upstream_tip
+        or receipt.get("target") != ED2K_SERVER_LINUX_TARGET
+        or receipt.get("binary") != ED2K_SERVER_BINARY
+        or not re.fullmatch(r"[0-9a-f]{40}", str(receipt.get("builderRevision", "")))
+    ):
+        raise RuntimeError(f"Managed ed2k-server receipt does not match current sources: {receipt_path}")
+    if receipt.get("sha256") != _server_digest(server):
+        raise RuntimeError(f"Managed ed2k-server binary digest differs from its receipt: {server}")
+    return receipt
+
+
+def _server_digest(binary: Path) -> str:
+    with binary.open("rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
+
+
+def build_managed_ed2k_server(session: BuildSession, *, clean: bool) -> None:
+    """Stage a receipt-backed binary built from the exact qualifying fork tree."""
+    fork_revision, upstream_tip = resolve_current_ed2k_server(session.layout)
+    stage = staged_ed2k_server_root(session.layout)
+    if not clean:
+        try:
+            verify_managed_ed2k_server(
+                stage / ED2K_SERVER_BINARY, fork_revision=fork_revision, upstream_tip=upstream_tip,
+            )
+        except RuntimeError:
+            pass
+        else:
+            print(f"Reusing current managed ed2k-server stage: {stage}")
+            return
+
+    builder = Path(__file__).resolve().parent.parent
+    builder_revision = git_output(builder, "rev-parse", "HEAD").strip()
+    if git_output(builder, "status", "--porcelain").strip():
+        raise RuntimeError("Build the managed server from a clean Builder checkout.")
+    run_stage = session.log_directory / "ed2k-server"
+    _build_archived_ed2k_server(session, fork_revision, run_stage)
+    if (git_output(builder, "rev-parse", "HEAD").strip() != builder_revision
+            or git_output(builder, "status", "--porcelain").strip()):
+        raise RuntimeError("Builder checkout changed during the managed server build.")
+
+    binary = run_stage / ED2K_SERVER_BINARY
+    receipt = run_stage / "build-receipt.json"
+    write_json(receipt, {
+        "schema": ED2K_SERVER_MANAGED_BUILD,
+        "sourceUrl": ED2K_SERVER_FORK_URL,
+        "sourceRevision": fork_revision,
+        "upstreamUrl": ED2K_SERVER_UPSTREAM_URL,
+        "upstreamTip": upstream_tip,
+        "builderRevision": builder_revision,
+        "target": ED2K_SERVER_LINUX_TARGET,
+        "binary": ED2K_SERVER_BINARY,
+        "sha256": _server_digest(binary),
+    })
+    staged_binary = stage / ED2K_SERVER_BINARY
+    staged_binary.parent.mkdir(parents=True, exist_ok=True)
+    # WHY: publish the receipt last so an interrupted stage cannot attest to
+    # different executable bytes. Retain the immutable run-owned copy.
+    for source, destination in ((binary, staged_binary), (receipt, stage / receipt.name)):
+        with tempfile.NamedTemporaryFile(dir=destination.parent, delete=False) as temporary:
+            temporary_path = Path(temporary.name)
+        try:
+            shutil.copy2(source, temporary_path)
+            temporary_path.replace(destination)
+        finally:
+            temporary_path.unlink(missing_ok=True)
+    print(f"Managed ed2k-server receipt: {stage / receipt.name}")
+
+
+def _build_archived_ed2k_server(session: BuildSession, revision: str, staged_root: Path) -> None:
+    if staged_root.exists():
+        raise RuntimeError(f"Run-owned server stage already exists: {staged_root}")
+    with tempfile.TemporaryDirectory(prefix="source-", dir=session.log_directory) as temporary:
+        archive = Path(temporary) / "source.tar"
+        source = Path(temporary) / "source"
+        git_output(session.layout.ed2k_server_repo_root, "archive", "--format=tar", f"--output={archive}", revision)
+        with tarfile.open(archive, "r:") as tar:
+            tar.extractall(source, filter="data")
+        build_ed2k_server_service(session, clean=True, repo_root=source, staged_root=staged_root)
 
 
 def build_upstream_ed2k_server(session: BuildSession, revision: str) -> None:
@@ -298,21 +424,11 @@ def build_upstream_ed2k_server(session: BuildSession, revision: str) -> None:
         raise RuntimeError("Build the upstream server from a clean Builder checkout.")
 
     staged_root = session.log_directory / "ed2k-server"
-    if staged_root.exists():
-        raise RuntimeError(f"Run-owned upstream server stage already exists: {staged_root}")
-    with tempfile.TemporaryDirectory(prefix="source-", dir=session.log_directory) as temporary:
-        archive = Path(temporary) / "source.tar"
-        source = Path(temporary) / "source"
-        git_output(managed_repo, "archive", "--format=tar", f"--output={archive}", revision)
-        with tarfile.open(archive, "r:") as tar:
-            tar.extractall(source, filter="data")
-        build_ed2k_server_service(session, clean=True, repo_root=source, staged_root=staged_root)
+    _build_archived_ed2k_server(session, revision, staged_root)
     if (git_output(builder, "rev-parse", "HEAD").strip() != builder_revision
             or git_output(builder, "status", "--porcelain").strip()):
         raise RuntimeError("Builder checkout changed during the upstream server build.")
-    binary = staged_root / "bin" / "ed2k-server"
-    with binary.open("rb") as file:
-        digest = hashlib.file_digest(file, "sha256").hexdigest()
+    binary = staged_root / ED2K_SERVER_BINARY
     receipt = staged_root / "build-receipt.json"
     write_json(receipt, {
         "schema": "emulebb.ed2k-server-upstream-build/1",
@@ -322,8 +438,8 @@ def build_upstream_ed2k_server(session: BuildSession, revision: str) -> None:
         "upstreamUrl": upstream_url,
         "builderRevision": builder_revision,
         "target": ED2K_SERVER_LINUX_TARGET,
-        "binary": "bin/ed2k-server",
-        "sha256": digest,
+        "binary": ED2K_SERVER_BINARY,
+        "sha256": _server_digest(binary),
     })
     print(f"Upstream ed2k-server receipt: {receipt}")
 
@@ -961,34 +1077,50 @@ AMULE_MSYS2_PACKAGE_SNAPSHOT = (
     "base-devel",
     "git",
     "zip",
-    "mingw-w64-x86_64-gcc",
-    "mingw-w64-x86_64-cmake",
-    "mingw-w64-x86_64-make",
-    "mingw-w64-x86_64-pkgconf",
-    "mingw-w64-x86_64-wxwidgets3.2-msw",
-    "mingw-w64-x86_64-boost",
-    "mingw-w64-x86_64-crypto++",
-    "mingw-w64-x86_64-pupnp",
-    "mingw-w64-x86_64-libmaxminddb",
-    "mingw-w64-x86_64-gettext-runtime",
-    "mingw-w64-x86_64-gettext-tools",
-    "mingw-w64-x86_64-zlib",
-    "mingw-w64-x86_64-libpng",
-    "mingw-w64-x86_64-libgd",
-    "mingw-w64-x86_64-readline",
+    "mingw-w64-clang-x86_64-clang",
+    "mingw-w64-clang-x86_64-cmake",
+    "mingw-w64-clang-x86_64-make",
+    "mingw-w64-clang-x86_64-pkgconf",
+    "mingw-w64-clang-x86_64-wxwidgets3.3-msw",
+    "mingw-w64-clang-x86_64-boost",
+    "mingw-w64-clang-x86_64-crypto++",
+    "mingw-w64-clang-x86_64-pupnp",
+    "mingw-w64-clang-x86_64-libmaxminddb",
+    "mingw-w64-clang-x86_64-gettext-runtime",
+    "mingw-w64-clang-x86_64-gettext-tools",
+    "mingw-w64-clang-x86_64-zlib",
+    "mingw-w64-clang-x86_64-libpng",
+    "mingw-w64-clang-x86_64-libgd",
+    "mingw-w64-clang-x86_64-readline",
 )
+
+AMULE_BUILD_TARGET = "x86_64-pc-windows-gnu"
+
+
+def fetch_current_amule_revision(repo: Path) -> str:
+    """Fetches the official default branch and returns its exact revision."""
+
+    if git_output(repo, "remote", "get-url", "origin").strip() != AMULE_UPSTREAM_URL:
+        raise RuntimeError("aMule origin must point to the official amule-org/amule repository.")
+    advertised = git_output(repo, "ls-remote", "--symref", "origin", "HEAD")
+    match = re.search(r"^ref: refs/heads/(.+)\tHEAD$", advertised, re.MULTILINE)
+    if match is None:
+        raise RuntimeError("Official aMule upstream did not advertise a default branch.")
+    branch = match.group(1)
+    tracking_ref = f"refs/remotes/origin/{branch}"
+    git_output(repo, "fetch", "--no-tags", "origin", f"+refs/heads/{branch}:{tracking_ref}")
+    git_output(repo, "symbolic-ref", "refs/remotes/origin/HEAD", tracking_ref)
+    return git_output(repo, "rev-parse", "--verify", f"{tracking_ref}^{{commit}}").strip()
 
 
 def build_amule_client(session: BuildSession, *, clean: bool) -> None:
     """Builds the aMule Windows portable client and stages daemon tools under the output root."""
 
     if session.options.platform != "x64":
-        raise RuntimeError("build clients --client amule currently supports only --platform x64 via MSYS2 MINGW64.")
+        raise RuntimeError("build clients --client amule currently supports only --platform x64 via MSYS2 CLANG64.")
     msys2_root = resolve_msys2_root()
     bash = msys2_root / "usr" / "bin" / "bash.exe"
-    script_path = session.layout.amule_stable_repo_root / "packaging" / "windows" / "build.sh"
-    if not script_path.is_file():
-        raise RuntimeError(f"aMule Windows build script was not found: {script_path}")
+    revision = fetch_current_amule_revision(session.layout.amule_repo_root)
     source_root = amule_build_source_root(session.layout)
     remove_amule_build_worktree(session.layout)
     if clean:
@@ -1002,14 +1134,18 @@ def build_amule_client(session: BuildSession, *, clean: bool) -> None:
     log_path = session.log_directory / "client-amule-build-release-x64.log"
     started_at = time.monotonic()
     try:
-        prepare_amule_build_worktree(session.layout)
+        prepare_amule_build_worktree(session.layout, revision=revision)
+        script_path = source_root / "packaging" / "windows" / "build.sh"
+        if not script_path.is_file():
+            raise RuntimeError(f"aMule Windows build script was not found at {revision}: {script_path}")
         build_command = build_amule_msys2_command(source_root)
         with log_path.open("w", encoding="utf-8", newline="\n") as stream:
             stream.write(f"MSYS2 root: {msys2_root}\n")
             stream.write(f"MSYS2 bash: {bash}\n")
             stream.write(f"aMule source: {source_root}\n")
-            stream.write(f"MSYSTEM: MINGW64\n")
-            stream.write(f"WINDOWS_MSYSTEM: MINGW64\n")
+            stream.write(f"aMule revision: {revision}\n")
+            stream.write(f"MSYSTEM: CLANG64\n")
+            stream.write(f"WINDOWS_MSYSTEM: CLANG64\n")
             stream.write(f"{bash} -lc {build_command}\n\n")
             completed = subprocess.run(
                 [str(bash), "-lc", build_command],
@@ -1018,11 +1154,11 @@ def build_amule_client(session: BuildSession, *, clean: bool) -> None:
                 stderr=subprocess.STDOUT,
                 text=True,
                 check=False,
-                env=msys2_mingw64_environment(msys2_root, session.layout),
+                env=msys2_clang64_environment(msys2_root, session.layout),
             )
         if completed.returncode != 0:
             raise RuntimeError(f"aMule Windows build failed with exit code {completed.returncode}. See {log_path}")
-        stage_amule_runtime(session.layout, source_root=source_root)
+        stage_amule_runtime(session.layout, source_root=source_root, revision=revision)
         session.add_step(
             name="CLIENT aMule",
             succeeded=True,
@@ -1064,24 +1200,24 @@ def resolve_msys2_root() -> Path:
     )
 
 
-def msys2_mingw64_environment(msys2_root: Path, layout: WorkspaceLayout | None = None) -> dict[str, str]:
-    """Builds the environment used to launch the MSYS2 MINGW64 aMule recipe."""
+def msys2_clang64_environment(msys2_root: Path, layout: WorkspaceLayout | None = None) -> dict[str, str]:
+    """Builds the environment used to launch the MSYS2 CLANG64 aMule recipe."""
 
     env = subprocess_os_environ()
-    env["MSYSTEM"] = "MINGW64"
-    env["WINDOWS_MSYSTEM"] = "MINGW64"
+    env["MSYSTEM"] = "CLANG64"
+    env["WINDOWS_MSYSTEM"] = "CLANG64"
     env["CHERE_INVOKING"] = "1"
     env["MSYS2_PATH_TYPE"] = "inherit"
-    mingw_bin = msys2_root / "mingw64" / "bin"
+    clang_bin = msys2_root / "clang64" / "bin"
     usr_bin = msys2_root / "usr" / "bin"
-    env["PATH"] = f"{mingw_bin};{usr_bin};{env.get('PATH', '')}"
+    env["PATH"] = f"{clang_bin};{usr_bin};{env.get('PATH', '')}"
     if layout is not None:
         env.update({name: str(value) for name, value in layout.subprocess_environment().items()})
     return env
 
 
 def build_amule_msys2_command(repo_root: Path) -> str:
-    """Returns the shell command that runs the aMule Windows recipe inside MINGW64."""
+    """Returns the shell command that runs the aMule Windows recipe inside CLANG64."""
 
     package_snapshot = " ".join(shlex.quote(package) for package in AMULE_MSYS2_PACKAGE_SNAPSHOT)
     repo = shlex.quote(windows_path_to_msys(repo_root))
@@ -1091,9 +1227,12 @@ def build_amule_msys2_command(repo_root: Path) -> str:
         "echo \"MSYSTEM=${MSYSTEM:-unset}\"; "
         "echo \"WINDOWS_MSYSTEM=${WINDOWS_MSYSTEM:-unset}\"; "
         "command -v cmake; cmake --version; "
-        "command -v mingw32-make; mingw32-make --version | head -n 1; "
+        "command -v mingw32-make; mingw32-make --version | sed -n '1p'; "
         f"pacman -Q {package_snapshot}; "
         f"cd {repo}; "
+        # WHY: the upstream recipe kills every aMule process before installing
+        # over an existing portable tree. This worktree has a fresh install root.
+        "taskkill() { return 0; }; export -f taskkill; "
         "./packaging/windows/build.sh"
     )
 
@@ -1141,13 +1280,13 @@ def amule_release_output_root(layout: WorkspaceLayout) -> Path:
     return layout.output_release_root / "amule"
 
 
-def prepare_amule_build_worktree(layout: WorkspaceLayout) -> Path:
+def prepare_amule_build_worktree(layout: WorkspaceLayout, *, revision: str) -> Path:
     """Creates a detached aMule worktree under the generated-output root."""
 
     source_root = amule_build_source_root(layout)
     source_root.parent.mkdir(parents=True, exist_ok=True)
     completed = subprocess.run(
-        ["git", "-C", str(layout.amule_stable_repo_root), "worktree", "add", "--detach", str(source_root), "HEAD"],
+        ["git", "-C", str(layout.amule_repo_root), "worktree", "add", "--detach", str(source_root), revision],
         capture_output=True,
         text=True,
         check=False,
@@ -1167,7 +1306,7 @@ def remove_amule_build_worktree(layout: WorkspaceLayout) -> None:
         raise RuntimeError(f"Refusing to remove aMule build worktree outside the output root: {source_root}")
 
     completed = subprocess.run(
-        ["git", "-C", str(layout.amule_stable_repo_root), "worktree", "remove", "--force", str(source_root)],
+        ["git", "-C", str(layout.amule_repo_root), "worktree", "remove", "--force", str(source_root)],
         capture_output=True,
         text=True,
         check=False,
@@ -1175,34 +1314,47 @@ def remove_amule_build_worktree(layout: WorkspaceLayout) -> None:
     if completed.returncode != 0 and source_root.exists():
         remove_tree_if_present(source_root)
     subprocess.run(
-        ["git", "-C", str(layout.amule_stable_repo_root), "worktree", "prune"],
+        ["git", "-C", str(layout.amule_repo_root), "worktree", "prune"],
         capture_output=True,
         text=True,
         check=True,
     )
 
 
-def stage_amule_runtime(layout: WorkspaceLayout, *, source_root: Path | None = None) -> None:
-    """Stages the latest aMule portable runtime below the output root."""
+def stage_amule_runtime(layout: WorkspaceLayout, *, source_root: Path, revision: str) -> None:
+    """Stages the portable runtime and stamps the executable digests after copying."""
 
+    if git_output(source_root, "rev-parse", "HEAD").strip() != revision:
+        raise RuntimeError("aMule build worktree does not match the selected upstream revision.")
     portable_root = find_amule_portable_root(layout, source_root=source_root)
     target_root = staged_amule_root(layout)
     remove_tree_if_present(target_root)
     shutil.copytree(portable_root, target_root)
-    for required in ("bin/amuled.exe", "bin/amulecmd.exe"):
-        if not (target_root / required).is_file():
-            raise RuntimeError(f"Staged aMule runtime is missing required file: {target_root / required}")
+    bin_root = target_root / "bin"
+    binaries = {}
+    for name in ("amuled.exe", "amulecmd.exe", "amule.exe"):
+        executable = bin_root / name
+        if name == "amule.exe" and not executable.is_file():
+            continue
+        with executable.open("rb") as stream:
+            binaries[name] = hashlib.file_digest(stream, "sha256").hexdigest()
+    write_json(bin_root / "amule-build.json", {
+        "schema": "emulebb.amule-build/1",
+        "source_url": AMULE_UPSTREAM_URL,
+        "revision": revision,
+        "target": AMULE_BUILD_TARGET,
+        "binaries": binaries,
+    })
 
 
-def find_amule_portable_root(layout: WorkspaceLayout, *, source_root: Path | None = None) -> Path:
+def find_amule_portable_root(layout: WorkspaceLayout, *, source_root: Path) -> Path:
     """Finds or extracts the portable aMule runtime built by the Windows recipe."""
 
-    build_root = source_root or amule_build_output_root(layout)
-    release_root = (source_root / "dist") if source_root is not None else amule_release_output_root(layout)
+    release_root = source_root / "dist"
     candidates = sorted(
         (
             path.parent.parent
-            for path in build_root.glob("**/bin/amuled.exe")
+            for path in source_root.glob("**/bin/amuled.exe")
             if "amule-portable" in str(path.parent.parent).lower() or "dist" in str(path.parent.parent).lower()
         ),
         key=lambda path: path.stat().st_mtime,
@@ -1216,7 +1368,7 @@ def find_amule_portable_root(layout: WorkspaceLayout, *, source_root: Path | Non
     if not zip_candidates:
         raise RuntimeError(
             "aMule build did not produce a portable runtime or zip under "
-            f"{build_root} or {release_root}"
+            f"{source_root} or {release_root}"
         )
     extract_root = layout.output_tmp_root / "amule-portable-extracted"
     remove_tree_if_present(extract_root)

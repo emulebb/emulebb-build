@@ -31,8 +31,7 @@ def make_layout(tmp_path: Path) -> WorkspaceLayout:
         tests_repo_root=tests_repo_root,
         tooling_repo_root=emule_workspace_root / "repos" / "emulebb-tooling",
         ed2k_server_repo_root=emule_workspace_root / "repos" / "ed2k-server",
-        amule_stable_repo_root=emule_workspace_root / "repos" / "amule-stable",
-        amule_head_repo_root=emule_workspace_root / "repos" / "amule",
+        amule_repo_root=emule_workspace_root / "repos" / "amule",
         seed_repo_path=emule_workspace_root / "repos" / "emulebb",
         seed_repo_branch="main",
         dependencies=(),
@@ -59,6 +58,9 @@ def fake_network_context(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
     monkeypatch.setenv("CARGO_TARGET_DIR", str(cargo_target_dir))
     monkeypatch.delenv("X_LOCAL_IP", raising=False)
     monkeypatch.setattr(test_runs, "build_apps", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(test_runs, "resolve_current_ed2k_server", lambda _layout: ("b" * 40, "c" * 40))
+    monkeypatch.setattr(test_runs, "verify_managed_ed2k_server", lambda _path, **_kwargs: None)
+    monkeypatch.setattr(test_runs, "fetch_current_amule_revision", lambda _repo: "a" * 40)
 
     def resolve(*, workspace_root, output_root, test_network, vpn_interface_name=None, require_vpn=False, require_lan=False):
         values = {
@@ -1326,9 +1328,32 @@ def test_live_e2e_forwards_multi_client_required_optional_clients(tmp_path: Path
     command = captured["command"]
     assert isinstance(command, list)
     assert "--multi-client-require-optional-clients" in command
+    assert option_values(command, "--amule-revision") == ["a" * 40]
+    assert option_values(command, "--ed2k-server-exe") == [
+        str(layout.output_root / "tools" / "ed2k-server" / "bin" / "ed2k-server")
+    ]
     assert option_values(command, "--app-exe") == [
         str(layout.output_root / "builds" / "app" / "main" / "x64" / "Release" / "standard" / "bin" / "emulebb.exe")
     ]
+
+
+def test_kad_only_live_e2e_does_not_resolve_ed2k_server(tmp_path: Path, monkeypatch) -> None:
+    commands = []
+    monkeypatch.setattr(test_runs, "run_native", lambda command, **kwargs: commands.append(command))
+
+    def reject_server(_layout):
+        pytest.fail("Kad-only selection resolved an eD2K server")
+
+    monkeypatch.setattr(test_runs, "resolve_current_ed2k_server", reject_server)
+    test_runs.invoke_live_e2e_suite(
+        make_layout(tmp_path),
+        WorkspaceOptions(workspace_root=tmp_path, platform="x64"),
+        LiveE2eOptions(suites=("local-kad-swarm",)),
+    )
+
+    command, = commands
+    assert "--ed2k-server-exe" not in command
+    assert "--amule-revision" not in command
 
 
 @pytest.mark.parametrize("selection", [None, "stock", "amule", "both"])

@@ -11,7 +11,7 @@ from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 
 BUILD_MANIFEST_NAME = "deps.json"
 WORKSPACE_MANIFEST_NAME = "deps.json"
-WORKSPACE_MANIFEST_SCHEMA_VERSION = 12
+WORKSPACE_MANIFEST_SCHEMA_VERSION = 13
 REPO_ROLE_MANIFEST_NAME = "repo-roles.json"
 REPO_ROLE_MANIFEST_SCHEMA_VERSION = 3
 DEFAULT_WORKSPACE_NAME = "workspace"
@@ -20,6 +20,10 @@ PUBLIC_PRESENCE_PROFILE = "public-presence"
 OPTIONAL_WORKSPACE_PROFILES = (PUBLIC_PRESENCE_PROFILE,)
 WORKSPACE_PROFILES = (CORE_WORKSPACE_PROFILE, *OPTIONAL_WORKSPACE_PROFILES)
 WORKSPACE_PROPS_FILE_NAME = "workspace.props"
+AMULE_UPSTREAM_URL = "https://github.com/amule-org/amule.git"
+AMULE_REPO_PATH = r"repos\amule"
+ED2K_SERVER_FORK_URL = "https://github.com/emulebb/ed2k-server.git"
+ED2K_SERVER_UPSTREAM_URL = "https://github.com/andrey23127/ed2k-server.git"
 SETUP_LOG_FILE_NAME = "emulebb-workspace.log"
 SHARED_HOOK_REPO_NAMES = frozenset(
     {
@@ -174,8 +178,7 @@ class WorkspaceManifestRepos(BaseModel):
     build: str
     tests: str
     tooling: str
-    amule_stable: str
-    amule_head: str
+    amule: str
     emule_stock: str
     ed2k_server: str
     emulebb_rust: str
@@ -262,8 +265,7 @@ def build_workspace_manifest(topology: WorkspaceTopology, workspace_name: str | 
                 "build": _workspace_relative_repo_path(repo_by_name["emulebb-build"]),
                 "tests": _workspace_relative_repo_path(repo_by_name["emulebb-build-tests"]),
                 "tooling": _workspace_relative_repo_path(repo_by_name["emulebb-tooling"]),
-                "amule_stable": _workspace_relative_repo_path(repo_by_name["amule-stable"]),
-                "amule_head": _workspace_relative_repo_path(repo_by_name["amule-head"]),
+                "amule": _workspace_relative_repo_path(repo_by_name["amule"]),
                 "emule_stock": _workspace_relative_repo_path(repo_by_name["emule-stock"]),
                 "ed2k_server": _workspace_relative_repo_path(repo_by_name["ed2k-server"]),
                 "emulebb_rust": _workspace_relative_repo_path(repo_by_name["emulebb-rust"]),
@@ -356,8 +358,7 @@ def _repo_role(repo: ManagedRepo) -> str:
         "emulebb-build-tests": "test-harness",
         "emulebb-tooling": "workspace-policy-and-docs",
         "ed2k-server": "local-ed2k-test-server",
-        "amule-stable": "frozen-parity-reference",
-        "amule-head": "upstream-analysis-reference",
+        "amule": "upstream-parity-reference",
         "emule-stock": "upstream-stock-compatibility-reference",
         "emulebb-pages": "public-docs-site",
         "emulebb-org-profile": "public-org-profile",
@@ -422,12 +423,10 @@ def canonical_topology(*, profiles: Iterable[str] = ()) -> WorkspaceTopology:
                 branch="main",
             ),
             ManagedRepo(
-                name="amule-stable",
-                url="https://github.com/amule-org/amule.git",
-                relative_path="repos\\amule-stable",
-                branch="3.0.1",
-                checkout_mode="tag",
-                expected_revision="02db0d7faecfc377694ff6242bc23346185990ed",
+                name="amule",
+                url=AMULE_UPSTREAM_URL,
+                relative_path=AMULE_REPO_PATH,
+                branch="master",
                 compare_subdir="src",
                 additional_remotes=(
                     AdditionalRemote(name="emulebb", url="https://github.com/emulebb/amule.git"),
@@ -442,11 +441,11 @@ def canonical_topology(*, profiles: Iterable[str] = ()) -> WorkspaceTopology:
             ),
             ManagedRepo(
                 name="ed2k-server",
-                url="https://github.com/emulebb/ed2k-server.git",
+                url=ED2K_SERVER_FORK_URL,
                 relative_path="repos\\ed2k-server",
                 branch="master",
                 additional_remotes=(
-                    AdditionalRemote(name="upstream", url="https://github.com/andrey23127/ed2k-server.git"),
+                    AdditionalRemote(name="upstream", url=ED2K_SERVER_UPSTREAM_URL),
                 ),
             ),
             *(
@@ -474,18 +473,7 @@ def canonical_topology(*, profiles: Iterable[str] = ()) -> WorkspaceTopology:
                 branch="main",
             ),
         ),
-        analysis_repos=(
-            ManagedRepo(
-                name="amule-head",
-                url="https://github.com/amule-org/amule.git",
-                relative_path="repos\\amule",
-                branch="master",
-                compare_subdir="src",
-                additional_remotes=(
-                    AdditionalRemote(name="emulebb", url="https://github.com/emulebb/amule.git"),
-                ),
-            ),
-        ),
+        analysis_repos=(),
         third_party_repos=(
             ManagedRepo(
                 name="emulebb-cryptopp",

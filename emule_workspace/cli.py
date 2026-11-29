@@ -1699,7 +1699,7 @@ def build_clients(
 @build.command("ed2k-server")
 @_common_options
 @click.option("--clean", is_flag=True, help="Clean the staged server and executable before building.")
-@click.option("--upstream-revision", help="Build an exact commit from fetched upstream/master into a separate run-owned stage.")
+@click.option("--upstream-revision", help="Replay an exact stock commit from fetched upstream/master in a separate stage.")
 def build_ed2k_server(
     *,
     clean: bool,
@@ -1707,7 +1707,7 @@ def build_ed2k_server(
     workspace_options: WorkspaceOptions,
     layout,
 ) -> None:
-    """Build and stage the managed Linux ed2k-server Service/Lab fork."""
+    """Stage the managed Linux ed2k-server fork after checking current upstream ancestry."""
 
     _locked(
         "build ed2k-server",
@@ -2294,13 +2294,13 @@ def test_rust_webui(*, workspace_options: WorkspaceOptions, layout) -> None:
 
 @test.command("rust-native-peer-browse")
 @click.option("--ed2k-server-exe", required=True, type=click.Path(path_type=Path, dir_okay=False),
-              help="Receipt-backed upstream server executable under the workspace output root.")
+              help="Receipt-backed managed server executable under the workspace output root.")
 @click.option("--artifacts-dir", type=click.Path(path_type=Path, file_okay=False),
               help="New directory under the workspace output root. Defaults to the Harness run directory.")
 @_common_options
 def test_rust_native_peer_browse(*, ed2k_server_exe: Path, artifacts_dir: Path | None,
                                  workspace_options: WorkspaceOptions, layout) -> None:
-    """Prove bidirectional peer browsing with stock eMule and stable aMule."""
+    """Prove bidirectional peer browsing with stock eMule and current aMule."""
     _locked("test rust-native-peer-browse", lambda **kwargs: invoke_rust_native_peer_browse(
         kwargs["layout"], kwargs["workspace_options"], ed2k_server_exe=ed2k_server_exe,
         artifacts_dir=artifacts_dir,
