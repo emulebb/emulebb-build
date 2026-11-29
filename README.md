@@ -260,6 +260,22 @@ python -m emule_workspace cleanup --include-build-outputs
 python -m emule_workspace cleanup --include-release-state
 ```
 
+### Workspace storage
+
+`python -B -m emule_workspace cleanup --profile storage` inventories the
+configured output root and previews eligible removals. At a batch checkpoint
+and after merge, run it with `--apply` under the workspace lock. It reclaims
+stale generated scratch when logical output exceeds 250 GiB or the drive has
+less than 150 GiB free.
+
+Rust test scratch is eligible after 72 hours. The storage profile also selects
+verified synthetic fixture copies in recognized successful harness reports
+older than seven days, preserving the newest two completed runs per suite and
+the `latest` snapshot. Put an empty `.retain` file in a generated run tree to
+hold it. Profiles, installed tools, signing material, build caches, release
+packages, and archives are protected. Results and compressed path inventories
+are written under `EMULEBB_WORKSPACE_OUTPUT_ROOT/reports/storage`.
+
 ## Build Scope
 
 Dependencies and app builds honor the selected invocation parameters:

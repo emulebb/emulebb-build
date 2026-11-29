@@ -1,0 +1,380 @@
+"""Bound workspace storage using only generated, disposable scratch."""
+
+from __future__ import annotations
+
+import csv
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+import gzip
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import time
+from uuid import uuid4
+
+from .cleanup import CleanupFailedError, CleanupRunSummary
+from .topology import write_json
+
+GIB = 1024 ** 3
+OUTPUT_CAP = 250 * GIB
+FREE_FLOOR = 150 * GIB
+SCRATCH_AGE = 72 * 3600
+REPORT_AGE = 7 * 86400
+HOLD = ".retain"
+LEGACY_SCRATCH = re.compile(r"emulebb-(?:core|ed2k|rest|rust)-[\w-]+-(?P<pid>[1-9]\d{0,9})-(?P<stamp>\d{18,20})(?:-\d+)?")
+RUN_ID = re.compile(r"\d{8}T\d{6}Z-[\w.-]+")
+REPORT_SUITES = ("deterministic-two-client-transfer", "multi-client-p2p-matrix", "live-e2e-suite")
+
+
+@dataclass
+class Usage:
+    """Logical file sizes and scan coverage for one generated tree."""
+
+    bytes: int = 0
+    files: int = 0
+    links: int = 0
+    errors: int = 0
+    newest: float = 0
+    held: bool = False
+
+
+def _redirected(info: os.stat_result) -> bool:
+    return stat.S_ISLNK(info.st_mode) or bool(
+        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
+
+
+def _scan(path: Path) -> Usage:
+    """Measure logical bytes without following links or resolving every file."""
+
+    usage = Usage()
+    pending = [path]
+    while pending:
+        current = pending.pop()
+        try:
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    try:
+                        info = entry.stat(follow_symlinks=False)
+                        usage.newest = max(usage.newest, info.st_mtime)
+                        usage.held |= entry.name == HOLD
+                        if _redirected(info):
+                            usage.links += 1
+                        elif stat.S_ISDIR(info.st_mode):
+                            pending.append(entry.path)
+                        elif stat.S_ISREG(info.st_mode):
+                            usage.bytes += info.st_size
+                            usage.files += 1
+                        else:
+                            usage.errors += 1
+                    except OSError:
+                        usage.errors += 1
+        except OSError:
+            usage.errors += 1
+    return usage
+
+
+def _inventory(root: Path) -> dict[str, Usage]:
+    result = {}
+    for child in root.iterdir():
+        try:
+            info = child.lstat()
+            if _redirected(info):
+                result[child.name] = Usage(links=1)
+            elif stat.S_ISDIR(info.st_mode):
+                result[child.name] = _scan(child)
+            elif stat.S_ISREG(info.st_mode):
+                result[child.name] = Usage(bytes=info.st_size, files=1)
+            else:
+                result[child.name] = Usage(errors=1)
+        except OSError:
+            result[child.name] = Usage(errors=1)
+    return result
+
+
+def _storage_path(root: Path, path: Path) -> Path:
+    root = root.absolute()
+    path = path.absolute()
+    if not path.is_relative_to(root) or path == root or ".." in path.relative_to(root).parts:
+        raise RuntimeError("Storage path escapes its managed boundary")
+    for parent in (path, *path.parents):
+        if _redirected(parent.lstat()):
+            raise RuntimeError(f"Redirected storage path: {parent}")
+        if parent == root:
+            if path.resolve(strict=True) != path:
+                raise RuntimeError(f"Storage path resolves through a redirect: {path}")
+            return path
+    raise RuntimeError("Storage path escapes its managed boundary")
+
+
+def remove_storage_tree(root: Path, path: Path) -> None:
+    """Remove an owned tree with verified boundaries and no link traversal."""
+
+    safe = _storage_path(root, path)
+    if not safe.is_dir():
+        raise RuntimeError(f"Storage tree is not a directory: {safe}")
+    # WHY: modern shutil.rmtree unlinks a nested Windows junction without traversing its target.
+    target = str(safe)
+    if os.name == "nt" and not target.startswith("\\\\?\\"):
+        target = "\\\\?\\UNC\\" + target[2:] if target.startswith("\\\\") else "\\\\?\\" + target
+    shutil.rmtree(target)
+
+
+def _directories(path: Path):
+    try:
+        with os.scandir(path) as entries:
+            for entry in entries:
+                try:
+                    info = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if stat.S_ISDIR(info.st_mode) and not _redirected(info):
+                    yield Path(entry.path), info
+    except OSError:
+        return
+
+
+def _running_pids() -> set[int]:
+    if os.name == "nt":
+        snapshot = subprocess.run(["tasklist", "/FO", "CSV", "/NH"], check=True, capture_output=True, text=True, timeout=20)
+        return {int(row[1]) for row in csv.reader(snapshot.stdout.splitlines()) if len(row) >= 2 and row[1].isdigit()}
+    snapshot = subprocess.run(["ps", "-e", "-o", "pid="], check=True, capture_output=True, text=True, timeout=20)
+    return {int(line.strip()) for line in snapshot.stdout.splitlines() if line.strip().isdigit()}
+
+
+def _json_object(path: Path) -> dict | None:
+    try:
+        info = path.lstat()
+        if _redirected(info) or not stat.S_ISREG(info.st_mode) or info.st_size > 16 * 1024**2:
+            return None
+        value = json.loads(path.read_text(encoding="utf-8"))
+        return value if isinstance(value, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _held(path: Path) -> bool:
+    try:
+        (path / HOLD).lstat()
+        return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+
+
+def _scratch_roots(root: Path, cutoff: float, pids: set[int]):
+    for parent_name in ("emulebb-rust-tests", "rust-unit"):
+        parent = root / "tmp" / parent_name
+        try:
+            _storage_path(root, parent)
+        except (OSError, RuntimeError):
+            continue
+        if _held(parent):
+            continue
+        for path, info in _directories(parent):
+            if info.st_mtime >= cutoff:
+                continue
+            if parent_name == "emulebb-rust-tests":
+                match = LEGACY_SCRATCH.fullmatch(path.name)
+                if match is None or int(match["pid"]) in pids or int(match["stamp"]) / 1e9 >= cutoff:
+                    continue
+            else:
+                if re.fullmatch(r"[0-9a-f]{32}", path.name) is None:
+                    continue
+                marker = path / ".run.json"
+                if marker.exists() or marker.is_symlink():
+                    record = _json_object(marker)
+                    if record is None or record.get("status") not in {"running", "failed"}:
+                        continue
+                    pid = record.get("pid")
+                    if type(pid) is not int or pid < 1 or (record["status"] == "running" and pid in pids):
+                        continue
+            usage = _scan(path)
+            yield path, usage, usage.newest < cutoff and not (usage.errors or usage.links or usage.held)
+
+
+def _passed_result(path: Path, suite: str) -> dict | None:
+    result = _json_object(path / f"{suite}-result.json")
+    if result and result.get("suite") == suite and result.get("status") == "passed" and not _held(path):
+        return result
+    return None
+
+
+def _transfer_runs(path: Path, suite: str):
+    if suite == "deterministic-two-client-transfer":
+        yield path
+    elif suite == "multi-client-p2p-matrix":
+        for child, _info in _directories(path):
+            if child.name in {"a7", "e4", "h2"}:
+                yield child
+    else:
+        for child, _info in _directories(path):
+            if child.name in REPORT_SUITES[:2] and _passed_result(child, child.name):
+                yield from _transfer_runs(child, child.name)
+
+
+def _report_payloads(root: Path, cutoff: float):
+    for suite in REPORT_SUITES:
+        family = root / "reports" / suite
+        try:
+            _storage_path(root, family)
+        except (OSError, RuntimeError):
+            continue
+        if _held(family):
+            continue
+        runs = sorted(((path, info) for path, info in _directories(family)
+                       if RUN_ID.fullmatch(path.name)), key=lambda item: item[0].name, reverse=True)
+        # Count held runs among the newest completed runs without making them eligible.
+        completed = 0
+        for path, info in runs:
+            receipt = path / f"{suite}-result.json"
+            result = _json_object(receipt)
+            if not result or result.get("suite") != suite or result.get("status") not in {"passed", "failed"}:
+                continue
+            completed += 1
+            if completed <= 2 or result["status"] != "passed" or info.st_mtime >= cutoff or _held(path):
+                continue
+            try:
+                if receipt.lstat().st_mtime >= cutoff:
+                    continue
+            except OSError:
+                continue
+            run_usage = None
+            for transfer in _transfer_runs(path, suite):
+                result = _passed_result(transfer, REPORT_SUITES[0])
+                fixture = result.get("fixture") if result else None
+                name = fixture.get("name") if isinstance(fixture, dict) else None
+                if not isinstance(name, str) or re.fullmatch(r"deterministic[\w.-]*\.bin", name) is None:
+                    continue
+                parent = transfer / "client2-shared"
+                target = parent / name
+                try:
+                    _storage_path(root, target)
+                    payload = target.lstat()
+                except (OSError, RuntimeError):
+                    continue
+                if (not _held(parent) and stat.S_ISREG(payload.st_mode)
+                        and payload.st_size == fixture.get("size") and payload.st_mtime < cutoff):
+                    if run_usage is None:
+                        run_usage = _scan(path)
+                    if run_usage.held or run_usage.errors or run_usage.links or run_usage.newest >= cutoff:
+                        break
+                    digest = fixture.get("sha256")
+                    if not isinstance(digest, str) or re.fullmatch(r"[0-9a-fA-F]{64}", digest) is None:
+                        continue
+                    try:
+                        with target.open("rb") as stream:
+                            if hashlib.file_digest(stream, "sha256").hexdigest() != digest.lower():
+                                continue
+                    except OSError:
+                        continue
+                    yield target, Usage(bytes=payload.st_size, files=1), True
+
+
+def _over_budget(usage: dict[str, Usage], free: int) -> bool:
+    return sum(item.bytes for item in usage.values()) > OUTPUT_CAP or free < FREE_FLOOR
+
+
+def maintain_storage(root: Path, *, apply: bool) -> CleanupRunSummary:
+    """Inventory output and optionally remove stale scratch under the caller's lock."""
+
+    root = root.absolute()
+    if root.resolve(strict=True) != root or _redirected(root.lstat()):
+        raise RuntimeError("Storage output root must be a direct filesystem path.")
+    before = _inventory(root)
+    free_before = shutil.disk_usage(root).free
+    required = _over_budget(before, free_before)
+    print(f"Storage baseline: {sum(item.bytes for item in before.values())/GIB:.2f} GiB logical, "
+          f"{free_before/GIB:.2f} GiB free", flush=True)
+    reports = root / "reports"
+    for directory in (reports, reports / "storage"):
+        try:
+            _storage_path(root, directory)
+        except FileNotFoundError:
+            directory.mkdir()
+    receipt = reports / "storage" / f"{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}-{uuid4().hex[:8]}"
+    receipt.mkdir()
+    counts = {name: {"items": 0, "bytes": 0, "files": 0, "removed": 0, "skipped": 0, "failed": 0}
+              for name in ("rust-test-scratch", "harness-fixtures")}
+    now = time.time()
+    pid_error = ""
+    with gzip.open(receipt / "candidates.jsonl.gz", "wt", encoding="utf-8", newline="\n") as log:
+        if required:
+            try:
+                pids = _running_pids()
+                if not pids:
+                    raise RuntimeError("process inventory was empty")
+            except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
+                # Without process information legacy test scratch may still be in use.
+                pids = None
+                pid_error = str(exc)
+            categories = (
+                ("rust-test-scratch", () if pids is None else _scratch_roots(root, now - SCRATCH_AGE, pids)),
+                ("harness-fixtures", _report_payloads(root, now - REPORT_AGE)),
+            )
+            for name, candidates in categories:
+                category = counts[name]
+                for path, usage, eligible in candidates:
+                    row = {"path": str(path.relative_to(root)), "bytes": usage.bytes, "category": name}
+                    if not eligible:
+                        status = "skipped"
+                        row.update(links=usage.links, errors=usage.errors, retained=usage.held)
+                    else:
+                        category["items"] += 1
+                        category["bytes"] += usage.bytes
+                        category["files"] += usage.files
+                        status = "planned"
+                        if apply:
+                            try:
+                                if name == "rust-test-scratch":
+                                    remove_storage_tree(root, path)
+                                else:
+                                    _storage_path(root, path).unlink()
+                                status = "removed"
+                            except (OSError, RuntimeError) as exc:
+                                status = "failed"
+                                row["error"] = str(exc)
+                    if status != "planned":
+                        category[status] += 1
+                    if status == "removed" and category["removed"] % 25_000 == 0:
+                        print(f"  {name}: {category['removed']} removed so far", flush=True)
+                    log.write(json.dumps({**row, "status": status}) + "\n")
+    changed = any(item["removed"] or item["failed"] for item in counts.values())
+    after = _inventory(root) if changed else before
+    free_after = shutil.disk_usage(root).free
+    failures = sum(item["failed"] for item in counts.values())
+    total = sum(item.bytes for item in after.values())
+    remaining = _over_budget(after, free_after)
+    write_json(receipt / "results.json", {
+        "profile": "storage", "apply": apply, "outputCapBytes": OUTPUT_CAP, "freeFloorBytes": FREE_FLOOR,
+        "before": {name: asdict(item) for name, item in before.items()},
+        "after": {name: asdict(item) for name, item in after.items()},
+        "freeBeforeBytes": free_before, "freeAfterBytes": free_after, "overBudget": remaining,
+        "categories": counts, "processInventoryError": pid_error,
+    })
+    print(f"Storage {'apply' if apply else 'preview'} · {total/GIB:.2f} GiB logical · {free_after/GIB:.2f} GiB free")
+    print(f"Free space change: {(free_after-free_before)/GIB:+.2f} GiB")
+    print(f"Inventory skipped {sum(item.links for item in after.values())} redirects "
+          f"and encountered {sum(item.errors for item in after.values())} read errors.")
+    for name, values in counts.items():
+        print(f"  {name}: {values['items']} eligible ({values['bytes']/GIB:.2f} GiB), "
+              f"{values['removed']} removed, {values['skipped']} skipped, {values['failed']} failed")
+    if remaining:
+        print(f"Storage remains over budget ({OUTPUT_CAP/GIB:g} GiB cap or {FREE_FLOOR/GIB:g} GiB free floor).")
+        for name, values in sorted(after.items(), key=lambda entry: entry[1].bytes, reverse=True)[:5]:
+            print(f"  {name}: {values.bytes/GIB:.2f} GiB")
+    print(f"Storage report: {receipt / 'results.json'}")
+    status = "failed" if failures or pid_error else ("passed" if apply else "planned")
+    summary = CleanupRunSummary("storage", apply, status, sum(item["items"] for item in counts.values()),
+                                sum(item["bytes"] for item in counts.values()),
+                                sum(item["files"] for item in counts.values()), counts,
+                                pid_error or (f"{failures} storage deletions failed" if failures else ""))
+    if status == "failed":
+        raise CleanupFailedError(summary)
+    return summary

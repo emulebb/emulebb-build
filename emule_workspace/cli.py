@@ -1381,7 +1381,7 @@ def product_family_toolchain(*, strict: bool, workspace_options: WorkspaceOption
 @main.command("cleanup")
 @_common_options
 @click.option("--apply", "apply_cleanup", is_flag=True, help="Delete selected artifacts. Omit for a dry run.")
-@click.option("--profile", type=click.Choice(["routine", "deep"]), default="routine", show_default=True)
+@click.option("--profile", type=click.Choice(["routine", "deep", "storage"]), default="routine", show_default=True)
 @click.option("--report-payload-retention-hours", default=24.0, show_default=True, type=float)
 @click.option("--report-run-retention-days", default=3.0, show_default=True, type=float)
 @click.option("--arr-acquisition-retention-hours", default=24.0, show_default=True, type=float)
@@ -1425,6 +1425,10 @@ def cleanup(
 ) -> None:
     """Prune generated workspace artifacts, dry-run by default."""
 
+    if profile == "storage":
+        configured_output = Path(os.environ[WORKSPACE_OUTPUT_ROOT_ENV].strip()).expanduser().absolute()
+        if configured_output.resolve(strict=True) != configured_output:
+            raise click.ClickException("Storage cleanup requires a direct EMULEBB_WORKSPACE_OUTPUT_ROOT path.")
     cleanup_options = CleanupOptions(
         apply=apply_cleanup,
         profile=profile,

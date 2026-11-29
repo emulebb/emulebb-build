@@ -1301,7 +1301,10 @@ def invoke_rust_unit_tests(
     layout: WorkspaceLayout, *, package: str | None = None, refresh_workspace_lock: bool = False,
     test_filter: str | None = None, nocapture: bool = False,
 ) -> None:
-    """Run Rust unit/integration tests against the inherited canonical target dir."""
+    """Run Rust tests with per-run scratch, preserving it only for diagnosis."""
+    from uuid import uuid4
+    from .storage import remove_storage_tree
+    from .workstreams import _safe_path
 
     args = ["cargo", "test", "--locked"]
     if package:
@@ -1315,16 +1318,20 @@ def invoke_rust_unit_tests(
         if test_filter is not None:
             # Keep the filter literal and outside Cargo/libtest option parsing.
             args.extend(["--", test_filter])
+    marker = None
     try:
-        from uuid import uuid4
-        from .workstreams import _safe_path
         environment = dict(_workspace_env(layout))
         output = layout.output_root.resolve()
-        scratch = _safe_path(output, output / "tmp/rust-unit" / uuid4().hex)
+        scratch_root = output / "tmp/rust-unit"
+        scratch = _safe_path(output, scratch_root / uuid4().hex)
         scratch.mkdir(parents=True)
-        # WHY: metadata unit fixtures use Rust's std::env::temp_dir(). Confine
-        # only this child's temporary files; operator environment remains intact.
-        environment.update(TEMP=str(scratch), TMP=str(scratch), TMPDIR=str(scratch))
+        marker = scratch / ".run.json"
+        marker.write_text(json.dumps({"status": "running", "pid": os.getpid()}), encoding="utf-8")
+        # WHY: runtime fixtures and metadata tests historically used different
+        # temp roots. Point both at the same owned directory in the child.
+        environment.update(
+            EMULEBB_RUST_TEST_SCRATCH=str(scratch), TEMP=str(scratch), TMP=str(scratch), TMPDIR=str(scratch),
+        )
         if refresh_workspace_lock:
             # WHY: explicit authoring may add workspace crates or registry
             # dependencies. Workspace-only resolution retains unrelated pins;
@@ -1342,6 +1349,18 @@ def invoke_rust_unit_tests(
             cwd=layout.emulebb_rust_repo_root,
             env=environment,
         )
+    except BaseException:
+        if marker is not None:
+            try:
+                _safe_path(output, marker).write_text(
+                    json.dumps({"status": "failed", "pid": os.getpid()}), encoding="utf-8",
+                )
+            except (OSError, RuntimeError) as exc:
+                print(f"Could not mark Rust test scratch as failed: {exc}")
+            print(f"Retained Rust test scratch: {scratch}")
+        raise
+    else:
+        remove_storage_tree(scratch_root, scratch)
     finally:
         # `cargo test` can materialize binary targets even when the selected
         # package is a library. Keep the staged tools path as the sole runnable
