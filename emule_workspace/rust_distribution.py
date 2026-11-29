@@ -333,18 +333,24 @@ def prepare_universal_macos(output: Path, release_dir: Path, version: str) -> Pa
         binary = app / relative_binary
         subprocess.run(["lipo", "-create", str(intel / relative_binary), str(arm / relative_binary),
                         "-output", str(binary)], check=True, timeout=120)
-        subprocess.run(["lipo", "-verify_arch", "x86_64", "arm64", str(binary)], check=True, timeout=30)
+        slices = subprocess.check_output(["lipo", "-archs", str(binary)], text=True, timeout=30).split()
+        if sorted(slices) != ["arm64", "x86_64"]:
+            raise ValueError(f"Expected exactly the arm64 and x86_64 slices, found: {slices}")
         binary.chmod(0o755)
         readme = app / relative_readme
         readme.write_text(readme.read_text(encoding="utf-8").replace("macOS x64", "macOS Universal2"), encoding="utf-8")
         subprocess.run(["codesign", "--force", "--sign", "-", str(binary)], check=True, timeout=60)
+        subprocess.run(["codesign", "--verify", "--all-architectures", str(binary)], check=True, timeout=60)
+        native_version = subprocess.check_output([str(binary), "--version"], text=True, timeout=30)
+        if native_version.split()[:2] != ["emulebb-rust", version]:
+            raise ValueError(f"Universal2 executable reported unexpected identity: {native_version.strip()}")
         dmg = destination / f"emulebb-rust-v{version}-macos-universal2.dmg"
         _write_emulebb_rust_dmg(app, dmg)
     (destination / "candidate.json").write_text(json.dumps({
         "version": version, "asset": dmg.name, "sha256": _sha256(dmg), "status": "candidate",
         "minimumDeploymentTarget": bundle_minimum, "sliceDeploymentTargets": minimums,
         "source": assets[0][1]["source"], "derivedFrom": [manifest["sha256"] for _, manifest in assets],
-        "nativeSmoke": "pending",
+        "nativeVersionCheck": platform.machine(), "nativeSmoke": "pending",
     }, indent=2) + "\n", encoding="utf-8")
     return destination
 
