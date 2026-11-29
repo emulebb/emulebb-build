@@ -79,6 +79,7 @@ from .test_runs import (
     invoke_rust_release_package,
     invoke_rust_unit_tests,
     invoke_rust_webui_tests,
+    invoke_rust_wire_identity,
     invoke_live_diff_runs,
     invoke_live_e2e_suite,
     invoke_native_test_suites,
@@ -2306,6 +2307,21 @@ def test_rust_native_peer_browse(*, ed2k_server_exe: Path, artifacts_dir: Path |
                                  workspace_options: WorkspaceOptions, layout) -> None:
     """Prove bidirectional peer browsing with stock eMule and current aMule."""
     _locked("test rust-native-peer-browse", lambda **kwargs: invoke_rust_native_peer_browse(
+        kwargs["layout"], kwargs["workspace_options"], ed2k_server_exe=ed2k_server_exe,
+        artifacts_dir=artifacts_dir,
+    ))(workspace_options=workspace_options, layout=layout)
+
+
+@test.command("rust-wire-identity")
+@click.option("--ed2k-server-exe", required=True, type=click.Path(path_type=Path, dir_okay=False),
+              help="Receipt-backed local eD2K server executable.")
+@click.option("--artifacts-dir", required=True, type=click.Path(path_type=Path, file_okay=False),
+              help="New directory under the workspace output root for the two mode runs.")
+@_common_options
+def test_rust_wire_identity(*, ed2k_server_exe: Path, artifacts_dir: Path, workspace_options: WorkspaceOptions,
+                            layout) -> None:
+    """Transfer against stock eMule and verify both advertised Rust identities."""
+    _locked("test rust-wire-identity", lambda **kwargs: invoke_rust_wire_identity(
         kwargs["layout"], kwargs["workspace_options"], ed2k_server_exe=ed2k_server_exe,
         artifacts_dir=artifacts_dir,
     ))(workspace_options=workspace_options, layout=layout)

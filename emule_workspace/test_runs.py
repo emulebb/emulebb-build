@@ -1075,6 +1075,61 @@ def invoke_rust_native_peer_browse(
                cwd=harness, env=environment)
 
 
+def invoke_rust_wire_identity(
+    layout: WorkspaceLayout, options: WorkspaceOptions, *, ed2k_server_exe: Path, artifacts_dir: Path,
+) -> None:
+    """Verify both Rust wire identities against the frozen stock Windows client."""
+    from .rust_runtime_stage import verify_stage
+    from .workstreams import _safe_path, resolve_workstream
+
+    if os.name != "nt" or options.platform != "x64":
+        raise RuntimeError("Rust wire identity proof requires Windows x64.")
+    lan_ip = os.environ.get(X_LOCAL_IP_ENV, "").strip()
+    if not lan_ip:
+        raise RuntimeError(f"Rust wire identity proof requires inherited {X_LOCAL_IP_ENV}.")
+    validate_lan_ip(lan_ip)
+    output = layout.output_root.resolve()
+    rust = layout.emulebb_rust_repo_root
+    harness = layout.tests_repo_root
+    registration = resolve_workstream(layout.emule_workspace_root, output, repo=rust) if rust else None
+    if registration is None:
+        raise RuntimeError("Rust wire identity proof requires a registered Rust and Harness workstream.")
+    harness_entry = registration["repositories"].get("emulebb-build-tests")
+    if harness_entry is None or Path(harness_entry["path"]) != harness:
+        raise RuntimeError("The Harness must share the selected registered Rust workstream.")
+
+    artifacts = _safe_path(output, artifacts_dir)
+    if artifacts.exists():
+        raise RuntimeError("Rust wire identity proof needs a new artifacts directory.")
+    server = _safe_path(output, ed2k_server_exe)
+    receipt = _safe_path(output, server.parent.parent / "build-receipt.json")
+    if server.name != "ed2k-server" or server.parent.name != "bin" or not server.is_file() or not receipt.is_file():
+        raise RuntimeError("Rust wire identity proof requires a receipt-backed eD2K server.")
+    data = json.loads(receipt.read_text(encoding="utf-8"))
+    # This narrow stock comparison accepts a retained upstream server build; the
+    # current-server requirement for cross-client qualification remains separate.
+    if not isinstance(data, dict) or data.get("schema") not in {
+        "emulebb.ed2k-server-upstream-build/1", "emulebb.ed2k-server-managed-build/1",
+    }:
+        raise RuntimeError("Rust wire identity proof requires a managed or historical upstream server build receipt.")
+    script = _safe_path(harness, harness / "scripts" / "deterministic-two-client-transfer.py")
+    if not script.is_file():
+        raise RuntimeError("Selected Harness is missing the deterministic transfer verifier.")
+    verify_stage(layout, diagnostics=True)
+    python = get_python_invocation()
+    environment = _workspace_env(layout)
+    for mode in ("emulebbRust", "stockEmule072a"):
+        run_native(
+            python.command([
+                "-B", script, "--configuration", options.configuration, "--lan-bind-addr", lan_ip,
+                "--client2-identity", "stock_emule", "--ed2k-server-exe", server,
+                "--verify-rust-wire-identity", mode, "--artifacts-dir", artifacts / mode,
+                "--fixture-size-bytes", "33554432", "--transfer-completion-timeout-seconds", "120",
+            ]),
+            label=f"Rust wire identity ({mode})", cwd=harness, env=environment,
+        )
+
+
 def invoke_builder_unit_tests(layout: WorkspaceLayout, *, paths: tuple[str, ...]) -> Path:
     """Run only explicit selected-Builder test files and retain source/JUnit proof."""
     import hashlib
