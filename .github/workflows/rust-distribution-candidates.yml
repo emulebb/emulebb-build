@@ -308,7 +308,9 @@ jobs:
       - name: Record candidate artifact checksums
         working-directory: ${{ runner.temp }}/artifacts/rust-distribution
         run: |
-          find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS
+          sums=$(mktemp "$RUNNER_TEMP/distribution-sums.XXXXXX")
+          find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > "$sums"
+          mv "$sums" SHA256SUMS
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: ${{ matrix.lane }}-recipes-candidate

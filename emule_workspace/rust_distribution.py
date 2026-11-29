@@ -345,7 +345,11 @@ def prepare_universal_macos(output: Path, release_dir: Path, version: str) -> Pa
         if native_version.split()[:2] != ["emulebb-rust", version]:
             raise ValueError(f"Universal2 executable reported unexpected identity: {native_version.strip()}")
         dmg = destination / f"emulebb-rust-v{version}-macos-universal2.dmg"
-        _write_emulebb_rust_dmg(app, dmg)
+        # WHY: hdiutil's sparse-image estimate can underallocate for the signed
+        # universal bundle. Reserve explicit filesystem headroom before compression.
+        mib = 1024 * 1024
+        payload_bytes = sum(path.stat().st_size for path in app.rglob("*") if path.is_file())
+        _write_emulebb_rust_dmg(app, dmg, image_size=f"{(payload_bytes + mib - 1) // mib + 64}m")
     (destination / "candidate.json").write_text(json.dumps({
         "version": version, "asset": dmg.name, "sha256": _sha256(dmg), "status": "candidate",
         "minimumDeploymentTarget": bundle_minimum, "sliceDeploymentTargets": minimums,

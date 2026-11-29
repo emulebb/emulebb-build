@@ -661,10 +661,11 @@ def _create_emulebb_rust_macos_package(
     print(f"eMuleBB Rust DMG: {dmg}")
 
 
-def _write_emulebb_rust_dmg(app_root: Path, dmg: Path) -> None:
+def _write_emulebb_rust_dmg(app_root: Path, dmg: Path, *, image_size: str | None = None) -> None:
     """Retry only the transient disk image creation failure on hosted macOS."""
+    size = ("-size", image_size) if image_size else ()
     command = ("hdiutil", "create", "-volname", "eMuleBB Rust", "-srcfolder", str(app_root),
-               "-ov", "-format", "UDZO", str(dmg))
+               "-ov", "-format", "UDZO", *size, str(dmg))
     for delay in (2, 5, 0):
         try:
             _run_packaging_tool(command, "hdiutil")
