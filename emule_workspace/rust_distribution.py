@@ -1,0 +1,512 @@
+"""Prepare local release distribution artifacts from source-bound packages."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import platform
+import re
+import shutil
+import subprocess
+import tempfile
+from contextlib import ExitStack, contextmanager
+from pathlib import Path
+
+import yaml
+
+RELEASES = "https://github.com/emulebb/emulebb-rust/releases"
+WINGET_ID = "eMuleBB.eMuleBBRust"
+WINGET_SCHEMA = "1.10.0"
+ARCHITECTURES = ("x64", "arm64")
+
+
+def _sha256(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def _windows_payloads(release_dir: Path, version: str) -> list[dict[str, str]]:
+    from .release import _assert_emulebb_rust_package_contents, _is_release_version
+
+    if not _is_release_version(version):
+        raise ValueError("Select an exact immutable Rust release version.")
+    payloads = []
+    for arch in ARCHITECTURES:
+        name = f"emulebb-rust-v{version}-windows-{arch}.zip"
+        asset = release_dir / name
+        manifest = json.loads(asset.with_suffix(".zip.manifest.json").read_text(encoding="utf-8"))
+        digest = _sha256(asset)
+        revision = manifest["source"]["emulebbRust"]["commit"]
+        if (manifest["asset"] != name or manifest["version"] != version
+                or manifest["platform"].lower() != arch or manifest["sha256"] != digest
+                or not re.fullmatch(r"[0-9a-f]{40}", revision)):
+            raise ValueError(f"Windows release manifest differs from the selected payload: {name}")
+        _assert_emulebb_rust_package_contents(asset, "x64" if arch == "x64" else "ARM64")
+        payloads.append({"arch": arch, "asset": name, "sha256": digest, "source": revision,
+                         "url": f"{RELEASES}/download/rust-v{version}/{name}"})
+    if len({row["source"] for row in payloads}) != 1:
+        raise ValueError("Windows release packages must identify one Rust source revision.")
+    return payloads
+
+
+def _winget(directory: Path, version: str, payloads: list[dict[str, str]]) -> None:
+    from .release import EMULEBB_RUST_PACKAGE_ROOT_NAME
+
+    common = {"PackageIdentifier": WINGET_ID, "PackageVersion": version,
+              "ManifestVersion": WINGET_SCHEMA}
+    documents = {
+        "": {"ManifestType": "version", "DefaultLocale": "en-US"},
+        ".installer": {
+            "ManifestType": "installer", "InstallerType": "zip", "NestedInstallerType": "portable",
+            "Installers": [
+                {"Architecture": row["arch"], "InstallerUrl": row["url"],
+                 "InstallerSha256": row["sha256"].upper(),
+                 "NestedInstallerFiles": [{"RelativeFilePath": f"{EMULEBB_RUST_PACKAGE_ROOT_NAME}/emulebb-rust.exe",
+                                           "PortableCommandAlias": "emulebb-rust"}]}
+                for row in payloads],
+        },
+        ".locale.en-US": {
+            "ManifestType": "defaultLocale", "PackageLocale": "en-US", "Publisher": "eMuleBB",
+            "PackageName": "eMuleBB Rust", "License": "GPL-2.0-only",
+            "ShortDescription": "Headless eD2K and Kad client with a browser console.",
+            "PackageUrl": "https://emulebb.github.io/",
+            "ReleaseNotesUrl": f"{RELEASES}/tag/rust-v{version}",
+            "InstallationNotes": 'Launch with emulebb-rust --profile "$env:LOCALAPPDATA\\eMuleBB\\Rust".',
+        },
+    }
+    directory.mkdir(parents=True)
+    for suffix, fields in documents.items():
+        schema = f"https://aka.ms/winget-manifest.{fields['ManifestType']}.{WINGET_SCHEMA}.schema.json"
+        (directory / f"{WINGET_ID}{suffix}.yaml").write_text(
+            f"# yaml-language-server: $schema={schema}\n\n" + yaml.safe_dump({**common, **fields}, sort_keys=False),
+            encoding="utf-8", newline="\n",
+        )
+
+
+def _chocolatey(directory: Path, version: str, payloads: list[dict[str, str]]) -> None:
+    tools = directory / "tools"
+    tools.mkdir(parents=True)
+    (directory / "emulebb-rust.nuspec").write_text(f"""<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://schemas.microsoft.com/packaging/2015/06/nuspec.xsd">
+  <metadata>
+    <id>emulebb-rust</id><version>{version}</version><title>eMuleBB Rust</title>
+    <authors>eMuleBB</authors><description>Headless eD2K and Kad client with a browser console.</description>
+    <projectUrl>https://emulebb.github.io/</projectUrl>
+    <licenseUrl>https://www.gnu.org/licenses/old-licenses/gpl-2.0.html</licenseUrl>
+  </metadata>
+  <files><file src="tools/*" target="tools" /></files>
+</package>
+""", encoding="utf-8", newline="\n")
+    choices = "\n".join(
+        f"    '{row['arch']}' = @{{ Url = '{row['url']}'; Checksum = '{row['sha256']}' }}"
+        for row in payloads
+    )
+    (tools / "chocolateyinstall.ps1").write_text(f"""$ErrorActionPreference = 'Stop'
+$cpu = (Get-CimInstance -ClassName Win32_Processor | Select-Object -First 1).Architecture
+$architecture = @{{9 = 'x64'; 12 = 'arm64'}}[[int]$cpu]
+$packages = @{{
+{choices}
+}}
+if (-not $architecture) {{ throw "Unsupported Windows processor architecture: $cpu" }}
+$package = $packages[$architecture]
+Install-ChocolateyZipPackage -PackageName $env:ChocolateyPackageName -Url $package.Url `
+    -Checksum $package.Checksum -ChecksumType 'sha256' -UnzipLocation $PSScriptRoot
+Write-Host 'Start with emulebb-rust --profile "$env:LOCALAPPDATA\\eMuleBB\\Rust"'
+""", encoding="utf-8", newline="\n")
+
+
+def prepare_windows_catalogs(layout, release_dir: Path, version: str) -> Path:
+    """Write local manifests for a single exact release. Catalog publication is separate."""
+    release_dir = release_dir.resolve(strict=True)
+    payloads = _windows_payloads(release_dir, version)
+    destination = _candidate_directory(layout.output_root, version, "windows")
+    _winget(destination / "winget", version, payloads)
+    chocolatey = destination / "chocolatey"
+    _chocolatey(chocolatey, version, payloads)
+    if packer := shutil.which("choco"):
+        subprocess.run([packer, "pack", "emulebb-rust.nuspec", "--output-directory", str(chocolatey)],
+                       cwd=chocolatey, check=True, timeout=120)
+    (destination / "candidate.json").write_text(json.dumps({
+        "version": version, "status": "candidate", "payloads": payloads,
+        "chocolateyPacked": bool(packer),
+    }, indent=2) + "\n", encoding="utf-8")
+    return destination
+
+
+def rpm_version(version: str) -> str:
+    """Order beta and nightly packages below the corresponding final RPM."""
+    base, separator, suffix = version.partition("-")
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", base) or (
+        separator and not re.fullmatch(r"[A-Za-z0-9]+(?:[.-][A-Za-z0-9]+)*", suffix)
+    ):
+        raise ValueError("Invalid RPM release version.")
+    return base + ("~" + suffix.replace("-", ".") if separator else "")
+
+
+def build_rpm(tree: Path, destination: Path, *, version: str, arch: str) -> list[str]:
+    """Build an RPM on a native target and return its generated runtime dependencies."""
+    if platform.system() != "Linux" or platform.machine() != arch or not shutil.which("rpmbuild"):
+        raise RuntimeError(f"RPM packaging requires native Linux {arch} and rpmbuild.")
+    paths = ["/" + item.relative_to(tree).as_posix() for item in sorted((tree / "usr").rglob("*"))
+             if item.is_file()]
+    if not paths or any(not re.fullmatch(r"/[A-Za-z0-9_./+-]+", item) for item in paths):
+        raise ValueError("RPM staging contains missing or unsupported package paths.")
+    spec = f"""%global debug_package %{{nil}}
+%global __strip /usr/bin/true
+Name: emulebb-rust
+Version: {rpm_version(version)}
+Release: 1
+Summary: Headless eD2K and Kad client with a browser console
+License: GPL-2.0-only
+URL: https://emulebb.github.io/
+Requires: ca-certificates
+
+%description
+eMuleBB Rust daemon with its embedded WebUI.
+
+%install
+mkdir -p "%{{buildroot}}"
+cp -a "%{{_sourcedir}}/payload/usr" "%{{buildroot}}/"
+
+%files
+%dir /usr/lib/emulebb-rust
+%dir /usr/share/doc/emulebb-rust
+""" + "\n".join(paths) + "\n"
+    with tempfile.TemporaryDirectory(prefix="emulebb-rpm-", dir=tree.parent) as tmp:
+        root = Path(tmp)
+        shutil.copytree(tree, root / "payload")
+        (root / "emulebb-rust.spec").write_text(spec, encoding="utf-8")
+        subprocess.run(["rpmbuild", "-bb", "--target", arch,
+                        "--define", f"_topdir {root}", "--define", f"_sourcedir {root}",
+                        str(root / "emulebb-rust.spec")], check=True, timeout=300)
+        package, = (root / "RPMS" / arch).glob("*.rpm")
+        dependencies = subprocess.check_output(["rpm", "-qp", "--requires", str(package)],
+                                               text=True, timeout=30).splitlines()
+        shutil.copy2(package, destination)
+    return dependencies
+
+
+def _candidate_directory(output: Path, version: str, lane: str) -> Path:
+    from .release import _is_release_version
+
+    if not _is_release_version(version):
+        raise ValueError("Select an exact immutable Rust release version.")
+    output = output.resolve(strict=True)
+    folder = output / "artifacts" / "rust-distribution"
+    if not folder.resolve().is_relative_to(output):
+        raise ValueError("Distribution output must stay below the workspace output root.")
+    folder.mkdir(parents=True, exist_ok=True)
+    return Path(tempfile.mkdtemp(prefix=f"{lane}-{version}-", dir=folder))
+
+
+def _verified_asset(release_dir: Path, version: str, suffix: str) -> tuple[Path, dict]:
+    from .release import _is_release_version
+
+    if not _is_release_version(version):
+        raise ValueError("Select an exact immutable Rust release version.")
+    asset = release_dir / f"emulebb-rust-v{version}-{suffix}"
+    manifest = json.loads(asset.with_name(asset.name + ".manifest.json").read_text(encoding="utf-8"))
+    source = manifest["source"]["emulebbRust"]["commit"]
+    if (manifest["asset"] != asset.name or manifest["version"] != version
+            or _sha256(asset) != manifest["sha256"] or not re.fullmatch(r"[0-9a-f]{40}", source)):
+        raise ValueError(f"Release manifest differs from the selected payload: {asset.name}")
+    return asset, manifest
+
+
+def prepare_fedora_candidate(output: Path, release_dir: Path, version: str, arch: str) -> Path:
+    """Repackage the verified GNU payload on native Fedora for qualification."""
+    from .release import _validate_emulebb_rust_linux_metadata
+
+    deb_arch = {"x86_64": "amd64", "aarch64": "arm64"}[arch]
+    asset, source = _verified_asset(release_dir, version, f"linux-{deb_arch}.deb")
+    destination = _candidate_directory(output, version, f"fedora-{arch}")
+    package = destination / f"emulebb-rust-v{version}-linux-{arch}.rpm"
+    with tempfile.TemporaryDirectory(prefix="fedora-payload-") as temporary:
+        tree = Path(temporary)
+        subprocess.run(["dpkg-deb", "--extract", str(asset.resolve()), str(tree)], check=True, timeout=90)
+        _validate_emulebb_rust_linux_metadata(tree)
+        dependencies = build_rpm(tree, package, version=version, arch=arch)
+    sbom_path = asset.with_name(source["sbom"])
+    if sbom_path.parent != asset.parent or not sbom_path.is_file() or _sha256(sbom_path) != source["sbomSha256"]:
+        raise ValueError("Missing or changed GNU payload SBOM.")
+    shutil.copy2(sbom_path, destination / "payload.sbom.spdx.json")
+    candidate = {**source, "asset": package.name, "sha256": _sha256(package),
+                 "derivedFrom": {"asset": asset.name, "sha256": source["sha256"]},
+                 "runtimeDependencies": dependencies, "status": "candidate",
+                 "sbom": "payload.sbom.spdx.json"}
+    (destination / (package.name + ".manifest.json")).write_text(
+        json.dumps(candidate, indent=2) + "\n", encoding="utf-8",
+    )
+    return destination
+
+
+@contextmanager
+def _mounted_dmg(asset: Path, mount: Path):
+    mount.mkdir()
+    subprocess.run(["hdiutil", "attach", "-readonly", "-nobrowse", "-mountpoint", str(mount), str(asset)],
+                   check=True, timeout=120)
+    try:
+        yield mount / "eMuleBB Rust.app"
+    finally:
+        subprocess.run(["hdiutil", "detach", str(mount)], check=True, timeout=120)
+
+
+def prepare_universal_macos(output: Path, release_dir: Path, version: str) -> Path:
+    """Combine source-matched thin DMG applications and verify both Mach-O slices."""
+    from .release import _write_emulebb_rust_dmg
+
+    if platform.system() != "Darwin":
+        raise RuntimeError("Universal2 assembly requires macOS hdiutil, lipo, and codesign.")
+    destination = _candidate_directory(output, version, "macos-universal2")
+    assets = [_verified_asset(release_dir, version, f"macos-{arch}.dmg") for arch in ARCHITECTURES]
+    if assets[0][1]["source"] != assets[1][1]["source"]:
+        raise ValueError("Universal2 requires both native DMGs from the same source set.")
+    relative_binary = Path("Contents/MacOS/emulebb-rust")
+    relative_readme = Path("Contents/Resources/README.md")
+    with tempfile.TemporaryDirectory(dir=destination) as temporary, ExitStack() as stack:
+        root = Path(temporary)
+        intel, arm = [stack.enter_context(_mounted_dmg(asset.resolve(), root / arch))
+                      for (asset, _), arch in zip(assets, ARCHITECTURES)]
+        def resource_hashes(app: Path) -> dict[Path, str]:
+            files = list(app.rglob("*"))
+            if any(path.is_symlink() for path in files):
+                raise ValueError("Unexpected symlink in a thin macOS application.")
+            return {path.relative_to(app): _sha256(path) for path in files
+                    if path.is_file() and path.relative_to(app) not in {relative_binary, relative_readme}}
+        if not intel.is_dir() or not arm.is_dir() or resource_hashes(intel) != resource_hashes(arm):
+            raise ValueError("Universal2 requires identical WebUI, launchers, metadata and resources.")
+        minimums = []
+        for app, expected in ((intel, "x86_64"), (arm, "arm64")):
+            binary = app / relative_binary
+            if subprocess.check_output(["lipo", "-archs", str(binary)], text=True, timeout=30).strip() != expected:
+                raise ValueError(f"Expected exactly one {expected} Mach-O slice.")
+            build = subprocess.check_output(["vtool", "-show-build", str(binary)], text=True, timeout=30)
+            match = re.search(r"(?m)^\s*minos\s+(\S+)", build)
+            if match is None:
+                raise ValueError("Mach-O slice has no deployment target.")
+            minimums.append(match[1])
+        if minimums[0] != minimums[1]:
+            raise ValueError("Universal2 requires matching native deployment targets.")
+        app = root / intel.name
+        shutil.copytree(intel, app)
+        binary = app / relative_binary
+        subprocess.run(["lipo", "-create", str(intel / relative_binary), str(arm / relative_binary),
+                        "-output", str(binary)], check=True, timeout=120)
+        subprocess.run(["lipo", "-verify_arch", "x86_64", "arm64", str(binary)], check=True, timeout=30)
+        binary.chmod(0o755)
+        readme = app / relative_readme
+        readme.write_text(readme.read_text(encoding="utf-8").replace("macOS x64", "macOS Universal2"), encoding="utf-8")
+        subprocess.run(["codesign", "--force", "--sign", "-", str(binary)], check=True, timeout=60)
+        dmg = destination / f"emulebb-rust-v{version}-macos-universal2.dmg"
+        _write_emulebb_rust_dmg(app, dmg)
+    (destination / "candidate.json").write_text(json.dumps({
+        "version": version, "asset": dmg.name, "sha256": _sha256(dmg), "status": "candidate",
+        "minimumDeploymentTarget": minimums[0], "slices": ["x86_64", "arm64"],
+        "source": assets[0][1]["source"], "derivedFrom": [manifest["sha256"] for _, manifest in assets],
+        "nativeSmoke": "pending",
+    }, indent=2) + "\n", encoding="utf-8")
+    return destination
+
+
+def prepare_musl_recipes(output: Path, release_dir: Path, version: str, arch: str) -> Path:
+    """Stage Arch and Alpine recipes for a checksum-bound static Linux payload."""
+    from .release import _is_release_version
+
+    if not _is_release_version(version):
+        raise ValueError("Select an exact immutable Rust release version.")
+    asset_arch = {"x86_64": "amd64", "aarch64": "arm64"}[arch]
+    asset, manifest = _verified_asset(release_dir, version, f"linux-{asset_arch}-musl.tar.zst")
+    if (manifest["libc"] != "musl" or manifest["target"] != f"{arch}-unknown-linux-musl"
+            or "emulebb-rust/webui/index.html" not in manifest["files"]):
+        raise ValueError("The selected asset must contain the matching static daemon and WebUI.")
+    folder = _candidate_directory(output, version, f"musl-recipes-{arch}")
+    archive = f"{RELEASES}/download/rust-v{version}/{asset.name}"
+    digest = manifest["sha256"]
+    common = f"""pkgdesc='Headless eD2K and Kad client with a browser console'
+url='https://emulebb.github.io/'
+source=('{archive}')
+sha256sums=('{digest}')
+"""
+    package = """package() {
+  install -Dm755 "$srcdir/emulebb-rust/emulebb-rust" "$pkgdir/usr/lib/emulebb-rust/emulebb-rust"
+  install -Dm644 "$srcdir/emulebb-rust/emulebb-rust-settings.toml" "$pkgdir/usr/lib/emulebb-rust/emulebb-rust-settings.toml"
+  cp -R "$srcdir/emulebb-rust/webui" "$pkgdir/usr/lib/emulebb-rust/webui"
+  install -Dm644 "$srcdir/emulebb-rust/LICENSE" "$pkgdir/usr/share/licenses/emulebb-rust/LICENSE"
+  cp -R "$srcdir/emulebb-rust/licenses/." "$pkgdir/usr/share/licenses/emulebb-rust"
+  install -d "$pkgdir/usr/bin"
+  printf '%s\\n' '#!/bin/sh' 'exec /usr/lib/emulebb-rust/emulebb-rust "$@"' > "$pkgdir/usr/bin/emulebb-rust"
+  chmod 0755 "$pkgdir/usr/bin/emulebb-rust"
+}
+"""
+    arch_recipe = f"""pkgname=emulebb-rust
+pkgver={version.replace("-", ".")}
+pkgrel=1
+arch=('{arch}')
+license=('GPL-2.0-only')
+depends=('ca-certificates')
+options=('!strip')
+""" + common + package
+    (folder / "PKGBUILD").write_text(arch_recipe, encoding="utf-8", newline="\n")
+    base, _, suffix = version.partition("-")
+    beta = re.fullmatch(r"(beta|rc)\.(\d+)(?:\.nightly\.(\d{8})\.g[0-9a-f]+)?", suffix)
+    if suffix and beta is None:
+        raise ValueError("Unsupported Alpine candidate version.")
+    alpine_version = base
+    if beta:
+        alpine_version += f"_{beta[1]}{beta[2]}"
+        if beta[3]:
+            alpine_version += f"_p{beta[3]}"
+    run_id = (manifest.get("workflow") or {}).get("runId")
+    if beta and beta[3]:
+        if not re.fullmatch(r"[1-9][0-9]{0,17}", str(run_id)):
+            raise ValueError("An Alpine nightly recipe needs the exact producing workflow run ID.")
+        alpine_version += f"_p{run_id}"
+    alpine_recipe = f"""pkgname=emulebb-rust
+pkgver={alpine_version}
+pkgrel=0
+arch="{arch}"
+license="GPL-2.0-only"
+depends="ca-certificates"
+makedepends="zstd"
+options="!check !strip"
+builddir="$srcdir/emulebb-rust"
+pkgdesc="Headless eD2K and Kad client with a browser console"
+url="https://emulebb.github.io/"
+source="{archive}"
+sha512sums="{_sha512(asset)}  {asset.name}"
+""" + package
+    (folder / "APKBUILD").write_text(alpine_recipe, encoding="utf-8", newline="\n")
+    if arch == "x86_64":
+        package_dir = folder / "openwrt" / "emulebb-rust"
+        package_dir.mkdir(parents=True)
+        (package_dir / "Makefile").write_text(f"""include $(TOPDIR)/rules.mk
+
+PKG_NAME:=emulebb-rust
+PKG_VERSION:={version.replace("-", ".")}
+PKG_RELEASE:=1
+PKG_SOURCE:={asset.name}
+PKG_SOURCE_URL:={archive.rsplit("/", 1)[0]}
+PKG_HASH:={digest}
+PKG_BUILD_DIR:=$(BUILD_DIR)/emulebb-rust
+PKG_LICENSE:=GPL-2.0-only
+PKG_LICENSE_FILES:=LICENSE
+RSTRIP:=:
+
+include $(INCLUDE_DIR)/package.mk
+
+define Package/emulebb-rust
+  SECTION:=net
+  CATEGORY:=Network
+  TITLE:=Headless eD2K and Kad client
+  URL:=https://emulebb.github.io/
+  DEPENDS:=@TARGET_x86_64 +ca-bundle
+endef
+
+define Build/Configure
+endef
+
+define Build/Compile
+endef
+
+define Package/emulebb-rust/install
+	$(INSTALL_DIR) $(1)/usr/lib/emulebb-rust $(1)/usr/share/licenses/emulebb-rust
+	$(INSTALL_BIN) $(PKG_BUILD_DIR)/emulebb-rust $(1)/usr/lib/emulebb-rust/
+	$(INSTALL_DATA) $(PKG_BUILD_DIR)/emulebb-rust-settings.toml $(1)/usr/lib/emulebb-rust/
+	$(CP) $(PKG_BUILD_DIR)/webui $(1)/usr/lib/emulebb-rust/
+	$(INSTALL_DATA) $(PKG_BUILD_DIR)/LICENSE $(1)/usr/share/licenses/emulebb-rust/
+	$(CP) $(PKG_BUILD_DIR)/licenses/. $(1)/usr/share/licenses/emulebb-rust/
+endef
+
+$(eval $(call BuildPackage,emulebb-rust))
+""", encoding="utf-8", newline="\n")
+    (folder / "candidate.json").write_text(json.dumps({
+        "version": version, "status": "candidate", "architecture": arch,
+        "source": manifest["source"], "inputAsset": asset.name, "inputSha256": digest,
+    }, indent=2) + "\n", encoding="utf-8")
+    return folder
+
+
+def _sha512(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha512").hexdigest()
+
+
+def prepare_fdroid_candidate(output: Path, release_dir: Path, version: str) -> Path:
+    """Stage disabled F-Droid metadata bound to an existing signed release APK."""
+    from .android_apk import APPLICATION_ID, public_names
+    from .release import _is_release_version
+
+    if not _is_release_version(version):
+        raise ValueError("Select an exact immutable Rust release version.")
+    names = public_names(version)
+    apk = release_dir / names["apk"]
+    manifest = json.loads((release_dir / names["manifest"]).read_text(encoding="utf-8"))
+    identity = manifest["buildIdentity"]
+    signer = manifest["signerSha256"]
+    code = manifest["versionCode"]
+    if (manifest["applicationId"] != APPLICATION_ID or manifest["status"] != "passed" or manifest["debug"]
+            or identity["version"] != version or manifest["apk"]["path"] != apk.name
+            or manifest["apk"]["sha256"] != _sha256(apk) or type(code) is not int
+            or not 1 <= code <= 2_100_000_000 or not re.fullmatch(r"[0-9a-f]{64}", signer)
+            or not re.fullmatch(r"[0-9a-f]{40}", identity["sourceRevision"])):
+        raise ValueError("Signed Android package does not match the requested production identity.")
+    folder = _candidate_directory(output, version, "fdroid")
+    metadata = {
+        "Categories": ["Internet"], "License": "GPL-2.0-only",
+        "WebSite": "https://emulebb.github.io/",
+        "SourceCode": "https://github.com/emulebb/emulebb-rust",
+        "IssueTracker": "https://github.com/emulebb/emulebb-rust/issues",
+        "RepoType": "git", "Repo": "https://github.com/emulebb/emulebb-rust.git",
+        "Binaries": f"{RELEASES}/download/rust-v{version}/{apk.name}",
+        "AllowedAPKSigningKeys": [signer],
+        "Builds": [{"versionName": version, "versionCode": code,
+                    "commit": identity["sourceRevision"],
+                    "disable": "Pending independent native payload build and signer reproduction on F-Droid infrastructure"}],
+        "AutoUpdateMode": "None", "UpdateCheckMode": "None",
+    }
+    (folder / f"{APPLICATION_ID}.yml").write_text(yaml.safe_dump(metadata, sort_keys=False), encoding="utf-8")
+    (folder / "candidate.json").write_text(json.dumps({
+        "status": "candidate", "source": manifest["source"], "toolInputs": manifest["toolInputs"],
+        "buildIdentity": identity, "versionCode": code, "signerSha256": signer,
+        "apkSha256": manifest["apk"]["sha256"],
+    }, indent=2) + "\n", encoding="utf-8")
+    return folder
+
+
+def prepare_nas_template(output: Path, version: str, image: str) -> Path:
+    """Stage a digest-pinned Compose template for appliance qualification."""
+    if not re.fullmatch(r"ghcr\.io/emulebb/emulebb-rust@sha256:[0-9a-f]{64}", image):
+        raise ValueError("NAS candidates require the immutable eMuleBB Rust OCI image digest.")
+    folder = _candidate_directory(output, version, "nas")
+    compose = {"services": {"emulebb-rust": {
+        "image": image, "ports": ["127.0.0.1:20017:20017/tcp", "20019:20019/tcp", "20020:20020/udp"],
+        "environment": {"PUID": "${EMULEBB_PUID:?set the NAS user ID}",
+                        "PGID": "${EMULEBB_PGID:?set the NAS group ID}"},
+        "volumes": ["${EMULEBB_CONFIG_DIR:?set the persistent configuration directory}:/config",
+                    "${EMULEBB_DATA_DIR:?set the persistent transfer directory}:/data"],
+    }}}
+    (folder / "compose.yaml").write_text(yaml.safe_dump(compose, sort_keys=False), encoding="utf-8")
+    (folder / "candidate.json").write_text(json.dumps({
+        "version": version, "image": image, "status": "candidate", "applianceQualification": "pending",
+    }, indent=2) + "\n", encoding="utf-8")
+    return folder
+
+
+def verify_apk_reproduction(unsigned: Path, upstream: Path, report_dir: Path,
+                            *, expected_sha256: str) -> Path:
+    """Copy the upstream signatures onto an unsigned rebuild and compare exact APK bytes."""
+    digest = _sha256(upstream)
+    if digest != expected_sha256:
+        raise ValueError("The upstream APK does not match the expected release SHA-256.")
+    copier = shutil.which("apksigcopier")
+    if copier is None:
+        raise RuntimeError("Install apksigcopier to verify the F-Droid build candidate.")
+    report_dir.mkdir(parents=True, exist_ok=False)
+    reconstructed = report_dir / "reconstructed.apk"
+    subprocess.run([copier, "copy", str(upstream), str(unsigned), str(reconstructed)], check=True, timeout=120)
+    if _sha256(reconstructed) != digest:
+        raise RuntimeError("The rebuilt APK does not reproduce the upstream-signed APK byte for byte.")
+    report = report_dir / "reproduction.json"
+    report.write_text(json.dumps({"status": "passed", "signedSha256": digest,
+                                  "unsignedSha256": _sha256(unsigned)}, indent=2) + "\n", encoding="utf-8")
+    return report

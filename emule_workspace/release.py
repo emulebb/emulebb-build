@@ -347,6 +347,7 @@ def _create_emulebb_rust_linux_packages(
         raise RuntimeError("Linux packaging requires at least one package format.")
     want_deb = "deb" in requested_formats
     want_appimage = "appimage" in requested_formats
+    want_rpm = "rpm" in requested_formats
 
     release_root = _emulebb_rust_release_root(layout, package_options.release_version)
     deb_arch, image_arch = ("amd64", "x86_64") if workspace_options.platform == "x64" else ("arm64", "aarch64")
@@ -355,10 +356,11 @@ def _create_emulebb_rust_linux_packages(
     appdir = staging_root / "AppDir"
     deb_path = release_root / f"emulebb-rust-v{package_options.release_version}-linux-{deb_arch}.deb"
     appimage_path = release_root / f"emulebb-rust-v{package_options.release_version}-linux-{image_arch}.AppImage"
+    rpm_path = release_root / f"emulebb-rust-v{package_options.release_version}-linux-{image_arch}.rpm"
     sboms = {asset: asset.with_name(asset.name + ".sbom.spdx.json")
-             for selected, asset in ((want_deb, deb_path), (want_appimage, appimage_path)) if selected}
+             for selected, asset in ((want_deb, deb_path), (want_appimage, appimage_path), (want_rpm, rpm_path)) if selected}
     sums_path = release_root / "SHA256SUMS"
-    for path in (release_root, staging_root, deb_root, appdir, deb_path, appimage_path, *sboms.values(), sums_path):
+    for path in (release_root, staging_root, deb_root, appdir, deb_path, appimage_path, rpm_path, *sboms.values(), sums_path):
         _assert_path_under_root(path, release_root, "emulebb-rust Linux package path")
 
     if staging_root.exists():
@@ -428,10 +430,16 @@ def _create_emulebb_rust_linux_packages(
         notices.mkdir(parents=True, exist_ok=True)
         shutil.copy2(Path(__file__).parent / "release_assets/appimage/type2-runtime-LICENSE",
                      notices / "appimage-type2-runtime-LICENSE")
-    for selected, asset, tree in ((want_deb, deb_path, deb_root), (want_appimage, appimage_path, appdir)):
+    if want_rpm:
+        rpm_root = staging_root / "rpm"
+        shutil.copytree(deb_root / "usr", rpm_root / "usr")
+    for selected, asset, tree in (
+        (want_deb, deb_path, deb_root), (want_appimage, appimage_path, appdir),
+        (want_rpm, rpm_path, staging_root / "rpm"),
+    ):
         if not selected:
             continue
-        components = () if asset == deb_path else (_component_spdx_package(
+        components = () if asset != appimage_path else (_component_spdx_package(
             name="AppImage type2-runtime", declared_license="NOASSERTION",
             version=runtime_info["version"], download_location=runtime_info["url"],
             checksums=[{"algorithm": "SHA256", "checksumValue": runtime_info["sha256"]}],
@@ -445,7 +453,7 @@ def _create_emulebb_rust_linux_packages(
             extra_components=components,
         )
         shutil.copy2(tree / "SBOM.spdx.json", sboms[asset])
-        if asset == deb_path:
+        if asset != appimage_path:
             (tree / "SBOM.spdx.json").replace(tree / "usr/share/doc/emulebb-rust/SBOM.spdx.json")
 
     appimagetool = (
@@ -466,6 +474,16 @@ def _create_emulebb_rust_linux_packages(
             _normalize_emulebb_rust_linux_modes(native_deb_root, is_appdir=False)
             _validate_emulebb_rust_linux_metadata(native_deb_root)
             _build_emulebb_rust_deb(native_deb_root, deb_path)
+        if want_rpm:
+            from .rust_distribution import build_rpm
+
+            native_rpm_root = native_root / "rpm"
+            shutil.copytree(rpm_root, native_rpm_root)
+            _normalize_emulebb_rust_linux_modes(native_rpm_root, is_appdir=False)
+            _validate_emulebb_rust_linux_metadata(native_rpm_root)
+            rpm_dependencies = build_rpm(
+                native_rpm_root, rpm_path, version=package_options.release_version, arch=image_arch,
+            )
         if want_appimage:
             native_appdir = native_root / "AppDir"
             shutil.copytree(appdir, native_appdir)
@@ -478,7 +496,7 @@ def _create_emulebb_rust_linux_packages(
 
     assets = tuple(
         path
-        for selected, path in ((want_deb, deb_path), (want_appimage, appimage_path))
+        for selected, path in ((want_deb, deb_path), (want_appimage, appimage_path), (want_rpm, rpm_path))
         if selected
     )
     _assert_emulebb_rust_package_provenance(layout, rust_root, provenance,
@@ -506,6 +524,8 @@ def _create_emulebb_rust_linux_packages(
         }
         if asset == deb_path:
             manifest["runtimeDependencies"] = dependencies
+        elif asset == rpm_path:
+            manifest["runtimeDependencies"] = rpm_dependencies
         else:
             manifest["appImageRuntime"] = runtime_info
         manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8", newline="\n")
@@ -515,6 +535,8 @@ def _create_emulebb_rust_linux_packages(
         print(f"eMuleBB Rust DEB: {deb_path}")
     if want_appimage:
         print(f"eMuleBB Rust AppImage: {appimage_path}")
+    if want_rpm:
+        print(f"eMuleBB Rust RPM: {rpm_path}")
     for sbom_path in sboms.values():
         print(f"eMuleBB Rust SBOM: {sbom_path}")
 

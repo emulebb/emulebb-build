@@ -1286,7 +1286,7 @@ def invoke_rust_rest_openapi(layout: WorkspaceLayout) -> None:
 
 def invoke_rust_release_package(
     layout: WorkspaceLayout, options: WorkspaceOptions, *, release_dir: Path,
-    release_version: str, target_os: str, linux_libc: str | None = None,
+    release_version: str, target_os: str, linux_libc: str | None = None, linux_install: str | None = None,
     verify_profile_ownership: bool = False, render_webui: bool = False,
     expected_channel: str | None = None,
     capture_public_webui: bool = False,
@@ -1328,6 +1328,8 @@ def invoke_rust_release_package(
                  "--expected-source-sha", before["emulebb-rust"]["revision"], "--report-path", report / "report.json"]
     if linux_libc:
         arguments.extend(["--linux-libc", linux_libc])
+    if linux_install:
+        arguments.extend(["--linux-install", linux_install])
     if verify_profile_ownership:
         arguments.append("--verify-profile-ownership")
     if render_webui:

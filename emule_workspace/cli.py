@@ -1074,11 +1074,13 @@ def provision_rust_android_signing(*, workspace_options, layout) -> None:
 @click.option("--author-gradle-verification", is_flag=True, help="Debug only: retain resolved dependency checksums for source review.")
 @click.option("--kotlin-only", is_flag=True, help="Compile the staged app only; no native build, APK or runtime proof.")
 @click.option("--lint-only", is_flag=True, help="Compile and lint the staged app; no native build, APK or runtime proof.")
+@click.option("--reproducibility-input", is_flag=True, help="Retain an unsigned release APK for independent comparison.")
 @_common_options
 def package_rust_android_apk(*, release_version: str, expected_source_sha: str,
                             expected_cert_sha256: str | None, version_code: int, debug: bool, retained_signing: bool,
                             author_gradle_verification: bool, kotlin_only: bool, lint_only: bool,
-                            debug_abi: str | None, cargo_jobs: int | None, workspace_options, layout) -> None:
+                            debug_abi: str | None, cargo_jobs: int | None, reproducibility_input: bool,
+                            workspace_options, layout) -> None:
     """Build the universal APK through the selected registered source set."""
     from .android_apk import package_apk
     def package(**kwargs):
@@ -1086,7 +1088,7 @@ def package_rust_android_apk(*, release_version: str, expected_source_sha: str,
               expected_source_sha=expected_source_sha, version_code=version_code, debug=debug,
               retained_signing=retained_signing, author_gradle_verification=author_gradle_verification,
               kotlin_only=kotlin_only, lint_only=lint_only, expected_cert_sha256=expected_cert_sha256,
-              debug_abi=debug_abi, cargo_jobs=cargo_jobs))
+              debug_abi=debug_abi, cargo_jobs=cargo_jobs, reproducibility_input=reproducibility_input))
     _locked("package-rust-android-apk", package)(workspace_options=workspace_options, layout=layout)
 
 
@@ -2247,16 +2249,17 @@ def test_rust_rest_openapi(*, workspace_options: WorkspaceOptions, layout) -> No
 @click.option("--release-version", required=True)
 @click.option("--target-os", type=click.Choice(["windows", "linux", "macos"]), required=True)
 @click.option("--linux-libc", type=click.Choice(["gnu", "musl"]), default=None)
+@click.option("--linux-install", type=click.Choice(["deb", "rpm"]), default=None)
 @click.option("--verify-profile-ownership", is_flag=True)
 @click.option("--render-webui", is_flag=True)
 @click.option("--expected-channel", type=click.Choice(["development", "candidate", "beta", "nightly"]), default=None)
 @click.option("--capture-public-webui", is_flag=True, help="Capture neutral Search/About from this fresh strict package proof.")
-def test_rust_release_package(*, release_dir, release_version, target_os, linux_libc,
+def test_rust_release_package(*, release_dir, release_version, target_os, linux_libc, linux_install,
                               verify_profile_ownership, render_webui, expected_channel, capture_public_webui,
                               workspace_options, layout) -> None:
     """Smoke exact-source native packages with disposable profiles and the existing lock."""
     _locked("test rust-release-package", lambda **kwargs: invoke_rust_release_package(
-        kwargs["layout"], kwargs["workspace_options"], release_dir=release_dir,
+        kwargs["layout"], kwargs["workspace_options"], release_dir=release_dir, linux_install=linux_install,
         release_version=release_version, target_os=target_os, linux_libc=linux_libc,
         verify_profile_ownership=verify_profile_ownership, render_webui=render_webui,
         expected_channel=expected_channel,
@@ -2530,7 +2533,7 @@ def package_release(
 @click.option(
     "--linux-format",
     "linux_formats",
-    type=click.Choice(["deb", "appimage"]),
+    type=click.Choice(["deb", "appimage", "rpm"]),
     multiple=True,
     default=("deb", "appimage"),
     show_default=True,
@@ -2559,6 +2562,58 @@ def package_emulebb_rust(
         "package emulebb-rust",
         lambda **kwargs: create_emulebb_rust_package(kwargs["layout"], kwargs["workspace_options"], package_options),
     )(workspace_options=workspace_options, layout=layout)
+
+
+@main.command("prepare-rust-windows-catalogs")
+@click.option("--release-dir", required=True, type=click.Path(path_type=Path, exists=True, file_okay=False))
+@click.option("--release-version", required=True)
+@_common_options
+def prepare_rust_windows_catalogs(
+    *, release_dir: Path, release_version: str, workspace_options: WorkspaceOptions, layout,
+) -> None:
+    """Stage candidate WinGet and Chocolatey recipes for verified Windows ZIPs."""
+    from .rust_distribution import prepare_windows_catalogs
+
+    def prepare(**kwargs):
+        print(prepare_windows_catalogs(kwargs["layout"], release_dir, release_version))
+
+    _locked("prepare-rust-windows-catalogs", prepare)(workspace_options=workspace_options, layout=layout)
+
+
+@main.command("prepare-rust-nas-template")
+@click.option("--release-version", required=True)
+@click.option("--image", required=True, help="Verified ghcr.io/emulebb/emulebb-rust image digest.")
+@_common_options
+def prepare_rust_nas_template(*, release_version: str, image: str, workspace_options, layout) -> None:
+    """Stage a local Compose candidate for appliance testing."""
+    from .rust_distribution import prepare_nas_template
+
+    def prepare(**kwargs):
+        print(prepare_nas_template(kwargs["layout"].output_root, release_version, image))
+
+    _locked("prepare-rust-nas-template", prepare)(workspace_options=workspace_options, layout=layout)
+
+
+@main.command("verify-rust-android-reproduction")
+@click.option("--unsigned", required=True, type=click.Path(path_type=Path, exists=True, dir_okay=False))
+@click.option("--upstream", required=True, type=click.Path(path_type=Path, exists=True, dir_okay=False))
+@click.option("--expected-sha256", required=True)
+@_common_options
+def verify_rust_android_reproduction(*, unsigned: Path, upstream: Path, expected_sha256: str,
+                                     workspace_options, layout) -> None:
+    """Compare an independently rebuilt APK against authenticated upstream bytes."""
+    from uuid import uuid4
+
+    from .rust_distribution import verify_apk_reproduction
+    from .workstreams import _safe_path
+
+    def verify(**kwargs):
+        output = kwargs["layout"].output_root.resolve()
+        report_dir = _safe_path(output, output / "reports/rust-apk-reproduction" / uuid4().hex)
+        print(verify_apk_reproduction(unsigned.resolve(), upstream.resolve(), report_dir,
+                                     expected_sha256=expected_sha256))
+
+    _locked("verify-rust-android-reproduction", verify)(workspace_options=workspace_options, layout=layout)
 
 
 @main.command("validate-emulebb-rust-linux")
