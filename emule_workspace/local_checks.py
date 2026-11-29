@@ -147,6 +147,35 @@ def wsl_validation_requirements(plan: list[tuple[Path, list[str]]]) -> bool | No
     return arm64 if uses_wsl else None
 
 
+def _declared_harness_python_tests(repo: Path, paths: set[str]) -> set[str]:
+    """Read the Harness-owned source-to-test declarations without importing its code."""
+    config = repo / "pyproject.toml"
+    if not config.is_file():
+        return set()
+    with config.open("rb") as stream:
+        owners = tomllib.load(stream)
+    for section in ("tool", "emulebb", "local-check", "python-owners"):
+        owners = owners.get(section, {})
+        if not isinstance(owners, dict):
+            raise ValueError(f"Harness local-check configuration section {section!r} must be a TOML table.")
+
+    tests = set()
+    for source, filenames in owners.items():
+        if not re.fullmatch(r"(emule_test_harness|scripts)/[a-zA-Z0-9_/-]+\.py", source):
+            raise ValueError(f"Invalid Harness local-check Python source: {source!r}")
+        if not isinstance(filenames, list) or not filenames:
+            raise ValueError(f"Harness local-check Python owner for {source} requires test filenames.")
+        for filename in filenames:
+            if not isinstance(filename, str) or not re.fullmatch(r"test_[a-zA-Z0-9_]+\.py", filename):
+                raise ValueError(f"Invalid Harness local-check test filename for {source}: {filename!r}")
+            test = f"tests/python/{filename}"
+            if not (repo / test).is_file():
+                raise ValueError(f"Harness local-check test for {source} is missing: {test}")
+            if source in paths:
+                tests.add(test)
+    return tests
+
+
 def _direct_python_tests(repo: Path, paths: set[str]) -> set[str]:
     """Select existing file-level test owners without expanding to a whole suite."""
     tests = set()
@@ -163,6 +192,8 @@ def _direct_python_tests(repo: Path, paths: set[str]) -> set[str]:
     if repo.name == "emulebb-build" and "emule_workspace/topology.py" in paths:
         tests.update(path for path in ("tests/test_layout.py", "tests/test_materialize.py",
                      "tests/test_validation.py", "tests/test_setup_commands.py") if (repo / path).is_file())
+    elif repo.name == "emulebb-build-tests":
+        tests.update(_declared_harness_python_tests(repo, paths))
     return tests
 
 
