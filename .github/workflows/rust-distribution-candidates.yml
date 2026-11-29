@@ -15,6 +15,14 @@ on:
         description: Optional verified eMuleBB Rust image digest reference for NAS templates
         required: false
         type: string
+  workflow_call:
+    inputs:
+      release_version:
+        required: true
+        type: string
+      builder_ref:
+        required: true
+        type: string
 permissions:
   contents: read
 env:
@@ -41,6 +49,7 @@ jobs:
 
   windows-catalogs:
     needs: select-release
+    continue-on-error: ${{ inputs.builder_ref != '' }}
     runs-on: windows-latest
     timeout-minutes: 12
     env:
@@ -48,6 +57,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          repository: emulebb/emulebb-build
+          ref: ${{ inputs.builder_ref || github.sha }}
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
@@ -76,11 +87,13 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: windows-catalog-candidates
+          overwrite: true
           path: ${{ runner.temp }}/artifacts/rust-distribution/
           if-no-files-found: error
 
   fedora:
     needs: select-release
+    continue-on-error: ${{ inputs.builder_ref != '' }}
     env:
       RELEASE_VERSION: ${{ needs.select-release.outputs.version }}
     strategy:
@@ -98,6 +111,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          repository: emulebb/emulebb-build
+          ref: ${{ inputs.builder_ref || github.sha }}
           persist-credentials: false
       - name: Download native GNU payload
         env:
@@ -128,11 +143,13 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: fedora-${{ matrix.machine }}-rpm-candidate
+          overwrite: true
           path: ${{ runner.temp }}/artifacts/rust-distribution/
           if-no-files-found: error
 
   deb:
     needs: select-release
+    continue-on-error: ${{ inputs.builder_ref != '' }}
     env:
       RELEASE_VERSION: ${{ needs.select-release.outputs.version }}
     strategy:
@@ -172,6 +189,7 @@ jobs:
 
   recipes:
     needs: select-release
+    continue-on-error: ${{ inputs.builder_ref != '' }}
     env:
       RELEASE_VERSION: ${{ needs.select-release.outputs.version }}
     strategy:
@@ -202,6 +220,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          repository: emulebb/emulebb-build
+          ref: ${{ inputs.builder_ref || github.sha }}
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
@@ -292,11 +312,13 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: ${{ matrix.lane }}-recipes-candidate
+          overwrite: true
           path: ${{ runner.temp }}/artifacts/rust-distribution/
           if-no-files-found: error
 
   macos-universal2:
     needs: select-release
+    continue-on-error: ${{ inputs.builder_ref != '' }}
     runs-on: macos-15
     timeout-minutes: 18
     env:
@@ -304,6 +326,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          repository: emulebb/emulebb-build
+          ref: ${{ inputs.builder_ref || github.sha }}
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
@@ -320,11 +344,13 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: macos-universal2-candidate
+          overwrite: true
           path: ${{ runner.temp }}/artifacts/rust-distribution/
           if-no-files-found: error
 
   nas:
     needs: select-release
+    continue-on-error: ${{ inputs.builder_ref != '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     env:
@@ -332,6 +358,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          repository: emulebb/emulebb-build
+          ref: ${{ inputs.builder_ref || github.sha }}
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
@@ -358,5 +386,6 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: nas-compose-candidate
+          overwrite: true
           path: ${{ runner.temp }}/artifacts/rust-distribution/
           if-no-files-found: error
