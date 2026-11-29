@@ -71,6 +71,8 @@ jobs:
           winget validate --manifest (Join-Path $candidate.FullName 'winget')
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (!(Get-ChildItem (Join-Path $candidate.FullName 'chocolatey') -Filter '*.nupkg')) { throw 'Chocolatey candidate missing' }
+          $scoop = Get-Content (Join-Path $candidate.FullName 'scoop/emulebb-rust.json') -Raw | ConvertFrom-Json
+          if ($scoop.version -ne $env:RELEASE_VERSION -or !$scoop.architecture.'64bit'.hash -or !$scoop.architecture.arm64.hash) { throw 'Scoop candidate incomplete' }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: windows-catalog-candidates
@@ -249,12 +251,13 @@ jobs:
             -v "$RUNNER_TEMP/distribution-input:/inputs:ro" \
             alpine@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf sh -e -c '
             apk add alpine-sdk zstd ca-certificates
-            mkdir /work /packages
-            cp /candidates/*/APKBUILD /inputs/*.tar.zst /work/
-            cd /work
+            mkdir -p /work/local/emulebb-rust /packages
+            cp /candidates/*/APKBUILD /work/local/emulebb-rust/
+            cp /inputs/*.tar.zst /work/
+            cd /work/local/emulebb-rust
             abuild-keygen -a -n
             cp /root/.abuild/*.rsa.pub /etc/apk/keys/
-            SRCDEST=/work abuild -F -P /packages
+            abuild -F -P /packages -s /work
             package=$(find /packages -type f -name "emulebb-rust-*.apk" -print -quit)
             test -f "$package"
             apk add "$package"
@@ -321,7 +324,6 @@ jobs:
           if-no-files-found: error
 
   nas:
-    if: inputs.nas_image != ''
     needs: select-release
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -336,11 +338,23 @@ jobs:
           python-version: "3.15.2"
       - name: Generate the appliance template and verify the digest exists
         env:
-          NAS_IMAGE: ${{ inputs.nas_image }}
+          REQUESTED_IMAGE: ${{ inputs.nas_image }}
         run: |
+          image_repository=ghcr.io/emulebb/emulebb-rust
+          image_version="$image_repository:$RELEASE_VERSION-alpine"
+          digest=$(docker buildx imagetools inspect "$image_version" --format '{{json .Manifest}}' | jq -er '.digest')
+          export NAS_IMAGE="$image_repository@$digest"
+          if [[ -n "$REQUESTED_IMAGE" && "$REQUESTED_IMAGE" != "$NAS_IMAGE" ]]; then
+            echo 'The requested image must match the selected release image digest.' >&2
+            exit 1
+          fi
+          docker buildx imagetools inspect "$NAS_IMAGE" --raw | jq -e '
+            [.manifests[].platform | select(.os == "linux") | .architecture]
+            | index("amd64") != null and index("arm64") != null'
           python -m pip install PyYAML==6.0.3 pydantic==2.14.3 click==8.4.1
           python -B -c 'from pathlib import Path; import os; from emule_workspace.rust_distribution import prepare_nas_template; print(prepare_nas_template(Path(os.environ["RUNNER_TEMP"]), os.environ["RELEASE_VERSION"], os.environ["NAS_IMAGE"]))'
-          docker buildx imagetools inspect "$NAS_IMAGE"
+          export EMULEBB_PUID=1000 EMULEBB_PGID=1000 EMULEBB_CONFIG_DIR=/candidate/config EMULEBB_DATA_DIR=/candidate/data
+          docker compose -f "$RUNNER_TEMP"/artifacts/rust-distribution/*/compose.yaml config --quiet
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: nas-compose-candidate

@@ -36,6 +36,12 @@ def test_catalog_candidates_use_exact_asset_identity(tmp_path, monkeypatch):
         "emulebb-rust/emulebb-rust.exe"
     )
     assert (folder / "chocolatey/tools/chocolateyinstall.ps1").is_file()
+    scoop = json.loads((folder / "scoop/emulebb-rust.json").read_text())
+    assert scoop["version"] == VERSION
+    assert set(scoop["architecture"]) == {"64bit", "arm64"}
+    assert scoop["architecture"]["arm64"]["hash"] == hashlib.sha256(b"arm64").hexdigest()
+    assert scoop["extract_dir"] == "emulebb-rust"
+    assert "persist" not in scoop
     asset.write_bytes(b"changed")
     with pytest.raises(ValueError, match="manifest differs"):
         rust_distribution.prepare_windows_catalogs(SimpleNamespace(output_root=tmp_path), assets, VERSION)
@@ -53,6 +59,14 @@ def test_linux_candidate_versions_and_nas_digest(tmp_path):
     config = yaml.safe_load((candidate / "compose.yaml").read_text())
     assert config["services"]["emulebb-rust"]["image"] == image
     assert config["services"]["emulebb-rust"]["ports"][0] == "127.0.0.1:20017:20017/tcp"
+
+
+def test_macos_deployment_target_accepts_legacy_and_current_load_commands():
+    legacy = "Load command 9\n      cmd LC_VERSION_MIN_MACOSX\n  cmdsize 16\n  version 10.12\n      sdk 15.5\n"
+    current = "Load command 9\n      cmd LC_BUILD_VERSION\n platform MACOS\n    minos 11.0\n      sdk 15.5\n"
+    assert rust_distribution._macos_slice_minimum(legacy) == "10.12"
+    assert rust_distribution._macos_slice_minimum(current) == "11.0"
+    assert rust_distribution._macos_version_tuple("12") == rust_distribution._macos_version_tuple("12.0.0")
 
 
 def test_apk_reproduction_requires_exact_signed_bytes(tmp_path, monkeypatch):

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import platform
+import plistlib
 import re
 import shutil
 import subprocess
@@ -83,6 +84,30 @@ def _winget(directory: Path, version: str, payloads: list[dict[str, str]]) -> No
         )
 
 
+def _scoop(directory: Path, version: str, payloads: list[dict[str, str]]) -> None:
+    from .release import EMULEBB_RUST_PACKAGE_ROOT_NAME
+
+    manifest = {
+        "version": version,
+        "description": "Headless eD2K and Kad client with a browser console",
+        "homepage": "https://emulebb.github.io/",
+        "license": "GPL-2.0-only",
+        "architecture": {
+            {"x64": "64bit", "arm64": "arm64"}[row["arch"]]: {
+                "url": row["url"], "hash": row["sha256"],
+            }
+            for row in payloads
+        },
+        "extract_dir": EMULEBB_RUST_PACKAGE_ROOT_NAME,
+        "bin": "emulebb-rust.exe",
+        "notes": 'Start with emulebb-rust --profile "$env:LOCALAPPDATA\\eMuleBB\\Rust".',
+    }
+    directory.mkdir(parents=True)
+    (directory / "emulebb-rust.json").write_text(
+        json.dumps(manifest, indent=2) + "\n", encoding="utf-8", newline="\n",
+    )
+
+
 def _chocolatey(directory: Path, version: str, payloads: list[dict[str, str]]) -> None:
     tools = directory / "tools"
     tools.mkdir(parents=True)
@@ -120,6 +145,7 @@ def prepare_windows_catalogs(layout, release_dir: Path, version: str) -> Path:
     release_dir = release_dir.resolve(strict=True)
     payloads = _windows_payloads(release_dir, version)
     destination = _candidate_directory(layout.output_root, version, "windows")
+    _scoop(destination / "scoop", version, payloads)
     _winget(destination / "winget", version, payloads)
     chocolatey = destination / "chocolatey"
     _chocolatey(chocolatey, version, payloads)
@@ -251,6 +277,22 @@ def _mounted_dmg(asset: Path, mount: Path):
         subprocess.run(["hdiutil", "detach", str(mount)], check=True, timeout=120)
 
 
+def _macos_version_tuple(version: str) -> tuple[int, ...]:
+    if not re.fullmatch(r"[0-9]+(?:\.[0-9]+){0,2}", version):
+        raise ValueError(f"Invalid macOS deployment version: {version}")
+    parts = tuple(map(int, version.split(".")))
+    return parts + (0,) * (3 - len(parts))
+
+
+def _macos_slice_minimum(build: str) -> str:
+    match = re.search(r"(?im)^\s*platform\s+(?:MACOS|1)\s*$\n\s*minos\s+([\d.]+)\s*$", build)
+    if match is None:
+        match = re.search(r"(?m)^\s*cmd LC_VERSION_MIN_MACOSX\s*$\n\s*cmdsize\s+\d+\s*$\n\s*version\s+([\d.]+)\s*$", build)
+    if match is None:
+        raise ValueError(f"Mach-O slice has no macOS deployment target:\n{build}")
+    return match[1]
+
+
 def prepare_universal_macos(output: Path, release_dir: Path, version: str) -> Path:
     """Combine source-matched thin DMG applications and verify both Mach-O slices."""
     from .release import _write_emulebb_rust_dmg
@@ -275,18 +317,17 @@ def prepare_universal_macos(output: Path, release_dir: Path, version: str) -> Pa
                     if path.is_file() and path.relative_to(app) not in {relative_binary, relative_readme}}
         if not intel.is_dir() or not arm.is_dir() or resource_hashes(intel) != resource_hashes(arm):
             raise ValueError("Universal2 requires identical WebUI, launchers, metadata and resources.")
-        minimums = []
+        with (intel / "Contents/Info.plist").open("rb") as plist:
+            bundle_minimum = plistlib.load(plist)["LSMinimumSystemVersion"]
+        minimums = {}
         for app, expected in ((intel, "x86_64"), (arm, "arm64")):
             binary = app / relative_binary
             if subprocess.check_output(["lipo", "-archs", str(binary)], text=True, timeout=30).strip() != expected:
                 raise ValueError(f"Expected exactly one {expected} Mach-O slice.")
             build = subprocess.check_output(["vtool", "-show-build", str(binary)], text=True, timeout=30)
-            match = re.search(r"(?m)^\s*minos\s+(\S+)", build)
-            if match is None:
-                raise ValueError("Mach-O slice has no deployment target.")
-            minimums.append(match[1])
-        if minimums[0] != minimums[1]:
-            raise ValueError("Universal2 requires matching native deployment targets.")
+            minimums[expected] = _macos_slice_minimum(build)
+            if _macos_version_tuple(minimums[expected]) > _macos_version_tuple(bundle_minimum):
+                raise ValueError(f"The {expected} slice requires macOS {minimums[expected]}, above {bundle_minimum}.")
         app = root / intel.name
         shutil.copytree(intel, app)
         binary = app / relative_binary
@@ -301,7 +342,7 @@ def prepare_universal_macos(output: Path, release_dir: Path, version: str) -> Pa
         _write_emulebb_rust_dmg(app, dmg)
     (destination / "candidate.json").write_text(json.dumps({
         "version": version, "asset": dmg.name, "sha256": _sha256(dmg), "status": "candidate",
-        "minimumDeploymentTarget": minimums[0], "slices": ["x86_64", "arm64"],
+        "minimumDeploymentTarget": bundle_minimum, "sliceDeploymentTargets": minimums,
         "source": assets[0][1]["source"], "derivedFrom": [manifest["sha256"] for _, manifest in assets],
         "nativeSmoke": "pending",
     }, indent=2) + "\n", encoding="utf-8")
@@ -351,18 +392,18 @@ options=('!strip')
     beta = re.fullmatch(r"(beta|rc)\.(\d+)(?:\.nightly\.(\d{8})\.g[0-9a-f]+)?", suffix)
     if suffix and beta is None:
         raise ValueError("Unsupported Alpine candidate version.")
-    alpine_version = base
+    apk_version = base
     if beta:
-        alpine_version += f"_{beta[1]}{beta[2]}"
+        apk_version += f"_{beta[1]}{beta[2]}"
         if beta[3]:
-            alpine_version += f"_p{beta[3]}"
+            apk_version += f"_p{beta[3]}"
     run_id = (manifest.get("workflow") or {}).get("runId")
     if beta and beta[3]:
         if not re.fullmatch(r"[1-9][0-9]{0,17}", str(run_id)):
-            raise ValueError("An Alpine nightly recipe needs the exact producing workflow run ID.")
-        alpine_version += f"_p{run_id}"
+            raise ValueError("An APK nightly recipe needs the exact producing workflow run ID.")
+        apk_version += f"_p{run_id}"
     alpine_recipe = f"""pkgname=emulebb-rust
-pkgver={alpine_version}
+pkgver={apk_version}
 pkgrel=0
 arch="{arch}"
 license="GPL-2.0-only"
@@ -382,7 +423,7 @@ sha512sums="{_sha512(asset)}  {asset.name}"
         (package_dir / "Makefile").write_text(f"""include $(TOPDIR)/rules.mk
 
 PKG_NAME:=emulebb-rust
-PKG_VERSION:={version.replace("-", ".")}
+PKG_VERSION:={apk_version}
 PKG_RELEASE:=1
 PKG_SOURCE:={asset.name}
 PKG_SOURCE_URL:={archive.rsplit("/", 1)[0]}
