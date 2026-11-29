@@ -1,7 +1,8 @@
 # emulebb-build
 
-`emulebb-build` is the canonical build and test orchestration layer for the
-workspace rooted at `EMULEBB_WORKSPACE_ROOT`.
+`emulebb-build` owns workspace setup, builds, validation, and packaging for
+[eMuleBB Rust](https://github.com/emulebb/emulebb-rust), the universal eMule daemon.
+It also orchestrates interoperability and MFC diagnostics in the managed workspace.
 
 `emulebb-build` owns workspace materialization, generated workspace topology, and
 build/test orchestration. It is responsible for:
