@@ -130,19 +130,29 @@ def test_release_workflow_changes_require_real_artifact_evidence_at_pr_intake(tm
     sha = "a" * 40
     plan = local.plan_release_checks(tmp_path, sha)
     assert plan["requiredEvidence"] == [
-        "android-apk-admission", "android-apk-runtime", "candidate-assembly", "inputs", "linux-native", "windows-x64",
+        "android-apk-admission", "android-apk-runtime", "candidate-assembly", "inputs", "native-release-packages",
+        "oci-release-images", "windows-x64",
     ]
     receipt = local.check_inputs(tmp_path, tmp_path, sha, policy=policy)
-    with pytest.raises(RuntimeError, match="android-apk-admission, android-apk-runtime, candidate-assembly, linux-native, windows-x64"):
+    with pytest.raises(RuntimeError, match="PR intake still requires local evidence for "
+                       "android-apk-admission, android-apk-runtime, candidate-assembly, native-release-packages, "
+                       "oci-release-images, windows-x64"):
         local.verify_receipt(tmp_path, tmp_path, sha, receipt, policy, for_pr=True)
 
 
+COMPLETE_RELEASE = {"native-release-packages", "oci-release-images", "android-apk-admission",
+                    "android-apk-runtime", "candidate-assembly"}
+
+
 @pytest.mark.parametrize(("path", "required"), [
-    ("tools/check_release_preflight.py", {"windows-x64", "linux-native", "android-apk-admission",
-                                         "android-apk-runtime", "candidate-assembly"}),
-    ("tools/ci-toolchain.json", {"windows-x64", "linux-native", "android-apk-admission",
-                                 "android-apk-runtime", "candidate-assembly"}),
-    ("tools/package_release_zip.py", {"windows-x64", "linux-native", "candidate-assembly"}),
+    ("tools/check_release_preflight.py", COMPLETE_RELEASE),
+    ("tools/ci-toolchain.json", COMPLETE_RELEASE),
+    ("tools/requirements-ci.txt", COMPLETE_RELEASE),
+    ("tools/build_webui.py", COMPLETE_RELEASE),
+    ("tools/package_release_zip.py", COMPLETE_RELEASE),
+    (".github/workflows/ci-preflight.yml", COMPLETE_RELEASE),
+    ("Cargo.lock", COMPLETE_RELEASE),
+    ("crates/emulebb-core/src/lib.rs", COMPLETE_RELEASE),
     ("webui/package-lock.json", {"windows-x64", "android-apk-admission", "android-apk-runtime"}),
     ("README.md", set()),
 ])
@@ -198,7 +208,7 @@ def test_native_inventory_is_reverified_and_does_not_stand_for_candidate_assembl
                 local.check_inputs(tmp_path, tmp_path, sha, native_platform_dirs=invalid, policy=policy)
     report = local.check_inputs(tmp_path, tmp_path, sha, policy=policy, **options)
     local.verify_receipt(tmp_path, tmp_path, sha, report, policy, require_windows=True)
-    with pytest.raises(RuntimeError, match="android-apk-admission, android-apk-runtime, candidate-assembly$"):
+    with pytest.raises(RuntimeError, match="android-apk-admission, android-apk-runtime, candidate-assembly, oci-release-images$"):
         local.verify_receipt(tmp_path, tmp_path, sha, report, policy, for_pr=True)
     smoke_paths[0].write_bytes(b"changed smoke")
     with pytest.raises(RuntimeError, match="native release package inventory bytes changed"):
@@ -247,6 +257,8 @@ def test_linux_receipt_requires_gnu_and_musl_and_rechecks_artifacts(tmp_path, mo
     def git(repo, command, *args):
         if command == "show":
             return b'[workspace.package]\nversion = "1.2.3"\n' if args[0].endswith("Cargo.toml") else b"openapi"
+        if command == "diff":
+            return b".github/workflows/release.yml\0"
         return b"b" * 40
 
     def verify(output, archive, smoke, **options):
@@ -268,9 +280,21 @@ def test_linux_receipt_requires_gnu_and_musl_and_rechecks_artifacts(tmp_path, mo
         local.check_inputs(tmp_path, tmp_path, sha, policy=policy, linux=tuple(proof[:1]))
     receipt = local.check_inputs(tmp_path, tmp_path, sha, policy=policy, linux=tuple(proof))
     local.verify_receipt(tmp_path, tmp_path, sha, receipt, policy)
+    with pytest.raises(RuntimeError, match="native-release-packages, oci-release-images$"):
+        local.verify_receipt(tmp_path, tmp_path, sha, receipt, policy, for_pr=True)
     proof[1][0].write_bytes(b"changed")
     with pytest.raises(RuntimeError, match="Local Linux release proof bytes changed"):
         local.verify_receipt(tmp_path, tmp_path, sha, receipt, policy)
+
+
+def test_pr_receipt_rejects_changed_static_pin_evidence(tmp_path, monkeypatch):
+    monkeypatch.setattr(local, "_git", lambda *args: b"b" * 40)
+    expected = {"pins": {"EMULEBB_BUILD_REF": "a" * 40}}
+    monkeypatch.setattr(local, "_check_inputs", lambda *args: expected)
+    receipt = local.check_inputs(tmp_path, tmp_path, "c" * 40)
+    expected["pins"]["EMULEBB_BUILD_REF"] = "d" * 40
+    with pytest.raises(RuntimeError, match="input evidence differs from the selected sources and pins"):
+        local.verify_receipt(tmp_path, tmp_path, "c" * 40, receipt, None, for_pr=True)
 
 
 @pytest.fixture

@@ -336,24 +336,21 @@ def plan_release_checks(workspace: Path, rust_sha: str) -> dict:
     paths = sorted(path for path in paths if path)
     evidence = {"inputs"}
     android = {"android-apk-admission", "android-apk-runtime"}
-    native = {"windows-x64", "linux-native"}
+    complete = android | {"native-release-packages", "oci-release-images", "candidate-assembly"}
     for path in paths:
         if path in {
-            ".github/workflows/release.yml", ".github/workflows/nightly.yml", "tools/ci-toolchain.json",
+            "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "tools/ci-toolchain.json", "tools/requirements-ci.txt",
         } or path.startswith(
-            ("tools/release_publish", "tools/nightly_release", "tools/check_release_preflight"),
+            (".github/", "packaging/", "tools/release_publish", "tools/nightly_release", "tools/check_release",
+             "tools/package_release", "tools/build_webui"),
         ):
-            evidence.update(native, android, {"candidate-assembly"})
-        elif path.startswith(("android/", "crates/emulebb-android/", "tools/check_release_apk")):
+            evidence.update(complete)
+        elif path.startswith(("android/", "crates/emulebb-android/")):
             evidence.update(android)
         elif path.startswith("webui/"):
             evidence.update(android, {"windows-x64"})
-        elif path.startswith(("packaging/", "tools/package_release_zip")):
-            evidence.update(native, {"candidate-assembly"})
-        elif path in {"Cargo.toml", "Cargo.lock", "rust-toolchain.toml"} or (
-            path.startswith("crates/") and "/tests/" not in path
-        ):
-            evidence.update(native, android)
+        elif path.startswith("crates/") and "/tests/" not in path:
+            evidence.update(complete)
     return {"rustSha": rust_sha, "baseSha": base, "changedPaths": paths, "requiredEvidence": sorted(evidence)}
 
 
@@ -463,6 +460,8 @@ def verify_receipt(workspace: Path, output: Path, rust_sha: str, report: Path, p
     stages = receipt.get("stages", {})
     if stages.get("inputs", {}).get("status") != "passed":
         raise RuntimeError("Local release inputs did not pass")
+    if for_pr and _check_inputs(workspace, output, rust_sha) != stages["inputs"]["evidence"]:
+        raise RuntimeError("Local release input evidence differs from the selected sources and pins")
     native_release = stages.get("native-release-packages")
     if native_release is not None:
         if native_release.get("status") != "passed":
@@ -531,19 +530,15 @@ def verify_receipt(workspace: Path, output: Path, rust_sha: str, report: Path, p
         if qualify_apk_runtime(workspace, output, actual_admission, paths) != expected:
             raise RuntimeError("Local Android runtime evidence bytes changed")
     if for_pr:
-        plan = plan_release_checks(workspace, rust_sha)
-        # Each evidence kind needs a verifier before it can satisfy PR intake.
-        satisfied = {"inputs", "windows-x64"}
-        if linux is not None or native_release is not None:
-            satisfied.add("linux-native")
-        if apk is not None:
-            satisfied.add("android-apk-admission")
-        if apk_runtime is not None:
-            satisfied.add("android-apk-runtime")
-        missing = set(plan["requiredEvidence"]) - satisfied
-        if ("windows-x64" in plan["requiredEvidence"] and native_release is None
-                and stages.get("windows-x64", {}).get("status") != "passed"):
-            missing.add("windows-x64")
+        # WHY: the portable Linux pair covers one CPU. A complete release
+        # requires the verified package inventory and OCI proofs independently.
+        satisfied = {"inputs"}
+        for stage in ("native-release-packages", "oci-release-images", "android-apk-admission", "android-apk-runtime"):
+            if stages.get(stage) is not None:
+                satisfied.add(stage)
+        if native_release is not None or stages.get("windows-x64", {}).get("status") == "passed":
+            satisfied.add("windows-x64")
+        missing = set(plan_release_checks(workspace, rust_sha)["requiredEvidence"]) - satisfied
         if missing:
             raise RuntimeError("PR intake still requires local evidence for " + ", ".join(sorted(missing)))
     windows = stages.get("windows-x64")
