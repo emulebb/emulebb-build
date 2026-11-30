@@ -382,32 +382,38 @@ def _sums(root: Path, name: str, members: set[str]) -> None:
         raise RuntimeError(f"Checksum inventory does not match its exact public files: {name}")
 
 
+def _validate_package(root: Path, asset: str, platform: str, version: str,
+                      materials: dict[str, str], metadata: dict) -> None:
+    sbom = package_sbom(asset)
+    _fields(metadata, {
+        "schema": "emulebb.rust.package/2", "package": "emulebb-rust",
+        "version": version, "sourceDirty": False, "asset": asset,
+        "sha256": _sha256(root / asset), "sbom": sbom,
+        "sbomSha256": _sha256(root / sbom),
+    }, asset)
+    _same(_material_commits(metadata.get("source")), materials, f"{asset} source")
+    _fields(_read(root / sbom), {"spdxVersion": "SPDX-2.3"}, f"{asset} SBOM")
+    if platform.endswith("-musl"):
+        arch = "arm64" if platform == "linux-arm64-musl" else "amd64"
+        _fields(metadata, {
+            "target": ("aarch64" if arch == "arm64" else "x86_64") + "-unknown-linux-musl",
+            "libc": "musl", "buildExecution": "native",
+            "libraryTestExecution": "native", "testCompilation": "workspace",
+            "testExecution": "workspace", "testProfile": "test",
+        }, asset)
+        audit = metadata.get("elfAudit")
+        if not isinstance(audit, str):
+            raise RuntimeError(f"{asset} requires its ELF audit")
+        validate_elf_audit(audit, libc="musl", architecture=arch)
+
+
 def _packages(root: Path, context: CandidateContext) -> dict[str, dict]:
     packages = {}
     for platform, assets in package_layout(context).items():
         for asset in assets:
             metadata = _read(root / (asset + ".manifest.json"))
             _hosted(metadata, context, asset)
-            _fields(metadata, {
-                "schema": "emulebb.rust.package/2", "package": "emulebb-rust",
-                "version": context.version, "sourceDirty": False, "asset": asset,
-                "sha256": _sha256(root / asset), "sbom": package_sbom(asset),
-                "sbomSha256": _sha256(root / package_sbom(asset)),
-            }, asset)
-            _same(_material_commits(metadata.get("source")), context.materials, f"{asset} source")
-            _fields(_read(root / package_sbom(asset)), {"spdxVersion": "SPDX-2.3"}, f"{asset} SBOM")
-            if platform.endswith("-musl"):
-                arch = "arm64" if platform == "linux-arm64-musl" else "amd64"
-                _fields(metadata, {
-                    "target": ("aarch64" if arch == "arm64" else "x86_64") + "-unknown-linux-musl",
-                    "libc": "musl", "buildExecution": "native",
-                    "libraryTestExecution": "native", "testCompilation": "workspace",
-                    "testExecution": "workspace", "testProfile": "test",
-                }, asset)
-                audit = metadata.get("elfAudit")
-                if not isinstance(audit, str):
-                    raise RuntimeError(f"{asset} requires its ELF audit")
-                validate_elf_audit(audit, libc="musl", architecture=arch)
+            _validate_package(root, asset, platform, context.version, context.materials, metadata)
             packages[asset] = metadata
     return packages
 
@@ -468,44 +474,84 @@ def _transfer(value: object, label: str) -> None:
         raise RuntimeError(f"{label} lost verified data across its same-profile restart")
 
 
+def _smoke_results(report: dict, name: str, platform: str, assets: tuple[str, ...],
+                   source: dict[str, str]) -> list[dict]:
+    _fields(report, {
+        "schema": "emulebb.rust.package-smoke/3", "status": "passed",
+        "sourceSha": source["emulebbRust"], "harnessSha": source["emulebbBuildTests"],
+        "runtimeExecution": "native", "platform": platform,
+    }, name)
+    results = report.get("results")
+    if (not isinstance(results, list) or len(results) != len(assets)
+            or any(not isinstance(item, dict) or not isinstance(item.get("asset"), str) for item in results)
+            or sorted(item["asset"] for item in results) != sorted(assets)):
+        raise RuntimeError(f"{name} must cover exactly its expected assets")
+    return results
+
+
+def _validate_smoke_result(root: Path, result: dict, name: str, platform: str,
+                           version: str, source_sha: str, metadata: dict) -> None:
+    asset = result["asset"]
+    _fields(result, {
+        "status": "passed", "assetSha256": metadata["sha256"],
+        "packageManifestSha256": _sha256(root / (asset + ".manifest.json")),
+        "sbomSha256": metadata["sbomSha256"], "sourceSha": source_sha,
+        "appVersion": version, "appBuild": "release",
+        "appPlatform": "arm64" if "arm64" in platform else "x64",
+        "restStatus": True, "gracefulShutdown": True, "profile": "fresh-local-only",
+    }, f"{name} {asset}")
+    _positive(result.get("webuiAssets"), f"{name} WebUI asset count")
+    if not _object(result.get("webuiPanelBackends"), f"{name} panel backends"):
+        raise RuntimeError(f"{name} requires WebUI backend proof")
+    if platform == "windows-x64":
+        _fields(result, {"renderedWebui": True}, name)
+    _transfer(result.get("localDownload"), f"{name} {asset}")
+
+
 def _package_smoke(root: Path, context: CandidateContext, packages: dict[str, dict]) -> list[dict]:
     evidence = []
     for platform, assets in package_layout(context).items():
         name = f"{context.stem}-package-smoke-{platform}.json"
         report = _read(root / name)
         attempt = _hosted(report, context, name)
-        _fields(report, {
-            "schema": "emulebb.rust.package-smoke/3", "status": "passed",
-            "sourceSha": context.source["emulebbRust"], "harnessSha": context.source["emulebbBuildTests"],
-            "runtimeExecution": "native", "platform": platform,
-        }, name)
-        results = report.get("results")
-        if (not isinstance(results, list) or len(results) != len(assets)
-                or any(not isinstance(item, dict) for item in results)
-                or sorted(item.get("asset", "") for item in results) != sorted(assets)):
-            raise RuntimeError(f"{name} must cover exactly its expected assets")
-        for result in results:
+        for result in _smoke_results(report, name, platform, assets, context.source):
             asset = result["asset"]
             metadata = packages[asset]
             if _counter(metadata["workflow"]["runAttempt"], asset) > attempt:
                 raise RuntimeError(f"{name} precedes its tested package")
-            _fields(result, {
-                "status": "passed", "assetSha256": metadata["sha256"],
-                "packageManifestSha256": _sha256(root / (asset + ".manifest.json")),
-                "sbomSha256": metadata["sbomSha256"], "sourceSha": context.source["emulebbRust"],
-                "appVersion": context.version, "appBuild": "release",
-                "appPlatform": "arm64" if "arm64" in platform else "x64",
-                "restStatus": True, "gracefulShutdown": True, "profile": "fresh-local-only",
-            }, f"{name} {asset}")
-            _positive(result.get("webuiAssets"), f"{name} WebUI asset count")
-            if not _object(result.get("webuiPanelBackends"), f"{name} panel backends"):
-                raise RuntimeError(f"{name} requires WebUI backend proof")
-            if platform == "windows-x64":
-                _fields(result, {"renderedWebui": True}, name)
-            _transfer(result.get("localDownload"), f"{name} {asset}")
+            _validate_smoke_result(root, result, name, platform, context.version,
+                                   context.source["emulebbRust"], metadata)
         evidence.append({"platform": platform, "report": name, "sha256": _sha256(root / name),
                          "assets": sorted(assets), "workflow": report["workflow"]})
     return evidence
+
+
+def verify_local_windows_package(root: Path, smoke: Path, *, version: str,
+                                 source: dict[str, str], channel: str) -> dict[str, str]:
+    """Validate local Windows package bytes and runtime evidence against independent pins."""
+    if (not _is_release_version(version) or set(source) != SOURCE_NAMES
+            or any(not isinstance(value, str) or SHA.fullmatch(value) is None for value in source.values())):
+        raise RuntimeError("Local Windows verification requires its exact release version and source pins")
+    platform = "windows-x64"
+    assets = platform_package_layout(version)[platform]
+    asset, = assets
+    manifest = root / (asset + ".manifest.json")
+    sbom = root / package_sbom(asset)
+    for path in (root / asset, manifest, sbom, smoke):
+        if not path.is_file() or path.resolve() != path.absolute():
+            raise RuntimeError(f"Local Windows verification requires a regular evidence file: {path.name}")
+    metadata, report = _read(manifest), _read(smoke)
+    for data, name in ((metadata, manifest.name), (report, smoke.name)):
+        # WHY: local evidence never supplies a hosted identity to publication.
+        if data.get("origin") != "local-development" or "workflow" not in data or data["workflow"] is not None:
+            raise RuntimeError(f"{name} requires explicit local-development provenance")
+    materials = {name: value for name, value in source.items() if name != "emulebbBuildTests"}
+    _validate_package(root, asset, platform, version, materials, metadata)
+    result, = _smoke_results(report, smoke.name, platform, assets, source)
+    _fields(result, {"appChannel": channel, "appSourceRevision": source["emulebbRust"]}, smoke.name)
+    _validate_smoke_result(root, result, smoke.name, platform, version, source["emulebbRust"], metadata)
+    return {"asset": asset, "sha256": metadata["sha256"], "packageManifestSha256": result["packageManifestSha256"],
+            "sbomSha256": metadata["sbomSha256"], "smokeSha256": _sha256(smoke)}
 
 
 def _images(root: Path, archives: Path, context: CandidateContext,

@@ -23,6 +23,7 @@ import yaml
 from . import prepared_native_ci
 from .git_environment import git_environment
 from .nightly_replay import REPOSITORIES
+from .release_candidate import package_sbom, verify_local_windows_package
 from .release_workflow_contract import check_nightly, check_workflow
 from .workstreams import _safe_path
 
@@ -236,7 +237,8 @@ def _identity(rust: Path, rust_sha: str, policy: Path | None) -> dict:
         "baseSha": _git(rust, "rev-parse", "refs/remotes/origin/main").decode().strip(),
         "deliveryPolicySha256": _file_sha256(policy) if policy is not None else None,
         "checkers": {name: _file_sha256(source_dir / name) for name in (
-            "cli.py", "local_release_inputs.py", "local_release_native_driver.py", "release_workflow_contract.py",
+            "cli.py", "local_release_inputs.py", "local_release_native_driver.py", "release_candidate.py",
+            "release_workflow_contract.py",
         )},
         "python": platform.python_version(),
         "host": {"os": platform.system(), "machine": platform.machine()},
@@ -321,7 +323,12 @@ def verify_receipt(workspace: Path, output: Path, rust_sha: str, report: Path, p
     evidence = windows["evidence"]
     package = _safe_path(output / "release", output / evidence["package"])
     smoke = _safe_path(report.parent, report.parent / evidence["smoke"])
-    if _file_sha256(package) != evidence["sha256"] or _file_sha256(smoke) != evidence["smokeSha256"]:
+    manifest = _safe_path(output / "release", package.with_name(package.name + ".manifest.json"))
+    sbom = _safe_path(output / "release", package.with_name(package_sbom(package.name)))
+    if any(_file_sha256(path) != evidence[key] for path, key in (
+        (package, "sha256"), (manifest, "packageManifestSha256"),
+        (sbom, "sbomSha256"), (smoke, "smokeSha256"),
+    )):
         raise RuntimeError("Local Windows package or smoke receipt bytes changed")
 
 
@@ -385,16 +392,13 @@ def qualify_windows(workspace: Path, output: Path, report: Path, evidence: dict,
              "--platform", "x64", "--verify-profile-ownership", "--render-webui", "--report-path", str(smoke_receipt)],
             cwd=root / "harness", env=environment, stdout=subprocess.DEVNULL, check=True, timeout=1800,
         )
-        package = release_dir / f"emulebb-rust-v{version}-windows-x64.zip"
-        sha256 = _file_sha256(package)
-        smoke = json.loads(smoke_receipt.read_text(encoding="utf-8"))
-        if (smoke["status"] != "passed" or smoke["harnessSha"] != pins["EMULEBB_BUILD_TESTS_REF"]
-                or smoke["sourceSha"] != rust_sha or smoke["platform"] != "windows-x64"
-                or smoke["runtimeExecution"] != "native"
-                or [(row["asset"], row["assetSha256"], row["renderedWebui"]) for row in smoke["results"]]
-                != [(package.name, sha256, True)]):
-            raise RuntimeError("Local smoke receipt differs from the selected Windows package and Harness")
+        proof = verify_local_windows_package(release_dir, smoke_receipt, version=version, channel="nightly", source={
+            "emulebbRust": rust_sha, "emulebbBuild": pins["EMULEBB_BUILD_REF"],
+            "emulebbBuildTests": pins["EMULEBB_BUILD_TESTS_REF"], "emulebbTooling": pins["EMULEBB_TOOLING_REF"],
+            "emulebbMiniupnp": pins["MINIUPNP_REF"], "emulebbLibpcpnatpmp": pins["PCPNATPMP_REF"],
+        })
         return {
-            "package": package.relative_to(output).as_posix(), "sha256": sha256,
-            "smoke": smoke_receipt.name, "smokeSha256": _file_sha256(smoke_receipt),
+            "package": (release_dir / proof["asset"]).relative_to(output).as_posix(),
+            "sha256": proof["sha256"], "packageManifestSha256": proof["packageManifestSha256"],
+            "sbomSha256": proof["sbomSha256"], "smoke": smoke_receipt.name, "smokeSha256": proof["smokeSha256"],
         }

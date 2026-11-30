@@ -84,18 +84,26 @@ def test_receipt_requires_requested_proof_and_rejects_stale_policy_or_bytes(tmp_
     asset = tmp_path / "release/fixture.zip"
     asset.parent.mkdir()
     asset.write_bytes(b"package")
+    manifest = asset.with_name(asset.name + ".manifest.json")
+    manifest.write_bytes(b"manifest")
+    sbom = asset.with_name(local.package_sbom(asset.name))
+    sbom.write_bytes(b"SBOM")
 
     def windows(report, inputs):
         smoke = report.with_name("windows-x64-smoke.json")
         smoke.write_bytes(b"processor smoke")
         return {"package": "release/fixture.zip", "sha256": local._file_sha256(asset),
-                "smoke": smoke.name, "smokeSha256": local._file_sha256(smoke)}
+                "smoke": smoke.name, "smokeSha256": local._file_sha256(smoke),
+                "packageManifestSha256": local._file_sha256(manifest), "sbomSha256": local._file_sha256(sbom)}
 
     report = local.check_inputs(tmp_path, tmp_path, sha, policy=policy, windows=windows)
     local.verify_receipt(tmp_path, tmp_path, sha, report, policy, require_windows=True)
-    asset.write_bytes(b"changed package")
-    with pytest.raises(RuntimeError, match="receipt bytes changed"):
-        local.verify_receipt(tmp_path, tmp_path, sha, report, policy)
+    for artifact in (asset, manifest, sbom, report.with_name("windows-x64-smoke.json")):
+        original = artifact.read_bytes()
+        artifact.write_bytes(b"changed bytes")
+        with pytest.raises(RuntimeError, match="receipt bytes changed"):
+            local.verify_receipt(tmp_path, tmp_path, sha, report, policy)
+        artifact.write_bytes(original)
     policy.write_text("Revised policy")
     with pytest.raises(RuntimeError, match="receipt is stale"):
         local.verify_receipt(tmp_path, tmp_path, sha, report, policy)

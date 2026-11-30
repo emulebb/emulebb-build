@@ -288,6 +288,55 @@ def test_complete_candidate_covers_all_native_and_musl_cpus_and_both_images(evid
     ) == saved
 
 
+def test_local_windows_proof_checks_package_sbom_smoke_and_independent_pins(evidence):
+    root = evidence["release_dir"]
+    context = evidence["context"]
+    asset = f"{STEM}-windows-x64.zip"
+    manifest_name = asset + ".manifest.json"
+    metadata = evidence["read"](manifest_name)
+    evidence["save"](manifest_name, {**metadata, "origin": "local-development", "workflow": None})
+    evidence["rebind_package_manifest"](asset)
+
+    smoke_name = f"{STEM}-package-smoke-windows-x64.json"
+    smoke = evidence["read"](smoke_name)
+    smoke.update(origin="local-development", workflow=None)
+    smoke["results"][0].update(appChannel="nightly", appSourceRevision=context.source["emulebbRust"])
+    evidence["save"](smoke_name, smoke)
+    evidence["refresh_root"]()
+
+    def verify(source=context.source):
+        return candidate.verify_local_windows_package(root, root / smoke_name, version=VERSION,
+                                                      source=source, channel="nightly")
+
+    assert verify() == {
+        "asset": asset, "sha256": _sha256(root / asset),
+        "packageManifestSha256": _sha256(root / manifest_name),
+        "sbomSha256": _sha256(root / metadata["sbom"]),
+        "smokeSha256": _sha256(root / smoke_name),
+    }
+    with pytest.raises(RuntimeError, match="source does not match the exact bound evidence"):
+        verify({**context.source, "emulebbBuild": "9" * 40})
+    with pytest.raises(RuntimeError, match="does not match the required release identity"):
+        verify({**context.source, "emulebbBuildTests": "9" * 40})
+    with pytest.raises(RuntimeError, match="does not match the required release identity"):
+        candidate.write_candidate(**args(evidence))
+
+    smoke["workflow"] = context.workflow
+    evidence["save"](smoke_name, smoke)
+    with pytest.raises(RuntimeError, match="requires explicit local-development provenance"):
+        verify()
+    smoke["workflow"] = None
+    smoke["results"][0]["renderedWebui"] = False
+    evidence["save"](smoke_name, smoke)
+    with pytest.raises(RuntimeError, match="does not match the required release identity"):
+        verify()
+    smoke["results"][0]["renderedWebui"] = True
+    evidence["save"](smoke_name, smoke)
+    evidence["save"](metadata["sbom"], {"spdxVersion": "SPDX-2.3", "packages": ["changed"]})
+    with pytest.raises(RuntimeError, match="does not match the required release identity"):
+        verify()
+
+
 @pytest.mark.parametrize("name", [
     f"{STEM}-linux-arm64-musl.tar.zst",
     f"{STEM}-package-smoke-macos-arm64.json",
