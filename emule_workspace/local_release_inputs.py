@@ -1,0 +1,285 @@
+"""Check the exact release input contract before starting a local candidate."""
+
+from __future__ import annotations
+
+import ast
+import hashlib
+import json
+import platform
+import re
+import subprocess
+import sys
+import tempfile
+import tomllib
+from pathlib import Path
+from urllib.parse import quote
+from uuid import uuid4
+
+import yaml
+
+from . import prepared_native_ci
+from .git_environment import git_environment
+from .nightly_replay import REPOSITORIES
+
+
+OPENAPI = "docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml"
+PIN_REPOS = {key: repo for repo, key in REPOSITORIES.values() if key}
+PIN_REPOS["EMULEBB_APK_BUILD_REF"] = "emulebb-build"
+
+
+def _git(repo: Path, *args: str) -> bytes:
+    result = subprocess.run(
+        ["git", "-C", str(repo), *args], env=git_environment(),
+        capture_output=True, timeout=30,
+    )
+    if result.returncode:
+        raise RuntimeError(f"{repo.name}: git {' '.join(args)} failed: "
+                           f"{result.stderr.decode(errors='replace').strip()}")
+    return result.stdout
+
+
+def _resolve_literal(node: ast.expr, constants: dict) -> object:
+    if isinstance(node, ast.Name):
+        return constants.get(node.id)
+    if isinstance(node, ast.Constant):
+        return node.value
+    return None
+
+
+def _producer_schemas(source: bytes) -> set[str]:
+    tree = ast.parse(source)
+    constants = {
+        node.targets[0].id: node.value.value for node in tree.body
+        if isinstance(node, ast.Assign) and len(node.targets) == 1
+        and isinstance(node.targets[0], ast.Name) and isinstance(node.value, ast.Constant)
+        and isinstance(node.value.value, str)
+    }
+    return {
+        schema for node in ast.walk(tree) if isinstance(node, ast.Dict)
+        for key, value in zip(node.keys, node.values, strict=True)
+        if isinstance(key, ast.Constant) and key.value == "schema"
+        if isinstance(schema := _resolve_literal(value, constants), str)
+        and schema.startswith("emulebb.android.apk-package/")
+    }
+
+
+def _harness_schema(source: bytes) -> str:
+    tree = ast.parse(source)
+    schemas = {
+        node.value for function in tree.body
+        if isinstance(function, ast.FunctionDef) and function.name in {"admit_payload", "_admit_payload"}
+        for node in ast.walk(function)
+        if isinstance(node, ast.Constant) and isinstance(node.value, str)
+        and node.value.startswith("emulebb.android.apk-package/")
+    }
+    if len(schemas) != 1:
+        raise RuntimeError("Cannot identify one signed APK schema in the pinned Harness admission code")
+    return schemas.pop()
+
+
+def _check_download_renderer(rust: Path, rust_sha: str, builder: Path, validator_sha: str) -> int:
+    validator_path = "emule_workspace/release_candidate.py"
+    tree = ast.parse(_git(builder, "show", f"{validator_sha}:{validator_path}"))
+    constants = {
+        node.targets[0].id: node.value.value for node in tree.body
+        if isinstance(node, ast.Assign) and len(node.targets) == 1
+        and isinstance(node.targets[0], ast.Name) and isinstance(node.value, ast.Constant)
+        and type(node.value.value) is int
+    }
+    formats = {
+        resolved for function in tree.body
+        if isinstance(function, ast.FunctionDef) and function.name == "candidate_manifest"
+        for node in ast.walk(function) if isinstance(node, ast.Dict)
+        for key, value in zip(node.keys, node.values, strict=True)
+        if isinstance(key, ast.Constant) and key.value == "formatVersion"
+        if type(resolved := _resolve_literal(value, constants)) is int
+    }
+    if len(formats) != 1:
+        raise RuntimeError("Cannot identify the candidate format emitted by the pinned validator")
+    manifest_format = formats.pop()
+    version = tomllib.loads(_git(rust, "show", f"{rust_sha}:Cargo.toml").decode())["workspace"]["package"]["version"]
+    version += f".nightly.20000101.g{rust_sha[:8]}"
+
+    layout_scope = {}
+    layout_path = "emule_workspace/platform_profiles.py"
+    exec(compile(_git(builder, "show", f"{validator_sha}:{layout_path}"), layout_path, "exec"), layout_scope)
+    layout = layout_scope["package_layout"](version)
+    stem = f"emulebb-rust-v{version}"
+    apk = f"{stem}-android-universal.apk"
+    names = {name for assets in layout.values() for name in assets}
+    names.update((apk, f"{stem}-android-arm64-v8a.tar.zst", "SHA256SUMS"))
+    fixture = {
+        "formatVersion": manifest_format,
+        "releaseVersion": version,
+        "artifacts": [{"name": name} for name in sorted(names)],
+        "images": {},
+        "workflow": {"repository": "emulebb/emulebb-rust", "runId": 1, "runAttempt": 1},
+        "channel": "nightly",
+    }
+    # Use the proposed renderer itself. This is an inventory contract fixture;
+    # archive, signature and publication checks still require real artifacts.
+    renderer_path = "tools/release_publish.py"
+    renderer = {"__file__": str(rust / renderer_path), "__name__": "local_release_renderer"}
+    exec(compile(_git(rust, "show", f"{rust_sha}:{renderer_path}"), renderer_path, "exec"), renderer)
+    try:
+        rendered = renderer["release_download_guidance"](fixture, layout, f"{stem}-candidate-manifest.json")
+    except (KeyError, RuntimeError, ValueError) as error:
+        raise RuntimeError(f"Release downloads rejected the pinned validator's format {manifest_format}: {error}") from error
+    if any(f"/{quote(name, safe='')})" not in rendered for name in names) or "/actions/runs/1#artifacts)" not in rendered:
+        raise RuntimeError("Release downloads omitted a package or the same-run artifact link")
+    return manifest_format
+
+
+def check_inputs(workspace: Path, output: Path, rust_sha: str) -> Path:
+    """Check Git objects and the existing immutable image without invoking Actions."""
+    if not re.fullmatch(r"[0-9a-f]{40}", rust_sha):
+        raise ValueError("Pass the proposed Rust commit as a full lowercase SHA")
+    repos = workspace / "repos"
+    rust = repos / "emulebb-rust"
+    release = yaml.safe_load(_git(rust, "show", f"{rust_sha}:.github/workflows/release.yml"))
+    env = release["env"]
+    pins = {}
+    for key, repo in sorted(PIN_REPOS.items()):
+        sha = env.get(key)
+        if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
+            raise RuntimeError(f"Release requires an immutable {key}")
+        if _git(repos / repo, "cat-file", "-t", sha).strip() != b"commit":
+            raise RuntimeError(f"{key} must name a commit")
+        pins[key] = sha
+
+    signer = env.get("EMULEBB_ANDROID_SIGNER_SHA256")
+    if not isinstance(signer, str) or not re.fullmatch(r"[0-9a-f]{64}", signer):
+        raise RuntimeError("Release requires a pinned APK signer SHA-256")
+    toolchain = json.loads(_git(rust, "show", f"{rust_sha}:tools/ci-toolchain.json"))
+    failures = []
+    tooling_sha = pins["EMULEBB_TOOLING_REF"]
+    contract = _git(repos / "emulebb-tooling", "show", f"{tooling_sha}:{OPENAPI}")
+    contract_sha = hashlib.sha256(contract).hexdigest()
+    if contract_sha != toolchain["openapi_sha256"]:
+        failures.append(f"OpenAPI at Tooling {tooling_sha} has SHA-256 {contract_sha}, "
+                        f"expected {toolchain['openapi_sha256']}")
+
+    apk_sha = pins["EMULEBB_APK_BUILD_REF"]
+    harness_sha = pins["EMULEBB_APK_BUILD_TESTS_REF"]
+    schemas = _producer_schemas(_git(repos / "emulebb-build", "show",
+                                    f"{apk_sha}:emule_workspace/android_apk.py"))
+    schema = _harness_schema(_git(repos / "emulebb-build-tests", "show",
+                                 f"{harness_sha}:emule_test_harness/android_apk_lifecycle.py"))
+    if schemas != {schema}:
+        failures.append(f"APK Builder {apk_sha} declares {sorted(schemas)}; "
+                        f"Harness {harness_sha} admits {schema}")
+
+    manifest_format = None
+    try:
+        manifest_format = _check_download_renderer(rust, rust_sha, repos / "emulebb-build",
+                                                   pins["EMULEBB_RELEASE_VALIDATOR_REF"])
+    except RuntimeError as error:
+        failures.append(str(error))
+    image = env.get("EMULEBB_LINUX_PREPARED_IMAGE")
+    image_pattern = re.escape(prepared_native_ci.PREPARED) + r"@sha256:[0-9a-f]{64}"
+    attestation = None
+    if not isinstance(image, str) or not re.fullmatch(image_pattern, image):
+        failures.append("Release requires the exact prepared Builder image digest")
+    else:
+        builder_sha = pins["EMULEBB_BUILD_REF"]
+        try:
+            attestation = prepared_native_ci.verify_attestation(image, builder_sha)
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+            failures.append(f"Linux image attestation for Builder {builder_sha} failed: {error}")
+    if failures:
+        raise RuntimeError("\n".join(failures))
+
+    report = output / "reports" / "local-release-inputs" / f"{rust_sha[:12]}-{uuid4().hex[:12]}" / "report.json"
+    report.parent.mkdir(parents=True)
+    evidence = {
+        "schema": "emulebb.rust-local-release-inputs/1",
+        "status": "passed",
+        "publicationEligible": False,
+        "rustSha": rust_sha,
+        "pins": pins,
+        "openapiSha256": contract_sha,
+        "apkSchema": schema,
+        "candidateManifestFormat": manifest_format,
+        "apkSignerSha256": signer,
+        "preparedImage": image,
+        "preparedImageAttestation": attestation,
+    }
+    report.write_text(json.dumps(evidence, indent=2) + "\n", encoding="utf-8")
+    return report
+
+
+def qualify_windows(workspace: Path, output: Path, report: Path, workspace_name: str, rust: Path) -> None:
+    """Build and smoke the proposed Windows package with its exact release support."""
+    if platform.system() != "Windows" or platform.machine().lower() not in {"amd64", "x86_64"}:
+        raise RuntimeError("Windows x64 qualification requires a Windows x64 host")
+    from .config import resolve_required_cargo_target_dir
+
+    resolve_required_cargo_target_dir(output)
+    evidence = json.loads(report.read_text(encoding="utf-8"))
+    rust_sha = evidence["rustSha"]
+    pins = evidence["pins"]
+    if _git(rust, "rev-parse", "HEAD").decode().strip() != rust_sha or _git(rust, "status", "--porcelain"):
+        raise RuntimeError("Select a clean managed Rust checkout at --rust-sha for native qualification")
+    sources = {
+        "builder": ("emulebb-build", pins["EMULEBB_BUILD_REF"]),
+        "harness": ("emulebb-build-tests", pins["EMULEBB_BUILD_TESTS_REF"]),
+        "tooling": ("emulebb-tooling", pins["EMULEBB_TOOLING_REF"]),
+        "miniupnp": (PIN_REPOS["MINIUPNP_REF"], pins["MINIUPNP_REF"]),
+        "pcpnatpmp": (PIN_REPOS["PCPNATPMP_REF"], pins["PCPNATPMP_REF"]),
+    }
+    environment = {
+        key: value for key, value in git_environment().items()
+        if not key.upper().startswith(("GITHUB_", "GH_", "ACTIONS_", "RUNNER_", "PYTHONPATH", "PYTHONHOME"))
+    }
+    scratch_root = output / "tmp"
+    scratch_root.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=scratch_root, prefix="local-release-") as temporary:
+        root = Path(temporary)
+        for name, (repo, sha) in sources.items():
+            _git(workspace / "repos" / repo, "clone", "--quiet", "--shared", "--no-checkout",
+                 ".", str(root / name))
+            _git(root / name, "-c", "core.autocrlf=false", "checkout", "--quiet", "--detach", sha)
+        cargo = tomllib.loads((rust / "Cargo.toml").read_text(encoding="utf-8"))
+        toolchain = tomllib.loads((rust / "rust-toolchain.toml").read_text(encoding="utf-8"))
+        # A reserved test date keeps these bytes away from publication output.
+        version = f"{cargo['workspace']['package']['version']}.nightly.20000101.g{rust_sha}"
+        release_dir = output / "release" / f"rust-v{version}"
+        smoke_receipt = report.with_name("windows-x64-smoke.json")
+        environment.update(
+            EMULEBB_RUST_REPO=str(rust),
+            EMULEBB_TOOLING_REPO=str(root / "tooling"),
+            MINIUPNP_ROOT=str(root / "miniupnp"),
+            PCPNATPMP_ROOT=str(root / "pcpnatpmp"),
+            EMULEBB_REST_OPENAPI_CONTRACT_PATH=str(root / "tooling" / OPENAPI),
+            EMULEBB_RELEASE_VERSION=version,
+            EMULEBB_RELEASE_CHANNEL="nightly",
+            EMULEBB_SOURCE_REVISION=rust_sha,
+            RUSTUP_TOOLCHAIN=toolchain["toolchain"]["channel"],
+            TMP=temporary, TEMP=temporary, TMPDIR=temporary,
+        )
+        subprocess.run(
+            [sys.executable, "-B", str(Path(__file__).with_name("local_release_native_driver.py")),
+             str(root / "builder"), version, workspace_name],
+            cwd=root / "builder", env=environment, check=True, timeout=3600,
+        )
+        subprocess.run(
+            [sys.executable, "-B", str(root / "harness/scripts/smoke-rust-release-package.py"),
+             "--release-dir", str(release_dir), "--release-version", version, "--rust-repo", str(rust),
+             "--expected-source-sha", rust_sha, "--expected-channel", "nightly", "--target-os", "windows",
+             "--platform", "x64", "--verify-profile-ownership", "--render-webui", "--report-path", str(smoke_receipt)],
+            cwd=root / "harness", env=environment, stdout=subprocess.DEVNULL, check=True, timeout=1800,
+        )
+        package = release_dir / f"emulebb-rust-v{version}-windows-x64.zip"
+        with package.open("rb") as stream:
+            sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
+        smoke = json.loads(smoke_receipt.read_text(encoding="utf-8"))
+        if (smoke["status"] != "passed" or smoke["harnessSha"] != pins["EMULEBB_BUILD_TESTS_REF"]
+                or smoke["sourceSha"] != rust_sha or smoke["platform"] != "windows-x64"
+                or smoke["runtimeExecution"] != "native"
+                or [(row["asset"], row["assetSha256"], row["renderedWebui"]) for row in smoke["results"]]
+                != [(package.name, sha256, True)]):
+            raise RuntimeError("Local smoke receipt differs from the selected Windows package and Harness")
+        evidence["windowsX64"] = {
+            "status": "passed", "package": package.name, "sha256": sha256, "smoke": smoke_receipt.name,
+        }
+        report.write_text(json.dumps(evidence, indent=2) + "\n", encoding="utf-8")

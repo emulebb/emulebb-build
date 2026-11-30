@@ -2988,6 +2988,27 @@ def assemble_emulebb_rust_release_ci(*, release_version: str, assets_dir: Path,
     print(f"Rust release checksums: {sums}")
 
 
+@main.command("check-rust-release-inputs")
+@_common_options
+@click.option("--rust-sha", required=True, help="Full proposed Rust commit SHA in the local Git object store.")
+@click.option("--windows-x64", is_flag=True, help="Also build and render-smoke the exact local Windows candidate.")
+def check_rust_release_inputs(*, rust_sha: str, windows_x64: bool, workspace_options: WorkspaceOptions, layout) -> None:
+    """Check the exact proposed Rust release inputs without starting a GitHub workflow."""
+    from .local_release_inputs import check_inputs, qualify_windows
+
+    try:
+        path = check_inputs(layout.emule_workspace_root, layout.output_root, rust_sha)
+        if windows_x64:
+            if layout.emulebb_rust_repo_root is None:
+                raise click.ClickException("Select a managed Rust source checkout for Windows qualification")
+            _locked("qualify local Windows Rust package", lambda **_: qualify_windows(
+                layout.emule_workspace_root, layout.output_root, path, layout.workspace_name, layout.emulebb_rust_repo_root,
+            ))(workspace_options=workspace_options, layout=layout)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        raise click.ClickException(str(error)) from error
+    click.echo(path)
+
+
 @main.command("replay-rust-nightly")
 @click.option("--run-id", type=click.IntRange(min=1), required=True)
 @click.option("--attempt", type=click.IntRange(min=1), required=True)
