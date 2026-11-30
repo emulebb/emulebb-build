@@ -2670,13 +2670,15 @@ def qualify_rust_linux_release_packages_local(*, rust_sha: str, workspace_option
 @click.option("--archive", type=click.Path(path_type=Path), required=True)
 @click.option("--libc", type=click.Choice(["gnu", "musl"]), required=True)
 @click.option("--architecture", type=click.Choice(["amd64", "arm64"]), required=True)
-def smoke_emulebb_rust_linux(*, archive: Path, libc: str, architecture: str,
+@click.option("--expected-channel", type=click.Choice(["nightly"]))
+def smoke_emulebb_rust_linux(*, archive: Path, libc: str, architecture: str, expected_channel: str | None,
                             workspace_options: WorkspaceOptions, layout) -> None:
     """Test an existing source-verified archive without rebuilding its bytes."""
     from .linux_containers import smoke_linux_archive
 
     def smoke(**kwargs: Any) -> None:
-        smoke_linux_archive(kwargs["layout"], archive=archive, libc=libc, architecture=architecture)
+        smoke_linux_archive(kwargs["layout"], archive=archive, libc=libc, architecture=architecture,
+                            expected_channel=expected_channel)
 
     _locked("smoke emulebb-rust linux", smoke)(workspace_options=workspace_options, layout=layout)
 
@@ -2687,17 +2689,21 @@ def smoke_emulebb_rust_linux(*, archive: Path, libc: str, architecture: str,
 @click.option("--architecture", type=click.Choice(["amd64", "arm64"]), required=True)
 @click.option("--webui-dist", type=click.Path(path_type=Path))
 @click.option("--release-version")
+@click.option("--release-channel", type=click.Choice(["nightly"]),
+              help="Build a source-bound local musl release artifact with --test-scope full.")
 @click.option("--smoke", is_flag=True, help="Run the shared non-root runtime and local-transfer gate.")
 @click.option("--test-scope", type=click.Choice(["portable", "full"]), default="portable", show_default=True,
               help="Full compiles every test; native CPUs execute the workspace, cross CPUs execute portable libraries.")
 def package_emulebb_rust_linux(*, libc: str, architecture: str, webui_dist: Path | None,
-                              release_version: str | None, smoke: bool, test_scope: str, workspace_options: WorkspaceOptions, layout) -> None:
+                              release_version: str | None, release_channel: str | None, smoke: bool, test_scope: str,
+                              workspace_options: WorkspaceOptions, layout) -> None:
     """Build a verified native GNU/musl archive through Linux/WSL Docker."""
     from .linux_containers import build_linux_artifacts
 
     def package(**kwargs: Any) -> None:
         build_linux_artifacts(kwargs["layout"], libc=libc, architecture=architecture,
-                              webui_dist=webui_dist, release_version=release_version, smoke=smoke, test_scope=test_scope)
+                              webui_dist=webui_dist, release_version=release_version, smoke=smoke,
+                              test_scope=test_scope, release_channel=release_channel)
 
     _locked("package emulebb-rust linux", package)(workspace_options=workspace_options, layout=layout)
 

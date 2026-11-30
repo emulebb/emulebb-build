@@ -602,7 +602,7 @@ def collect_linux_quality_diagnostics(layout, *, libc: str, architecture: str) -
 
 def build_linux_artifacts(layout, *, libc: str, architecture: str, webui_dist: Path | None = None,
                           release_version: str | None = None, smoke: bool = False, test_scope: str = "portable",
-                          use_ci_image_mirrors: bool = False) -> Path:
+                          use_ci_image_mirrors: bool = False, release_channel: str | None = None) -> Path:
     """@brief Build and inventory one GNU/musl package using pinned Docker inputs.
 
     Container paths translate valid operator roots; only generated output is
@@ -612,10 +612,10 @@ def build_linux_artifacts(layout, *, libc: str, architecture: str, webui_dist: P
     with LinuxDocker() as docker:
         archive = _build_linux_artifacts(layout, docker, libc=libc, architecture=architecture,
                                          webui_dist=webui_dist, release_version=release_version, test_scope=test_scope,
-                                         use_ci_image_mirrors=use_ci_image_mirrors)
+                                         use_ci_image_mirrors=use_ci_image_mirrors, release_channel=release_channel)
     if smoke:
         smoke_linux_archive(layout, archive=archive, libc=libc, architecture=architecture,
-                            use_ci_image_mirrors=use_ci_image_mirrors)
+                            use_ci_image_mirrors=use_ci_image_mirrors, expected_channel=release_channel)
     return archive
 
 
@@ -726,9 +726,11 @@ def verify_resource_budget(layout, docker: LinuxDocker) -> Path:
     return path
 
 
-def smoke_linux_archive(layout, *, archive: Path, libc: str, architecture: str, use_ci_image_mirrors: bool = False) -> Path:
+def smoke_linux_archive(layout, *, archive: Path, libc: str, architecture: str, use_ci_image_mirrors: bool = False,
+                        expected_channel: str | None = None) -> Path:
     """@brief Run the shared two-peer lifecycle harness as a non-root container user."""
     from .release import _emulebb_rust_artifact_origin, _assert_emulebb_rust_hosted_artifact
+    from .workstreams import _safe_path
 
     if libc not in RUNTIME_IMAGES or architecture not in {"amd64", "arm64"}:
         raise ValueError("Expected GNU/musl and AMD64/ARM64")
@@ -737,6 +739,11 @@ def smoke_linux_archive(layout, *, archive: Path, libc: str, architecture: str, 
     if not archive.is_relative_to(output) or not archive.is_file():
         raise RuntimeError("Runtime tests require an archive below the operator output root")
     manifest = json.loads(archive.with_name(archive.name + ".manifest.json").read_text(encoding="utf-8"))
+    if expected_channel is not None and (expected_channel != "nightly" or libc != "musl"
+            or manifest.get("channel") != expected_channel or manifest.get("origin") != "local-development"
+            or "workflow" not in manifest or manifest["workflow"] is not None
+            or _emulebb_rust_artifact_origin()["origin"] != "local-development"):
+        raise RuntimeError("Release smoke requires an explicit local nightly musl package")
     prefix = "emulebb-rust-v"
     suffix = f"-linux-{architecture}-{libc}.tar.zst"
     if not archive.name.startswith(prefix) or not archive.name.endswith(suffix):
@@ -760,6 +767,8 @@ def smoke_linux_archive(layout, *, archive: Path, libc: str, architecture: str, 
     harness_source = _runtime_source_snapshot(layout, reports)
     with LinuxDocker() as docker:
         host_arch = docker.run("version", "--format", "{{.Server.Arch}}", capture=True, timeout=30).stdout.strip()
+        if expected_channel is not None and host_arch != architecture:
+            raise RuntimeError("Local musl release smoke requires a matching native Docker CPU")
         hosted_environment = _hosted_linux_environment(architecture, host_arch)
         runtime_base = select_image("alpine-runtime" if libc == "musl" else "ubuntu-runtime", RUNTIME_IMAGES[libc], use_ci_image_mirrors)
         docker.run("build", "--platform", f"linux/{architecture}", "--build-arg", f"BASE_IMAGE={runtime_base}",
@@ -793,6 +802,7 @@ def smoke_linux_archive(layout, *, archive: Path, libc: str, architecture: str, 
                    "--release-dir", "/output/" + archive.parent.relative_to(output).as_posix(),
                    "--release-version", version, "--target-os", "linux", "--platform", "x64" if architecture == "amd64" else "ARM64",
                    "--linux-libc", libc, "--expected-source-sha", source_sha,
+                   *(["--expected-channel", expected_channel] if expected_channel is not None else []),
                    "--rust-repo", "/workspace/repos/emulebb-rust", "--report-path", f"/output/{relative}/package-smoke.json"]
         # WHY: the paced transfer proof alone permits 1,144 seconds. Let its
         # bounded guard report failure before the outer container cleanup guard.
@@ -813,6 +823,15 @@ def smoke_linux_archive(layout, *, archive: Path, libc: str, architecture: str, 
             "toolingSha": tooling_revision,
         }, indent=2) + "\n", encoding="utf-8")
     print(f"Non-root Linux {architecture}/{libc} lifecycle passed: {reports / 'package-smoke.json'}")
+    if expected_channel is not None:
+        slug = f"linux-{'x64' if architecture == 'amd64' else 'arm64'}-musl"
+        destination = _safe_path(output, archive.parent / f"emulebb-rust-v{version}-package-smoke-{slug}.json")
+        staged = destination.with_name(f".{destination.name}.{uuid4().hex}.pending")
+        try:
+            shutil.copyfile(reports / "package-smoke.json", staged)
+            staged.replace(destination)
+        finally:
+            staged.unlink(missing_ok=True)
     return reports / "package-smoke.json"
 
 
@@ -1100,9 +1119,20 @@ def remove_library_campaign_volume(layout, *, receipt: Path, wsl_distro: str = "
     receipt.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
 
+def _linux_release_channel(*, libc: str, version: str, source: str, requested: str | None) -> str:
+    if requested is None:
+        return os.environ.get("RELEASE_CHANNEL", "candidate") if os.environ.get("GITHUB_ACTIONS") == "true" else "development"
+    match = re.fullmatch(r".+\.nightly\.\d{8}\.g([0-9a-f]{7,40})", version)
+    if (os.environ.get("GITHUB_ACTIONS") == "true" or libc != "musl" or requested != "nightly"
+            or match is None or not source.startswith(match[1])):
+        raise RuntimeError("A local musl release requires a nightly version bound to the exact Rust source")
+    return requested
+
+
 def _build_linux_artifacts(layout, docker: LinuxDocker, *, libc: str, architecture: str,
                            webui_dist: Path | None, release_version: str | None, test_scope: str,
                            use_ci_image_mirrors: bool = False,
+                           release_channel: str | None = None,
                            quality_diagnostics_only: bool = False,
                            profile_scratch_proof: tuple[Path, dict] | None = None) -> Path:
     from . import release
@@ -1121,11 +1151,15 @@ def _build_linux_artifacts(layout, docker: LinuxDocker, *, libc: str, architectu
     if not release._is_release_version(version):
         raise RuntimeError("Linux packaging requires a valid release version")
     provenance = release._emulebb_rust_package_provenance(layout, rust)
+    source_revision = provenance["source"]["emulebbRust"]["commit"]
+    channel = _linux_release_channel(libc=libc, version=version, source=source_revision, requested=release_channel)
     with (rust / "rust-toolchain.toml").open("rb") as stream:
         if tomllib.load(stream)["toolchain"]["channel"] != "1.98.1":
             raise RuntimeError("Update the pinned Linux builder images with the Rust toolchain")
     target = f"{'x86_64' if architecture == 'amd64' else 'aarch64'}-unknown-linux-{libc}"
     engine_arch = docker.run("version", "--format", "{{.Server.Arch}}", capture=True).stdout.strip()
+    if release_channel is not None and (architecture != engine_arch or test_scope != "full"):
+        raise RuntimeError("A local musl release requires native Docker and the full workspace test scope")
     if profile_scratch_proof is not None and (libc, architecture, engine_arch) != ("gnu", "amd64", "amd64"):
         raise RuntimeError("Profile scratch proof requires native GNU AMD64")
     hosted_environment = _hosted_linux_environment(architecture, engine_arch)
@@ -1154,7 +1188,10 @@ def _build_linux_artifacts(layout, docker: LinuxDocker, *, libc: str, architectu
                "--build-arg", f"CROSS_TARGET={target if cross else ''}",
                "--build-arg", f"BUILD_UID={uid}", "--build-arg", f"BUILD_GID={gid}",
                "--tag", builder, docker.path(context))
-    root = output / "packages" / "rust-linux" / version / f"{libc}-{architecture}"
+    if release_channel is None:
+        root = output / "packages/rust-linux" / version / f"{libc}-{architecture}"
+    else:
+        root = output / "packages/rust-linux-release" / f"{libc}-{architecture}" / f"rust-v{version}"
     root.mkdir(parents=True, exist_ok=True)
     log_root = output / "reports" / "rust-linux" / f"{libc}-{architecture}" / uuid4().hex
     log_root.mkdir(parents=True, exist_ok=True)
@@ -1173,9 +1210,7 @@ def _build_linux_artifacts(layout, docker: LinuxDocker, *, libc: str, architectu
     environment = [*hosted_environment, "--env", f"CARGO_TARGET_DIR={target_root}", "--env", "MINIUPNP_ROOT=/native/miniupnp",
                    "--env", "PCPNATPMP_ROOT=/native/pcpnatpmp", "--env", f"CARGO_BUILD_JOBS={cargo_jobs}",
                    "--env", "HOME=/output/" + home.relative_to(output).as_posix()]
-    source_revision = provenance["source"]["emulebbRust"]["commit"]
     hosted = os.environ.get("GITHUB_ACTIONS") == "true"
-    channel = os.environ.get("RELEASE_CHANNEL", "candidate") if hosted else "development"
     environment.extend(["--env", f"EMULEBB_RELEASE_VERSION={version}",
                         "--env", f"EMULEBB_SOURCE_REVISION={source_revision}",
                         "--env", f"EMULEBB_RELEASE_CHANNEL={channel}"])

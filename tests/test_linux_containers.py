@@ -372,6 +372,25 @@ def test_hosted_runtime_launch_receives_only_this_runs_public_identity(monkeypat
     assert not any("private-" in argument for argument in command)
 
 
+def test_local_musl_nightly_channel_is_source_bound_and_independent_of_hosted_provenance(monkeypatch):
+    sha = "a" * 40
+    version = f"0.1.0-beta.2.nightly.20000101.g{sha}"
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    monkeypatch.setenv("RELEASE_CHANNEL", "candidate")
+    assert linux_containers._linux_release_channel(libc="musl", source=sha, version=version,
+                                                   requested=None) == "development"
+    assert linux_containers._linux_release_channel(libc="musl", source=sha, version=version,
+                                                   requested="nightly") == "nightly"
+    for libc, source in (("gnu", sha), ("musl", "b" * 40)):
+        with pytest.raises(RuntimeError, match="nightly version bound to the exact Rust source"):
+            linux_containers._linux_release_channel(libc=libc, source=source, version=version, requested="nightly")
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    assert linux_containers._linux_release_channel(libc="musl", source=sha, version=version,
+                                                   requested=None) == "candidate"
+    with pytest.raises(RuntimeError, match="local musl release"):
+        linux_containers._linux_release_channel(libc="musl", source=sha, version=version, requested="nightly")
+
+
 def test_ci_linux_entrypoint_rejects_local_invocation(monkeypatch):
     from click.testing import CliRunner
     from emule_workspace.cli import main
