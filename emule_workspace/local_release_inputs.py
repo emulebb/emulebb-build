@@ -317,6 +317,7 @@ def _identity(rust: Path, rust_sha: str, policy: Path | None) -> dict:
             "android_apk_candidate.py", "android_apk_qualification.py", "android_toolchain.py", "cli.py", "linux_containers.py",
             "local_release_android.py", "local_release_apk_runtime.py", "local_release_gnu.py", "local_release_inputs.py",
             "local_release_linux.py", "local_release_linux_driver.py", "local_release_oci.py", "local_release_prepared_linux.py",
+            "local_release_prepared_linux_driver.py",
             "local_release_native_driver.py", "release_candidate.py", "release_workflow_contract.py",
         )},
         "python": platform.python_version(),

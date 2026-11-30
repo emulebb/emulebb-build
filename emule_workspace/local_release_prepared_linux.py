@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import platform
 import re
+import shutil
 import time
 import tomllib
 from uuid import uuid4
@@ -152,6 +153,8 @@ def package_local_prepared_linux(output: Path, sources: dict[str, Path], *, rust
         selected = {name: f"/sources/{name}" for name in roots}
         controls = report / "controls"
         controls.mkdir()
+        driver = "local_release_prepared_linux_driver.py"
+        shutil.copyfile(Path(__file__).with_name(driver), controls / driver)
         # The pinned Builder strips repository-local Git environment overrides
         # before reading Cargo source metadata. The scoped global file survives.
         (controls / "gitconfig").write_text("[safe]\n" + "".join(
@@ -174,8 +177,7 @@ def package_local_prepared_linux(output: Path, sources: dict[str, Path], *, rust
         forwarded = [part for key, value in environment.items() for part in ("--env", f"{key}={value}")]
         target = "x64" if architecture == "amd64" else "ARM64"
         package_arguments = [*common, *mounts, *forwarded, "--workdir", selected["build"], execution_image,
-                             "python3", "-B", "-m", "emule_workspace", "package-emulebb-rust-ci",
-                             "--release-version", version, "--target-os", "linux", "--platform", target]
+                             "python3", "-B", "/controls/" + driver, version, target]
         run_owned_container(docker, package_arguments, report / "package.log", timeout=2100)
 
     if prepared.snapshot(roots) != revisions:

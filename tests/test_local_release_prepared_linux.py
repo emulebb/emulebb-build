@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -95,12 +96,14 @@ def test_local_prepared_linux_checks_and_packages_only_the_exact_native_image(in
             assert "emule_workspace.ci_linux_image_probe" in arguments and "none" in arguments
             return json.dumps({"status": "passed", "architecture": "amd64", "uid": 1000})
         calls.append("package")
-        assert "package-emulebb-rust-ci" in arguments and "--prepared-image-receipt" not in arguments
+        driver = "local_release_prepared_linux_driver.py"
+        assert arguments[-5:] == ["python3", "-B", "/controls/" + driver, version, "x64"]
         assert f"EMULEBB_RELEASE_VERSION={version}" in arguments and "EMULEBB_RELEASE_CHANNEL=nightly" in arguments
         assert f"EMULEBB_SOURCE_REVISION={revisions['rust']}" in arguments
         assert not any(item.startswith(("GITHUB_", "GH_TOKEN=")) for item in arguments)
         controls = log.parent / "controls"
         assert f"type=bind,source={controls.as_posix()},target=/controls,readonly" in arguments
+        assert (controls / driver).read_bytes() == Path(local.__file__).with_name(driver).read_bytes()
         assert "GIT_CONFIG_GLOBAL=/controls/gitconfig" in arguments
         gitconfig = (controls / "gitconfig").read_text(encoding="utf-8")
         for name, root in roots.items():
