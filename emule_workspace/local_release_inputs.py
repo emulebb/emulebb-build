@@ -307,25 +307,29 @@ def plan_release_checks(workspace: Path, rust_sha: str) -> dict:
     rust = workspace / "repos/emulebb-rust"
     base = _git(rust, "rev-parse", "refs/remotes/origin/main").decode().strip()
     _git(rust, "merge-base", "--is-ancestor", base, rust_sha)
-    paths = _git(rust, "diff", "--name-only", "-z", base, rust_sha).decode().split("\0")
+    # Inspect both names of a moved file so retiring a release input cannot skip its proof.
+    paths = _git(rust, "diff", "--no-renames", "--name-only", "-z", base, rust_sha).decode().split("\0")
     paths = sorted(path for path in paths if path)
     evidence = {"inputs"}
+    android = {"android-apk-admission", "android-apk-runtime"}
+    native = {"windows-x64", "linux-native"}
     for path in paths:
-        if path in {".github/workflows/release.yml", ".github/workflows/nightly.yml"} or path.startswith(
-            ("tools/release_publish", "tools/nightly_release"),
+        if path in {
+            ".github/workflows/release.yml", ".github/workflows/nightly.yml", "tools/ci-toolchain.json",
+        } or path.startswith(
+            ("tools/release_publish", "tools/nightly_release", "tools/check_release_preflight"),
         ):
-            evidence.update(("windows-x64", "linux-native", "android-apk-admission", "android-apk-runtime",
-                             "candidate-assembly"))
+            evidence.update(native, android, {"candidate-assembly"})
         elif path.startswith(("android/", "crates/emulebb-android/", "tools/check_release_apk")):
-            evidence.update(("android-apk-admission", "android-apk-runtime"))
+            evidence.update(android)
         elif path.startswith("webui/"):
-            evidence.add("windows-x64")
-        elif path.startswith("packaging/"):
-            evidence.update(("windows-x64", "linux-native", "candidate-assembly"))
+            evidence.update(android, {"windows-x64"})
+        elif path.startswith(("packaging/", "tools/package_release_zip")):
+            evidence.update(native, {"candidate-assembly"})
         elif path in {"Cargo.toml", "Cargo.lock", "rust-toolchain.toml"} or (
             path.startswith("crates/") and "/tests/" not in path
         ):
-            evidence.update(("windows-x64", "linux-native", "android-apk-admission", "android-apk-runtime"))
+            evidence.update(native, android)
     return {"rustSha": rust_sha, "baseSha": base, "changedPaths": paths, "requiredEvidence": sorted(evidence)}
 
 

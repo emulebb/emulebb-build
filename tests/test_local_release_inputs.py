@@ -129,6 +129,26 @@ def test_release_workflow_changes_require_real_artifact_evidence_at_pr_intake(tm
         local.verify_receipt(tmp_path, tmp_path, sha, receipt, policy, for_pr=True)
 
 
+@pytest.mark.parametrize(("path", "required"), [
+    ("tools/check_release_preflight.py", {"windows-x64", "linux-native", "android-apk-admission",
+                                         "android-apk-runtime", "candidate-assembly"}),
+    ("tools/ci-toolchain.json", {"windows-x64", "linux-native", "android-apk-admission",
+                                 "android-apk-runtime", "candidate-assembly"}),
+    ("tools/package_release_zip.py", {"windows-x64", "linux-native", "candidate-assembly"}),
+    ("webui/package-lock.json", {"windows-x64", "android-apk-admission", "android-apk-runtime"}),
+    ("README.md", set()),
+])
+def test_release_plan_covers_shared_packaged_inputs(tmp_path, monkeypatch, path, required):
+    def git(repo, command, *args):
+        if command == "diff":
+            assert "--no-renames" in args
+            return path.encode() + b"\0"
+        return b"b" * 40
+
+    monkeypatch.setattr(local, "_git", git)
+    assert set(local.plan_release_checks(tmp_path, "a" * 40)["requiredEvidence"]) == {"inputs"} | required
+
+
 @pytest.fixture
 def staged_apk(tmp_path, monkeypatch):
     output = tmp_path / "output"
