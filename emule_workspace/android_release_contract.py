@@ -1,9 +1,11 @@
-"""Static agreement between the pinned signed APK producer and its consumers."""
+"""Static agreement between pinned Android package producers and their consumers."""
 
 from __future__ import annotations
 
+import argparse
 import ast
 from collections.abc import Callable
+from pathlib import Path
 
 
 def _resolve_literal(node: ast.expr, constants: dict) -> object:
@@ -72,3 +74,48 @@ def check_apk_manifest_contract(*, producer_sha: str, harness_sha: str, validato
     if failures:
         raise RuntimeError("\n".join(failures))
     return schema
+
+
+def check_shell_manifest_contract(producer_source: bytes) -> str:
+    """Require that the validator's release inventory consumes the producer's manifest schema."""
+    from .android_package import TARGETS, names
+    from .release import release_asset_manifest_schemas
+
+    tree = ast.parse(producer_source)
+    constants = {
+        node.targets[0].id: node.value.value for node in tree.body
+        if isinstance(node, ast.Assign) and len(node.targets) == 1
+        and isinstance(node.targets[0], ast.Name) and isinstance(node.value, ast.Constant)
+        and isinstance(node.value.value, str)
+    }
+    schemas = {
+        schema for function in tree.body
+        if isinstance(function, ast.FunctionDef) and function.name == "write_bundle"
+        for node in ast.walk(function) if isinstance(node, ast.Dict)
+        for key, value in zip(node.keys, node.values, strict=True)
+        if isinstance(key, ast.Constant) and key.value == "schema"
+        if isinstance(schema := _resolve_literal(value, constants), str)
+        and schema.startswith("emulebb.android.native-package/")
+    }
+    if len(schemas) != 1:
+        raise RuntimeError("Cannot identify one Android shell manifest schema emitted by the pinned producer")
+    emitted = schemas.pop()
+    version = "0.1.0-beta.1.nightly.20000101.g11111111"
+    expected = release_asset_manifest_schemas(version, "full")
+    for abi in TARGETS:
+        asset = names(version, abi)["archive"]
+        if expected.get(asset) != emitted:
+            raise RuntimeError(f"Android shell {abi} producer emits {emitted}; assembly requires {expected.get(asset)}")
+    return emitted
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--shell-producer", required=True, type=Path,
+                        help="The source file from the exact Android shell producer revision")
+    args = parser.parse_args()
+    print(check_shell_manifest_contract(args.shell_producer.read_bytes()))
+
+
+if __name__ == "__main__":
+    main()

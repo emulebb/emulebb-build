@@ -40,7 +40,6 @@ from .workstreams import CORE_REPOSITORY_FIELDS, _safe_path
 
 OPENAPI = "docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml"
 PIN_REPOS = {key: repo for repo, key in REPOSITORIES.values() if key}
-PIN_REPOS["EMULEBB_APK_BUILD_REF"] = "emulebb-build"
 CANDIDATE_COMPONENTS = {"native": "native-release-packages", "shells": "android-native-shells",
                         "apk": "android-apk-admission", "runtime": "android-apk-runtime", "oci": "oci-release-images"}
 FULL_RELEASE_EVIDENCE = {*CANDIDATE_COMPONENTS.values(), "candidate-assembly"}
@@ -61,6 +60,27 @@ def _git(repo: Path, *args: str) -> bytes:
 def _checkout(repo: Path, sha: str, destination: Path, *, portable: bool = False) -> None:
     _git(repo, "clone", "--quiet", "--no-local" if portable else "--shared", "--no-checkout", ".", str(destination))
     _git(destination, "-c", "core.autocrlf=false", "checkout", "--quiet", "--detach", sha)
+
+
+def _check_android_shell_schema(builder: Path, output: Path, producer_sha: str, validator_sha: str) -> str:
+    scratch = output / "tmp"
+    scratch.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=scratch, prefix="local-release-android-shell-") as temporary:
+        root = Path(temporary)
+        validator = root / "validator"
+        _checkout(builder, validator_sha, validator)
+        producer = root / "android_package.py"
+        producer.write_bytes(_git(builder, "show", f"{producer_sha}:emule_workspace/android_package.py"))
+        result = subprocess.run(
+            [sys.executable, "-B", "-m", "emule_workspace.android_release_contract", "--shell-producer", str(producer)],
+            cwd=validator, capture_output=True, text=True, timeout=30,
+        )
+        schema = result.stdout.strip()
+        if result.returncode or re.fullmatch(r"emulebb\.android\.native-package/[1-9][0-9]*", schema) is None:
+            detail = result.stderr.strip() or "validator did not return an Android shell schema"
+            raise RuntimeError(f"Android shell release preflight failed for Builder {producer_sha} and validator "
+                               f"{validator_sha}: {detail}")
+        return schema
 
 
 def _release_renderer(rust: Path, rust_sha: str) -> Callable[..., str]:
@@ -223,6 +243,12 @@ def _check_inputs(workspace: Path, output: Path, rust_sha: str, *, local_image: 
     except (RuntimeError, SyntaxError) as error:
         failures.append(str(error))
 
+    shell_schema = None
+    try:
+        shell_schema = _check_android_shell_schema(builder, output, pins["EMULEBB_BUILD_REF"], validator_sha)
+    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+        failures.append(str(error))
+
     manifest_format = None
     try:
         manifest_format = _check_download_renderer(rust, rust_sha, builder, validator_sha)
@@ -264,6 +290,7 @@ def _check_inputs(workspace: Path, output: Path, rust_sha: str, *, local_image: 
         "openapiSha256": contract_sha,
         "openapiMetadata": openapi_evidence,
         "apkSchema": schema,
+        "androidShellSchema": shell_schema,
         "candidateManifestFormat": manifest_format,
         "apkSignerSha256": signer,
         **({"localApkSignerSha256": local_apk_signer} if local_apk_signer is not None else {}),

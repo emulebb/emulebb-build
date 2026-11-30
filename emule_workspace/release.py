@@ -1004,9 +1004,25 @@ def _emulebb_rust_release_root(layout: WorkspaceLayout, release_version: str) ->
     return layout.output_release_root / f"rust-v{release_version}"
 
 
+def release_asset_manifest_schemas(version: str, platform_profile: str) -> dict[str, str]:
+    """Select the required manifest schema by its canonical release asset name."""
+    from .platform_profiles import package_layout
+
+    schemas = {name: "emulebb.rust.package/2"
+               for names in package_layout(version, platform_profile).values() for name in names}
+    if ".nightly." in version:
+        from . import android_package
+
+        if platform_profile != "full":
+            raise RuntimeError("Nightly release assembly requires the full platform profile")
+        schemas.update({android_package.names(version, abi)["archive"]: android_package.NATIVE_PACKAGE_SCHEMA
+                        for abi in android_package.TARGETS})
+    return schemas
+
+
 def assemble_emulebb_rust_release_assets(assets_dir: Path, version: str, *,
                                        platform_profile: str = "full") -> Path:
-    """Verify native/musl assets and checksum the final flat public evidence set."""
+    """Verify packaged assets and checksum the final flat public evidence set."""
 
     if not _is_release_version(version):
         raise RuntimeError(f"Invalid Rust release version: {version}")
@@ -1018,22 +1034,14 @@ def assemble_emulebb_rust_release_assets(assets_dir: Path, version: str, *,
         raise RuntimeError("Rust release assembly requires only regular files in a flat evidence directory")
     if any(path.name.endswith("-candidate-manifest.json") for path in entries):
         raise RuntimeError("Rust release assembly requires a fresh evidence directory without candidate manifests")
-    from .platform_profiles import package_layout
-
-    payloads = tuple(name for names in package_layout(version, platform_profile).values() for name in names)
-    if ".nightly." in version:
-        if platform_profile != "full":
-            raise RuntimeError("Nightly release assembly requires the full platform profile")
-        stem = f"emulebb-rust-v{version}"
-        payloads += tuple(f"{stem}-android-{abi}.tar.zst" for abi in ("arm64-v8a", "x86_64"))
     hosted = _emulebb_rust_artifact_origin()["origin"] == "github-actions"
-    for name in payloads:
+    for name, schema in release_asset_manifest_schemas(version, platform_profile).items():
         payload = assets_dir / name
         manifest = assets_dir / f"{name}.manifest.json"
         if not payload.is_file() or not manifest.is_file():
             raise RuntimeError(f"Rust release asset or manifest is missing: {name}")
         data = json.loads(manifest.read_text(encoding="utf-8"))
-        if (data.get("schema") != "emulebb.rust.package/2" or data.get("sourceDirty") is not False
+        if (data.get("schema") != schema or data.get("sourceDirty") is not False
                 or data.get("version") != version or data.get("asset") != name or data.get("sha256") != _sha256(payload)):
             raise RuntimeError(f"Rust release asset provenance mismatch: {name}")
         if hosted:

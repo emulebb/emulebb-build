@@ -4,7 +4,7 @@ import json
 import pytest
 from click.testing import CliRunner
 
-from emule_workspace import cli, release
+from emule_workspace import android_package, cli, release
 from emule_workspace.platform_profiles import package_layout
 
 
@@ -15,8 +15,9 @@ from emule_workspace.platform_profiles import package_layout
 ])
 def test_assembler_checks_selected_payload_bytes_and_manifests(tmp_path, monkeypatch, profile, version, count):
     names = [name for values in package_layout(version, profile).values() for name in values]
-    if ".nightly." in version:
-        names.extend(f"emulebb-rust-v{version}-android-{abi}.tar.zst" for abi in ("arm64-v8a", "x86_64"))
+    android_names = {android_package.names(version, abi)["archive"] for abi in android_package.TARGETS
+                     if ".nightly." in version}
+    names.extend(sorted(android_names))
     assert len(names) == count
     monkeypatch.setattr(release, "_emulebb_rust_artifact_origin", lambda: {"origin": "local-development"})
     for name in names:
@@ -25,7 +26,8 @@ def test_assembler_checks_selected_payload_bytes_and_manifests(tmp_path, monkeyp
         sbom = tmp_path / (name + ".sbom.spdx.json")
         sbom.write_text("{}", encoding="utf-8")
         (tmp_path / (name + ".manifest.json")).write_text(json.dumps({
-            "schema": "emulebb.rust.package/2", "sourceDirty": False,
+            "schema": android_package.NATIVE_PACKAGE_SCHEMA if name in android_names else "emulebb.rust.package/2",
+            "sourceDirty": False,
             "version": version, "asset": name, "sha256": release._sha256(payload),
             "sbom": sbom.name, "sbomSha256": release._sha256(sbom),
         }), encoding="utf-8")
