@@ -1,0 +1,155 @@
+import json
+from types import SimpleNamespace
+
+import pytest
+import yaml
+
+from emule_workspace import local_release_prepared_linux as local
+from emule_workspace import prepared_native_ci as prepared
+from emule_workspace.release import _sha256, _write_sha256sums
+
+
+@pytest.fixture
+def inputs(tmp_path, monkeypatch):
+    workspace, output = tmp_path / "workspace", tmp_path / "output"
+    roots = {name: workspace / "repos" / name for name in local.PACKAGE_MATERIALS}
+    revisions = {name: character * 40 for name, character in zip(roots, "abcde", strict=True)}
+    for root in roots.values():
+        (root / ".git").mkdir(parents=True)
+    output.mkdir()
+    monkeypatch.setattr(local, "resolve_required_workspace_roots", lambda: (workspace, output))
+    monkeypatch.setattr(prepared, "snapshot", lambda selected: dict(revisions) if selected == roots else pytest.fail("wrong roots"))
+    image = prepared.PREPARED + "@sha256:" + "1" * 64
+    pins = {pin: revisions[name] for name, pin in local.SOURCE_PINS.items()}
+    pins["EMULEBB_LINUX_PREPARED_IMAGE"] = image
+    rust = roots["rust"]
+    workflow = rust / ".github/workflows/release.yml"
+    workflow.parent.mkdir(parents=True)
+    workflow.write_text(yaml.safe_dump({"env": pins}), encoding="utf-8")
+    (rust / "Cargo.toml").write_text('[workspace.package]\nversion="0.1.0-beta.2"\n', encoding="utf-8")
+    (rust / "rust-toolchain.toml").write_text('[toolchain]\nchannel="1.98.1"\n', encoding="utf-8")
+    contract = roots["tooling"] / local.OPENAPI
+    contract.parent.mkdir(parents=True)
+    contract.write_bytes(b"openapi: 3.1.0\n")
+    (rust / "tools").mkdir()
+    (rust / "tools/ci-toolchain.json").write_text(json.dumps({"node": "26.13.0", "npm": "11.20.0", "python": "3.15.2",
+        "openapi_sha256": _sha256(contract)}), encoding="utf-8")
+    recipe = roots["build"] / prepared.RECIPE
+    recipe.parent.mkdir(parents=True)
+    recipe.write_text("FROM scratch\n", encoding="utf-8")
+    recipe.with_name("toolchain.json").write_text(json.dumps({"node": {"version": "26.13.0"},
+        "npm": {"version": "11.20.0"}}), encoding="utf-8")
+    return output, roots, revisions, contract, image
+
+
+def test_local_prepared_linux_checks_and_packages_only_the_exact_native_image(inputs, monkeypatch):
+    output, roots, revisions, contract, image = inputs
+    version = f"0.1.0-beta.2.nightly.20000101.g{revisions['rust']}"
+    descriptor = {"digest": "sha256:" + "3" * 64, "size": 1234,
+                  "mediaType": "application/vnd.oci.image.manifest.v1+json", "platform": {"os": "linux", "architecture": "amd64"}}
+    execution = prepared.PREPARED + "@" + descriptor["digest"]
+    config_digest = "sha256:" + "2" * 64
+    manifest = {"mediaType": descriptor["mediaType"], "config": {"digest": config_digest,
+                "mediaType": "application/vnd.oci.image.config.v1+json", "size": 500}}
+    labels = {"org.opencontainers.image.source": "https://github.com/emulebb/emulebb-build",
+              "org.opencontainers.image.revision": revisions["build"],
+              "io.emulebb.ci.recipe-sha256": _sha256(roots["build"] / prepared.RECIPE)}
+    layers = ["sha256:" + "5" * 64]
+    config = {"architecture": "amd64", "os": "linux", "config": {"Labels": labels}, "rootfs": {"type": "layers", "diff_ids": layers}}
+    inspected = {"Architecture": "amd64", "Os": "linux", "Id": config_digest,
+                 "RepoDigests": [execution], "Config": {"Labels": labels}, "RootFS": {"Type": "layers", "Layers": layers}}
+    calls = []
+
+    class Docker:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        def path(self, path):
+            return path.as_posix()
+
+        def run(self, *arguments, **options):
+            calls.append(arguments[0])
+            if arguments[0] == "version":
+                return SimpleNamespace(stdout="amd64\n")
+            assert arguments[arguments.index("--platform") + 1] == "linux/amd64" and execution in arguments
+            return SimpleNamespace(stdout=json.dumps(inspected))
+
+    def attest(reference, sha, *, timeout):
+        assert reference == image and sha == revisions["build"]
+        calls.append("attest")
+        return {"cryptographicallyVerified": True, "sourceSha": sha}
+
+    def graph(reference, architecture, *, deadline):
+        assert (reference, architecture) == (image, "amd64")
+        calls.append("graph")
+        return descriptor, manifest, config
+
+    def run_container(docker, arguments, log, *, timeout, capture=False):
+        assert arguments[arguments.index("--user") + 1] == "1000:1000"
+        assert "--read-only" in arguments and execution in arguments
+        if capture:
+            calls.append("probe")
+            assert "emule_workspace.ci_linux_image_probe" in arguments and "none" in arguments
+            return json.dumps({"status": "passed", "architecture": "amd64", "uid": 1000})
+        calls.append("package")
+        assert "package-emulebb-rust-ci" in arguments and "--prepared-image-receipt" not in arguments
+        assert f"EMULEBB_RELEASE_VERSION={version}" in arguments and "EMULEBB_RELEASE_CHANNEL=nightly" in arguments
+        assert f"EMULEBB_SOURCE_REVISION={revisions['rust']}" in arguments
+        assert not any(item.startswith(("GITHUB_", "GH_TOKEN=")) for item in arguments)
+        controls = log.parent / "controls"
+        assert f"type=bind,source={controls.as_posix()},target=/controls,readonly" in arguments
+        assert "GIT_CONFIG_GLOBAL=/controls/gitconfig" in arguments
+        gitconfig = (controls / "gitconfig").read_text(encoding="utf-8")
+        for name, root in roots.items():
+            assert f"type=bind,source={root.as_posix()},target=/sources/{name},readonly" in arguments
+            assert f"\tdirectory = /sources/{name}\n" in gitconfig
+        release = log.parent / "output" / "release" / f"rust-v{version}"
+        assert f"type=bind,source={(log.parent / 'output').as_posix()},target=/output" in arguments
+        release.mkdir(parents=True)
+        assets = local.package_layout(version)["linux-x64"]
+        for asset in assets:
+            payload = release / asset
+            payload.write_bytes(asset.encode())
+            sbom = release / local.package_sbom(asset)
+            sbom.write_text('{"spdxVersion":"SPDX-2.3"}', encoding="utf-8")
+            payload.with_name(asset + ".manifest.json").write_text(json.dumps({
+                "origin": "local-development", "workflow": None, "platform": "linux-x86_64", "schema": "emulebb.rust.package/2",
+                "package": "emulebb-rust", "version": version, "sourceDirty": False, "asset": asset, "sha256": _sha256(payload),
+                "sbom": sbom.name, "sbomSha256": _sha256(sbom), "source": {local.PACKAGE_MATERIALS[name]: {"commit": sha}
+                                                                              for name, sha in revisions.items()},
+            }), encoding="utf-8")
+        _write_sha256sums(release / "SHA256SUMS", tuple(release / name for name in (
+            *assets, *(asset + ".manifest.json" for asset in assets), *(local.package_sbom(asset) for asset in assets),
+        )))
+
+    monkeypatch.setattr(local, "LinuxDocker", Docker)
+    monkeypatch.setattr(local, "run_owned_container", run_container)
+    monkeypatch.setattr(local, "_builder_user", lambda _: "1000:1000")
+    monkeypatch.setattr(local.platform, "machine", lambda: "AMD64")
+    monkeypatch.setattr(prepared, "verify_attestation", attest)
+    monkeypatch.setattr(prepared, "native_image_graph", graph)
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setenv("GH_TOKEN", "unforwarded-test-value")
+    release = local.package_local_prepared_linux(output, roots, rust_sha=revisions["rust"], builder_sha=revisions["build"],
+                                                image=image, version=version)
+    assert calls == ["version", "attest", "graph", "pull", "image", "probe", "package"]
+    receipt = json.loads((release.parents[2] / "execution.json").read_bytes())
+    assert (receipt["origin"], receipt["workflow"], receipt["publicationEligible"]) == ("local-development", None, False)
+    assert receipt["openapiSha256"] == _sha256(contract) and len(receipt["artifacts"]) == 7
+    assert all(_sha256(release / item["name"]) == item["sha256"] for item in receipt["artifacts"])
+
+    (release / local.package_layout(version)["linux-x64"][0]).write_bytes(b"changed")
+    with pytest.raises(RuntimeError, match="release identity"):
+        local._check_packages(release, version, "amd64", revisions)
+
+
+def test_local_prepared_linux_rejects_changed_contract_before_docker(inputs, monkeypatch):
+    output, roots, revisions, contract, image = inputs
+    contract.write_bytes(b"different mounted contract")
+    monkeypatch.setattr(local, "LinuxDocker", lambda: pytest.fail("changed contract must fail before Docker"))
+    with pytest.raises(RuntimeError, match="OpenAPI bytes"):
+        local.package_local_prepared_linux(output, roots, rust_sha=revisions["rust"], builder_sha=revisions["build"], image=image,
+                                          version=f"0.1.0-beta.2.nightly.20000101.g{revisions['rust']}")

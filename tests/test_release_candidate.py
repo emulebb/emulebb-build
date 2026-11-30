@@ -337,6 +337,33 @@ def test_local_windows_proof_checks_package_sbom_smoke_and_independent_pins(evid
         verify()
 
 
+def test_local_linux_release_platform_requires_both_deb_and_appimage_lifecycles(evidence):
+    root = evidence["release_dir"]
+    source = evidence["context"].source
+    platform = "linux-x64"
+    expected = {f"{STEM}-{suffix}" for suffix in PAYLOADS[platform]}
+    for asset in expected:
+        name = asset + ".manifest.json"
+        evidence["save"](name, {**evidence["read"](name), "origin": "local-development", "workflow": None})
+        evidence["rebind_package_manifest"](asset)
+    smoke_name = f"{STEM}-package-smoke-{platform}.json"
+    smoke = evidence["read"](smoke_name)
+    smoke.update(origin="local-development", workflow=None)
+    for result in smoke["results"]:
+        result.update(appChannel="nightly", appSourceRevision=source["emulebbRust"])
+    evidence["save"](smoke_name, smoke)
+
+    def verify():
+        return candidate.verify_local_native_packages(root, root / smoke_name, platform=platform,
+                                                      version=VERSION, source=source, channel="nightly")
+
+    assert {result["asset"] for result in verify()} == expected
+    smoke["results"].pop()
+    evidence["save"](smoke_name, smoke)
+    with pytest.raises(RuntimeError, match="must cover exactly its expected assets"):
+        verify()
+
+
 @pytest.mark.parametrize("name", [
     f"{STEM}-linux-arm64-musl.tar.zst",
     f"{STEM}-package-smoke-macos-arm64.json",

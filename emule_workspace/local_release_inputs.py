@@ -27,7 +27,10 @@ from .git_environment import git_environment
 from .image_security import _material_commits
 from .local_release_linux import verify_local_linux_archive
 from .nightly_replay import REPOSITORIES
-from .release_candidate import _checked_checkout, _read, package_sbom, verify_local_windows_package
+from .platform_profiles import package_layout
+from .release_candidate import (
+    _checked_checkout, _read, package_sbom, verify_local_native_packages, verify_local_windows_package,
+)
 from .release_workflow_contract import check_nightly, check_workflow, has_release_preflight
 from .workstreams import _safe_path
 
@@ -312,8 +315,8 @@ def _identity(rust: Path, rust_sha: str, policy: Path | None) -> dict:
         "deliveryPolicySha256": _file_sha256(policy) if policy is not None else None,
         "checkers": {name: _file_sha256(source_dir / name) for name in (
             "android_apk_candidate.py", "android_apk_qualification.py", "android_toolchain.py", "cli.py",
-            "local_release_android.py", "local_release_apk_runtime.py", "local_release_inputs.py",
-            "local_release_linux.py", "local_release_linux_driver.py",
+            "local_release_android.py", "local_release_apk_runtime.py", "local_release_gnu.py", "local_release_inputs.py",
+            "local_release_linux.py", "local_release_linux_driver.py", "local_release_prepared_linux.py",
             "local_release_native_driver.py", "release_candidate.py", "release_workflow_contract.py",
         )},
         "python": platform.python_version(),
@@ -359,6 +362,7 @@ def check_inputs(workspace: Path, output: Path, rust_sha: str, *,
                  linux: tuple[tuple[Path, Path], ...] = (),
                  linux_build: Callable[[dict], tuple[tuple[Path, Path], ...]] | None = None,
                  apk: Callable[[dict], dict] | None = None, apk_runtime: tuple[Path, ...] = (),
+                 native_release_dir: Path | None = None,
                  policy: Path | None = None) -> Path:
     """Record every requested check and issue a pass only after all have succeeded."""
     if not re.fullmatch(r"[0-9a-f]{40}", rust_sha):
@@ -377,6 +381,10 @@ def check_inputs(workspace: Path, output: Path, rust_sha: str, *,
     if apk_runtime:
         stages["android-apk-runtime"] = lambda: qualify_apk_runtime(
             workspace, output, receipt["stages"]["android-apk-admission"]["evidence"], apk_runtime,
+        )
+    if native_release_dir is not None:
+        stages["native-release-packages"] = lambda: qualify_native_release_packages(
+            workspace, output, rust_sha, receipt["stages"]["inputs"]["evidence"], native_release_dir,
         )
     if linux or linux_build is not None:
         def qualify_linux() -> dict:
@@ -441,6 +449,15 @@ def verify_receipt(workspace: Path, output: Path, rust_sha: str, report: Path, p
     stages = receipt.get("stages", {})
     if stages.get("inputs", {}).get("status") != "passed":
         raise RuntimeError("Local release inputs did not pass")
+    native_release = stages.get("native-release-packages")
+    if native_release is not None:
+        if native_release.get("status") != "passed":
+            raise RuntimeError("Local native release package inventory did not pass")
+        expected = native_release["evidence"]
+        actual = qualify_native_release_packages(workspace, output, rust_sha, stages["inputs"]["evidence"],
+                                                output / expected["releaseDir"])
+        if actual != expected:
+            raise RuntimeError("Local native release package inventory bytes changed")
     linux = stages.get("linux-native")
     if linux is not None:
         if linux.get("status") != "passed":
@@ -489,20 +506,21 @@ def verify_receipt(workspace: Path, output: Path, rust_sha: str, report: Path, p
         plan = plan_release_checks(workspace, rust_sha)
         # Each evidence kind needs a verifier before it can satisfy PR intake.
         satisfied = {"inputs", "windows-x64"}
-        if linux is not None:
+        if linux is not None or native_release is not None:
             satisfied.add("linux-native")
         if apk is not None:
             satisfied.add("android-apk-admission")
         if apk_runtime is not None:
             satisfied.add("android-apk-runtime")
         missing = set(plan["requiredEvidence"]) - satisfied
-        if "windows-x64" in plan["requiredEvidence"] and stages.get("windows-x64", {}).get("status") != "passed":
+        if ("windows-x64" in plan["requiredEvidence"] and native_release is None
+                and stages.get("windows-x64", {}).get("status") != "passed"):
             missing.add("windows-x64")
         if missing:
             raise RuntimeError("PR intake still requires local evidence for " + ", ".join(sorted(missing)))
     windows = stages.get("windows-x64")
     if windows is None:
-        if require_windows:
+        if require_windows and native_release is None:
             raise RuntimeError("The selected changes require Windows x64 package evidence")
         return
     if windows.get("status") != "passed":
@@ -530,6 +548,25 @@ def qualify_apk_runtime(workspace: Path, output: Path, admission: dict, reports:
         _checkout(workspace / "repos/emulebb-build-tests", admission["harnessSha"], harness)
         executor_sha = _git(Path(__file__).resolve().parents[1], "rev-parse", "HEAD").decode().strip()
         return verify_local_apk_runtime(output, admission, harness, reports, executor_sha=executor_sha)
+
+
+def qualify_native_release_packages(workspace: Path, output: Path, rust_sha: str, inputs: dict,
+                                    release_dir: Path) -> dict:
+    """Check the complete native portion of a release against its exact package inventory."""
+    output = output.resolve()
+    release_dir = _safe_path(output, release_dir.absolute())
+    version = _local_release_version(workspace / "repos/emulebb-rust", rust_sha)
+    if release_dir.name != f"rust-v{version}":
+        raise RuntimeError("Local native release directory does not match the exact candidate version")
+    pins = inputs["pins"]
+    source = {**_release_materials(rust_sha, pins, "EMULEBB_BUILD_REF"),
+              "emulebbBuildTests": pins["EMULEBB_BUILD_TESTS_REF"]}
+    platforms = {}
+    for platform in package_layout(version):
+        smoke = release_dir / f"emulebb-rust-v{version}-package-smoke-{platform}.json"
+        platforms[platform] = verify_local_native_packages(release_dir, smoke, platform=platform, version=version,
+                                                            source=source, channel="nightly")
+    return {"releaseDir": release_dir.relative_to(output).as_posix(), "version": version, "platforms": platforms}
 
 
 def qualify_linux_artifacts(workspace: Path, output: Path, rust_sha: str, inputs: dict,
@@ -571,6 +608,11 @@ def _release_materials(rust_sha: str, pins: dict[str, str], builder_pin: str) ->
     }
 
 
+def _local_release_version(rust: Path, rust_sha: str) -> str:
+    cargo = tomllib.loads(_git(rust, "show", f"{rust_sha}:Cargo.toml").decode())
+    return f"{cargo['workspace']['package']['version']}.nightly.20000101.g{rust_sha}"
+
+
 def build_local_linux(workspace: Path, output: Path, evidence: dict,
                       rust_sha: str, workspace_name: str, rust: Path) -> tuple[tuple[Path, Path], ...]:
     """Build both portable libc variants with the pinned producer and runtime Harness."""
@@ -594,8 +636,7 @@ def build_local_linux(workspace: Path, output: Path, evidence: dict,
         contract = root / "tooling" / OPENAPI
         if _file_sha256(contract) != evidence["openapiSha256"]:
             raise RuntimeError("Local Linux runtime would mount a different OpenAPI digest")
-        cargo = tomllib.loads((rust / "Cargo.toml").read_text(encoding="utf-8"))
-        version = f"{cargo['workspace']['package']['version']}.nightly.20000101.g{rust_sha}"
+        version = _local_release_version(rust, rust_sha)
         artifact_paths = root / "linux-artifacts.json"
         environment.update(EMULEBB_RUST_REPO=str(rust), EMULEBB_TOOLING_REPO=str(root / "tooling"),
                            MINIUPNP_ROOT=str(root / "miniupnp"), PCPNATPMP_ROOT=str(root / "pcpnatpmp"),
@@ -696,10 +737,9 @@ def qualify_windows(workspace: Path, output: Path, report: Path, evidence: dict,
         root = Path(temporary)
         for name, (repo, sha) in sources.items():
             _checkout(workspace / "repos" / repo, sha, root / name)
-        cargo = tomllib.loads((rust / "Cargo.toml").read_text(encoding="utf-8"))
         toolchain = tomllib.loads((rust / "rust-toolchain.toml").read_text(encoding="utf-8"))
         # A reserved test date keeps these bytes away from publication output.
-        version = f"{cargo['workspace']['package']['version']}.nightly.20000101.g{rust_sha}"
+        version = _local_release_version(rust, rust_sha)
         release_dir = output / "release" / f"rust-v{version}"
         smoke_receipt = report.with_name("windows-x64-smoke.json")
         environment.update(
@@ -733,8 +773,7 @@ def admit_windows_smoke(workspace: Path, output: Path, report: Path, evidence: d
                         rust_sha: str, smoke: Path) -> dict:
     """Check retained Windows smoke and package bytes against freshly resolved pins."""
     retained = _safe_path(output / "reports/local-release-inputs", smoke.absolute())
-    cargo = tomllib.loads(_git(workspace / "repos/emulebb-rust", "show", f"{rust_sha}:Cargo.toml").decode())
-    version = f"{cargo['workspace']['package']['version']}.nightly.20000101.g{rust_sha}"
+    version = _local_release_version(workspace / "repos/emulebb-rust", rust_sha)
     release_dir = _safe_path(output / "release", output / "release" / f"rust-v{version}")
     staged = report.with_name("windows-x64-smoke.json")
     shutil.copyfile(retained, staged)

@@ -529,29 +529,50 @@ def _package_smoke(root: Path, context: CandidateContext, packages: dict[str, di
 def verify_local_windows_package(root: Path, smoke: Path, *, version: str,
                                  source: dict[str, str], channel: str) -> dict[str, str]:
     """Validate local Windows package bytes and runtime evidence against independent pins."""
+    result, = verify_local_native_packages(root, smoke, platform="windows-x64", version=version,
+                                           source=source, channel=channel)
+    return result
+
+
+def verify_local_native_packages(root: Path, smoke: Path, *, platform: str, version: str,
+                                 source: dict[str, str], channel: str) -> list[dict[str, str]]:
+    """Validate the full native artifact group and lifecycle for one release platform."""
     if (not _is_release_version(version) or set(source) != SOURCE_NAMES
-            or any(not isinstance(value, str) or SHA.fullmatch(value) is None for value in source.values())):
-        raise RuntimeError("Local Windows verification requires its exact release version and source pins")
-    platform = "windows-x64"
-    assets = platform_package_layout(version)[platform]
-    asset, = assets
-    manifest = root / (asset + ".manifest.json")
-    sbom = root / package_sbom(asset)
-    for path in (root / asset, manifest, sbom, smoke):
-        if not path.is_file() or path.resolve() != path.absolute():
-            raise RuntimeError(f"Local Windows verification requires a regular evidence file: {path.name}")
-    metadata, report = _read(manifest), _read(smoke)
-    for data, name in ((metadata, manifest.name), (report, smoke.name)):
-        # WHY: local evidence never supplies a hosted identity to publication.
-        if data.get("origin") != "local-development" or "workflow" not in data or data["workflow"] is not None:
-            raise RuntimeError(f"{name} requires explicit local-development provenance")
+            or any(not isinstance(value, str) or SHA.fullmatch(value) is None for value in source.values())
+            or channel not in {"beta", "candidate", "nightly"}):
+        raise RuntimeError("Local native verification requires its exact release version, channel and source pins")
+    assets = platform_package_layout(version).get(platform)
+    if assets is None:
+        raise RuntimeError("Local native verification requires a release package platform")
+
+    def local_record(path: Path) -> dict:
+        value = _read(_local_native_file(path))
+        if value.get("origin") != "local-development" or "workflow" not in value or value["workflow"] is not None:
+            raise RuntimeError(f"{path.name} requires explicit local-development provenance")
+        return value
+
+    report = local_record(smoke)
     materials = {name: value for name, value in source.items() if name != "emulebbBuildTests"}
-    _validate_package(root, asset, platform, version, materials, metadata)
-    result, = _smoke_results(report, smoke.name, platform, assets, source)
-    _fields(result, {"appChannel": channel, "appSourceRevision": source["emulebbRust"]}, smoke.name)
-    _validate_smoke_result(root, result, smoke.name, platform, version, source["emulebbRust"], metadata)
-    return {"asset": asset, "sha256": metadata["sha256"], "packageManifestSha256": result["packageManifestSha256"],
-            "sbomSha256": metadata["sbomSha256"], "smokeSha256": _sha256(smoke)}
+    smoke_sha = _sha256(smoke)
+    evidence = []
+    for result in _smoke_results(report, smoke.name, platform, assets, source):
+        asset = result["asset"]
+        _local_native_file(root / asset)
+        _local_native_file(root / package_sbom(asset))
+        metadata = local_record(root / (asset + ".manifest.json"))
+        _validate_package(root, asset, platform, version, materials, metadata)
+        _fields(result, {"appChannel": channel, "appSourceRevision": source["emulebbRust"]}, smoke.name)
+        _validate_smoke_result(root, result, smoke.name, platform, version, source["emulebbRust"], metadata)
+        evidence.append({"asset": asset, "sha256": metadata["sha256"],
+                         "packageManifestSha256": result["packageManifestSha256"],
+                         "sbomSha256": metadata["sbomSha256"], "smokeSha256": smoke_sha})
+    return evidence
+
+
+def _local_native_file(path: Path) -> Path:
+    if not path.is_file() or path.resolve() != path.absolute():
+        raise RuntimeError(f"Local native verification requires a regular evidence file: {path.name}")
+    return path
 
 
 def _images(root: Path, archives: Path, context: CandidateContext,

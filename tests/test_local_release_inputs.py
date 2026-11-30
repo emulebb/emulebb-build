@@ -157,6 +157,43 @@ def test_release_plan_covers_shared_packaged_inputs(tmp_path, monkeypatch, path,
     assert set(local.plan_release_checks(tmp_path, "a" * 40)["requiredEvidence"]) == {"inputs"} | required
 
 
+def test_native_inventory_is_reverified_and_does_not_stand_for_candidate_assembly(tmp_path, monkeypatch):
+    sha = "a" * 40
+    version = f"1.2.3.nightly.20000101.g{sha}"
+    release = tmp_path / "release" / f"rust-v{version}"
+    release.mkdir(parents=True)
+    policy = tmp_path / "policy.md"
+    policy.write_text("policy", encoding="utf-8")
+    pins = dict.fromkeys(("EMULEBB_BUILD_REF", "EMULEBB_BUILD_TESTS_REF", "EMULEBB_TOOLING_REF",
+                         "MINIUPNP_REF", "PCPNATPMP_REF"), "b" * 40)
+
+    def git(repo, command, *args):
+        if command == "show":
+            return b'[workspace.package]\nversion = "1.2.3"\n'
+        if command == "diff":
+            return b".github/workflows/release.yml\0"
+        return b"b" * 40
+
+    def verify(root, smoke, **identity):
+        assert identity["version"] == version and identity["channel"] == "nightly"
+        return [{"sha256": local._file_sha256(smoke)}]
+
+    monkeypatch.setattr(local, "_git", git)
+    monkeypatch.setattr(local, "_check_inputs", lambda *args: {"pins": pins})
+    monkeypatch.setattr(local, "verify_local_native_packages", verify)
+    smoke_paths = [release / f"emulebb-rust-v{version}-package-smoke-{platform}.json"
+                   for platform in local.package_layout(version)]
+    for smoke in smoke_paths:
+        smoke.write_bytes(b"retained smoke")
+    report = local.check_inputs(tmp_path, tmp_path, sha, native_release_dir=release, policy=policy)
+    local.verify_receipt(tmp_path, tmp_path, sha, report, policy, require_windows=True)
+    with pytest.raises(RuntimeError, match="android-apk-admission, android-apk-runtime, candidate-assembly$"):
+        local.verify_receipt(tmp_path, tmp_path, sha, report, policy, for_pr=True)
+    smoke_paths[0].write_bytes(b"changed smoke")
+    with pytest.raises(RuntimeError, match="native release package inventory bytes changed"):
+        local.verify_receipt(tmp_path, tmp_path, sha, report, policy)
+
+
 def test_linux_receipt_requires_gnu_and_musl_and_rechecks_artifacts(tmp_path, monkeypatch):
     sha = "a" * 40
     pins = dict.fromkeys(("EMULEBB_BUILD_REF", "EMULEBB_BUILD_TESTS_REF", "EMULEBB_TOOLING_REF",
