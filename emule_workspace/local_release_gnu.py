@@ -14,7 +14,8 @@ from .release_candidate import _checked_checkout, verify_local_native_packages
 from .workstreams import _safe_path
 
 
-def qualify_local_gnu(layout, *, rust_sha: str, resume_release_dir: Path | None = None) -> Path:
+def qualify_local_gnu(layout, *, rust_sha: str, resume_release_dir: Path | None = None,
+                      local_image: Path | None = None) -> Path:
     """Build and smoke both GNU formats with the exact release inputs on native Docker."""
     from .local_release_prepared_linux import package_local_prepared_linux, verify_retained_packages
 
@@ -22,7 +23,7 @@ def qualify_local_gnu(layout, *, rust_sha: str, resume_release_dir: Path | None 
     selected_rust = workspace / "repos/emulebb-rust"
     if resume_release_dir is None:
         selected_rust = _checked_checkout(layout.emulebb_rust_repo_root, rust_sha, "Local GNU Rust source")
-    inputs = _check_inputs(workspace, output, rust_sha)
+    inputs = _check_inputs(workspace, output, rust_sha, local_image=local_image)
     names = {"build": "EMULEBB_BUILD_REF", "harness": "EMULEBB_BUILD_TESTS_REF", "tooling": "EMULEBB_TOOLING_REF",
              "miniupnp": "MINIUPNP_REF", "pcpnatpmp": "PCPNATPMP_REF"}
     pins = inputs["pins"]
@@ -41,6 +42,7 @@ def qualify_local_gnu(layout, *, rust_sha: str, resume_release_dir: Path | None 
             release_dir = package_local_prepared_linux(
                 output, {name: path for name, path in sources.items() if name != "harness"}, rust_sha=rust_sha,
                 builder_sha=pins["EMULEBB_BUILD_REF"], image=inputs["preparedImage"], version=version,
+                local_image_proof=inputs.get("localPreparedImage"),
             )
         else:
             release_dir = verify_retained_packages(output, resume_release_dir, version=version, rust_sha=rust_sha, inputs=inputs)

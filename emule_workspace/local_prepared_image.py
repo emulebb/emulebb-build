@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 import platform
+import subprocess
 from uuid import uuid4
 
 from . import ci_linux_images as images
+from .git_environment import git_environment
 from .linux_containers import LinuxDocker, run_owned_container
 from .release import _sha256
 from .release_candidate import DIGEST, SHA, _checked_checkout, _fields, _positive, _read
@@ -105,16 +108,26 @@ def build_local_prepared_image(output: Path, checkout: Path, source_sha: str) ->
 
 
 def verify_local_prepared_image(docker: LinuxDocker, output: Path, receipt_path: Path, *,
-                                source_sha: str, architecture: str) -> dict:
+                                source_sha: str, architecture: str, builder_repo: Path | None = None) -> dict:
     """Bind a retained image receipt and its unchanged loaded bytes to the selected producer."""
     output = output.resolve()
     report_root = output / "reports/local-prepared-image"
     path = _safe_path(report_root, receipt_path.absolute())
     if path.name != "image.json" or path.parent.parent != report_root:
         raise RuntimeError("Select the original local prepared image receipt")
-    _checked_checkout(images.ROOT, source_sha, "Local prepared image verification")
+    if SHA.fullmatch(source_sha) is None:
+        raise ValueError("Local prepared image verification requires a full Builder SHA")
     evidence = _read(path)
     materials = images.material_hashes()
+    if builder_repo is None:
+        _checked_checkout(images.ROOT, source_sha, "Local prepared image verification")
+    else:
+        # The checking and producing revisions can differ. Bind the receipt
+        # against Git objects from the selected producer, independently of HEAD.
+        materials = {name: hashlib.sha256(subprocess.check_output(
+            ["git", "-C", str(builder_repo), "show", f"{source_sha}:{name}"],
+            env=git_environment(), timeout=30,
+        )).hexdigest() for name in materials}
     _fields(evidence, {"schema": "emulebb.local-prepared-image/1", "origin": "local-development",
                        "publicationEligible": False, "status": "passed", "builderSha": source_sha,
                        "architecture": architecture, "bases": images.prepared_bases(), "materials": materials,

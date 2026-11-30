@@ -113,13 +113,22 @@ def verify_retained_packages(output: Path, release: Path, *, version: str, rust_
     revisions = {"rust": rust_sha, **{name: pins[pin] for name, pin in SOURCE_PINS.items()}}
     _fields(receipt, {"schema": "emulebb.local-prepared-linux-package/1", "origin": "local-development",
                       "publicationEligible": False, "version": version, "channel": "nightly", "source": revisions,
-                      "openapiSha256": inputs["openapiSha256"], "producerAttestation": inputs["preparedImageAttestation"],
+                      "openapiSha256": inputs["openapiSha256"],
                       "releaseRoot": release.relative_to(output).as_posix()}, "Retained prepared Linux package")
     architecture = receipt.get("architecture")
-    if ("workflow" not in receipt or receipt["workflow"] is not None or architecture not in {"amd64", "arm64"}
-            or receipt.get("imageIdentity", {}).get("image") != inputs["preparedImage"]
-            or receipt.get("imageIdentity", {}).get("mismatches") != []):
+    if "workflow" not in receipt or receipt["workflow"] is not None or architecture not in {"amd64", "arm64"}:
         raise RuntimeError("Retained prepared Linux host or image identity differs from the selected package")
+    local_proof = inputs.get("localPreparedImage")
+    if local_proof is None:
+        _fields(receipt, {"producerAttestation": inputs["preparedImageAttestation"]}, "Retained prepared producer")
+        if ("localImageProof" in receipt or receipt["imageIdentity"].get("image") != inputs["preparedImage"]
+                or receipt["imageIdentity"].get("mismatches") != []):
+            raise RuntimeError("Retained prepared Linux image differs from its attested selection")
+    else:
+        _fields(receipt, {"localImageProof": local_proof, "imageIdentity": local_proof["image"],
+                          "architecture": local_proof["architecture"]}, "Retained local prepared image")
+        if "producerAttestation" in receipt:
+            raise RuntimeError("Retained local prepared execution cannot claim a production image attestation")
     members = _check_packages(release, version, architecture, revisions)
     actual = [{"name": name, "sha256": _sha256(release / name)} for name in (*members, "SHA256SUMS")]
     if receipt.get("artifacts") != actual:
@@ -127,8 +136,29 @@ def verify_retained_packages(output: Path, release: Path, *, version: str, rust_
     return release
 
 
+def _attested_execution(docker, source: Path, *, image: str, architecture: str, builder_sha: str) -> tuple[str, dict, dict]:
+    producer = prepared.verify_attestation(image, builder_sha, timeout=180)
+    descriptor, manifest, configuration = prepared.native_image_graph(image, architecture, deadline=time.monotonic() + 120)
+    execution_image = prepared.PREPARED + "@" + descriptor["digest"]
+    docker_platform = "linux/" + architecture
+    docker.run("pull", "--platform", docker_platform, execution_image, timeout=600)
+    raw = docker.run("image", "inspect", "--platform", docker_platform, execution_image,
+                     "--format", "{{json .}}", capture=True, timeout=30).stdout
+    if len(raw) > 2 * 1024 * 1024:
+        raise RuntimeError("Prepared image inspection exceeds its metadata bound")
+    identity = prepared.verify_native_image_identity(
+        json.loads(raw), image=image, architecture=architecture, descriptor=descriptor, manifest=manifest,
+        configuration=configuration, required_labels={
+            "org.opencontainers.image.source": "https://github.com/emulebb/emulebb-build",
+            "org.opencontainers.image.revision": builder_sha,
+            "io.emulebb.ci.recipe-sha256": _sha256(source / prepared.RECIPE),
+        },
+    )
+    return execution_image, identity, {"producerAttestation": producer}
+
+
 def package_local_prepared_linux(output: Path, sources: dict[str, Path], *, rust_sha: str,
-                                 builder_sha: str, image: str, version: str) -> Path:
+                                 builder_sha: str, image: str, version: str, local_image_proof: dict | None = None) -> Path:
     """Return the fresh native DEB/AppImage release root under the caller's existing lock."""
     workspace, inherited_output = resolve_required_workspace_roots()
     output = output.resolve()
@@ -148,23 +178,21 @@ def package_local_prepared_linux(output: Path, sources: dict[str, Path], *, rust
         user = _builder_user(docker)
         if user.split(":")[0] == "0":
             raise RuntimeError("Local GNU packaging requires a non-root Linux user")
-        producer = prepared.verify_attestation(image, builder_sha, timeout=180)
-        descriptor, manifest, configuration = prepared.native_image_graph(image, architecture, deadline=time.monotonic() + 120)
-        execution_image = prepared.PREPARED + "@" + descriptor["digest"]
         docker_platform = "linux/" + architecture
-        docker.run("pull", "--platform", docker_platform, execution_image, timeout=600)
-        raw = docker.run("image", "inspect", "--platform", docker_platform, execution_image,
-                         "--format", "{{json .}}", capture=True, timeout=30).stdout
-        if len(raw) > 2 * 1024 * 1024:
-            raise RuntimeError("Prepared image inspection exceeds its metadata bound")
-        identity = prepared.verify_native_image_identity(
-            json.loads(raw), image=image, architecture=architecture, descriptor=descriptor, manifest=manifest,
-            configuration=configuration, required_labels={
-                "org.opencontainers.image.source": "https://github.com/emulebb/emulebb-build",
-                "org.opencontainers.image.revision": builder_sha,
-                "io.emulebb.ci.recipe-sha256": _sha256(roots["build"] / prepared.RECIPE),
-            },
-        )
+        if local_image_proof is None:
+            execution_image, identity, provenance = _attested_execution(
+                docker, roots["build"], image=image, architecture=architecture, builder_sha=builder_sha)
+        else:
+            from .local_prepared_image import verify_local_prepared_image
+
+            proof_path = output / local_image_proof["path"]
+            verified = verify_local_prepared_image(docker, output, proof_path, source_sha=builder_sha,
+                                                  architecture=architecture, builder_repo=roots["build"])
+            if verified != local_image_proof:
+                raise RuntimeError("Prepared Linux image changed after local input admission")
+            identity = verified["image"]
+            execution_image = identity["executionId"]
+            provenance = {"localImageProof": verified}
         common = ["--rm", "--pull", "never", "--platform", docker_platform, "--user", user, "--read-only", "--cap-drop", "ALL",
                   "--security-opt", "no-new-privileges", "--tmpfs", "/tmp:rw,exec,nosuid,nodev,size=1g,mode=1777"]
         probe_arguments = [*common, "--network", "none", "--env", "HOME=/tmp", "--env", "NPM_CONFIG_CACHE=/tmp/npm",
@@ -206,6 +234,10 @@ def package_local_prepared_linux(output: Path, sources: dict[str, Path], *, rust
         package_arguments = [*common, *mounts, *forwarded, "--workdir", selected["build"], execution_image,
                              "python3", "-B", "/controls/" + driver, version, target]
         run_owned_container(docker, package_arguments, report / "package.log", timeout=2100)
+        if local_image_proof is not None and verify_local_prepared_image(
+            docker, output, proof_path, source_sha=builder_sha, architecture=architecture, builder_repo=roots["build"],
+        ) != local_image_proof:
+            raise RuntimeError("Prepared Linux image changed during package production")
 
     if prepared.snapshot(roots) != revisions:
         raise RuntimeError("Local GNU package source changed during production")
@@ -213,7 +245,7 @@ def package_local_prepared_linux(output: Path, sources: dict[str, Path], *, rust
     members = _check_packages(release, version, architecture, revisions)
     record = {"schema": "emulebb.local-prepared-linux-package/1", "origin": "local-development", "workflow": None,
               "publicationEligible": False, "source": revisions, "version": version, "channel": "nightly",
-              "architecture": architecture, "openapiSha256": contract_sha, "producerAttestation": producer,
+              "architecture": architecture, "openapiSha256": contract_sha, **provenance,
               "imageIdentity": identity, "runtimeProbe": probe, "releaseRoot": release.relative_to(output).as_posix(),
               "artifacts": [{"name": name, "sha256": _sha256(release / name)} for name in (*members, "SHA256SUMS")]}
     with (report / "execution.json").open("x", encoding="utf-8", newline="\n") as stream:

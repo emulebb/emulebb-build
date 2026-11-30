@@ -43,12 +43,18 @@ def inputs(tmp_path, monkeypatch):
     return output, roots, revisions, contract, image
 
 
-def test_local_prepared_linux_checks_and_packages_only_the_exact_native_image(inputs, monkeypatch):
+@pytest.mark.parametrize("local_image", [False, True])
+def test_local_prepared_linux_checks_and_packages_only_the_exact_native_image(inputs, monkeypatch, local_image):
+    from emule_workspace import local_prepared_image
+
     output, roots, revisions, contract, image = inputs
     version = f"0.1.0-beta.2.nightly.20000101.g{revisions['rust']}"
     descriptor = {"digest": "sha256:" + "3" * 64, "size": 1234,
                   "mediaType": "application/vnd.oci.image.manifest.v1+json", "platform": {"os": "linux", "architecture": "amd64"}}
-    execution = prepared.PREPARED + "@" + descriptor["digest"]
+    execution = descriptor["digest"] if local_image else prepared.PREPARED + "@" + descriptor["digest"]
+    local_proof = {"path": "reports/local-prepared-image/owned/image.json", "sha256": "f" * 64,
+                   "architecture": "amd64", "sourceSha": revisions["build"],
+                   "image": {"executionId": descriptor["digest"], "manifestDigest": descriptor["digest"]}}
     config_digest = "sha256:" + "2" * 64
     manifest = {"mediaType": descriptor["mediaType"], "config": {"digest": config_digest,
                 "mediaType": "application/vnd.oci.image.config.v1+json", "size": 500}}
@@ -87,6 +93,13 @@ def test_local_prepared_linux_checks_and_packages_only_the_exact_native_image(in
         assert (reference, architecture) == (image, "amd64")
         calls.append("graph")
         return descriptor, manifest, config
+
+    def verify_local(docker, managed_output, path, *, source_sha, architecture, builder_repo):
+        assert (managed_output, path) == (output, output / local_proof["path"])
+        assert (source_sha, architecture) == (revisions["build"], "amd64")
+        assert builder_repo == roots["build"]
+        calls.append("local-image")
+        return local_proof
 
     def run_container(docker, arguments, log, *, timeout, capture=False):
         assert arguments[arguments.index("--user") + 1] == "1000:1000"
@@ -134,18 +147,25 @@ def test_local_prepared_linux_checks_and_packages_only_the_exact_native_image(in
     monkeypatch.setattr(local.platform, "machine", lambda: "AMD64")
     monkeypatch.setattr(prepared, "verify_attestation", attest)
     monkeypatch.setattr(prepared, "native_image_graph", graph)
+    monkeypatch.setattr(local_prepared_image, "verify_local_prepared_image", verify_local)
     monkeypatch.setenv("GITHUB_ACTIONS", "true")
     monkeypatch.setenv("GH_TOKEN", "unforwarded-test-value")
     release = local.package_local_prepared_linux(output, roots, rust_sha=revisions["rust"], builder_sha=revisions["build"],
-                                                image=image, version=version)
-    assert calls == ["version", "attest", "graph", "pull", "image", "probe", "package"]
+                                                image=image, version=version,
+                                                local_image_proof=local_proof if local_image else None)
+    expected = (["version", "local-image", "probe", "package", "local-image"] if local_image else
+                ["version", "attest", "graph", "pull", "image", "probe", "package"])
+    assert calls == expected
     receipt = json.loads((release.parents[2] / "execution.json").read_bytes())
     assert (receipt["origin"], receipt["workflow"], receipt["publicationEligible"]) == ("local-development", None, False)
     assert receipt["openapiSha256"] == _sha256(contract) and len(receipt["artifacts"]) == 7
     assert all(_sha256(release / item["name"]) == item["sha256"] for item in receipt["artifacts"])
     selection = {"pins": {pin: revisions[name] for name, pin in local.SOURCE_PINS.items()},
-                 "preparedImage": image, "preparedImageAttestation": receipt["producerAttestation"],
+                 "preparedImage": image, "preparedImageAttestation": receipt.get("producerAttestation"),
                  "openapiSha256": _sha256(contract)}
+    if local_image:
+        assert receipt["localImageProof"] == local_proof and "producerAttestation" not in receipt
+        selection["localPreparedImage"] = local_proof
     assert local.verify_retained_packages(output, release, version=version, rust_sha=revisions["rust"],
                                           inputs=selection) == release
     with pytest.raises(RuntimeError, match="Retained prepared Linux package does not match"):

@@ -293,7 +293,7 @@ def _check_inputs(workspace: Path, output: Path, rust_sha: str, *, local_image: 
                 with LinuxDocker() as docker:
                     architecture = docker.run("version", "--format", "{{.Server.Arch}}", capture=True, timeout=30).stdout.strip()
                     local_image_evidence = verify_local_prepared_image(
-                        docker, output, local_image, source_sha=builder_sha, architecture=architecture,
+                        docker, output, local_image, source_sha=builder_sha, architecture=architecture, builder_repo=builder,
                     )
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
             label = "attestation" if local_image is None else "local receipt"
