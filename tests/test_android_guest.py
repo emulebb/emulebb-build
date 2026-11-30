@@ -484,6 +484,37 @@ def test_startup_and_browser_failure_evidence_is_stage_bound(tmp_path, stage, fi
     assert "synthetic-private" not in json.dumps(result)
 
 
+@pytest.mark.parametrize("stage, changes, allowed", [
+    ("wait-stopped", {}, True),
+    ("initial-wait-running", {}, False),
+    ("wait-stopped", {"ran": 1}, False),
+    ("wait-stopped", {"ran": False}, False),
+    ("wait-stopped", {"decision": ["synthetic-private"]}, False),
+    ("wait-stopped", {"result": "synthetic-private"}, False),
+])
+def test_initial_visibility_recovery_keeps_only_closed_stage_bound_facts(tmp_path, stage, changes, allowed):
+    guest = tmp_path / "guest"
+    guest.mkdir()
+    (guest / "report.json").write_text(json.dumps({"schema": "emulebb.android.emulator-boot/1", "phase": "apk-lifecycle"}))
+    summary = {"ran": True, "decision": "relaunch-owned-activity", "result": "controls-wait-failed",
+               "firstVisibility": {"resumed": "owned", "window": "present", "windowFocus": "other",
+                                   "hierarchyOwner": "other", "process": "synthetic-private",
+                                   "keyguard": ["synthetic-private"], "raw": "synthetic-private"},
+               "postRelaunchHierarchyOwner": "empty", "raw": "synthetic-private"}
+    (guest / "apk-lifecycle.json").write_text(json.dumps({"schema": "emulebb.android.apk-lifecycle/1",
+        "failure": {"stage": stage, "code": "app-not-visible", "visibilityRecovery": {**summary, **changes}}}))
+    report = subject._guest_failure_details(tmp_path, apk_case_names=frozenset({"install"}),
+        apk_failure_stages=frozenset({stage}), apk_failure_codes=frozenset({"app-not-visible"}))
+    actual = report["apkProgress"]["failure"].get("visibilityRecovery")
+    if allowed:
+        assert actual == {"ran": True, "decision": "relaunch-owned-activity", "result": "controls-wait-failed",
+                          "firstVisibility": {"resumed": "owned", "window": "present", "windowFocus": "other",
+                                              "hierarchyOwner": "other"}, "postRelaunchHierarchyOwner": "empty"}
+    else:
+        assert actual is None
+    assert "synthetic-private" not in json.dumps(report)
+
+
 @pytest.mark.parametrize("invalid", [False, True])
 def test_post_failure_ui_cannot_rewrite_stop_failure_or_expose_raw_error(tmp_path, invalid):
     (tmp_path / "guest").mkdir()

@@ -80,6 +80,39 @@ def _safe_transfer_completion(value: object) -> dict:
     return {"reason": value["reason"], "samples": samples}
 
 
+def _safe_visibility_recovery(value: object) -> dict:
+    """Project the bounded fresh-activity recovery without retaining raw UI data."""
+    if not isinstance(value, dict):
+        return {}
+    ran, decision, result = (value.get(key) for key in ("ran", "decision", "result"))
+    if type(ran) is not bool or not isinstance(decision, str) or not isinstance(result, str):
+        return {}
+    allowed_results = {
+        (False, "not-visibility-failure"): {"not-run"},
+        (False, "visibility-not-qualified"): {"not-run"},
+        (True, "relaunch-owned-activity"): {"relaunch-failed", "controls-wait-failed"},
+    }
+    if result not in allowed_results.get((ran, decision), ()):
+        return {}
+    safe = {"ran": ran, "decision": decision, "result": result}
+    ownership = {"owned", "other", "mixed", "empty"}
+    first = value.get("firstVisibility")
+    if isinstance(first, dict) and decision != "not-visibility-failure":
+        allowed = {"resumed": {"owned", "other", "unavailable"},
+                   "window": {"present", "absent", "unavailable"},
+                   "process": {"present", "unavailable"},
+                   "keyguard": {"showing", "hidden", "unavailable"},
+                   "windowFocus": {"owned", "other", "absent"}, "hierarchyOwner": ownership}
+        facts = {key: first[key] for key, selected in allowed.items()
+                 if isinstance(first.get(key), str) and first[key] in selected}
+        if facts:
+            safe["firstVisibility"] = facts
+    after = value.get("postRelaunchHierarchyOwner")
+    if result == "controls-wait-failed" and isinstance(after, str) and after in ownership:
+        safe["postRelaunchHierarchyOwner"] = after
+    return safe
+
+
 def _guest_package_revision(archive: Path, *, api: str) -> str:
     """Read bounded package metadata from an already checksum-verified archive."""
     try:
@@ -652,6 +685,10 @@ def _guest_failure_details(directory: Path, *, apk_case_names: frozenset[str] = 
                                    if isinstance(launch.get(key), str) and launch[key] in values}
                     if safe_launch:
                         safe_failure["initialLaunch"] = safe_launch
+                if failure["stage"] == "wait-stopped":
+                    recovery = _safe_visibility_recovery(failure.get("visibilityRecovery"))
+                    if recovery:
+                        safe_failure["visibilityRecovery"] = recovery
                 if isinstance(failure.get("servicePhase"), str) and failure["servicePhase"] in {
                         "Stopped", "Starting", "Running", "Stopping", "Failed"}:
                     safe_failure["servicePhase"] = failure["servicePhase"]
