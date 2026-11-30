@@ -25,6 +25,7 @@ import yaml
 from . import android_apk, android_package, prepared_native_ci
 from .git_environment import git_environment
 from .image_security import _material_commits
+from .local_release_assembly import candidate_inventory
 from .local_release_linux import verify_local_linux_archive
 from .nightly_replay import REPOSITORIES
 from .platform_profiles import package_layout
@@ -39,6 +40,8 @@ from .workstreams import _safe_path
 OPENAPI = "docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml"
 PIN_REPOS = {key: repo for repo, key in REPOSITORIES.values() if key}
 PIN_REPOS["EMULEBB_APK_BUILD_REF"] = "emulebb-build"
+CANDIDATE_COMPONENTS = {"native": "native-release-packages", "shells": "android-native-shells",
+                        "apk": "android-apk-admission", "runtime": "android-apk-runtime", "oci": "oci-release-images"}
 
 
 def _git(repo: Path, *args: str) -> bytes:
@@ -316,7 +319,8 @@ def _identity(rust: Path, rust_sha: str, policy: Path | None) -> dict:
         "deliveryPolicySha256": _file_sha256(policy) if policy is not None else None,
         "checkers": {name: _file_sha256(source_dir / name) for name in (
             "android_apk_candidate.py", "android_apk_qualification.py", "android_toolchain.py", "cli.py", "linux_containers.py",
-            "local_release_android.py", "local_release_apk_runtime.py", "local_release_gnu.py", "local_release_inputs.py",
+            "local_release_android.py", "local_release_apk_runtime.py", "local_release_assembly.py",
+            "local_release_gnu.py", "local_release_inputs.py",
             "local_release_linux.py", "local_release_linux_driver.py", "local_release_oci.py", "local_release_prepared_linux.py",
             "local_release_prepared_linux_driver.py",
             "local_release_native_driver.py", "release_candidate.py", "release_workflow_contract.py",
@@ -411,6 +415,11 @@ def check_inputs(workspace: Path, output: Path, rust_sha: str, *,
             return qualify_linux_artifacts(workspace, output, rust_sha, inputs, paths)
 
         stages["linux-native"] = qualify_linux
+    if all(stage in stages for stage in CANDIDATE_COMPONENTS.values()):
+        stages["candidate-inventory"] = lambda: candidate_inventory(
+            output, report.parent, rust_sha=rust_sha, inputs=receipt["stages"]["inputs"]["evidence"],
+            **{key: receipt["stages"][stage]["evidence"] for key, stage in CANDIDATE_COMPONENTS.items()},
+        )
     receipt = {
         "schema": "emulebb.rust-local-release-inputs/2",
         "scope": "-and-".join(stages),
@@ -544,6 +553,16 @@ def verify_receipt(workspace: Path, output: Path, rust_sha: str, report: Path, p
         paths = tuple(output / item["path"] for item in expected["reports"])
         if qualify_apk_runtime(workspace, output, actual_admission, paths) != expected:
             raise RuntimeError("Local Android runtime evidence bytes changed")
+    inventory = stages.get("candidate-inventory")
+    if inventory is not None:
+        if inventory.get("status") != "passed" or any(stages.get(stage, {}).get("status") != "passed"
+                                                      for stage in CANDIDATE_COMPONENTS.values()):
+            raise RuntimeError("Local assembly inventory requires every verified candidate component")
+        actual = candidate_inventory(output, report.parent, rust_sha=rust_sha, inputs=stages["inputs"]["evidence"],
+                                     **{key: stages[stage]["evidence"] for key, stage in CANDIDATE_COMPONENTS.items()},
+                                     verify=True)
+        if actual != inventory["evidence"]:
+            raise RuntimeError("Local candidate inventory and checksum evidence changed")
     if for_pr:
         # WHY: the portable Linux pair covers one CPU. A complete release
         # requires the verified package inventory and OCI proofs independently.
