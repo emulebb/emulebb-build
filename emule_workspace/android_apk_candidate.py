@@ -13,7 +13,7 @@ from .android_inputs import emulator_inputs, emulator_subset, tool_inputs
 from .android_validation import TARGETS, SYSTEM_LIBRARIES, audit_android_elf, needed_libraries
 from .image_security import _material_commits
 from .release import _sha256
-from .release_candidate import (HASH, CandidateContext, _checked_checkout, _checked_reader, _fields,
+from .release_candidate import (HASH, ApkSourceContext, CandidateContext, _checked_checkout, _checked_reader, _fields,
                                 _hosted, _object, _positive, _read, _same)
 
 APIS = frozenset({31, 32, 33, 34, 35, 36, 37})
@@ -24,7 +24,12 @@ def apk_contract(context: CandidateContext) -> dict:
     context.checked()
     if context.apk_sources is None:
         raise RuntimeError("APK validation requires its explicit source context")
-    root = _checked_checkout(context.apk_harness_root, context.apk_sources.harness_sha, "APK Harness")
+    return load_apk_contract(context.apk_harness_root, context.apk_sources.harness_sha)
+
+
+def load_apk_contract(harness: Path, harness_sha: str) -> dict:
+    """Load the runtime contract directly from an exact pinned Harness checkout."""
+    root = _checked_checkout(harness, harness_sha, "APK Harness")
     contract = {}
     for filename in ("android_apk_lifecycle.py", "android_apk.py"):
         source = root / "emule_test_harness" / filename
@@ -39,7 +44,7 @@ def apk_contract(context: CandidateContext) -> dict:
             or type(contract.get("MIN_SCREEN_OFF_DWELL_SECONDS")) is not int or contract["MIN_SCREEN_OFF_DWELL_SECONDS"] < 60
             or type(contract.get("MIN_SCREEN_OFF_SAMPLES")) is not int or contract["MIN_SCREEN_OFF_SAMPLES"] < 3):
         raise RuntimeError("Selected APK Harness lacks the complete Android 12–17 qualification contract")
-    _checked_checkout(root, context.apk_sources.harness_sha, "APK Harness")
+    _checked_checkout(root, harness_sha, "APK Harness")
     return contract
 
 
@@ -103,21 +108,29 @@ def validate_guest(receipt: dict, *, context: CandidateContext, identity: dict,
                    apk_sha256: str, manifest_sha256: str, api: int, contract: dict) -> None:
     """Bind a guest receipt to the caller's source, run, signer and exact APK bytes."""
     _hosted(receipt, context, "APK guest receipt")
+    validate_guest_execution(receipt, identity=identity, apk_sha256=apk_sha256, manifest_sha256=manifest_sha256,
+                             api=api, contract=contract, source=context.apk_sources,
+                             signer_sha256=context.apk_signer_sha256, version_code=context.apk_version_code)
+
+
+def validate_guest_execution(receipt: dict, *, identity: dict, apk_sha256: str, manifest_sha256: str,
+                             api: int, contract: dict, source: ApkSourceContext,
+                             signer_sha256: str, version_code: int) -> None:
+    """Verify the guest and full lifecycle against independently admitted inputs."""
     _fields(receipt, {"schema": "emulebb.android.guest-validation/1", "status": "passed",
         "scope": "apk-lifecycle", "applicationQualification": "apk-lifecycle", "selectedGuest": "apk" + str(api),
         "apkSha256": apk_sha256, "apkManifestSha256": manifest_sha256,
-        "signerSha256": context.apk_signer_sha256, "versionCode": context.apk_version_code,
+        "signerSha256": signer_sha256, "versionCode": version_code,
         "buildIdentity": identity, "kvm": True}, "APK guest receipt")
-    _same(receipt.get("source"), {"build": {"commit": context.apk_sources.build_sha},
-                                  "harness": {"commit": context.apk_sources.harness_sha}}, "APK guest sources")
+    _same(receipt.get("source"), {"build": {"commit": source.build_sha},
+                                  "harness": {"commit": source.harness_sha}}, "APK guest sources")
     _same(receipt.get("inputs"), guest_inputs(api), "APK guest input pins")
     if not isinstance(receipt.get("imageId"), str) or re.fullmatch(r"sha256:[0-9a-f]{64}", receipt["imageId"]) is None:
         raise RuntimeError("APK guest receipt requires its actual prepared image identity")
     _same(receipt.get("guest"), {"sdk": api, "codename": "REL", "machine": "x86_64",
           "pageSize": 16384 if api == 37 else 4096, "emulator": True}, "APK actual guest facts")
     validate_runtime(_object(receipt.get("apk"), "APK guest execution"), api=api, identity=identity,
-        apk_sha256=apk_sha256, expected_cert_sha256=context.apk_signer_sha256,
-        version_code=context.apk_version_code, contract=contract)
+        apk_sha256=apk_sha256, expected_cert_sha256=signer_sha256, version_code=version_code, contract=contract)
 
 
 def _sbom(sbom: dict, metadata: dict, context: CandidateContext, apk_hash: str) -> None:
