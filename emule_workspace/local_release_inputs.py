@@ -316,7 +316,7 @@ def _identity(rust: Path, rust_sha: str, policy: Path | None) -> dict:
         "checkers": {name: _file_sha256(source_dir / name) for name in (
             "android_apk_candidate.py", "android_apk_qualification.py", "android_toolchain.py", "cli.py", "linux_containers.py",
             "local_release_android.py", "local_release_apk_runtime.py", "local_release_gnu.py", "local_release_inputs.py",
-            "local_release_linux.py", "local_release_linux_driver.py", "local_release_prepared_linux.py",
+            "local_release_linux.py", "local_release_linux_driver.py", "local_release_oci.py", "local_release_prepared_linux.py",
             "local_release_native_driver.py", "release_candidate.py", "release_workflow_contract.py",
         )},
         "python": platform.python_version(),
@@ -364,6 +364,8 @@ def check_inputs(workspace: Path, output: Path, rust_sha: str, *,
                  apk: Callable[[dict], dict] | None = None, apk_runtime: tuple[Path, ...] = (),
                  native_release_dir: Path | None = None,
                  native_platform_dirs: tuple[tuple[str, Path], ...] = (),
+                 oci_archives: tuple[tuple[str, Path], ...] = (),
+                 oci_reports: tuple[tuple[str, str, Path], ...] = (),
                  policy: Path | None = None) -> Path:
     """Record every requested check and issue a pass only after all have succeeded."""
     if not re.fullmatch(r"[0-9a-f]{40}", rust_sha):
@@ -372,6 +374,9 @@ def check_inputs(workspace: Path, output: Path, rust_sha: str, *,
         raise ValueError("Local Android runtime reports require admission of the same APK")
     if native_release_dir is not None and native_platform_dirs:
         raise ValueError("Select either one complete native release directory or per-platform directories")
+    oci_requested = bool(oci_archives or oci_reports)
+    if oci_requested and not (oci_archives and oci_reports and (native_release_dir is not None or native_platform_dirs)):
+        raise ValueError("Local OCI images require both archives, their native reports and the exact native package inventory")
     rust = workspace / "repos/emulebb-rust"
     report = output / "reports" / "local-release-inputs" / f"{rust_sha[:12]}-{uuid4().hex[:12]}" / "report.json"
     report.parent.mkdir(parents=True)
@@ -389,6 +394,11 @@ def check_inputs(workspace: Path, output: Path, rust_sha: str, *,
         stages["native-release-packages"] = lambda: qualify_native_release_packages(
             workspace, output, rust_sha, receipt["stages"]["inputs"]["evidence"],
             native_release_dir if native_release_dir is not None else native_platform_dirs,
+        )
+    if oci_requested:
+        stages["oci-release-images"] = lambda: qualify_oci_release_images(
+            workspace, output, rust_sha, receipt["stages"]["inputs"]["evidence"],
+            receipt["stages"]["native-release-packages"]["evidence"], oci_archives, oci_reports,
         )
     if linux or linux_build is not None:
         def qualify_linux() -> dict:
@@ -463,6 +473,19 @@ def verify_receipt(workspace: Path, output: Path, rust_sha: str, report: Path, p
                                                       in expected["releaseDirs"].items()))
         if actual != expected:
             raise RuntimeError("Local native release package inventory bytes changed")
+    oci_release = stages.get("oci-release-images")
+    if oci_release is not None:
+        if native_release is None or oci_release.get("status") != "passed":
+            raise RuntimeError("Local OCI qualification requires passed native packages and OCI image evidence")
+        expected = oci_release["evidence"]
+        images = expected["images"]
+        archives = tuple((variant, output / image["archive"]) for variant, image in images.items())
+        reports = tuple((variant, cpu, output / item["path"]) for variant, image in images.items()
+                        for cpu, item in image["reports"].items())
+        actual = qualify_oci_release_images(workspace, output, rust_sha, stages["inputs"]["evidence"],
+                                            native_release["evidence"], archives, reports)
+        if actual != expected:
+            raise RuntimeError("Local OCI release image or validation evidence bytes changed")
     linux = stages.get("linux-native")
     if linux is not None:
         if linux.get("status") != "passed":
@@ -581,6 +604,29 @@ def qualify_native_release_packages(workspace: Path, output: Path, rust_sha: str
                                                             source=source, channel="nightly")
         retained_dirs[platform] = release_dir.relative_to(output).as_posix()
     return {"releaseDirs": retained_dirs, "version": version, "platforms": platforms}
+
+
+def qualify_oci_release_images(workspace: Path, output: Path, rust_sha: str, inputs: dict, native: dict,
+                               archives: tuple[tuple[str, Path], ...],
+                               reports: tuple[tuple[str, str, Path], ...]) -> dict:
+    """Recheck both OCI archives and the exact native evidence for each CPU."""
+    from .local_release_oci import verify_local_release_oci
+
+    images = dict(archives)
+    validations = {(variant, cpu): path for variant, cpu, path in reports}
+    if len(images) != len(archives) or len(validations) != len(reports):
+        raise RuntimeError("Local OCI release evidence repeats an archive variant or CPU report")
+    pins = inputs["pins"]
+    source = {**_release_materials(rust_sha, pins, "EMULEBB_BUILD_REF"),
+              "emulebbBuildTests": pins["EMULEBB_BUILD_TESTS_REF"]}
+    scratch = output / "tmp"
+    scratch.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=scratch, prefix="local-release-oci-") as temporary:
+        root = Path(temporary)
+        _checkout(workspace / "repos/emulebb-rust", rust_sha, root / "rust")
+        _checkout(workspace / "repos/emulebb-build-tests", source["emulebbBuildTests"], root / "harness")
+        return verify_local_release_oci(output, native, images, validations, version=native["version"], source=source,
+                                        rust=root / "rust", harness=root / "harness")
 
 
 def qualify_linux_artifacts(workspace: Path, output: Path, rust_sha: str, inputs: dict,

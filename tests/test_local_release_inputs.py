@@ -205,6 +205,40 @@ def test_native_inventory_is_reverified_and_does_not_stand_for_candidate_assembl
         local.verify_receipt(tmp_path, tmp_path, sha, report, policy)
 
 
+def test_oci_receipt_requires_native_inventory_and_rechecks_the_retained_paths(tmp_path, monkeypatch):
+    sha = "a" * 40
+    native = {"releaseDirs": {"linux-x64": "native"}, "version": "1.2.3", "platforms": {}}
+    native_dir = tmp_path / "native"
+    archive = tmp_path / "ubuntu.oci.tar"
+    proof = tmp_path / "ubuntu-amd64-security.json"
+    archive.write_bytes(b"retained image")
+    proof.write_bytes(b"retained smoke")
+    archives = (("ubuntu", archive),)
+    reports = (("ubuntu", "amd64", proof),)
+    monkeypatch.setattr(local, "_git", lambda *args: b"b" * 40)
+    monkeypatch.setattr(local, "_check_inputs", lambda *args: {})
+
+    def verify_native(*args):
+        assert args[-1] in (native_dir, (("linux-x64", native_dir),))
+        return native
+
+    def verify_oci(workspace, output, source, inputs, evidence, images, validations):
+        assert (output, source, evidence, images, validations) == (tmp_path, sha, native, archives, reports)
+        return {"images": {"ubuntu": {"archive": archive.name, "archiveSha256": local._file_sha256(archive),
+                "reports": {"amd64": {"path": proof.name, "sha256": local._file_sha256(proof)}}}}}
+
+    monkeypatch.setattr(local, "qualify_native_release_packages", verify_native)
+    monkeypatch.setattr(local, "qualify_oci_release_images", verify_oci)
+    with pytest.raises(ValueError, match="exact native package inventory"):
+        local.check_inputs(tmp_path, tmp_path, sha, oci_archives=archives, oci_reports=reports)
+    report = local.check_inputs(tmp_path, tmp_path, sha, native_release_dir=native_dir,
+                                oci_archives=archives, oci_reports=reports)
+    local.verify_receipt(tmp_path, tmp_path, sha, report, None)
+    proof.write_bytes(b"changed lifecycle report")
+    with pytest.raises(RuntimeError, match="Local OCI release image or validation evidence bytes changed"):
+        local.verify_receipt(tmp_path, tmp_path, sha, report, None)
+
+
 def test_linux_receipt_requires_gnu_and_musl_and_rechecks_artifacts(tmp_path, monkeypatch):
     sha = "a" * 40
     pins = dict.fromkeys(("EMULEBB_BUILD_REF", "EMULEBB_BUILD_TESTS_REF", "EMULEBB_TOOLING_REF",
