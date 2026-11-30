@@ -2992,9 +2992,11 @@ def assemble_emulebb_rust_release_ci(*, release_version: str, assets_dir: Path,
 @_common_options
 @click.option("--rust-sha", required=True, help="Full proposed Rust commit SHA in the local Git object store.")
 @click.option("--windows-x64", is_flag=True, help="Also build and render-smoke the exact local Windows candidate.")
-def check_rust_release_inputs(*, rust_sha: str, windows_x64: bool, workspace_options: WorkspaceOptions, layout) -> None:
+@click.option("--plan-only", is_flag=True, help="List required local PR evidence without running checks.")
+def check_rust_release_inputs(*, rust_sha: str, windows_x64: bool, plan_only: bool,
+                              workspace_options: WorkspaceOptions, layout) -> None:
     """Check the exact proposed Rust release inputs without starting a GitHub workflow."""
-    from .local_release_inputs import check_inputs, qualify_windows
+    from .local_release_inputs import check_inputs, plan_release_checks, qualify_windows
 
     def windows_runner(report: Path, inputs: dict) -> dict:
         rust = layout.emulebb_rust_repo_root
@@ -3006,6 +3008,11 @@ def check_rust_release_inputs(*, rust_sha: str, windows_x64: bool, workspace_opt
         ))(workspace_options=workspace_options, layout=layout)
 
     try:
+        if plan_only:
+            if windows_x64:
+                raise click.UsageError("Use either --plan-only or --windows-x64")
+            click.echo(json.dumps(plan_release_checks(layout.emule_workspace_root, rust_sha), indent=2))
+            return
         path = check_inputs(layout.emule_workspace_root, layout.output_root, rust_sha,
                             windows=windows_runner if windows_x64 else None,
                             policy=layout.tooling_repo_root / "docs/reference/DELIVERY-POLICY.md")
@@ -3023,15 +3030,16 @@ def check_rust_release_inputs(*, rust_sha: str, windows_x64: bool, workspace_opt
 @click.option("--rust-sha", required=True)
 @click.option("--receipt", required=True, type=click.Path(path_type=Path, exists=True, dir_okay=False))
 @click.option("--require-windows-x64", is_flag=True)
+@click.option("--for-pr", is_flag=True, help="Require all release evidence affected by the proposed change range.")
 def verify_rust_release_inputs(*, rust_sha: str, receipt: Path, require_windows_x64: bool,
-                               workspace_options: WorkspaceOptions, layout) -> None:
+                               for_pr: bool, workspace_options: WorkspaceOptions, layout) -> None:
     """Verify local input and Windows receipts without starting a new build."""
     from .local_release_inputs import verify_receipt
 
     try:
         verify_receipt(layout.emule_workspace_root, layout.output_root, rust_sha, receipt,
                        layout.tooling_repo_root / "docs/reference/DELIVERY-POLICY.md",
-                       require_windows=require_windows_x64)
+                       require_windows=require_windows_x64, for_pr=for_pr)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         raise click.ClickException(str(error)) from error
     click.echo("Local release receipt matches the selected inputs")

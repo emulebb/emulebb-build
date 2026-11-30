@@ -107,3 +107,21 @@ def test_receipt_requires_requested_proof_and_rejects_stale_policy_or_bytes(tmp_
     policy.write_text("Revised policy")
     with pytest.raises(RuntimeError, match="receipt is stale"):
         local.verify_receipt(tmp_path, tmp_path, sha, report, policy)
+
+
+def test_release_workflow_changes_require_real_artifact_evidence_at_pr_intake(tmp_path, monkeypatch):
+    def git(repo, command, *args):
+        if command == "diff":
+            return b".github/workflows/release.yml\0webui/package-lock.json\0"
+        return b"b" * 40
+
+    monkeypatch.setattr(local, "_git", git)
+    monkeypatch.setattr(local, "_check_inputs", lambda *args: {})
+    policy = tmp_path / "policy.md"
+    policy.write_text("Current policy")
+    sha = "a" * 40
+    plan = local.plan_release_checks(tmp_path, sha)
+    assert plan["requiredEvidence"] == ["android-apk", "candidate-assembly", "inputs", "linux-native", "windows-x64"]
+    receipt = local.check_inputs(tmp_path, tmp_path, sha, policy=policy)
+    with pytest.raises(RuntimeError, match="android-apk, candidate-assembly, linux-native, windows-x64"):
+        local.verify_receipt(tmp_path, tmp_path, sha, receipt, policy, for_pr=True)

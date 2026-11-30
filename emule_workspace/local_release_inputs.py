@@ -298,6 +298,34 @@ def _identity(rust: Path, rust_sha: str, policy: Path | None) -> dict:
     }
 
 
+def plan_release_checks(workspace: Path, rust_sha: str) -> dict:
+    """Select affected release evidence from the exact proposed change range."""
+    if not re.fullmatch(r"[0-9a-f]{40}", rust_sha):
+        raise ValueError("Pass the proposed Rust commit as a full lowercase SHA")
+    rust = workspace / "repos/emulebb-rust"
+    base = _git(rust, "rev-parse", "refs/remotes/origin/main").decode().strip()
+    _git(rust, "merge-base", "--is-ancestor", base, rust_sha)
+    paths = _git(rust, "diff", "--name-only", "-z", base, rust_sha).decode().split("\0")
+    paths = sorted(path for path in paths if path)
+    evidence = {"inputs"}
+    for path in paths:
+        if path in {".github/workflows/release.yml", ".github/workflows/nightly.yml"} or path.startswith(
+            ("tools/release_publish", "tools/nightly_release"),
+        ):
+            evidence.update(("windows-x64", "linux-native", "android-apk", "candidate-assembly"))
+        elif path.startswith(("android/", "crates/emulebb-android/", "tools/check_release_apk")):
+            evidence.add("android-apk")
+        elif path.startswith("webui/"):
+            evidence.add("windows-x64")
+        elif path.startswith("packaging/"):
+            evidence.update(("windows-x64", "linux-native", "candidate-assembly"))
+        elif path in {"Cargo.toml", "Cargo.lock", "rust-toolchain.toml"} or (
+            path.startswith("crates/") and "/tests/" not in path
+        ):
+            evidence.update(("windows-x64", "linux-native", "android-apk"))
+    return {"rustSha": rust_sha, "baseSha": base, "changedPaths": paths, "requiredEvidence": sorted(evidence)}
+
+
 def check_inputs(workspace: Path, output: Path, rust_sha: str, *,
                  windows: Callable[[Path, dict], dict] | None = None, policy: Path | None = None) -> Path:
     """Record every requested check and issue a pass only after all have succeeded."""
@@ -343,7 +371,7 @@ def check_inputs(workspace: Path, output: Path, rust_sha: str, *,
 
 
 def verify_receipt(workspace: Path, output: Path, rust_sha: str, report: Path, policy: Path, *,
-                   require_windows: bool = False) -> None:
+                   require_windows: bool = False, for_pr: bool = False) -> None:
     """Fail if a requested local proof is stale, incomplete or has changed bytes."""
     if not re.fullmatch(r"[0-9a-f]{40}", rust_sha):
         raise ValueError("Pass the proposed Rust commit as a full lowercase SHA")
@@ -366,6 +394,14 @@ def verify_receipt(workspace: Path, output: Path, rust_sha: str, report: Path, p
     stages = receipt.get("stages", {})
     if stages.get("inputs", {}).get("status") != "passed":
         raise RuntimeError("Local release inputs did not pass")
+    if for_pr:
+        plan = plan_release_checks(workspace, rust_sha)
+        # Each evidence kind needs a verifier before it can satisfy PR intake.
+        missing = set(plan["requiredEvidence"]) - {"inputs", "windows-x64"}
+        if "windows-x64" in plan["requiredEvidence"] and stages.get("windows-x64", {}).get("status") != "passed":
+            missing.add("windows-x64")
+        if missing:
+            raise RuntimeError("PR intake still requires local evidence for " + ", ".join(sorted(missing)))
     windows = stages.get("windows-x64")
     if windows is None:
         if require_windows:
