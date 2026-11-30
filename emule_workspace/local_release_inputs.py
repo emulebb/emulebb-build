@@ -9,6 +9,7 @@ import os
 import platform
 import re
 import runpy
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -669,13 +670,28 @@ def qualify_windows(workspace: Path, output: Path, report: Path, evidence: dict,
              "--platform", "x64", "--verify-profile-ownership", "--render-webui", "--report-path", str(smoke_receipt)],
             cwd=root / "harness", env=environment, stdout=subprocess.DEVNULL, check=True, timeout=1800,
         )
-        proof = verify_local_windows_package(release_dir, smoke_receipt, version=version, channel="nightly", source={
-            "emulebbRust": rust_sha, "emulebbBuild": pins["EMULEBB_BUILD_REF"],
-            "emulebbBuildTests": pins["EMULEBB_BUILD_TESTS_REF"], "emulebbTooling": pins["EMULEBB_TOOLING_REF"],
-            "emulebbMiniupnp": pins["MINIUPNP_REF"], "emulebbLibpcpnatpmp": pins["PCPNATPMP_REF"],
-        })
-        return {
-            "package": (release_dir / proof["asset"]).relative_to(output).as_posix(),
-            "sha256": proof["sha256"], "packageManifestSha256": proof["packageManifestSha256"],
-            "sbomSha256": proof["sbomSha256"], "smoke": smoke_receipt.name, "smokeSha256": proof["smokeSha256"],
-        }
+        return _windows_package_evidence(output, release_dir, smoke_receipt, version, rust_sha, pins)
+
+
+def admit_windows_smoke(workspace: Path, output: Path, report: Path, evidence: dict,
+                        rust_sha: str, smoke: Path) -> dict:
+    """Check retained Windows smoke and package bytes against freshly resolved pins."""
+    retained = _safe_path(output / "reports/local-release-inputs", smoke.absolute())
+    cargo = tomllib.loads(_git(workspace / "repos/emulebb-rust", "show", f"{rust_sha}:Cargo.toml").decode())
+    version = f"{cargo['workspace']['package']['version']}.nightly.20000101.g{rust_sha}"
+    release_dir = _safe_path(output / "release", output / "release" / f"rust-v{version}")
+    staged = report.with_name("windows-x64-smoke.json")
+    shutil.copyfile(retained, staged)
+    return _windows_package_evidence(output, release_dir, staged, version, rust_sha, evidence["pins"])
+
+
+def _windows_package_evidence(output: Path, release_dir: Path, smoke: Path, version: str,
+                              rust_sha: str, pins: dict[str, str]) -> dict:
+    source = {**_release_materials(rust_sha, pins, "EMULEBB_BUILD_REF"),
+              "emulebbBuildTests": pins["EMULEBB_BUILD_TESTS_REF"]}
+    proof = verify_local_windows_package(release_dir, smoke, version=version, channel="nightly", source=source)
+    return {
+        "package": (release_dir / proof["asset"]).relative_to(output).as_posix(),
+        "sha256": proof["sha256"], "packageManifestSha256": proof["packageManifestSha256"],
+        "sbomSha256": proof["sbomSha256"], "smoke": smoke.name, "smokeSha256": proof["smokeSha256"],
+    }
