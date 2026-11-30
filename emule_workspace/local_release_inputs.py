@@ -29,7 +29,8 @@ from .local_release_linux import verify_local_linux_archive
 from .nightly_replay import REPOSITORIES
 from .platform_profiles import package_layout
 from .release_candidate import (
-    _checked_checkout, _read, package_sbom, verify_local_native_packages, verify_local_windows_package,
+    _checked_checkout, _read, package_sbom, verify_local_android_shells, verify_local_native_packages,
+    verify_local_windows_package,
 )
 from .release_workflow_contract import check_nightly, check_workflow, has_release_preflight
 from .workstreams import _safe_path
@@ -337,7 +338,7 @@ def plan_release_checks(workspace: Path, rust_sha: str) -> dict:
     paths = sorted(path for path in paths if path)
     evidence = {"inputs"}
     android = {"android-apk-admission", "android-apk-runtime"}
-    complete = android | {"native-release-packages", "oci-release-images", "candidate-assembly"}
+    complete = android | {"android-native-shells", "native-release-packages", "oci-release-images", "candidate-assembly"}
     for path in paths:
         if path in {
             "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "tools/ci-toolchain.json", "tools/requirements-ci.txt",
@@ -347,7 +348,7 @@ def plan_release_checks(workspace: Path, rust_sha: str) -> dict:
         ):
             evidence.update(complete)
         elif path.startswith(("android/", "crates/emulebb-android/")):
-            evidence.update(android)
+            evidence.update(android, {"android-native-shells"})
         elif path.startswith("webui/"):
             evidence.update(android, {"windows-x64"})
         elif path.startswith("crates/") and "/tests/" not in path:
@@ -362,6 +363,7 @@ def check_inputs(workspace: Path, output: Path, rust_sha: str, *,
                  apk: Callable[[dict], dict] | None = None, apk_runtime: tuple[Path, ...] = (),
                  native_release_dir: Path | None = None,
                  native_platform_dirs: tuple[tuple[str, Path], ...] = (),
+                 android_shell_dirs: tuple[tuple[str, Path], ...] = (),
                  oci_archives: tuple[tuple[str, Path], ...] = (),
                  oci_reports: tuple[tuple[str, str, Path], ...] = (),
                  policy: Path | None = None) -> Path:
@@ -387,6 +389,10 @@ def check_inputs(workspace: Path, output: Path, rust_sha: str, *,
     if apk_runtime:
         stages["android-apk-runtime"] = lambda: qualify_apk_runtime(
             workspace, output, receipt["stages"]["android-apk-admission"]["evidence"], apk_runtime,
+        )
+    if android_shell_dirs:
+        stages["android-native-shells"] = lambda: qualify_android_shells(
+            workspace, output, rust_sha, receipt["stages"]["inputs"]["evidence"], android_shell_dirs,
         )
     if native_release_dir is not None or native_platform_dirs:
         stages["native-release-packages"] = lambda: qualify_native_release_packages(
@@ -463,6 +469,14 @@ def verify_receipt(workspace: Path, output: Path, rust_sha: str, report: Path, p
         raise RuntimeError("Local release inputs did not pass")
     if for_pr and _check_inputs(workspace, output, rust_sha) != stages["inputs"]["evidence"]:
         raise RuntimeError("Local release input evidence differs from the selected sources and pins")
+    android_shells = stages.get("android-native-shells")
+    if android_shells is not None:
+        if android_shells.get("status") != "passed":
+            raise RuntimeError("Local Android native shell evidence did not pass")
+        expected = android_shells["evidence"]
+        directories = tuple((abi, output / path) for abi, path in expected["directories"].items())
+        if qualify_android_shells(workspace, output, rust_sha, stages["inputs"]["evidence"], directories) != expected:
+            raise RuntimeError("Local Android native shell evidence bytes changed")
     native_release = stages.get("native-release-packages")
     if native_release is not None:
         if native_release.get("status") != "passed":
@@ -534,7 +548,8 @@ def verify_receipt(workspace: Path, output: Path, rust_sha: str, report: Path, p
         # WHY: the portable Linux pair covers one CPU. A complete release
         # requires the verified package inventory and OCI proofs independently.
         satisfied = {"inputs"}
-        for stage in ("native-release-packages", "oci-release-images", "android-apk-admission", "android-apk-runtime"):
+        for stage in ("native-release-packages", "oci-release-images", "android-apk-admission", "android-apk-runtime",
+                      "android-native-shells"):
             if stages.get(stage) is not None:
                 satisfied.add(stage)
         if native_release is not None or stages.get("windows-x64", {}).get("status") == "passed":
@@ -600,6 +615,25 @@ def qualify_native_release_packages(workspace: Path, output: Path, rust_sha: str
                                                             source=source, channel="nightly")
         retained_dirs[platform] = release_dir.relative_to(output).as_posix()
     return {"releaseDirs": retained_dirs, "version": version, "platforms": platforms}
+
+
+def qualify_android_shells(workspace: Path, output: Path, rust_sha: str, inputs: dict,
+                            directories: tuple[tuple[str, Path], ...]) -> dict:
+    """Recheck the release-pinned shell producer, exact bundles and compile/ELF proofs."""
+    output = output.resolve()
+    selected = {abi: _safe_path(output, directory.absolute()) for abi, directory in directories}
+    if len(selected) != len(directories) or selected.keys() != android_package.TARGETS.keys():
+        raise RuntimeError("Local Android shell proof requires one directory per supported ABI")
+    version = _local_release_version(workspace / "repos/emulebb-rust", rust_sha)
+    source = _release_materials(rust_sha, inputs["pins"], "EMULEBB_BUILD_REF")
+    scratch = output / "tmp"
+    scratch.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=scratch, prefix="local-android-shell-") as temporary:
+        producer = Path(temporary) / "builder"
+        _checkout(workspace / "repos/emulebb-build", source["emulebbBuild"], producer)
+        packages = verify_local_android_shells(selected, version=version, source=source, producer_root=producer)
+    return {"directories": {abi: path.relative_to(output).as_posix() for abi, path in selected.items()},
+            "version": version, "packages": packages}
 
 
 def qualify_oci_release_images(workspace: Path, output: Path, rust_sha: str, inputs: dict, native: dict,

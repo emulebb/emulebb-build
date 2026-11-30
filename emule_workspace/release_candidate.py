@@ -249,7 +249,6 @@ def _android_packages(root: Path, context: CandidateContext) -> list[dict]:
     """Verify the Android shell archives and their compile and ELF evidence."""
     if context.channel != "nightly":
         return []
-    android_package.identity(context.version, context.channel, context.source["emulebbRust"])
     producer_root = context.producer_build_root
     if producer_root is None:
         if context.release_validator_build_sha not in (None, context.source["emulebbBuild"]):
@@ -258,22 +257,54 @@ def _android_packages(root: Path, context: CandidateContext) -> list[dict]:
     else:
         producer = _checked_checkout(producer_root, context.source["emulebbBuild"], "Android native shell producer")
         inputs = tool_inputs(producer / "emule_workspace/release_assets/android/toolchain.json")
+    return _verify_android_shells(dict.fromkeys(TARGETS, root), context.version, context.materials, inputs,
+                                  lambda value, label: _hosted(value, context, label))
+
+
+def verify_local_android_shells(directories: dict[str, Path], *, version: str, source: dict[str, str],
+                                producer_root: Path) -> list[dict]:
+    """Admit both exact local shell archives and preserve their compile-only scope."""
+    if directories.keys() != TARGETS.keys():
+        raise RuntimeError("Local Android shell proof requires both supported ABIs")
+    producer = _checked_checkout(producer_root, source["emulebbBuild"], "Android native shell producer")
+    inputs = tool_inputs(producer / "emule_workspace/release_assets/android/toolchain.json")
+
+    def local_origin(value: dict, label: str) -> None:
+        if value.get("origin") != "local-development" or "workflow" not in value or value["workflow"] is not None:
+            raise RuntimeError(f"{label} requires explicit local-development provenance")
+
+    for abi, root in directories.items():
+        for name in android_package.names(version, abi).values():
+            _local_native_file(root / name)
+    evidence = _verify_android_shells(directories, version, source, inputs, local_origin)
+    for item in evidence:
+        abi = item["abi"]
+        root = directories[abi]
+        names = android_package.names(version, abi)
+        item["artifacts"] = {name: _sha256(root / name) for name in names.values()}
+    return evidence
+
+
+def _verify_android_shells(directories: dict[str, Path], version: str, source: dict[str, str], inputs: dict,
+                           verify_origin: Callable[[dict, str], object]) -> list[dict]:
+    android_package.identity(version, "nightly", source["emulebbRust"])
     result = []
     for abi, (target, _machine) in TARGETS.items():
-        names = android_package.names(context.version, abi)
+        root = directories[abi]
+        names = android_package.names(version, abi)
         metadata, proof = _read(root / names["manifest"]), _read(root / names["proof"])
-        common = {"version": context.version, "channel": "nightly", "abi": abi,
+        common = {"version": version, "channel": "nightly", "abi": abi,
                   "target": target, "minApi": MIN_API, "pageSize": PAGE_SIZE,
                   "distribution": "native-shell",
                   "runtimeExecution": "not-run", "testCompilation": "workspace",
                   "testExecution": "not-run", "buildExecution": "cross", "sourceDirty": False,
                   "limitations": list(android_package.LIMITATIONS), "toolInputs": inputs}
         for value, label in ((metadata, names["manifest"]), (proof, names["proof"])):
-            _hosted(value, context, label)
+            verify_origin(value, label)
             if "experimental" in value:
                 raise RuntimeError(f"{label} uses retired qualification metadata")
             _fields(value, common, label)
-            _same(_material_commits(value.get("source")), context.materials, label + " source")
+            _same(_material_commits(value.get("source")), source, label + " source")
         _fields(metadata, {"schema": android_package.NATIVE_PACKAGE_SCHEMA, "package": "emulebb-rust",
                           "platform": "android-" + abi, "asset": names["archive"],
                           "sha256": _sha256(root / names["archive"]), "sbom": names["sbom"],
@@ -329,7 +360,7 @@ def _android_packages(root: Path, context: CandidateContext) -> list[dict]:
                 or any(not isinstance(item, dict) for item in bundled)
                 or {item.get("name") for item in bundled} != expected):
             raise RuntimeError("Android must bundle its exact non-system runtime closure")
-        ndk = tool_inputs()["assets"]["ndk"]
+        ndk = inputs["assets"]["ndk"]
         for library in bundled:
             _fields(library, {"path": "emulebb-rust/lib/libc++_shared.so",
                              "licensePath": "emulebb-rust/licenses/Android-NDK-NOTICE",

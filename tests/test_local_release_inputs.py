@@ -130,18 +130,18 @@ def test_release_workflow_changes_require_real_artifact_evidence_at_pr_intake(tm
     sha = "a" * 40
     plan = local.plan_release_checks(tmp_path, sha)
     assert plan["requiredEvidence"] == [
-        "android-apk-admission", "android-apk-runtime", "candidate-assembly", "inputs", "native-release-packages",
-        "oci-release-images", "windows-x64",
+        "android-apk-admission", "android-apk-runtime", "android-native-shells", "candidate-assembly", "inputs",
+        "native-release-packages", "oci-release-images", "windows-x64",
     ]
     receipt = local.check_inputs(tmp_path, tmp_path, sha, policy=policy)
     with pytest.raises(RuntimeError, match="PR intake still requires local evidence for "
-                       "android-apk-admission, android-apk-runtime, candidate-assembly, native-release-packages, "
+                       "android-apk-admission, android-apk-runtime, android-native-shells, candidate-assembly, native-release-packages, "
                        "oci-release-images, windows-x64"):
         local.verify_receipt(tmp_path, tmp_path, sha, receipt, policy, for_pr=True)
 
 
 COMPLETE_RELEASE = {"native-release-packages", "oci-release-images", "android-apk-admission",
-                    "android-apk-runtime", "candidate-assembly"}
+                    "android-apk-runtime", "android-native-shells", "candidate-assembly"}
 
 
 @pytest.mark.parametrize(("path", "required"), [
@@ -208,7 +208,8 @@ def test_native_inventory_is_reverified_and_does_not_stand_for_candidate_assembl
                 local.check_inputs(tmp_path, tmp_path, sha, native_platform_dirs=invalid, policy=policy)
     report = local.check_inputs(tmp_path, tmp_path, sha, policy=policy, **options)
     local.verify_receipt(tmp_path, tmp_path, sha, report, policy, require_windows=True)
-    with pytest.raises(RuntimeError, match="android-apk-admission, android-apk-runtime, candidate-assembly, oci-release-images$"):
+    with pytest.raises(RuntimeError, match="android-apk-admission, android-apk-runtime, android-native-shells, "
+                       "candidate-assembly, oci-release-images$"):
         local.verify_receipt(tmp_path, tmp_path, sha, report, policy, for_pr=True)
     smoke_paths[0].write_bytes(b"changed smoke")
     with pytest.raises(RuntimeError, match="native release package inventory bytes changed"):
@@ -297,6 +298,28 @@ def test_pr_receipt_rejects_changed_static_pin_evidence(tmp_path, monkeypatch):
         local.verify_receipt(tmp_path, tmp_path, "c" * 40, receipt, None, for_pr=True)
 
 
+def test_android_native_shell_receipt_rechecks_retained_paths(tmp_path, monkeypatch):
+    sha = "a" * 40
+    directories = tuple((abi, tmp_path / abi) for abi in local.android_package.TARGETS)
+    for _abi, directory in directories:
+        directory.mkdir()
+        (directory / "payload").write_bytes(b"retained archive")
+    monkeypatch.setattr(local, "_git", lambda *args: b"b" * 40)
+    monkeypatch.setattr(local, "_check_inputs", lambda *args: {})
+
+    def verify(workspace, output, source, inputs, supplied):
+        assert (workspace, output, source, supplied) == (tmp_path, tmp_path, sha, directories)
+        return {"directories": {abi: path.name for abi, path in supplied},
+                "packages": [local._file_sha256(path / "payload") for _abi, path in supplied]}
+
+    monkeypatch.setattr(local, "qualify_android_shells", verify)
+    receipt = local.check_inputs(tmp_path, tmp_path, sha, android_shell_dirs=directories)
+    local.verify_receipt(tmp_path, tmp_path, sha, receipt, None)
+    (directories[0][1] / "payload").write_bytes(b"changed")
+    with pytest.raises(RuntimeError, match="native shell evidence bytes changed"):
+        local.verify_receipt(tmp_path, tmp_path, sha, receipt, None)
+
+
 @pytest.fixture
 def staged_apk(tmp_path, monkeypatch):
     output = tmp_path / "output"
@@ -375,7 +398,7 @@ def test_apk_admission_rehashes_data_and_never_satisfies_android_runtime(tmp_pat
     assert saved["stages"]["android-apk-admission"]["evidence"]["runtimeExecution"] == "not-run"
     assert saved["publicationEligible"] is False
     local.verify_receipt(tmp_path, output, sha, report, policy, require_apk=True)
-    with pytest.raises(RuntimeError, match="still requires local evidence for android-apk-runtime$"):
+    with pytest.raises(RuntimeError, match="still requires local evidence for android-apk-runtime, android-native-shells$"):
         local.verify_receipt(tmp_path, output, sha, report, policy, for_pr=True)
     for file, name in zip(files, ("apk", "manifest", "sbom"), strict=True):
         original = file.read_bytes()
@@ -399,7 +422,8 @@ def test_apk_runtime_rechecks_admission_and_retained_reports_at_pr_intake(tmp_pa
 
     monkeypatch.setattr(local, "qualify_apk_runtime", validate)
     report = local.check_inputs(tmp_path, output, sha, policy=policy, apk=admit, apk_runtime=(guest,))
-    local.verify_receipt(tmp_path, output, sha, report, policy, for_pr=True)
+    with pytest.raises(RuntimeError, match="still requires local evidence for android-native-shells$"):
+        local.verify_receipt(tmp_path, output, sha, report, policy, for_pr=True)
     guest.write_bytes(b"changed guest evidence")
     with pytest.raises(RuntimeError, match="Local Android runtime evidence bytes changed"):
         local.verify_receipt(tmp_path, output, sha, report, policy, for_pr=True)
