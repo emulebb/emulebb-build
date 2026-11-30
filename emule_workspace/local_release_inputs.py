@@ -34,7 +34,7 @@ from .release_candidate import (
     _checked_checkout, _read, package_sbom, verify_local_android_shells, verify_local_native_packages,
     verify_local_windows_package,
 )
-from .release_workflow_contract import check_nightly, check_workflow, has_release_preflight
+from .release_workflow_contract import check_nightly, check_workflow, has_apk_schema_preflight, has_release_preflight
 from .workstreams import CORE_REPOSITORY_FIELDS, _safe_path
 
 
@@ -190,7 +190,8 @@ def _check_inputs(workspace: Path, output: Path, rust_sha: str, *, local_image: 
     failures = []
     try:
         check_workflow(release, require_apk_admission="android-apk-admission" in base_release["jobs"],
-                       require_release_preflight=has_release_preflight(base_release))
+                       require_release_preflight=has_release_preflight(base_release),
+                       require_apk_schema_preflight=has_apk_schema_preflight(base_release))
     except RuntimeError as error:
         failures.append(str(error))
     try:

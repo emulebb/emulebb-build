@@ -27,6 +27,15 @@ RELEASE_PREFLIGHT_COMMAND = [
     "--tooling-repo", ".ci/emulebb-tooling", "--tooling-sha", "$EMULEBB_TOOLING_REF",
     "--prepared-image", "$EMULEBB_LINUX_PREPARED_IMAGE",
 ]
+APK_PREFLIGHT_CHECKOUTS = {
+    ".ci/emulebb-apk-builder": APK_BUILDER, ".ci/emulebb-apk-harness": APK_HARNESS,
+    ".ci/emulebb-release-validator": VALIDATOR,
+}
+APK_PREFLIGHT_ARGUMENTS = [
+    "--apk-builder-repo", ".ci/emulebb-apk-builder", "--apk-builder-sha", "$EMULEBB_APK_BUILD_REF",
+    "--apk-harness-repo", ".ci/emulebb-apk-harness", "--apk-harness-sha", "$EMULEBB_APK_BUILD_TESTS_REF",
+    "--validator-repo", ".ci/emulebb-release-validator", "--validator-sha", "$EMULEBB_RELEASE_VALIDATOR_REF",
+]
 NATIVE = {**NATIVE_CODE, ".ci/emulebb-build": PRODUCER, ".ci/emulebb-tooling": TOOLING}
 SMOKE = {".ci/emulebb-build-tests": HARNESS, ".ci/emulebb-tooling": TOOLING}
 APK = {**NATIVE, ".ci/emulebb-build": APK_BUILDER}
@@ -75,8 +84,15 @@ def has_release_preflight(workflow: dict) -> bool:
     return any(RELEASE_PREFLIGHT_SCRIPT in step.get("run", "") for step in source.get("steps", ()))
 
 
+def has_apk_schema_preflight(workflow: dict) -> bool:
+    """Identify the common source gate's signed APK source contract."""
+    source = workflow.get("jobs", {}).get("verify-source", {})
+    return any(RELEASE_PREFLIGHT_SCRIPT in step.get("run", "") and "--apk-builder-repo" in step["run"]
+               for step in source.get("steps", ()))
+
+
 def check_workflow(workflow: dict, *, require_apk_admission: bool = False,
-                   require_release_preflight: bool = False) -> None:
+                   require_release_preflight: bool = False, require_apk_schema_preflight: bool = False) -> None:
     """Require each support checkout to consume its intended immutable pin."""
     jobs = workflow.get("jobs", {})
     checkouts = CHECKOUTS
@@ -91,14 +107,20 @@ def check_workflow(workflow: dict, *, require_apk_admission: bool = False,
         }
     pin_names = {pin for checkouts in CHECKOUTS.values() for _, pin in checkouts.values()}
     errors = []
-    if require_release_preflight or has_release_preflight(workflow):
-        checkouts = {**checkouts, "verify-source": RELEASE_PREFLIGHT_CHECKOUTS}
+    apk_preflight = require_apk_schema_preflight or has_apk_schema_preflight(workflow)
+    if apk_preflight or require_release_preflight or has_release_preflight(workflow):
+        expected_checkouts = dict(RELEASE_PREFLIGHT_CHECKOUTS)
+        expected_command = list(RELEASE_PREFLIGHT_COMMAND)
+        if apk_preflight:
+            expected_checkouts.update(APK_PREFLIGHT_CHECKOUTS)
+            expected_command.extend(APK_PREFLIGHT_ARGUMENTS)
+        checkouts = {**checkouts, "verify-source": expected_checkouts}
         dependencies = {**dependencies, "verify-source": {"prepare"}}
         pin_names.add("EMULEBB_LINUX_PREPARED_IMAGE")
         source = jobs.get("verify-source", {})
         commands = [step for step in source.get("steps", ()) if RELEASE_PREFLIGHT_SCRIPT in step.get("run", "")]
         if (source.get("if") or source.get("continue-on-error") or len(commands) != 1
-                or not _matches_preflight(commands[0])):
+                or not _matches_preflight(commands[0], expected_command)):
             errors.append("verify-source: must run the exact release input gate before packaging")
     for name, job in jobs.items():
         steps = job.get("steps", ())
@@ -150,12 +172,12 @@ def check_workflow(workflow: dict, *, require_apk_admission: bool = False,
         raise RuntimeError("Release workflow contract failed:\n" + "\n".join(errors))
 
 
-def _matches_preflight(step: dict) -> bool:
+def _matches_preflight(step: dict, expected: list[str]) -> bool:
     try:
         command = shlex.split(step["run"])
     except ValueError:
         return False
-    return (command == RELEASE_PREFLIGHT_COMMAND and not step.get("if") and not step.get("continue-on-error")
+    return (command == expected and not step.get("if") and not step.get("continue-on-error")
             and step.get("env", {}).get("EXPECTED_SOURCE_SHA") == "${{ needs.prepare.outputs.source_sha }}")
 
 

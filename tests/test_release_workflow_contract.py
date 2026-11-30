@@ -3,7 +3,8 @@ import shlex
 import pytest
 
 from emule_workspace.release_workflow_contract import (
-    CHECKOUTS, RELEASE_PREFLIGHT_CHECKOUTS, RELEASE_PREFLIGHT_COMMAND, REQUIRED_DEPENDENCIES, check_nightly,
+    APK_PREFLIGHT_ARGUMENTS, APK_PREFLIGHT_CHECKOUTS, CHECKOUTS, RELEASE_PREFLIGHT_CHECKOUTS, RELEASE_PREFLIGHT_COMMAND,
+    REQUIRED_DEPENDENCIES, check_nightly,
     check_workflow,
 )
 
@@ -67,21 +68,40 @@ def test_existing_apk_admission_cannot_be_removed_from_a_proposed_workflow():
         check_workflow(workflow, require_apk_admission=True)
 
 
-def test_release_preflight_is_unconditional_and_consumes_the_effective_pins():
+@pytest.mark.parametrize("apk_schema", [False, True])
+def test_release_preflight_is_unconditional_and_consumes_the_effective_pins(apk_schema):
     workflow = draft_release()
+    checkouts = dict(RELEASE_PREFLIGHT_CHECKOUTS)
+    arguments = list(RELEASE_PREFLIGHT_COMMAND)
+    if apk_schema:
+        checkouts.update(APK_PREFLIGHT_CHECKOUTS)
+        arguments.extend(APK_PREFLIGHT_ARGUMENTS)
     source = workflow["jobs"]["verify-source"] = {"needs": "prepare", "steps": [
         {"uses": "actions/checkout@fixture", "with": {
             "repository": f"emulebb/{repo}", "path": path, "ref": "${{ env." + pin + " }}",
             "persist-credentials": False,
-        }} for path, (repo, pin) in RELEASE_PREFLIGHT_CHECKOUTS.items()
+        }} for path, (repo, pin) in checkouts.items()
     ]}
     command = {
         "run": " ".join(f'"{arg}"' if arg.startswith("$") else shlex.quote(arg)
-                        for arg in RELEASE_PREFLIGHT_COMMAND),
+                        for arg in arguments),
         "env": {"EXPECTED_SOURCE_SHA": "${{ needs.prepare.outputs.source_sha }}"},
     }
     source["steps"].append(command)
-    check_workflow(workflow, require_release_preflight=True)
+    check_workflow(workflow, require_release_preflight=True, require_apk_schema_preflight=apk_schema)
+    if apk_schema:
+        checkout = next(step["with"] for step in source["steps"]
+                        if step.get("with", {}).get("path") == ".ci/emulebb-apk-builder")
+        original = checkout["ref"]
+        checkout["ref"] = "${{ env.EMULEBB_BUILD_REF }}"
+        with pytest.raises(RuntimeError, match="APK_BUILD_REF"):
+            check_workflow(workflow, require_apk_schema_preflight=True)
+        checkout["ref"] = original
+        original = command["run"]
+        command["run"] = shlex.join(RELEASE_PREFLIGHT_COMMAND)
+        with pytest.raises(RuntimeError, match="must run the exact release input gate"):
+            check_workflow(workflow, require_apk_schema_preflight=True)
+        command["run"] = original
     command["continue-on-error"] = True
     with pytest.raises(RuntimeError, match="must run the exact release input gate"):
         check_workflow(workflow, require_release_preflight=True)
