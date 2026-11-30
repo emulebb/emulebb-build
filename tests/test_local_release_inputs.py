@@ -4,6 +4,7 @@ from pathlib import Path
 import pytest
 
 from emule_workspace import local_release_inputs as local
+from emule_workspace.android_release_contract import _apk_manifest_schemas, _harness_schema, check_apk_manifest_contract
 
 
 @pytest.mark.parametrize("expression, declaration", [
@@ -22,16 +23,41 @@ def _admit_payload():
 def other():
     return "emulebb.android.apk-package/2"
 '''
-    assert local._apk_manifest_schemas(producer.encode()) == {"emulebb.android.apk-package/1"}
-    assert local._harness_schema(harness.encode()) == "emulebb.android.apk-package/1"
+    assert _apk_manifest_schemas(producer.encode()) == {"emulebb.android.apk-package/1"}
+    assert _harness_schema(harness.encode()) == "emulebb.android.apk-package/1"
 
 
 def test_apk_release_validator_uses_its_own_pinned_package_schema():
     call = b'def verify_apk():\n    _fields(metadata, {"schema": APK_PACKAGE_SCHEMA}, "APK producer")\n'
     schema = "emulebb.android.apk-package/2"
-    assert local._apk_manifest_schemas(call, package_schema=schema) == set()
-    assert local._apk_manifest_schemas(b"from .android_apk import APK_PACKAGE_SCHEMA\n" + call,
-                                       package_schema=schema) == {schema}
+    assert _apk_manifest_schemas(call, package_schema=schema) == set()
+    assert _apk_manifest_schemas(b"from .android_apk import APK_PACKAGE_SCHEMA\n" + call,
+                                 package_schema=schema) == {schema}
+
+
+@pytest.mark.parametrize("fault", [None, "producer", "validator"])
+def test_signed_apk_preflight_checks_the_three_independent_revisions(fault):
+    one, two = "emulebb.android.apk-package/1", "emulebb.android.apk-package/2"
+    producer, harness, validator = (digit * 40 for digit in "abc")
+    builder, tests = "emulebb-build", "emulebb-build-tests"
+    package = "emule_workspace/android_apk.py"
+    inputs = {
+        (builder, producer, package): repr({"schema": two if fault == "producer" else one}).encode(),
+        (tests, harness, "emule_test_harness/android_apk_lifecycle.py"): f"def admit_payload():\n    return {one!r}\n".encode(),
+        (builder, validator, package): repr({"schema": two if fault == "validator" else one}).encode(),
+        (builder, validator, "emule_workspace/android_apk_candidate.py"):
+            b'from .android_apk import APK_PACKAGE_SCHEMA\nvalue = {"schema": APK_PACKAGE_SCHEMA}\n',
+    }
+
+    def check():
+        return check_apk_manifest_contract(producer_sha=producer, harness_sha=harness, validator_sha=validator,
+                                           read=lambda *parts: inputs[parts])
+
+    if fault is None:
+        assert check() == one
+    else:
+        with pytest.raises(RuntimeError, match="APK release validator .*Builder"):
+            check()
 
 
 def test_download_renderer_exercises_the_pinned_format(monkeypatch):
