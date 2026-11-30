@@ -279,6 +279,26 @@ def test_apk_admission_rehashes_data_and_never_satisfies_android_runtime(tmp_pat
         file.write_bytes(original)
 
 
+def test_apk_runtime_rechecks_admission_and_retained_reports_at_pr_intake(tmp_path, staged_apk, monkeypatch):
+    output, sha, files, _, admit = staged_apk
+    policy = tmp_path / "policy.md"
+    policy.write_text("Current policy", encoding="utf-8")
+    guest = output / "guest-validation.json"
+    guest.write_bytes(b"runtime evidence from fixture")
+
+    def validate(workspace, managed_output, admission, reports):
+        assert managed_output == output and reports == (guest,)
+        assert admission["apkSha256"] == local._file_sha256(files[0])
+        return {"reports": [{"path": guest.name, "sha256": local._file_sha256(guest)}]}
+
+    monkeypatch.setattr(local, "qualify_apk_runtime", validate)
+    report = local.check_inputs(tmp_path, output, sha, policy=policy, apk=admit, apk_runtime=(guest,))
+    local.verify_receipt(tmp_path, output, sha, report, policy, for_pr=True)
+    guest.write_bytes(b"changed guest evidence")
+    with pytest.raises(RuntimeError, match="Local Android runtime evidence bytes changed"):
+        local.verify_receipt(tmp_path, output, sha, report, policy, for_pr=True)
+
+
 @pytest.mark.parametrize("key, value, message", [
     ("origin", "github-actions", "local-development provenance"),
     ("workflow", {"runId": "1"}, "local-development provenance"),

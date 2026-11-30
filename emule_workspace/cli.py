@@ -3003,11 +3003,14 @@ def assemble_emulebb_rust_release_ci(*, release_version: str, assets_dir: Path,
 @click.option("--apk-manifest-sha256", help="Independent staged APK manifest SHA-256.")
 @click.option("--apk-sha256", help="Independent staged APK payload SHA-256.")
 @click.option("--apk-version-code", type=click.IntRange(1, 2_100_000_000), help="Independent Android version code.")
+@click.option("--apk-runtime-report", type=click.Path(path_type=Path, exists=True, dir_okay=False), multiple=True,
+              help="Verify an owned local APK runtime report. Supply all seven Android API reports.")
 @click.option("--plan-only", is_flag=True, help="List required local PR evidence without running checks.")
 def check_rust_release_inputs(*, rust_sha: str, windows_x64: bool, windows_smoke: Path | None, linux_native: bool,
                               linux_proof: tuple[tuple[Path, Path], ...], plan_only: bool,
                               apk_manifest: Path | None, apk_manifest_sha256: str | None,
                               apk_sha256: str | None, apk_version_code: int | None,
+                              apk_runtime_report: tuple[Path, ...],
                               workspace_options: WorkspaceOptions, layout) -> None:
     """Check the exact proposed Rust release inputs without starting a GitHub workflow."""
     from .local_release_inputs import (
@@ -3045,6 +3048,8 @@ def check_rust_release_inputs(*, rust_sha: str, windows_x64: bool, windows_smoke
         apk_requested = any(value is not None for value in apk_options)
         if apk_requested and any(value is None for value in apk_options):
             raise click.UsageError("Use --apk-manifest, --apk-manifest-sha256, --apk-sha256 and --apk-version-code together")
+        if apk_runtime_report and not apk_requested:
+            raise click.UsageError("Use --apk-runtime-report with the admission options for the same APK")
         if windows_x64 and windows_smoke is not None:
             raise click.UsageError("Use either --windows-x64 or --windows-smoke")
         if linux_native and linux_proof:
@@ -3058,7 +3063,7 @@ def check_rust_release_inputs(*, rust_sha: str, windows_x64: bool, windows_smoke
                             windows=windows_runner if windows_x64 or windows_smoke is not None else None,
                             linux=linux_proof,
                             linux_build=linux_runner if linux_native else None,
-                            apk=apk_runner if apk_requested else None,
+                            apk=apk_runner if apk_requested else None, apk_runtime=apk_runtime_report,
                             policy=layout.tooling_repo_root / "docs/reference/DELIVERY-POLICY.md")
     except (click.ClickException, OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         for note in getattr(error, "__notes__", ()):

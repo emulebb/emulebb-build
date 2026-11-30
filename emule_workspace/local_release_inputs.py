@@ -311,7 +311,8 @@ def _identity(rust: Path, rust_sha: str, policy: Path | None) -> dict:
         "baseSha": _git(rust, "rev-parse", "refs/remotes/origin/main").decode().strip(),
         "deliveryPolicySha256": _file_sha256(policy) if policy is not None else None,
         "checkers": {name: _file_sha256(source_dir / name) for name in (
-            "cli.py", "local_release_inputs.py", "local_release_linux.py", "local_release_linux_driver.py",
+            "android_apk_candidate.py", "cli.py", "local_release_apk_runtime.py", "local_release_inputs.py",
+            "local_release_linux.py", "local_release_linux_driver.py",
             "local_release_native_driver.py", "release_candidate.py", "release_workflow_contract.py",
         )},
         "python": platform.python_version(),
@@ -356,10 +357,13 @@ def check_inputs(workspace: Path, output: Path, rust_sha: str, *,
                  windows: Callable[[Path, dict], dict] | None = None,
                  linux: tuple[tuple[Path, Path], ...] = (),
                  linux_build: Callable[[dict], tuple[tuple[Path, Path], ...]] | None = None,
-                 apk: Callable[[dict], dict] | None = None, policy: Path | None = None) -> Path:
+                 apk: Callable[[dict], dict] | None = None, apk_runtime: tuple[Path, ...] = (),
+                 policy: Path | None = None) -> Path:
     """Record every requested check and issue a pass only after all have succeeded."""
     if not re.fullmatch(r"[0-9a-f]{40}", rust_sha):
         raise ValueError("Pass the proposed Rust commit as a full lowercase SHA")
+    if apk_runtime and apk is None:
+        raise ValueError("Local Android runtime reports require admission of the same APK")
     rust = workspace / "repos/emulebb-rust"
     report = output / "reports" / "local-release-inputs" / f"{rust_sha[:12]}-{uuid4().hex[:12]}" / "report.json"
     report.parent.mkdir(parents=True)
@@ -369,6 +373,10 @@ def check_inputs(workspace: Path, output: Path, rust_sha: str, *,
         stages["windows-x64"] = lambda: windows(report, receipt["stages"]["inputs"]["evidence"])
     if apk is not None:
         stages["android-apk-admission"] = lambda: apk(receipt["stages"]["inputs"]["evidence"])
+    if apk_runtime:
+        stages["android-apk-runtime"] = lambda: qualify_apk_runtime(
+            workspace, output, receipt["stages"]["android-apk-admission"]["evidence"], apk_runtime,
+        )
     if linux or linux_build is not None:
         def qualify_linux() -> dict:
             inputs = receipt["stages"]["inputs"]["evidence"]
@@ -460,6 +468,22 @@ def verify_receipt(workspace: Path, output: Path, rust_sha: str, report: Path, p
                 raise RuntimeError(f"Local Android APK {key} bytes changed")
     elif require_apk:
         raise RuntimeError("The selected changes require local Android APK admission")
+    apk_runtime = stages.get("android-apk-runtime")
+    if apk_runtime is not None:
+        if apk is None or apk_runtime.get("status") != "passed":
+            raise RuntimeError("Local Android runtime qualification requires passed APK admission and runtime evidence")
+        admission = apk["evidence"]
+        actual_admission = admit_local_apk(
+            workspace, output, rust_sha, stages["inputs"]["evidence"],
+            manifest=output / admission["manifest"], manifest_sha256=admission["manifestSha256"],
+            apk_sha256=admission["apkSha256"], version_code=admission["versionCode"],
+        )
+        if actual_admission != admission:
+            raise RuntimeError("Local Android runtime admission differs from the retained APK")
+        expected = apk_runtime["evidence"]
+        paths = tuple(output / item["path"] for item in expected["reports"])
+        if qualify_apk_runtime(workspace, output, actual_admission, paths) != expected:
+            raise RuntimeError("Local Android runtime evidence bytes changed")
     if for_pr:
         plan = plan_release_checks(workspace, rust_sha)
         # Each evidence kind needs a verifier before it can satisfy PR intake.
@@ -468,6 +492,8 @@ def verify_receipt(workspace: Path, output: Path, rust_sha: str, report: Path, p
             satisfied.add("linux-native")
         if apk is not None:
             satisfied.add("android-apk-admission")
+        if apk_runtime is not None:
+            satisfied.add("android-apk-runtime")
         missing = set(plan["requiredEvidence"]) - satisfied
         if "windows-x64" in plan["requiredEvidence"] and stages.get("windows-x64", {}).get("status") != "passed":
             missing.add("windows-x64")
@@ -490,6 +516,18 @@ def verify_receipt(workspace: Path, output: Path, rust_sha: str, report: Path, p
         (sbom, "sbomSha256"), (smoke, "smokeSha256"),
     )):
         raise RuntimeError("Local Windows package or smoke receipt bytes changed")
+
+
+def qualify_apk_runtime(workspace: Path, output: Path, admission: dict, reports: tuple[Path, ...]) -> dict:
+    """Recheck the retained owned guest reports with the admitted APK's pinned Harness."""
+    from .local_release_apk_runtime import verify_local_apk_runtime
+
+    scratch_root = output / "tmp"
+    scratch_root.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=scratch_root, prefix="local-apk-runtime-") as temporary:
+        harness = Path(temporary) / "harness"
+        _checkout(workspace / "repos/emulebb-build-tests", admission["harnessSha"], harness)
+        return verify_local_apk_runtime(output, admission, harness, reports)
 
 
 def qualify_linux_artifacts(workspace: Path, output: Path, rust_sha: str, inputs: dict,
