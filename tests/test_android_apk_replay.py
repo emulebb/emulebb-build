@@ -45,7 +45,7 @@ def test_artifact_envelope_digest_and_flat_inventory_are_verified_before_use(tmp
 
 
 @pytest.mark.parametrize("legacy_metadata", [False, True])
-@pytest.mark.parametrize("fault", [None, "original-run", "producer-job", "manifest", "support-pin", "schema-generation"])
+@pytest.mark.parametrize("fault", [None, "original-run", "producer-job", "manifest", "support-pin", "unknown-schema"])
 def test_replay_admits_original_authority_then_calls_existing_guest_with_distinct_executor(
         apk_evidence, tmp_path, monkeypatch, fault, legacy_metadata):
     root, original, metadata, _proof, _save = apk_evidence
@@ -53,8 +53,10 @@ def test_replay_admits_original_authority_then_calls_existing_guest_with_distinc
     original = replace(original, workflow={**original.workflow, "repository": repository,
         "workflowSha": original.source["emulebbRust"]})
     metadata["workflow"] = dict(original.workflow)
-    if legacy_metadata != (fault == "schema-generation"):
+    if legacy_metadata:
         metadata.update(schema="emulebb.android.apk-package/1", experimental=True)
+    if fault == "unknown-schema":
+        metadata["schema"] = "unknown"
     names = public_names(original.version)
     (root / names["manifest"]).write_text(json.dumps(metadata))
     checksum = release._sha256(root / names["manifest"])
@@ -71,16 +73,19 @@ def test_replay_admits_original_authority_then_calls_existing_guest_with_distinc
     monkeypatch.setattr(release, "_emulebb_rust_package_provenance", lambda *args: {"source": {name: {"commit": sha} for name, sha in current_materials.items()}})
     monkeypatch.setattr(release, "_emulebb_rust_workspace_version", lambda _: original.version.split(".nightly.")[0])
     artifacts = [{"name": name} for name in ("emulebb-rust-android-apk-payload", "emulebb-rust-android-developer-payload-x86_64")]
-    peer_name = "Experimental Android developer bundle" if legacy_metadata else "Android native shell archive"
     def github(endpoint):
         if "/jobs?" in endpoint:
-            return {"total_count": 2, "jobs": [{"name": name, "status": "completed", "conclusion": "failure" if fault == "producer-job" else "success"}
+            assert f"/attempts/{original.workflow['runAttempt']}/jobs?" in endpoint
+            return {"total_count": 2, "jobs": [{"name": name, "status": "completed",
+                "conclusion": "failure" if fault == "producer-job" else "success",
+                "run_attempt": int(original.workflow["runAttempt"]),
+                "run_id": int(original.workflow["runId"]), "head_sha": source_sha}
                 for name in ("Build and optionally publish nightly / Signed universal Android application",
-                             f"Build and optionally publish nightly / {peer_name} (x86_64)")]}
+                             "Build and optionally publish nightly / Android native shell archive (x86_64)")]}
         if "/artifacts?" in endpoint: return {"total_count": 2, "artifacts": artifacts}
         return {"head_sha": "0" * 40 if fault == "original-run" else source_sha,
             "repository": {"full_name": repository}, "head_repository": {"full_name": repository},
-            "path": ".github/workflows/nightly.yml", "status": "completed", "run_attempt": int(original.workflow["runAttempt"])}
+            "path": ".github/workflows/nightly.yml", "status": "completed", "run_attempt": int(original.workflow["runAttempt"]) + 2}
     monkeypatch.setattr(replay, "_github_json", github)
     def download(artifact, destination, **kwargs):
         destination.mkdir()

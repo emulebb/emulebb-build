@@ -204,18 +204,6 @@ def diagnose(layout, *, producer_run_id: str, producer_source_sha: str, manifest
             or run.get("path") != ".github/workflows/nightly.yml" or run.get("status") != "completed"
             or type(run.get("run_attempt")) is not int or run["run_attempt"] <= 0):
         raise RuntimeError("Diagnostic producer must be a completed exact-source official Nightly run")
-    jobs = _github_json(f"repos/{repository}/actions/runs/{producer_run_id}/jobs?filter=all&per_page=100")
-    successful_jobs = {job.get("name") for job in jobs.get("jobs", [])
-        if job.get("status") == "completed" and job.get("conclusion") == "success"}
-    peer_jobs = successful_jobs & {
-        "Build and optionally publish nightly / Android native shell archive (x86_64)",
-        "Build and optionally publish nightly / Experimental Android developer bundle (x86_64)",
-    }
-    if (type(jobs.get("total_count")) is not int or jobs["total_count"] > 100
-            or "Build and optionally publish nightly / Signed universal Android application" not in successful_jobs
-            or len(peer_jobs) != 1):
-        raise RuntimeError("Diagnostic original APK and peer producer jobs must have succeeded")
-    legacy_metadata = "Build and optionally publish nightly / Android native shell archive (x86_64)" not in peer_jobs
     listing = _github_json(f"repos/{repository}/actions/runs/{producer_run_id}/artifacts?per_page=100")
     if type(listing.get("total_count")) is not int or listing["total_count"] > 100:
         raise RuntimeError("Diagnostic artifact inventory exceeds its bound")
@@ -236,6 +224,27 @@ def diagnose(layout, *, producer_run_id: str, producer_source_sha: str, manifest
     if len(manifests) != 1 or release._sha256(manifests[0]) != manifest_sha256:
         raise RuntimeError("Diagnostic APK receipt differs from the independently selected manifest hash")
     metadata = _read(manifests[0])
+    # WHY: an emulator retry keeps the original bytes. Use the independently
+    # hashed receipt's producing attempt and verify that attempt on GitHub.
+    attempt = metadata.get("workflow", {}).get("runAttempt", "")
+    if (not isinstance(attempt, str) or re.fullmatch(r"[1-9][0-9]{0,8}", attempt) is None
+            or int(attempt) > run["run_attempt"]):
+        raise RuntimeError("Diagnostic APK receipt has no valid producing attempt")
+    jobs = _github_json(f"repos/{repository}/actions/runs/{producer_run_id}/attempts/{attempt}/jobs?per_page=100")
+    successful_jobs = {job.get("name") for job in jobs.get("jobs", [])
+        if job.get("status") == "completed" and job.get("conclusion") == "success"
+        and job.get("run_attempt") == int(attempt) and str(job.get("run_id")) == producer_run_id
+        and job.get("head_sha") == producer_source_sha}
+    peer_jobs = successful_jobs & {
+        "Build and optionally publish nightly / Android native shell archive (x86_64)",
+        "Build and optionally publish nightly / Experimental Android developer bundle (x86_64)",
+    }
+    if (type(jobs.get("total_count")) is not int or jobs["total_count"] > 100
+            or "Build and optionally publish nightly / Signed universal Android application" not in successful_jobs
+            or len(peer_jobs) != 1):
+        raise RuntimeError("Diagnostic original APK and peer producer jobs must have succeeded")
+    # Display names can change without changing the immutable package schema.
+    legacy_metadata = metadata.get("schema") == "emulebb.android.apk-package/1"
     # WHY: the caller selected this exact immutable receipt hash independently.
     # It binds the original version/code; source-owned pins and GitHub's run
     # authority below remain independent of every declaration inside that file.
@@ -247,7 +256,7 @@ def diagnose(layout, *, producer_run_id: str, producer_source_sha: str, manifest
     if {item.name for item in payload.iterdir()} != {names["apk"], names["manifest"], names["sbom"]}:
         raise RuntimeError("Diagnostic APK artifact inventory is not canonical")
     original_workflow = {"repository": repository, "runId": producer_run_id,
-        "runAttempt": str(run["run_attempt"]), "workflowSha": producer_source_sha}
+        "runAttempt": attempt, "workflowSha": producer_source_sha}
     original = CandidateContext(version, "nightly", {**materials, "emulebbBuild": pins["emulebbBuild"],
         "emulebbBuildTests": pins["emulebbBuildTests"]}, original_workflow,
         apk_sources=ApkSourceContext(pins["apkBuild"], pins["emulebbBuildTests"]),
