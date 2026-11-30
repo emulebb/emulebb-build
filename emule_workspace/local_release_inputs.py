@@ -311,7 +311,8 @@ def _identity(rust: Path, rust_sha: str, policy: Path | None) -> dict:
         "baseSha": _git(rust, "rev-parse", "refs/remotes/origin/main").decode().strip(),
         "deliveryPolicySha256": _file_sha256(policy) if policy is not None else None,
         "checkers": {name: _file_sha256(source_dir / name) for name in (
-            "android_apk_candidate.py", "cli.py", "local_release_apk_runtime.py", "local_release_inputs.py",
+            "android_apk_candidate.py", "android_apk_qualification.py", "android_toolchain.py", "cli.py",
+            "local_release_android.py", "local_release_apk_runtime.py", "local_release_inputs.py",
             "local_release_linux.py", "local_release_linux_driver.py",
             "local_release_native_driver.py", "release_candidate.py", "release_workflow_contract.py",
         )},
@@ -527,7 +528,8 @@ def qualify_apk_runtime(workspace: Path, output: Path, admission: dict, reports:
     with tempfile.TemporaryDirectory(dir=scratch_root, prefix="local-apk-runtime-") as temporary:
         harness = Path(temporary) / "harness"
         _checkout(workspace / "repos/emulebb-build-tests", admission["harnessSha"], harness)
-        return verify_local_apk_runtime(output, admission, harness, reports)
+        executor_sha = _git(Path(__file__).resolve().parents[1], "rev-parse", "HEAD").decode().strip()
+        return verify_local_apk_runtime(output, admission, harness, reports, executor_sha=executor_sha)
 
 
 def qualify_linux_artifacts(workspace: Path, output: Path, rust_sha: str, inputs: dict,

@@ -1,6 +1,7 @@
 """Hosted guest validation shares the local owner and exposes only public proof."""
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -80,6 +81,182 @@ def test_apk_guest_mounts_only_the_pinned_openapi_contract(tmp_path, monkeypatch
     assert f"type=bind,source={contract},target=/rest-api-openapi.yaml,readonly" in arguments
     assert "EMULEBB_REST_OPENAPI_CONTRACT_PATH=/rest-api-openapi.yaml" in arguments
     assert all(f"source={tooling}," not in argument for argument in arguments)
+
+
+@pytest.fixture
+def local_apk_guest(tmp_path, monkeypatch):
+    from emule_workspace import android_apk_candidate, android_apk_qualification, release, release_candidate
+    from emule_workspace.android_apk import public_names
+
+    workspace, output = tmp_path / "workspace", tmp_path / "output"
+    run = output / "tmp/local-apk-qualification-fixture"
+    harness, tooling, rust = run / "harness", run / "tooling", workspace / "repos/emulebb-rust"
+    (harness / "scripts").mkdir(parents=True)
+    (harness / "scripts/probe-android-emulator.py").touch()
+    openapi = tooling / "docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml"
+    openapi.parent.mkdir(parents=True)
+    openapi.write_text("openapi: 3.1.0", encoding="utf-8")
+    apk, peer = output / "packages/apk", output / "packages/android-apk-peer/peer"
+    apk.mkdir(parents=True)
+    peer.mkdir(parents=True)
+    rust.mkdir(parents=True)
+    layout = SimpleNamespace(output_root=output, tests_repo_root=harness, tooling_repo_root=tooling,
+                             emulebb_rust_repo_root=rust)
+    materials = dict(zip(("emulebbRust", "emulebbBuild", "emulebbTooling", "emulebbMiniupnp", "emulebbLibpcpnatpmp"),
+                         (char * 40 for char in "abcde"), strict=True))
+    executor, harness_sha = "1" * 40, "2" * 40
+    source = {"build": {"commit": executor}, "harness": {"commit": harness_sha}}
+    version = "0.1.0-beta.2.nightly.20000101.gaaaaaaa"
+    names = public_names(version)
+    identity = {"sourceRevision": materials["emulebbRust"], "version": version, "channel": "nightly"}
+    metadata = {"apk": {"path": names["apk"], "sha256": "a" * 64}, "signerSha256": "b" * 64,
+                "versionCode": 1, "buildIdentity": identity, "origin": "local-development", "workflow": None,
+                "status": "passed", "debug": False, "sourceDirty": False, "runtimeExecution": "not-run",
+                "source": {key: {"commit": sha} for key, sha in materials.items()}}
+    recheck = Mock()
+    payload = subject.LocalApkGuestPayload(
+        metadata=metadata, payload=apk, manifest_name=names["manifest"], manifest_sha256="c" * 64,
+        peer=peer, peer_manifest_sha256="d" * 64, producer_source=materials, executor_build_sha=executor,
+        harness_sha=harness_sha, openapi_sha256=subject.sha256(openapi), recheck=recheck,
+    )
+    origin = Mock(return_value={"origin": "local-development", "workflow": None})
+    monkeypatch.setattr(release, "_emulebb_rust_artifact_origin", origin)
+    monkeypatch.setattr(config, "resolve_required_workspace_roots", lambda: (workspace, output))
+    monkeypatch.setattr(subject, "_guest_sources", lambda layout: source)
+    monkeypatch.setattr(release_candidate, "_checked_checkout", Mock())
+    hosted_gate = Mock(side_effect=AssertionError("local code must not invoke hosted authority"))
+    monkeypatch.setattr(android_apk_candidate, "apk_contract", hosted_gate)
+    monkeypatch.setattr(android_apk_candidate, "validate_guest", hosted_gate)
+    monkeypatch.setattr(android_apk_qualification, "admitted_apk", hosted_gate)
+    contract = Mock(return_value={"required_apk_cases": lambda api: {"lifecycle"},
+        "APK_FILE_LINK_CASES": {"file-link"}, "FILE_LINK_BROWSER_REQUIRED_CHECKS": {"explicitPost"},
+        "MIN_SCREEN_OFF_DWELL_SECONDS": 60, "MIN_SCREEN_OFF_SAMPLES": 3})
+    monkeypatch.setattr(android_apk_candidate, "load_apk_contract", contract)
+
+    docker = Mock()
+    docker.__enter__ = Mock(return_value=docker)
+    docker.__exit__ = Mock(return_value=False)
+    docker.path.side_effect = str
+    docker.run.return_value = SimpleNamespace(stdout="amd64")
+    monkeypatch.setattr(linux_containers, "LinuxDocker", lambda distro: docker)
+    monkeypatch.setattr(subject, "_kvm_group", lambda docker: "108")
+    monkeypatch.setattr(linux_containers, "_builder_user", lambda docker: "1000:1000")
+    tools = tmp_path / "tools.json"
+    tools.write_text(json.dumps({"image": {"id": "sha256:" + "f" * 64},
+        "inputs": android_apk_candidate.guest_inputs(36), "runtimeExecution": "not-run"}), encoding="utf-8")
+    prepare = Mock(return_value=tools)
+    monkeypatch.setattr(subject, "prepare_apk_emulator_toolchain", prepare)
+
+    execution = {
+        "schema": "emulebb.android.apk-lifecycle/1", "status": "passed",
+        "apkSha256": metadata["apk"]["sha256"], "sourceRevision": identity["sourceRevision"],
+        "signerSha256": metadata["signerSha256"], "versionCode": metadata["versionCode"],
+        "androidApiLevel": 36, "runtimeExecution": "executed",
+        "deviceQualification": "emulator-only", "physicalDevice": "not-run",
+        "cases": [{"name": "lifecycle", "status": "passed"}],
+        "localTransfer": {"status": "passed", "collisionPreserved": True, "deliveredInSharedStorage": True,
+                          "completedDeliverySurvivesRestart": True, "peerSourceRevision": identity["sourceRevision"],
+                          "sizeBytes": 1024, "sha256": "b" * 64},
+        "fileLinks": {
+            "schema": "emulebb.android.apk-file-links/1", "status": "passed",
+            "cases": [{"name": "file-link", "status": "passed"}],
+            "browser": {"schema": "emulebb-rust.webui-file-link-proof/1", "status": "passed", "buildIdentity": identity,
+                        "confirmation": {"status": "passed", "sizeBytes": 1, "intent": "stopped",
+                                         "downloadId": "1", "hash": "c" * 32, "explicitPost": True},
+                        "cleanup": {"status": "passed"}},
+        },
+        "endurance": {"activityClosed": True, "minimumDwellSeconds": 60, "minimumSamples": 3,
+                      "requestedSeconds": 0, "observedSeconds": 60.5, "samples": 3, "over24Hours": False},
+    }
+
+    def write_guest(docker, arguments, log, *, timeout):
+        report = log.parent / "guest/report.json"
+        report.parent.mkdir()
+        report.write_text(json.dumps({
+            "schema": "emulebb.android.emulator-boot/1", "status": "passed", "scope": "apk-lifecycle",
+            "applicationQualification": "apk-lifecycle", "kvm": True, "apk": execution,
+            "guest": {"sdk": 36, "codename": "REL", "machine": "x86_64", "pageSize": 4096,
+                      "emulator": True, "supported64BitAbis": ["x86_64"]},
+        }), encoding="utf-8")
+
+    launch = Mock(side_effect=write_guest)
+    monkeypatch.setattr(linux_containers, "run_owned_container", launch)
+    return SimpleNamespace(layout=layout, payload=payload, origin=origin, hosted_gate=hosted_gate,
+                           source=source, openapi=openapi, contract=contract, prepare=prepare,
+                           launch=launch, execution=execution)
+
+
+def test_local_apk_uses_same_isolated_qualifier_and_real_executor_authority(local_apk_guest):
+    fixture = local_apk_guest
+    path = subject.probe_emulator_guest(fixture.layout, image="apk36", local_apk_payload=fixture.payload)
+    result = json.loads(path.read_bytes())
+    assert result["status"] == "passed"
+    assert result["source"] == fixture.source
+    assert result["apkProducerSource"] == fixture.payload.producer_source
+    assert result["source"]["build"]["commit"] != result["apkProducerSource"]["emulebbBuild"]
+    assert (result["origin"], result["workflow"], result["publicationEligible"]) == ("local-development", None, False)
+    fixture.contract.assert_called_once_with(fixture.layout.tests_repo_root, fixture.payload.harness_sha)
+    fixture.payload.recheck.assert_called_once_with()
+    fixture.hosted_gate.assert_not_called()
+    args = fixture.launch.call_args.args[1]
+    assert args[args.index("--device") + 1] == "/dev/kvm"
+    assert args[args.index("--network") + 1] == "none"
+    assert "--read-only" in args
+    assert f"type=bind,source={fixture.payload.payload},target=/apk-payload,readonly" in args
+    assert f"type=bind,source={fixture.payload.peer},target=/apk-peer-payload,readonly" in args
+    assert f"type=bind,source={fixture.openapi},target=/rest-api-openapi.yaml,readonly" in args
+    assert args[args.index("--expected-cert-sha256") + 1] == fixture.payload.metadata["signerSha256"]
+
+
+@pytest.mark.parametrize(("fault", "error"), [
+    ("hosted-executor", "requires a local-development executor"),
+    ("hosted-producer", "Local APK producer"),
+    ("missing-workflow", "explicit null workflow"),
+    ("wrong-executor", "exact executor Build and Harness"),
+    ("wrong-harness", "exact executor Build and Harness"),
+    ("wrong-openapi", "exact pinned bytes"),
+    ("both-modes", "one native or APK"),
+    ("hosted-with-detached-checkout", "shared harness below the workspace root"),
+])
+def test_local_apk_preflight_separates_origins_and_binds_pins(local_apk_guest, fault, error):
+    fixture = local_apk_guest
+    keywords = {"local_apk_payload": fixture.payload}
+    if fault == "hosted-executor":
+        fixture.origin.return_value = {"origin": "github-actions", "workflow": {}}
+    elif fault == "hosted-producer":
+        fixture.payload.metadata["origin"] = "github-actions"
+    elif fault == "missing-workflow":
+        del fixture.payload.metadata["workflow"]
+    elif fault == "wrong-executor":
+        keywords["local_apk_payload"] = replace(fixture.payload, executor_build_sha="3" * 40)
+    elif fault == "wrong-harness":
+        keywords["local_apk_payload"] = replace(fixture.payload, harness_sha="3" * 40)
+    elif fault == "wrong-openapi":
+        fixture.openapi.write_text("changed", encoding="utf-8")
+    elif fault == "both-modes":
+        keywords["apk_payload"] = {}
+    else:
+        keywords = {"apk_payload": {}}
+    with pytest.raises((ValueError, RuntimeError), match=error):
+        subject.probe_emulator_guest(fixture.layout, image="apk36", **keywords)
+    fixture.prepare.assert_not_called()
+    fixture.launch.assert_not_called()
+
+
+@pytest.mark.parametrize(("fault", "error"), [
+    ("partial", "APK lifecycle"), ("input-changed", "mounted payload changed"),
+])
+def test_local_apk_cannot_pass_failed_runtime_or_final_recheck(local_apk_guest, fault, error):
+    fixture = local_apk_guest
+    if fault == "partial":
+        fixture.execution["cases"] = []
+    else:
+        fixture.payload.recheck.side_effect = RuntimeError("mounted payload changed")
+    with pytest.raises(RuntimeError, match=error):
+        subject.probe_emulator_guest(fixture.layout, image="apk36", local_apk_payload=fixture.payload)
+    path = fixture.launch.call_args.args[2].with_name("validation.json")
+    result = json.loads(path.read_bytes())
+    assert result["status"] == "failed" and result["publicationEligible"] is False
 
 
 @pytest.mark.parametrize("outcome", ["success", "failure", "mismatch", "source-change", "private-extra",

@@ -5,6 +5,8 @@ compilation and release signing belong to subsequent explicit operations.
 """
 from __future__ import annotations
 
+from collections.abc import Callable
+from dataclasses import dataclass
 import json
 import hashlib
 import math
@@ -24,6 +26,80 @@ from .python_runtime import download_verified, sha256
 from .android_inputs import APK_IMAGES, ROLES, emulator_inputs, emulator_subset, tool_inputs
 
 APK_GUEST_AUTHORING = Path(__file__).parent / "release_assets/android/apk-guest-authoring.json"
+
+
+@dataclass(frozen=True)
+class LocalApkGuestPayload:
+    """Previously admitted local bytes and independently selected runtime authorities."""
+
+    metadata: dict
+    payload: Path
+    manifest_name: str
+    manifest_sha256: str
+    peer: Path
+    peer_manifest_sha256: str
+    producer_source: dict[str, str]
+    executor_build_sha: str
+    harness_sha: str
+    openapi_sha256: str
+    recheck: Callable[[], None]
+    soak_seconds: int = 0
+
+
+def _local_apk_checkout_paths(layout, workspace: Path, output: Path) -> tuple[Path, Path]:
+    from .workstreams import _safe_path
+
+    harness = layout.tests_repo_root.absolute()
+    tooling = layout.tooling_repo_root.absolute()
+    root = workspace
+    scratch = output / "tmp"
+    if harness.is_relative_to(scratch) or tooling.is_relative_to(scratch):
+        run = harness.parent
+        if (tooling.parent != run or run.parent != scratch
+                or not run.name.startswith("local-apk-qualification-")):
+            raise RuntimeError("Local APK Harness and Tooling require one managed qualification directory")
+        root = output
+    return _safe_path(root, harness), _safe_path(root, tooling)
+
+
+def _local_apk_inputs(local: LocalApkGuestPayload, output: Path) -> dict:
+    from .android_apk import public_names
+    from .android_package import identity as validate_identity
+    from .image_security import _material_commits
+    from .release_candidate import HASH, _fields, _object, _same
+    from .workstreams import _safe_path
+
+    metadata = local.metadata
+    _fields(metadata, {"origin": "local-development", "status": "passed", "debug": False,
+                       "sourceDirty": False, "runtimeExecution": "not-run"}, "Local APK producer")
+    if "workflow" not in metadata or metadata["workflow"] is not None:
+        raise RuntimeError("Local APK producer requires an explicit null workflow")
+    _same(_material_commits(metadata.get("source")), local.producer_source, "Local APK producer sources")
+    identity = _object(metadata.get("buildIdentity"), "Local APK build identity")
+    version = identity.get("version")
+    if not isinstance(version, str):
+        raise RuntimeError("Local APK producer requires its exact release version")
+    rust_sha = local.producer_source["emulebbRust"]
+    validate_identity(version, "nightly", rust_sha)
+    _same(identity, {"channel": "nightly", "version": version, "sourceRevision": rust_sha}, "Local APK build identity")
+    apk = _object(metadata.get("apk"), "Local APK payload identity")
+    version_code = metadata.get("versionCode")
+    names = public_names(version)
+    if (local.manifest_name != names["manifest"] or apk.get("path") != names["apk"]
+            or type(version_code) is not int or not 1 <= version_code <= 2_100_000_000
+            or type(local.soak_seconds) is not int or not 0 <= local.soak_seconds <= 7 * 86400
+            or not callable(local.recheck)
+            or any(not isinstance(digest, str) or HASH.fullmatch(digest) is None for digest in (
+                local.manifest_sha256, local.peer_manifest_sha256, local.openapi_sha256,
+                apk.get("sha256"), metadata.get("signerSha256")))):
+        raise RuntimeError("Local APK guest requires previously admitted signed APK and peer identities")
+    payload, peer = (_safe_path(output, path) for path in (local.payload, local.peer))
+    if not payload.is_dir() or not peer.is_dir():
+        raise RuntimeError("Local APK and peer payloads must use their managed input directories")
+    return {"metadata": metadata, "payload": payload, "manifestName": local.manifest_name,
+            "manifestSha256": local.manifest_sha256, "peer": peer,
+            "peerManifestSha256": local.peer_manifest_sha256, "soakSeconds": local.soak_seconds}
+
 
 # Independent closed receipt allowlists; never trust harness-provided text.
 TRANSFER_FAILURE_PHASES = frozenset({
@@ -746,7 +822,8 @@ TLS_CASE_NAMES = frozenset({
 
 
 def probe_emulator_guest(layout, *, image: str, wsl_distro: str = "Ubuntu", tls_startup: bool = False,
-                         apk_payload: dict | None = None) -> Path:
+                         apk_payload: dict | None = None,
+                         local_apk_payload: LocalApkGuestPayload | None = None) -> Path:
     """Run the shared owned guest harness; APK mode adds its existing production UI proof."""
     from .android_install import emulator_layout
     from .config import resolve_required_workspace_roots
@@ -754,25 +831,39 @@ def probe_emulator_guest(layout, *, image: str, wsl_distro: str = "Ubuntu", tls_
     from .release import _emulebb_rust_artifact_origin
 
     apk_role = image in APK_IMAGES
+    has_apk = apk_payload is not None or local_apk_payload is not None
     if (image not in {"min", "current", *APK_IMAGES}
-            or tls_startup and (apk_payload is not None or apk_role)
-            or apk_payload is not None and not apk_role):
+            or tls_startup and (has_apk or apk_role) or has_apk and not apk_role
+            or apk_payload is not None and local_apk_payload is not None):
         raise ValueError("Select one native or APK guest qualification mode")
     inputs = emulator_subset(emulator_inputs(), (image,))
     workspace, output = resolve_required_workspace_roots()
     if layout.output_root.resolve() != output:
         raise RuntimeError("Android guest output must match the inherited operator root")
-    harness = layout.tests_repo_root.resolve()
-    if not harness.is_relative_to(workspace) or not (harness / "scripts/probe-android-emulator.py").is_file():
+    if local_apk_payload is not None:
+        origin = _emulebb_rust_artifact_origin()
+        if origin != {"origin": "local-development", "workflow": None}:
+            raise RuntimeError("Local APK guest qualification requires a local-development executor")
+        harness, tooling = _local_apk_checkout_paths(layout, workspace, output)
+        apk_inputs = _local_apk_inputs(local_apk_payload, output)
+    else:
+        harness = layout.tests_repo_root.resolve()
+        apk_inputs = apk_payload
+    if ((local_apk_payload is None and not harness.is_relative_to(workspace))
+            or not (harness / "scripts/probe-android-emulator.py").is_file()):
         raise RuntimeError("Android guest boot requires the shared harness below the workspace root")
     openapi_contract = None
-    if apk_payload is not None:
-        tooling = layout.tooling_repo_root.resolve()
+    if has_apk:
+        rust_root = layout.emulebb_rust_repo_root
+        if local_apk_payload is None:
+            tooling = layout.tooling_repo_root.resolve()
         contract = tooling / "docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml"
-        if (not tooling.is_relative_to(workspace) or not contract.is_file()
+        if ((local_apk_payload is None and not tooling.is_relative_to(workspace)) or not contract.is_file()
                 or not contract.resolve().is_relative_to(tooling)):
             raise RuntimeError("Android APK qualification requires the pinned REST OpenAPI contract")
         openapi_contract = contract.resolve()
+        if local_apk_payload is not None and (openapi_contract != contract or sha256(contract) != local_apk_payload.openapi_sha256):
+            raise RuntimeError("Local APK guest OpenAPI contract differs from the exact pinned bytes")
     with LinuxDocker(wsl_distro) as docker:
         group = _kvm_group(docker)
         if docker.run("version", "--format", "{{.Server.Arch}}", capture=True, timeout=30).stdout.strip() != "amd64":
@@ -781,6 +872,18 @@ def probe_emulator_guest(layout, *, image: str, wsl_distro: str = "Ubuntu", tls_
         if user.split(":")[0] == "0":
             raise RuntimeError("Android guest boot requires a non-root operator")
     source = _guest_sources(layout)
+    if local_apk_payload is not None:
+        from .android_apk_candidate import load_apk_contract
+        from .release_candidate import ApkSourceContext, _checked_checkout
+        from .workstreams import _safe_path
+
+        local_executor = ApkSourceContext(local_apk_payload.executor_build_sha, local_apk_payload.harness_sha).checked()
+        if source != {"build": {"commit": local_executor.build_sha}, "harness": {"commit": local_executor.harness_sha}}:
+            raise RuntimeError("Local APK guest requires its exact executor Build and Harness revisions")
+        _checked_checkout(tooling, local_apk_payload.producer_source["emulebbTooling"], "Local APK Tooling")
+        rust_root = _safe_path(workspace, rust_root)
+        _checked_checkout(rust_root, local_apk_payload.producer_source["emulebbRust"], "Local APK Rust")
+        local_contract = load_apk_contract(harness, local_executor.harness_sha)
     payload_manifest = None
     payload_value = None
     payload_identity = None
@@ -833,30 +936,38 @@ def probe_emulator_guest(layout, *, image: str, wsl_distro: str = "Ubuntu", tls_
     report = directory / "validation.json"
     value = {"schema": "emulebb.android.guest-validation/1", "status": "failed", "scope": "guest-boot",
              "applicationQualification": "not-run", "source": source, "inputs": inputs,
-             "imageId": image_id, "selectedGuest": image, **_emulebb_rust_artifact_origin()}
+             "imageId": image_id, "selectedGuest": image,
+             **(origin if local_apk_payload is not None else _emulebb_rust_artifact_origin())}
     if tls_startup:
         value["tls"] = {"status": "failed", "payloadManifestSha256": payload_identity, "capacityBefore": capacity}
     apk_case_names = frozenset()
     apk_failure_stages, apk_failure_codes, apk_navigation_controls = frozenset(), frozenset(), frozenset()
     apk_post_failure_error_categories = frozenset()
-    if apk_payload is not None:
-        from .android_apk_candidate import apk_contract
-        contract = apk_contract(apk_payload["context"])
+    if apk_inputs is not None:
+        if local_apk_payload is not None:
+            contract = local_contract
+            value.update(publicationEligible=False, apkProducerSource=dict(local_apk_payload.producer_source))
+        else:
+            from .android_apk_candidate import apk_contract
+            contract = apk_contract(apk_payload["context"])
         apk_case_names = frozenset(contract["required_apk_cases"](api))
         apk_failure_stages = contract.get("APK_LIFECYCLE_STAGES", frozenset())
         apk_failure_codes = contract.get("APK_LIFECYCLE_FAILURE_CODES", frozenset())
         apk_navigation_controls = contract.get("APK_NAVIGATION_CONTROLS", frozenset())
         apk_post_failure_error_categories = contract.get("APK_POST_FAILURE_ERROR_CATEGORIES", frozenset())
-        metadata = apk_payload["metadata"]
+        metadata = apk_inputs["metadata"]
+        signer_sha256 = metadata["signerSha256"] if local_apk_payload is not None else apk_payload["context"].apk_signer_sha256
         value.update(scope="apk-lifecycle", applicationQualification="apk-lifecycle", apkSha256=metadata["apk"]["sha256"],
-            apkManifestSha256=apk_payload["manifestSha256"], signerSha256=metadata["signerSha256"],
+            apkManifestSha256=apk_inputs["manifestSha256"], signerSha256=metadata["signerSha256"],
             versionCode=metadata["versionCode"], buildIdentity=metadata["buildIdentity"])
-        if "diagnosticReplay" in apk_payload:
+        if apk_payload is not None and "diagnosticReplay" in apk_payload:
             value.update(scope="apk-diagnostic-replay", applicationQualification="not-run", publicationEligible=False,
                 diagnosticReplay=apk_payload["diagnosticReplay"])
     try:
         if _guest_sources(layout) != source:
             raise RuntimeError("Android guest boot sources changed during tool preparation")
+        if local_apk_payload is not None and sha256(openapi_contract) != local_apk_payload.openapi_sha256:
+            raise RuntimeError("Local APK guest OpenAPI contract changed during tool preparation")
         if tls_startup:
             from .release import _assert_emulebb_rust_package_provenance
 
@@ -872,30 +983,30 @@ def probe_emulator_guest(layout, *, image: str, wsl_distro: str = "Ubuntu", tls_
                 "--mount", f"type=bind,source={docker.path(harness)},target=/harness,readonly",
                 *(["--mount", f"type=bind,source={docker.path(payload_manifest.parent)},target=/tls-payload,readonly"]
                   if tls_startup else []),
-                *(["--mount", f"type=bind,source={docker.path(apk_payload['payload'])},target=/apk-payload,readonly",
-                   "--mount", f"type=bind,source={docker.path(apk_payload['peer'])},target=/apk-peer-payload,readonly",
-                   "--mount", f"type=bind,source={docker.path(layout.emulebb_rust_repo_root)},target=/rust-source,readonly",
+                *(["--mount", f"type=bind,source={docker.path(apk_inputs['payload'])},target=/apk-payload,readonly",
+                   "--mount", f"type=bind,source={docker.path(apk_inputs['peer'])},target=/apk-peer-payload,readonly",
+                   "--mount", f"type=bind,source={docker.path(rust_root)},target=/rust-source,readonly",
                    "--env", "EMULEBB_RUST_REPO=/rust-source",
                    "--mount", f"type=bind,source={docker.path(openapi_contract)},target=/rest-api-openapi.yaml,readonly",
-                   "--env", "EMULEBB_REST_OPENAPI_CONTRACT_PATH=/rest-api-openapi.yaml"] if apk_payload is not None else []),
+                   "--env", "EMULEBB_REST_OPENAPI_CONTRACT_PATH=/rest-api-openapi.yaml"] if has_apk else []),
                 image_id, "python3", "-B", "/harness/scripts/probe-android-emulator.py",
                 "--sdk-root", "/opt/android-emulator", "--image-dir", "/opt/android-emulator/" + image_path,
                 "--api", str(api), "--page-size", str(page_size), "--output-root", "/output",
                 "--report-dir", "/output/guest",
                 *(["--tls-source-sha", payload_value["source"]["emulebbRust"]["commit"],
                    "--tls-manifest-sha256", payload_identity] if tls_startup else []),
-                *(["--apk-source-sha", apk_payload["metadata"]["buildIdentity"]["sourceRevision"],
-                   "--apk-manifest-sha256", apk_payload["manifestSha256"], "--apk-manifest-name", apk_payload["manifestName"],
-                   "--expected-cert-sha256", apk_payload["context"].apk_signer_sha256,
-                   "--apk-peer-manifest-sha256", apk_payload["peerManifestSha256"], "--apk-rust-source", "/rust-source",
-                   "--apk-soak-seconds", str(apk_payload["soakSeconds"])] if apk_payload is not None else [])],
-                directory / "container.log", timeout=(1800 + apk_payload["soakSeconds"]) if apk_payload is not None else 900 if tls_startup else 480)
+                *(["--apk-source-sha", metadata["buildIdentity"]["sourceRevision"],
+                   "--apk-manifest-sha256", apk_inputs["manifestSha256"], "--apk-manifest-name", apk_inputs["manifestName"],
+                   "--expected-cert-sha256", signer_sha256,
+                   "--apk-peer-manifest-sha256", apk_inputs["peerManifestSha256"], "--apk-rust-source", "/rust-source",
+                   "--apk-soak-seconds", str(apk_inputs["soakSeconds"])] if has_apk else [])],
+                directory / "container.log", timeout=(1800 + apk_inputs["soakSeconds"]) if has_apk else 900 if tls_startup else 480)
         guest = json.loads((directory / "guest/report.json").read_text(encoding="utf-8"))
         expected = {"sdk": api, "codename": "REL", "machine": "x86_64", "pageSize": page_size, "emulator": True}
         facts = guest.get("guest")
         if (guest.get("schema") != "emulebb.android.emulator-boot/1" or guest.get("status") != "passed"
-                or guest.get("scope") != ("apk-lifecycle" if apk_payload is not None else "guest-boot")
-                or guest.get("applicationQualification") != ("apk-lifecycle" if apk_payload is not None else "not-run")
+                or guest.get("scope") != ("apk-lifecycle" if has_apk else "guest-boot")
+                or guest.get("applicationQualification") != ("apk-lifecycle" if has_apk else "not-run")
                 or guest.get("kvm") is not True or not isinstance(facts, dict)
                 or any(facts.get(key) != item for key, item in expected.items())
                 or not isinstance(facts.get("supported64BitAbis"), list)
@@ -903,7 +1014,20 @@ def probe_emulator_guest(layout, *, image: str, wsl_distro: str = "Ubuntu", tls_
             raise RuntimeError("Android boot harness did not prove the requested stable guest")
         if _guest_sources(layout) != source:
             raise RuntimeError("Android guest boot sources changed during qualification")
-        if apk_payload is not None:
+        if local_apk_payload is not None:
+            from .android_apk_candidate import validate_guest_execution
+
+            value.update(status="passed", guest=expected, kvm=True, apk=guest.get("apk"))
+            validate_guest_execution(value, identity=metadata["buildIdentity"], apk_sha256=metadata["apk"]["sha256"],
+                manifest_sha256=local_apk_payload.manifest_sha256, api=api, contract=local_contract,
+                source=local_executor, signer_sha256=signer_sha256, version_code=metadata["versionCode"])
+            if (openapi_contract.resolve() != openapi_contract
+                    or sha256(openapi_contract) != local_apk_payload.openapi_sha256):
+                raise RuntimeError("Local APK guest OpenAPI contract changed during qualification")
+            _checked_checkout(tooling, local_apk_payload.producer_source["emulebbTooling"], "Local APK Tooling")
+            _checked_checkout(rust_root, local_apk_payload.producer_source["emulebbRust"], "Local APK Rust")
+            local_apk_payload.recheck()
+        elif apk_payload is not None:
             from .android_apk_candidate import apk_contract, validate_guest, validate_runtime
             from .android_apk_qualification import admitted_apk
             from .release import _assert_emulebb_rust_package_provenance

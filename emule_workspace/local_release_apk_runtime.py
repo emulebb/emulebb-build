@@ -44,12 +44,12 @@ def _read_receipt(path: Path) -> tuple[dict, str]:
 
 
 def verify_local_apk_runtime(output: Path, apk_admission: dict, harness_root: Path,
-                             paths: tuple[Path, ...]) -> dict:
+                             paths: tuple[Path, ...], *, executor_sha: str) -> dict:
     """Bind seven owned KVM lifecycle reports to previously verified local APK admission."""
     if len(paths) != len(APIS):
         raise RuntimeError("Local Android runtime requires exactly one report for every API 31–37")
     materials = _object(apk_admission.get("source"), "Admitted APK sources")
-    source = ApkSourceContext(materials.get("emulebbBuild"), apk_admission.get("harnessSha")).checked()
+    source = ApkSourceContext(executor_sha, apk_admission.get("harnessSha")).checked()
     rust_sha, version = materials.get("emulebbRust"), apk_admission.get("version")
     apk_sha256, manifest_sha256, signer_sha256 = (
         apk_admission.get(field) for field in ("apkSha256", "manifestSha256", "signerSha256")
@@ -78,6 +78,8 @@ def verify_local_apk_runtime(output: Path, apk_admission: dict, harness_root: Pa
                 or receipt["workflow"] is not None or receipt.get("publicationEligible") is not False
                 or "diagnosticReplay" in receipt):
             raise RuntimeError("Local Android runtime requires explicit non-publishable local-development provenance")
+        if receipt.get("apkProducerSource") != materials:
+            raise RuntimeError("Local Android runtime APK producer sources differ from admission")
         api = _object(receipt.get("guest"), "Local Android guest facts").get("sdk")
         if type(api) is not int or api not in remaining:
             raise RuntimeError("Local Android runtime requires exactly one report for every API 31–37")
@@ -98,6 +100,7 @@ def verify_local_apk_runtime(output: Path, apk_admission: dict, harness_root: Pa
         "signerSha256": signer_sha256,
         "versionCode": version_code,
         "source": {"build": {"commit": source.build_sha}, "harness": {"commit": source.harness_sha}},
+        "apkProducerSource": materials,
         "runtimeExecution": "executed",
         "deviceQualification": "emulator-only",
         "reports": sorted(reports, key=lambda item: item["api"]),

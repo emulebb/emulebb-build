@@ -821,6 +821,27 @@ def qualify_rust_android_apk_ci(**values) -> None:
     _locked("qualify-rust-android-apk-ci", probe)(workspace_options=options, layout=layout)
 
 
+@main.command("qualify-rust-android-apk-local")
+@_common_options
+@click.option("--image", required=True, type=click.Choice(APK_IMAGES))
+@click.option("--rust-sha", required=True)
+@click.option("--apk-manifest", "manifest", required=True, type=click.Path(path_type=Path, exists=True, dir_okay=False))
+@click.option("--apk-manifest-sha256", "manifest_sha256", required=True)
+@click.option("--apk-sha256", required=True)
+@click.option("--apk-version-code", "version_code", required=True, type=click.IntRange(1, 2_100_000_000))
+@click.option("--peer-manifest", required=True, type=click.Path(path_type=Path, exists=True, dir_okay=False))
+@click.option("--peer-manifest-sha256", required=True)
+def qualify_rust_android_apk_local(*, workspace_options: WorkspaceOptions, layout, **inputs) -> None:
+    """Run and retain the full local signed APK lifecycle on one isolated API."""
+    from .local_release_android import qualify_local_apk
+
+    if layout.emulebb_rust_repo_root is None:
+        raise click.ClickException("Select the managed Rust workstream for local Android runtime qualification")
+    _locked("qualify-rust-android-apk-local", lambda **kwargs: print(qualify_local_apk(kwargs["layout"], **inputs)))(
+        workspace_options=workspace_options, layout=layout,
+    )
+
+
 @main.command("diagnose-rust-android-apk-ci")
 @click.option("--producer-run-id", required=True)
 @click.option("--producer-source-sha", required=True)

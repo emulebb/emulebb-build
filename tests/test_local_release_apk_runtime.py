@@ -12,6 +12,7 @@ from emule_workspace.local_release_apk_runtime import verify_local_apk_runtime
 
 RUST = "a" * 40
 BUILD = "b" * 40
+EXECUTOR = "f" * 40
 APK = "c" * 64
 MANIFEST = "d" * 64
 SIGNER = "e" * 64
@@ -64,7 +65,8 @@ def _report(api, harness_sha):
         "signerSha256": SIGNER,
         "versionCode": 123,
         "buildIdentity": IDENTITY,
-        "source": {"build": {"commit": BUILD}, "harness": {"commit": harness_sha}},
+        "source": {"build": {"commit": EXECUTOR}, "harness": {"commit": harness_sha}},
+        "apkProducerSource": {"emulebbBuild": BUILD, "emulebbRust": RUST},
         "inputs": guest_inputs(api),
         "imageId": "sha256:" + "f" * 64,
         "kvm": True,
@@ -115,7 +117,8 @@ def evidence(tmp_path, harness):
 
 def _verify(evidence, paths=None):
     output, admission, root, originals = evidence
-    return verify_local_apk_runtime(output, admission, root, originals if paths is None else paths)
+    return verify_local_apk_runtime(output, admission, root, originals if paths is None else paths,
+                                    executor_sha=EXECUTOR)
 
 
 def test_runtime_binds_exact_report_bytes_in_api_order(evidence):
@@ -126,7 +129,8 @@ def test_runtime_binds_exact_report_bytes_in_api_order(evidence):
     assert result["buildIdentity"] == IDENTITY
     assert result["apkSha256"] == APK and result["apkManifestSha256"] == MANIFEST
     assert result["signerSha256"] == SIGNER and result["versionCode"] == 123
-    assert result["source"] == {"build": {"commit": BUILD}, "harness": {"commit": evidence[1]["harnessSha"]}}
+    assert result["source"] == {"build": {"commit": EXECUTOR}, "harness": {"commit": evidence[1]["harnessSha"]}}
+    assert result["apkProducerSource"] == evidence[1]["source"]
     assert result["runtimeExecution"] == "executed" and result["deviceQualification"] == "emulator-only"
     assert result["reports"] == [
         {"api": api, "path": path.relative_to(output).as_posix(),
@@ -174,8 +178,9 @@ def test_runtime_requires_explicit_local_provenance(evidence, key, value):
     (("versionCode",), 124, "receipt"),
     (("buildIdentity", "sourceRevision"), "1" * 40, "receipt"),
     (("buildIdentity", "version"), "0.0.1", "receipt"),
-    (("source", "build", "commit"), "1" * 40, "guest sources"),
+    (("source", "build", "commit"), BUILD, "guest sources"),
     (("source", "harness", "commit"), "1" * 40, "guest sources"),
+    (("apkProducerSource", "emulebbBuild"), EXECUTOR, "producer sources differ"),
     (("kvm",), False, "receipt"),
     (("guest", "pageSize"), 16384, "guest facts"),
     (("apk", "runtimeExecution"), "not-run", "lifecycle"),

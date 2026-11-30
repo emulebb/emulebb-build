@@ -61,14 +61,22 @@ def admitted_apk(payload: Path, *, manifest_name: str, manifest_sha256: str, con
 
 
 def prepare_peer(layout, *, artifacts: Path, abi: str, version: str, source_sha: str, peer_build_ref: str,
-                 producer_context: CandidateContext | None = None, legacy_metadata: bool = False) -> Path:
+                 producer_context: CandidateContext | None = None, legacy_metadata: bool = False,
+                 local_materials: dict[str, str] | None = None, local_directory: Path | None = None) -> Path:
     """Flatten only an already canonically inspected native archive, without compilation."""
     android_package.identity(version, "nightly", source_sha)
     if abi not in android_package.TARGETS or re.fullmatch(r"[0-9a-f]{40}", peer_build_ref) is None:
         raise ValueError("APK peer preparation requires a supported ABI and explicit native producer revision")
-    provenance = release._emulebb_rust_package_provenance(layout, layout.emulebb_rust_repo_root)
-    expected = {**_material_commits(provenance["source"]), "emulebbBuild": peer_build_ref}
-    if expected["emulebbRust"] != source_sha:
+    if (local_materials is None) != (local_directory is None):
+        raise ValueError("Local APK peer preparation requires selected sources and scratch directory together")
+    if local_materials is None:
+        provenance = release._emulebb_rust_package_provenance(layout, layout.emulebb_rust_repo_root)
+        expected = {**_material_commits(provenance["source"]), "emulebbBuild": peer_build_ref}
+    else:
+        if producer_context is not None or release._emulebb_rust_artifact_origin()["origin"] != "local-development":
+            raise RuntimeError("Local APK peer authority requires explicit local execution")
+        expected = local_materials
+    if expected.get("emulebbRust") != source_sha or expected.get("emulebbBuild") != peer_build_ref:
         raise RuntimeError("APK peer profile schema requires the exact selected Rust source")
     names = android_package.names(version, abi)
     archive = artifacts / names["archive"]
@@ -83,12 +91,15 @@ def prepare_peer(layout, *, artifacts: Path, abi: str, version: str, source_sha:
         "target": android_package.TARGETS[abi][0], "sourceDirty": False, "asset": names["archive"],
         "sha256": release._sha256(archive), "sbom": names["sbom"], "sbomSha256": release._sha256(artifacts / names["sbom"])}, "APK native peer archive")
     _same(_material_commits(metadata.get("source")), expected, "APK native peer source authority")
-    if producer_context is not None:
+    if local_materials is not None:
+        if metadata.get("origin") != "local-development" or "workflow" not in metadata or metadata["workflow"] is not None:
+            raise RuntimeError("Local Android native peer requires explicit local-development provenance")
+    elif producer_context is not None:
         _hosted(metadata, producer_context, "Diagnostic original peer producer")
     elif release._emulebb_rust_artifact_origin()["origin"] == "github-actions":
         release._assert_emulebb_rust_hosted_artifact(metadata)
     android_package.inspect_archive(archive, abi=abi, files=metadata["files"], sbom_sha256=metadata["sbomSha256"])
-    directory = layout.output_root.resolve() / "packages/android-apk-peer" / uuid4().hex
+    directory = local_directory or layout.output_root.resolve() / "packages/android-apk-peer" / uuid4().hex
     if not directory.resolve().is_relative_to(layout.output_root.resolve()):
         raise RuntimeError("APK peer output must remain below the inherited output root")
     directory.mkdir(parents=True)
