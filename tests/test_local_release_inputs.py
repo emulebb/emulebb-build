@@ -69,3 +69,33 @@ def test_release_receipt_never_passes_when_requested_runtime_did_not_pass(tmp_pa
     assert saved["status"] == status
     assert saved["stages"]["windows-x64"]["status"] == status
     assert saved["publicationEligible"] is False
+
+
+def test_receipt_requires_requested_proof_and_rejects_stale_policy_or_bytes(tmp_path, monkeypatch):
+    monkeypatch.setattr(local, "_git", lambda *args: b"b" * 40)
+    monkeypatch.setattr(local, "_check_inputs", lambda *args: {"pins": {"selected": "c" * 40}})
+    policy = tmp_path / "policy.md"
+    policy.write_text("Current policy")
+    sha = "a" * 40
+    static = local.check_inputs(tmp_path, tmp_path, sha, policy=policy)
+    with pytest.raises(RuntimeError, match="Windows x64 package evidence"):
+        local.verify_receipt(tmp_path, tmp_path, sha, static, policy, require_windows=True)
+
+    asset = tmp_path / "release/fixture.zip"
+    asset.parent.mkdir()
+    asset.write_bytes(b"package")
+
+    def windows(report, inputs):
+        smoke = report.with_name("windows-x64-smoke.json")
+        smoke.write_bytes(b"processor smoke")
+        return {"package": "release/fixture.zip", "sha256": local._file_sha256(asset),
+                "smoke": smoke.name, "smokeSha256": local._file_sha256(smoke)}
+
+    report = local.check_inputs(tmp_path, tmp_path, sha, policy=policy, windows=windows)
+    local.verify_receipt(tmp_path, tmp_path, sha, report, policy, require_windows=True)
+    asset.write_bytes(b"changed package")
+    with pytest.raises(RuntimeError, match="receipt bytes changed"):
+        local.verify_receipt(tmp_path, tmp_path, sha, report, policy)
+    policy.write_text("Revised policy")
+    with pytest.raises(RuntimeError, match="receipt is stale"):
+        local.verify_receipt(tmp_path, tmp_path, sha, report, policy)

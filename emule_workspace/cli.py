@@ -3007,7 +3007,8 @@ def check_rust_release_inputs(*, rust_sha: str, windows_x64: bool, workspace_opt
 
     try:
         path = check_inputs(layout.emule_workspace_root, layout.output_root, rust_sha,
-                            windows=windows_runner if windows_x64 else None)
+                            windows=windows_runner if windows_x64 else None,
+                            policy=layout.tooling_repo_root / "docs/reference/DELIVERY-POLICY.md")
     except (click.ClickException, OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         for note in getattr(error, "__notes__", ()):
             click.echo(note, err=True)
@@ -3015,6 +3016,25 @@ def check_rust_release_inputs(*, rust_sha: str, windows_x64: bool, workspace_opt
             raise
         raise click.ClickException(str(error)) from error
     click.echo(path)
+
+
+@main.command("verify-rust-release-inputs")
+@_common_options
+@click.option("--rust-sha", required=True)
+@click.option("--receipt", required=True, type=click.Path(path_type=Path, exists=True, dir_okay=False))
+@click.option("--require-windows-x64", is_flag=True)
+def verify_rust_release_inputs(*, rust_sha: str, receipt: Path, require_windows_x64: bool,
+                               workspace_options: WorkspaceOptions, layout) -> None:
+    """Verify local input and Windows receipts without starting a new build."""
+    from .local_release_inputs import verify_receipt
+
+    try:
+        verify_receipt(layout.emule_workspace_root, layout.output_root, rust_sha, receipt,
+                       layout.tooling_repo_root / "docs/reference/DELIVERY-POLICY.md",
+                       require_windows=require_windows_x64)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        raise click.ClickException(str(error)) from error
+    click.echo("Local release receipt matches the selected inputs")
 
 
 @main.command("replay-rust-nightly")

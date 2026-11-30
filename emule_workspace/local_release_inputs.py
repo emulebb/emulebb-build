@@ -24,6 +24,7 @@ from . import prepared_native_ci
 from .git_environment import git_environment
 from .nightly_replay import REPOSITORIES
 from .release_workflow_contract import check_nightly, check_workflow
+from .workstreams import _safe_path
 
 
 OPENAPI = "docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml"
@@ -222,21 +223,35 @@ def _write_receipt(report: Path, receipt: dict) -> None:
     os.replace(pending, report)
 
 
+def _file_sha256(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def _identity(rust: Path, rust_sha: str, policy: Path | None) -> dict:
+    source_dir = Path(__file__).resolve().parent
+    return {
+        "rustSha": rust_sha,
+        "rustTree": _git(rust, "rev-parse", f"{rust_sha}^{{tree}}").decode().strip(),
+        "baseSha": _git(rust, "rev-parse", "refs/remotes/origin/main").decode().strip(),
+        "deliveryPolicySha256": _file_sha256(policy) if policy is not None else None,
+        "checkers": {name: _file_sha256(source_dir / name) for name in (
+            "cli.py", "local_release_inputs.py", "local_release_native_driver.py", "release_workflow_contract.py",
+        )},
+        "python": platform.python_version(),
+        "host": {"os": platform.system(), "machine": platform.machine()},
+    }
+
+
 def check_inputs(workspace: Path, output: Path, rust_sha: str, *,
-                 windows: Callable[[Path, dict], dict] | None = None) -> Path:
+                 windows: Callable[[Path, dict], dict] | None = None, policy: Path | None = None) -> Path:
     """Record every requested check and issue a pass only after all have succeeded."""
     if not re.fullmatch(r"[0-9a-f]{40}", rust_sha):
         raise ValueError("Pass the proposed Rust commit as a full lowercase SHA")
     rust = workspace / "repos/emulebb-rust"
     report = output / "reports" / "local-release-inputs" / f"{rust_sha[:12]}-{uuid4().hex[:12]}" / "report.json"
     report.parent.mkdir(parents=True)
-    identity = {
-        "rustSha": rust_sha,
-        "rustTree": _git(rust, "rev-parse", f"{rust_sha}^{{tree}}").decode().strip(),
-        "baseSha": _git(rust, "rev-parse", "refs/remotes/origin/main").decode().strip(),
-        "python": platform.python_version(),
-        "host": {"os": platform.system(), "machine": platform.machine()},
-    }
+    identity = _identity(rust, rust_sha, policy)
     stages = {"inputs": lambda: _check_inputs(workspace, rust_sha)}
     if windows is not None:
         stages["windows-x64"] = lambda: windows(report, receipt["stages"]["inputs"]["evidence"])
@@ -270,6 +285,44 @@ def check_inputs(workspace: Path, output: Path, rust_sha: str, *,
     receipt["status"] = "passed"
     _write_receipt(report, receipt)
     return report
+
+
+def verify_receipt(workspace: Path, output: Path, rust_sha: str, report: Path, policy: Path, *,
+                   require_windows: bool = False) -> None:
+    """Fail if a requested local proof is stale, incomplete or has changed bytes."""
+    if not re.fullmatch(r"[0-9a-f]{40}", rust_sha):
+        raise ValueError("Pass the proposed Rust commit as a full lowercase SHA")
+    output = output.resolve()
+    expected_dir = output / "reports/local-release-inputs"
+    report = _safe_path(expected_dir, report.absolute())
+    if report.name != "report.json" or report.parent.parent != expected_dir or report.stat().st_size > 65536:
+        raise RuntimeError("Choose the original local release receipt file")
+    receipt = json.loads(report.read_bytes())
+    rust = workspace / "repos/emulebb-rust"
+    identity = _identity(rust, rust_sha, policy)
+    if (receipt.get("schema") != "emulebb.rust-local-release-inputs/2"
+            or receipt.get("identity") != identity or receipt.get("publicationEligible") is not False):
+        raise RuntimeError("Local release receipt is stale or has the wrong identity")
+    if receipt.get("status") != "passed":
+        raise RuntimeError("Local release receipt did not pass all its requested stages")
+    # The checked head itself is the integration tree only when it contains the
+    # selected base. Do not transfer evidence from a divergent topic.
+    _git(rust, "merge-base", "--is-ancestor", identity["baseSha"], rust_sha)
+    stages = receipt.get("stages", {})
+    if stages.get("inputs", {}).get("status") != "passed":
+        raise RuntimeError("Local release inputs did not pass")
+    windows = stages.get("windows-x64")
+    if windows is None:
+        if require_windows:
+            raise RuntimeError("The selected changes require Windows x64 package evidence")
+        return
+    if windows.get("status") != "passed":
+        raise RuntimeError("Local Windows x64 package did not pass")
+    evidence = windows["evidence"]
+    package = _safe_path(output / "release", output / evidence["package"])
+    smoke = _safe_path(report.parent, report.parent / evidence["smoke"])
+    if _file_sha256(package) != evidence["sha256"] or _file_sha256(smoke) != evidence["smokeSha256"]:
+        raise RuntimeError("Local Windows package or smoke receipt bytes changed")
 
 
 def qualify_windows(workspace: Path, output: Path, report: Path, evidence: dict,
@@ -333,8 +386,7 @@ def qualify_windows(workspace: Path, output: Path, report: Path, evidence: dict,
             cwd=root / "harness", env=environment, stdout=subprocess.DEVNULL, check=True, timeout=1800,
         )
         package = release_dir / f"emulebb-rust-v{version}-windows-x64.zip"
-        with package.open("rb") as stream:
-            sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
+        sha256 = _file_sha256(package)
         smoke = json.loads(smoke_receipt.read_text(encoding="utf-8"))
         if (smoke["status"] != "passed" or smoke["harnessSha"] != pins["EMULEBB_BUILD_TESTS_REF"]
                 or smoke["sourceSha"] != rust_sha or smoke["platform"] != "windows-x64"
@@ -342,9 +394,7 @@ def qualify_windows(workspace: Path, output: Path, report: Path, evidence: dict,
                 or [(row["asset"], row["assetSha256"], row["renderedWebui"]) for row in smoke["results"]]
                 != [(package.name, sha256, True)]):
             raise RuntimeError("Local smoke receipt differs from the selected Windows package and Harness")
-        with smoke_receipt.open("rb") as stream:
-            smoke_sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
         return {
             "package": package.relative_to(output).as_posix(), "sha256": sha256,
-            "smoke": smoke_receipt.name, "smokeSha256": smoke_sha256,
+            "smoke": smoke_receipt.name, "smokeSha256": _file_sha256(smoke_receipt),
         }
