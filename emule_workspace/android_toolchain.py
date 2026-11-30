@@ -581,6 +581,25 @@ def _guest_failure_details(directory: Path, *, apk_case_names: frozenset[str] = 
                         safe_network["phase"] = network["phase"]
                     if safe_network:
                         safe_failure["networkWait"] = safe_network
+                routes = failure.get("startupRoutes")
+                if (failure["stage"] == "initial-wait-running"
+                        and safe_failure.get("networkWait", {}).get("state") == "waiting"
+                        and isinstance(routes, dict)):
+                    safe_routes = {
+                        key: routes[key] for key in (
+                            "frameworkDefault", "kernelIpv4MainDefault", "kernelIpv6MainDefault",
+                        ) if isinstance(routes.get(key), str)
+                        and routes[key] in {"present", "absent", "unavailable"}
+                    }
+                    if safe_routes:
+                        safe_failure["startupRoutes"] = safe_routes
+                browser = failure.get("fileLinkBrowser")
+                if (failure["stage"] == "file-link-webui-confirmation" and isinstance(browser, dict)
+                        and isinstance(browser.get("phase"), str) and browser["phase"] in {
+                            "identity", "browser-launch", "browser-context", "baseline", "sign-in", "cancel",
+                            "confirm", "verify-persistence", "repeat-navigation", "cleanup",
+                        }):
+                    safe_failure["fileLinkBrowser"] = {"phase": browser["phase"]}
                 if (failure["stage"] == "screen-off-doze" and isinstance(failure.get("substage"), str)
                         and failure["substage"] in {"home", "home-check", "home-authentication", "sleep", "unplug", "force-idle", "check-idle", "check-power", "sample-authentication"}):
                     safe_failure["substage"] = failure["substage"]

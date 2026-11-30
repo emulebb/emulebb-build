@@ -456,6 +456,34 @@ def test_new_failure_diagnostics_are_closed_and_never_publish_raw_values(tmp_pat
     assert 'private' not in json.dumps(result)
 
 
+@pytest.mark.parametrize("stage, fields", [
+    ("initial-wait-running", {
+        "networkWait": {"state": "waiting"},
+        "startupRoutes": {"frameworkDefault": "present", "kernelIpv6MainDefault": "unavailable"},
+    }),
+    ("file-link-webui-confirmation", {"fileLinkBrowser": {"phase": "confirm"}}),
+    ("wait-stopped", {}),
+])
+def test_startup_and_browser_failure_evidence_is_stage_bound(tmp_path, stage, fields):
+    guest = tmp_path / "guest"
+    guest.mkdir()
+    (guest / "report.json").write_text(json.dumps({"schema": "emulebb.android.emulator-boot/1", "phase": "apk-lifecycle"}))
+    (guest / "apk-lifecycle.json").write_text(json.dumps({
+        "schema": "emulebb.android.apk-lifecycle/1", "failure": {
+            "stage": stage, "code": "test", "networkWait": {"state": "waiting"},
+            "startupRoutes": {"frameworkDefault": "present", "kernelIpv4MainDefault": "synthetic-private",
+                              "kernelIpv6MainDefault": "unavailable", "raw": "synthetic-private"},
+            "fileLinkBrowser": {"phase": "confirm", "raw": "synthetic-private"},
+        },
+    }))
+    result = subject._guest_failure_details(tmp_path, apk_case_names=frozenset({"install"}),
+        apk_failure_stages=frozenset({stage}), apk_failure_codes=frozenset({"test"}))
+    failure = result["apkProgress"]["failure"]
+    for key in ("startupRoutes", "fileLinkBrowser"):
+        assert failure.get(key) == fields.get(key)
+    assert "synthetic-private" not in json.dumps(result)
+
+
 @pytest.mark.parametrize("invalid", [False, True])
 def test_post_failure_ui_cannot_rewrite_stop_failure_or_expose_raw_error(tmp_path, invalid):
     (tmp_path / "guest").mkdir()
