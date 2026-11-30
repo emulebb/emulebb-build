@@ -157,7 +157,8 @@ def test_release_plan_covers_shared_packaged_inputs(tmp_path, monkeypatch, path,
     assert set(local.plan_release_checks(tmp_path, "a" * 40)["requiredEvidence"]) == {"inputs"} | required
 
 
-def test_native_inventory_is_reverified_and_does_not_stand_for_candidate_assembly(tmp_path, monkeypatch):
+@pytest.mark.parametrize("separate", [False, True])
+def test_native_inventory_is_reverified_and_does_not_stand_for_candidate_assembly(tmp_path, monkeypatch, separate):
     sha = "a" * 40
     version = f"1.2.3.nightly.20000101.g{sha}"
     release = tmp_path / "release" / f"rust-v{version}"
@@ -181,11 +182,21 @@ def test_native_inventory_is_reverified_and_does_not_stand_for_candidate_assembl
     monkeypatch.setattr(local, "_git", git)
     monkeypatch.setattr(local, "_check_inputs", lambda *args: {"pins": pins})
     monkeypatch.setattr(local, "verify_local_native_packages", verify)
-    smoke_paths = [release / f"emulebb-rust-v{version}-package-smoke-{platform}.json"
-                   for platform in local.package_layout(version)]
-    for smoke in smoke_paths:
+    platforms = tuple(local.package_layout(version))
+    dirs = tuple((platform, tmp_path / "imported" / platform / release.name if separate else release)
+                 for platform in platforms)
+    smoke_paths = []
+    for platform, directory in dirs:
+        directory.mkdir(parents=True, exist_ok=True)
+        smoke = directory / f"emulebb-rust-v{version}-package-smoke-{platform}.json"
         smoke.write_bytes(b"retained smoke")
-    report = local.check_inputs(tmp_path, tmp_path, sha, native_release_dir=release, policy=policy)
+        smoke_paths.append(smoke)
+    options = {"native_platform_dirs": dirs} if separate else {"native_release_dir": release}
+    if separate:
+        for invalid in (dirs[:-1], dirs + (dirs[0],)):
+            with pytest.raises(RuntimeError, match="one directory per supported platform"):
+                local.check_inputs(tmp_path, tmp_path, sha, native_platform_dirs=invalid, policy=policy)
+    report = local.check_inputs(tmp_path, tmp_path, sha, policy=policy, **options)
     local.verify_receipt(tmp_path, tmp_path, sha, report, policy, require_windows=True)
     with pytest.raises(RuntimeError, match="android-apk-admission, android-apk-runtime, candidate-assembly$"):
         local.verify_receipt(tmp_path, tmp_path, sha, report, policy, for_pr=True)

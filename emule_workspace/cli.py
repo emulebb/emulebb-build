@@ -3035,6 +3035,9 @@ def assemble_emulebb_rust_release_ci(*, release_version: str, assets_dir: Path,
               help="Verify retained local Linux archive and smoke evidence. Supply a GNU/musl pair.")
 @click.option("--native-release-dir", type=click.Path(path_type=Path, exists=True, file_okay=False),
               help="Verify the full local native package inventory and its lifecycle reports.")
+@click.option("--native-platform-dir", "native_platform_dirs", multiple=True,
+              type=(str, click.Path(path_type=Path, exists=True, file_okay=False)), metavar="PLATFORM DIRECTORY",
+              help="Verify a complete native inventory from separate managed per-platform directories.")
 @click.option("--apk-manifest", type=click.Path(path_type=Path, exists=True, dir_okay=False),
               help="Admit an existing release-flavor Android APK manifest under managed output.")
 @click.option("--apk-manifest-sha256", help="Independent staged APK manifest SHA-256.")
@@ -3045,6 +3048,7 @@ def assemble_emulebb_rust_release_ci(*, release_version: str, assets_dir: Path,
 @click.option("--plan-only", is_flag=True, help="List required local PR evidence without running checks.")
 def check_rust_release_inputs(*, rust_sha: str, windows_x64: bool, windows_smoke: Path | None, linux_native: bool,
                               linux_proof: tuple[tuple[Path, Path], ...], native_release_dir: Path | None, plan_only: bool,
+                              native_platform_dirs: tuple[tuple[str, Path], ...],
                               apk_manifest: Path | None, apk_manifest_sha256: str | None,
                               apk_sha256: str | None, apk_version_code: int | None,
                               apk_runtime_report: tuple[Path, ...],
@@ -3091,8 +3095,11 @@ def check_rust_release_inputs(*, rust_sha: str, windows_x64: bool, windows_smoke
             raise click.UsageError("Use either --windows-x64 or --windows-smoke")
         if linux_native and linux_proof:
             raise click.UsageError("Use either --linux-native or --linux-proof")
+        if native_release_dir is not None and native_platform_dirs:
+            raise click.UsageError("Use either --native-release-dir or --native-platform-dir")
         if plan_only:
-            if windows_x64 or windows_smoke is not None or linux_native or linux_proof or native_release_dir is not None or apk_requested:
+            if any((windows_x64, windows_smoke, linux_native, linux_proof, native_release_dir,
+                    native_platform_dirs, apk_requested)):
                 raise click.UsageError("Use --plan-only without requesting package qualification")
             click.echo(json.dumps(plan_release_checks(layout.emule_workspace_root, rust_sha), indent=2))
             return
@@ -3101,7 +3108,7 @@ def check_rust_release_inputs(*, rust_sha: str, windows_x64: bool, windows_smoke
                             linux=linux_proof,
                             linux_build=linux_runner if linux_native else None,
                             apk=apk_runner if apk_requested else None, apk_runtime=apk_runtime_report,
-                            native_release_dir=native_release_dir,
+                            native_release_dir=native_release_dir, native_platform_dirs=native_platform_dirs,
                             policy=layout.tooling_repo_root / "docs/reference/DELIVERY-POLICY.md")
     except (click.ClickException, OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         for note in getattr(error, "__notes__", ()):

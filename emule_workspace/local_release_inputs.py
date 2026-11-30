@@ -363,12 +363,15 @@ def check_inputs(workspace: Path, output: Path, rust_sha: str, *,
                  linux_build: Callable[[dict], tuple[tuple[Path, Path], ...]] | None = None,
                  apk: Callable[[dict], dict] | None = None, apk_runtime: tuple[Path, ...] = (),
                  native_release_dir: Path | None = None,
+                 native_platform_dirs: tuple[tuple[str, Path], ...] = (),
                  policy: Path | None = None) -> Path:
     """Record every requested check and issue a pass only after all have succeeded."""
     if not re.fullmatch(r"[0-9a-f]{40}", rust_sha):
         raise ValueError("Pass the proposed Rust commit as a full lowercase SHA")
     if apk_runtime and apk is None:
         raise ValueError("Local Android runtime reports require admission of the same APK")
+    if native_release_dir is not None and native_platform_dirs:
+        raise ValueError("Select either one complete native release directory or per-platform directories")
     rust = workspace / "repos/emulebb-rust"
     report = output / "reports" / "local-release-inputs" / f"{rust_sha[:12]}-{uuid4().hex[:12]}" / "report.json"
     report.parent.mkdir(parents=True)
@@ -382,9 +385,10 @@ def check_inputs(workspace: Path, output: Path, rust_sha: str, *,
         stages["android-apk-runtime"] = lambda: qualify_apk_runtime(
             workspace, output, receipt["stages"]["android-apk-admission"]["evidence"], apk_runtime,
         )
-    if native_release_dir is not None:
+    if native_release_dir is not None or native_platform_dirs:
         stages["native-release-packages"] = lambda: qualify_native_release_packages(
-            workspace, output, rust_sha, receipt["stages"]["inputs"]["evidence"], native_release_dir,
+            workspace, output, rust_sha, receipt["stages"]["inputs"]["evidence"],
+            native_release_dir if native_release_dir is not None else native_platform_dirs,
         )
     if linux or linux_build is not None:
         def qualify_linux() -> dict:
@@ -455,7 +459,8 @@ def verify_receipt(workspace: Path, output: Path, rust_sha: str, report: Path, p
             raise RuntimeError("Local native release package inventory did not pass")
         expected = native_release["evidence"]
         actual = qualify_native_release_packages(workspace, output, rust_sha, stages["inputs"]["evidence"],
-                                                output / expected["releaseDir"])
+                                                tuple((platform, output / path) for platform, path
+                                                      in expected["releaseDirs"].items()))
         if actual != expected:
             raise RuntimeError("Local native release package inventory bytes changed")
     linux = stages.get("linux-native")
@@ -551,22 +556,31 @@ def qualify_apk_runtime(workspace: Path, output: Path, admission: dict, reports:
 
 
 def qualify_native_release_packages(workspace: Path, output: Path, rust_sha: str, inputs: dict,
-                                    release_dir: Path) -> dict:
+                                    release_dirs: Path | tuple[tuple[str, Path], ...]) -> dict:
     """Check the complete native portion of a release against its exact package inventory."""
     output = output.resolve()
-    release_dir = _safe_path(output, release_dir.absolute())
     version = _local_release_version(workspace / "repos/emulebb-rust", rust_sha)
-    if release_dir.name != f"rust-v{version}":
-        raise RuntimeError("Local native release directory does not match the exact candidate version")
+    required = package_layout(version)
+    if isinstance(release_dirs, Path):
+        selected = dict.fromkeys(required, release_dirs)
+    else:
+        selected = dict(release_dirs)
+        if len(selected) != len(release_dirs) or selected.keys() != required.keys():
+            raise RuntimeError("Local native release requires one directory per supported platform")
     pins = inputs["pins"]
     source = {**_release_materials(rust_sha, pins, "EMULEBB_BUILD_REF"),
               "emulebbBuildTests": pins["EMULEBB_BUILD_TESTS_REF"]}
     platforms = {}
-    for platform in package_layout(version):
+    retained_dirs = {}
+    for platform in required:
+        release_dir = _safe_path(output, selected[platform].absolute())
+        if release_dir.name != f"rust-v{version}":
+            raise RuntimeError(f"Local {platform} release directory differs from the exact candidate version")
         smoke = release_dir / f"emulebb-rust-v{version}-package-smoke-{platform}.json"
         platforms[platform] = verify_local_native_packages(release_dir, smoke, platform=platform, version=version,
                                                             source=source, channel="nightly")
-    return {"releaseDir": release_dir.relative_to(output).as_posix(), "version": version, "platforms": platforms}
+        retained_dirs[platform] = release_dir.relative_to(output).as_posix()
+    return {"releaseDirs": retained_dirs, "version": version, "platforms": platforms}
 
 
 def qualify_linux_artifacts(workspace: Path, output: Path, rust_sha: str, inputs: dict,
