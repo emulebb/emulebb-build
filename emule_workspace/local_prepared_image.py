@@ -1,0 +1,98 @@
+"""Build the pinned prepared Linux recipe locally from an exact Builder proposal."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import platform
+from uuid import uuid4
+
+from . import ci_linux_images as images
+from .linux_containers import LinuxDocker, run_owned_container
+from .release_candidate import DIGEST, SHA, _checked_checkout, _fields, _read
+from .rust_images import BUILDKIT_IMAGE
+from .workstreams import _safe_path
+
+
+def _inspect(docker: LinuxDocker, reference: str, *, architecture: str, source_sha: str,
+             recipe_digest: str, result: dict) -> dict:
+    selected, = json.loads(docker.run("image", "inspect", "--platform", f"linux/{architecture}", reference,
+                                     capture=True, timeout=30).stdout)
+    config = result.get("containerimage.config.digest")
+    manifest = result.get("containerimage.digest")
+    if (not all(isinstance(digest, str) and DIGEST.fullmatch(digest) for digest in (config, manifest))
+            or selected.get("Id") not in (config, manifest)):
+        raise RuntimeError("Loaded prepared image differs from the native Buildx output")
+    _fields(selected, {"Architecture": architecture, "Os": "linux"}, "Loaded prepared image")
+    _fields(selected["Config"]["Labels"], {"org.opencontainers.image.source": "https://github.com/emulebb/emulebb-build",
+                                         "org.opencontainers.image.revision": source_sha,
+                                         "io.emulebb.ci.recipe-sha256": recipe_digest}, "Loaded prepared image labels")
+    return {"executionId": selected["Id"], "manifestDigest": manifest, "configDigest": config}
+
+
+def build_local_prepared_image(output: Path, checkout: Path, source_sha: str) -> Path:
+    """Load and probe a native image without publication credentials or a registry push."""
+    if SHA.fullmatch(source_sha) is None:
+        raise ValueError("Pass the full proposed Builder commit SHA")
+    checkout = _checked_checkout(checkout, source_sha, "Local prepared image")
+    if checkout != images.ROOT:
+        raise RuntimeError("Run local image production from the selected Builder checkout")
+    output = output.resolve()
+    report = _safe_path(output, output / "reports/local-prepared-image" / uuid4().hex)
+    report.mkdir(parents=True)
+    architecture = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}.get(platform.machine().lower())
+    if architecture is None:
+        raise RuntimeError("Local prepared image requires a supported native CPU")
+    metadata = report / "buildx.json"
+    materials = images.material_hashes()
+    bases = images.prepared_bases()
+    builder = "emulebb-local-prepared-" + report.name[:12]
+    tag = f"local/emulebb-prepared:{source_sha}-{architecture}-{report.name[:12]}"
+
+    with LinuxDocker() as docker:
+        server = json.loads(docker.run("version", "--format", "{{json .Server}}", capture=True, timeout=30).stdout)
+        _fields(server, {"Version": "29.6.1", "Arch": architecture, "Os": "linux"}, "Native prepared image Docker")
+        buildx = docker.run("buildx", "version", capture=True, timeout=30).stdout.split()
+        if "v0.35.0" not in buildx:
+            raise RuntimeError("Local prepared image requires Buildx v0.35.0")
+        context = docker.path(checkout).rstrip("/")
+        result_path = docker.path(report).rstrip("/") + "/" + metadata.name
+        args = images.native_build_arguments(architecture, metadata, source_sha)[1:]
+        args[args.index("--file") + 1] = context + "/" + images.RECIPE
+        args[args.index("--metadata-file") + 1] = result_path
+        docker.run("buildx", "create", "--name", builder, "--driver", "docker-container",
+                   "--driver-opt", f"image={BUILDKIT_IMAGE}", capture=True, timeout=60)
+        try:
+            docker.run(*args, "--builder", builder, "--provenance=false", "--load", "--tag", tag, context, timeout=1800)
+            result = _read(_safe_path(report, metadata))
+            recipe_digest = materials[images.RECIPE]
+            identity = _inspect(docker, tag, architecture=architecture, source_sha=source_sha,
+                                recipe_digest=recipe_digest, result=result)
+            probe = json.loads(run_owned_container(docker, [
+                "--rm", "--pull", "never", "--platform", f"linux/{architecture}", "--network", "none", "--read-only",
+                "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--user", "10000:10000",
+                "--tmpfs", "/tmp:rw,exec,nosuid,nodev,size=1g,mode=1777", "--env", "HOME=/tmp",
+                "--env", "NPM_CONFIG_CACHE=/tmp/npm", identity["executionId"],
+                "python3", "-B", "-m", "emule_workspace.ci_linux_image_probe",
+            ], report / "probe.log", timeout=180, capture=True))
+            _fields(probe, {"status": "passed", "architecture": architecture, "uid": 10000}, "Native prepared probe")
+            _fields(probe["packagingTools"], {"nonrootAppImagePackaging": "passed", "appimageExtraction": "no-fuse",
+                                             "nonrootDebPackaging": "passed"}, "Native prepared packaging probe")
+            if identity != _inspect(docker, identity["executionId"], architecture=architecture, source_sha=source_sha,
+                                    recipe_digest=recipe_digest, result=result):
+                raise RuntimeError("Local prepared image changed during native qualification")
+        finally:
+            docker.run("buildx", "rm", builder, capture=True, timeout=60)
+
+    _checked_checkout(checkout, source_sha, "Local prepared image")
+    if images.material_hashes() != materials:
+        raise RuntimeError("Local prepared image material bytes changed during production")
+    receipt = {"schema": "emulebb.local-prepared-image/1", "origin": "local-development", "workflow": None,
+               "publicationEligible": False, "status": "passed", "builderSha": source_sha, "architecture": architecture,
+               "image": identity, "localTag": tag, "bases": bases, "materials": materials, "buildkitImage": BUILDKIT_IMAGE,
+               "buildx": "v0.35.0", "docker": server["Version"], "probe": probe}
+    path = report / "image.json"
+    with path.open("x", encoding="utf-8", newline="\n") as stream:
+        json.dump(receipt, stream, indent=2)
+        stream.write("\n")
+    return path

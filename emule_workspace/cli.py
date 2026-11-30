@@ -2651,6 +2651,18 @@ def validate_emulebb_rust_linux(*, scope: str, workspace_options: WorkspaceOptio
     _locked("validate emulebb-rust linux", validate)(workspace_options=workspace_options, layout=layout)
 
 
+@main.command("build-local-prepared-linux-image")
+@_common_options
+@click.option("--builder-sha", required=True)
+def build_local_prepared_linux_image(*, builder_sha: str, workspace_options: WorkspaceOptions, layout) -> None:
+    """Build and probe the exact Builder proposal's unpublished native image."""
+    from .local_prepared_image import build_local_prepared_image
+
+    _locked("build-local-prepared-linux-image", lambda **kwargs: print(build_local_prepared_image(
+        kwargs["layout"].output_root, kwargs["layout"].build_repo_root, builder_sha,
+    )))(workspace_options=workspace_options, layout=layout)
+
+
 @main.command("qualify-rust-linux-release-packages-local")
 @_common_options
 @click.option("--rust-sha", required=True)
