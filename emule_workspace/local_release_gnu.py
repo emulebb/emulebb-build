@@ -14,12 +14,14 @@ from .release_candidate import _checked_checkout, verify_local_native_packages
 from .workstreams import _safe_path
 
 
-def qualify_local_gnu(layout, *, rust_sha: str) -> Path:
+def qualify_local_gnu(layout, *, rust_sha: str, resume_release_dir: Path | None = None) -> Path:
     """Build and smoke both GNU formats with the exact release inputs on native Docker."""
-    from .local_release_prepared_linux import package_local_prepared_linux
+    from .local_release_prepared_linux import package_local_prepared_linux, verify_retained_packages
 
     workspace, output = layout.emule_workspace_root.resolve(), layout.output_root.resolve()
-    selected_rust = _checked_checkout(layout.emulebb_rust_repo_root, rust_sha, "Local GNU Rust source")
+    selected_rust = workspace / "repos/emulebb-rust"
+    if resume_release_dir is None:
+        selected_rust = _checked_checkout(layout.emulebb_rust_repo_root, rust_sha, "Local GNU Rust source")
     inputs = _check_inputs(workspace, output, rust_sha)
     names = {"build": "EMULEBB_BUILD_REF", "harness": "EMULEBB_BUILD_TESTS_REF", "tooling": "EMULEBB_TOOLING_REF",
              "miniupnp": "MINIUPNP_REF", "pcpnatpmp": "PCPNATPMP_REF"}
@@ -35,10 +37,13 @@ def qualify_local_gnu(layout, *, rust_sha: str) -> Path:
             _checkout(workspace / "repos" / PIN_REPOS[pin], pins[pin], sources[name], portable=True)
         if _file_sha256(sources["tooling"] / OPENAPI) != inputs["openapiSha256"]:
             raise RuntimeError("Local GNU release would mount a different OpenAPI contract")
-        release_dir = package_local_prepared_linux(
-            output, {name: path for name, path in sources.items() if name != "harness"}, rust_sha=rust_sha,
-            builder_sha=pins["EMULEBB_BUILD_REF"], image=inputs["preparedImage"], version=version,
-        )
+        if resume_release_dir is None:
+            release_dir = package_local_prepared_linux(
+                output, {name: path for name, path in sources.items() if name != "harness"}, rust_sha=rust_sha,
+                builder_sha=pins["EMULEBB_BUILD_REF"], image=inputs["preparedImage"], version=version,
+            )
+        else:
+            release_dir = verify_retained_packages(output, resume_release_dir, version=version, rust_sha=rust_sha, inputs=inputs)
         return smoke_local_gnu(output, release_dir, sources, version=version, rust_sha=rust_sha, pins=pins,
                                openapi_sha256=inputs["openapiSha256"])
 
@@ -64,10 +69,11 @@ def smoke_local_gnu(output: Path, release_dir: Path, sources: dict[str, Path], *
     runtime_output = reports / "output"
     (runtime_output / "tmp/profile-ownership-package-smoke").mkdir(parents=True)
     staged = runtime_output / "package-smoke.json"
-    git_config = reports / "gitconfig"
-    git_config.write_text("[safe]\n\tdirectory = /workspace/repos/emulebb-rust\n"
-                          "\tdirectory = /workspace/repos/emulebb-build-tests\n"
-                          "\tdirectory = /workspace/repos/emulebb-tooling\n", encoding="utf-8")
+    controls = reports / "controls"
+    controls.mkdir()
+    (controls / "gitconfig").write_text("[safe]\n\tdirectory = /workspace/repos/emulebb-rust\n"
+                                      "\tdirectory = /workspace/repos/emulebb-build-tests\n"
+                                      "\tdirectory = /workspace/repos/emulebb-tooling\n", encoding="utf-8", newline="\n")
     with LinuxDocker() as docker:
         engine = docker.run("version", "--format", "{{.Server.Arch}}", capture=True, timeout=30).stdout.strip()
         platform = {"amd64": "x64", "arm64": "ARM64"}.get(engine)
@@ -83,7 +89,7 @@ def smoke_local_gnu(output: Path, release_dir: Path, sources: dict[str, Path], *
                    "--file", recipe + "/Dockerfile.runtime", "--tag", runtime, recipe, timeout=600)
         mounts = ["--mount", f"type=bind,source={docker.path(runtime_output)},target=/output",
                   "--mount", f"type=bind,source={docker.path(release_dir)},target=/input-release,readonly",
-                  "--mount", f"type=bind,source={docker.path(git_config)},target=/controls/gitconfig,readonly"]
+                  "--mount", f"type=bind,source={docker.path(controls)},target=/controls,readonly"]
         for name, target in (("rust", "emulebb-rust"), ("harness", "emulebb-build-tests"), ("tooling", "emulebb-tooling")):
             mounts.extend(("--mount", f"type=bind,source={docker.path(sources[name])},target=/workspace/repos/{target},readonly"))
         harness = "/workspace/repos/emulebb-build-tests"

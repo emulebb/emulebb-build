@@ -2654,14 +2654,17 @@ def validate_emulebb_rust_linux(*, scope: str, workspace_options: WorkspaceOptio
 @main.command("qualify-rust-linux-release-packages-local")
 @_common_options
 @click.option("--rust-sha", required=True)
-def qualify_rust_linux_release_packages_local(*, rust_sha: str, workspace_options: WorkspaceOptions, layout) -> None:
+@click.option("--resume-release-dir", type=click.Path(path_type=Path, exists=True, file_okay=False),
+              help="Revalidate existing local DEB and AppImage bytes and resume their smoke tests.")
+def qualify_rust_linux_release_packages_local(*, rust_sha: str, resume_release_dir: Path | None,
+                                             workspace_options: WorkspaceOptions, layout) -> None:
     """Build and smoke the exact Linux DEB and AppImage on native Docker."""
     from .local_release_gnu import qualify_local_gnu
 
     if layout.emulebb_rust_repo_root is None:
         raise click.ClickException("Select the managed Rust workstream for local GNU package qualification")
     _locked("qualify-rust-linux-release-packages-local", lambda **kwargs: print(
-        qualify_local_gnu(kwargs["layout"], rust_sha=rust_sha),
+        qualify_local_gnu(kwargs["layout"], rust_sha=rust_sha, resume_release_dir=resume_release_dir),
     ))(workspace_options=workspace_options, layout=layout)
 
 

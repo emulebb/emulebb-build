@@ -143,6 +143,13 @@ def test_local_prepared_linux_checks_and_packages_only_the_exact_native_image(in
     assert (receipt["origin"], receipt["workflow"], receipt["publicationEligible"]) == ("local-development", None, False)
     assert receipt["openapiSha256"] == _sha256(contract) and len(receipt["artifacts"]) == 7
     assert all(_sha256(release / item["name"]) == item["sha256"] for item in receipt["artifacts"])
+    selection = {"pins": {pin: revisions[name] for name, pin in local.SOURCE_PINS.items()},
+                 "preparedImage": image, "preparedImageAttestation": receipt["producerAttestation"],
+                 "openapiSha256": _sha256(contract)}
+    assert local.verify_retained_packages(output, release, version=version, rust_sha=revisions["rust"],
+                                          inputs=selection) == release
+    with pytest.raises(RuntimeError, match="Retained prepared Linux package does not match"):
+        local.verify_retained_packages(output, release, version=version, rust_sha="9" * 40, inputs=selection)
 
     (release / local.package_layout(version)["linux-x64"][0]).write_bytes(b"changed")
     with pytest.raises(RuntimeError, match="release identity"):

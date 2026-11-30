@@ -100,6 +100,33 @@ def _check_packages(release: Path, version: str, architecture: str, revisions: d
     return tuple(sorted(members))
 
 
+def verify_retained_packages(output: Path, release: Path, *, version: str, rust_sha: str, inputs: dict) -> Path:
+    """Read the original package receipt and revalidate exact bytes before resuming smoke."""
+    output = output.resolve()
+    root = output / "reports/local-release-prepared-linux"
+    release = _safe_path(root, release.absolute())
+    report = release.parents[2]
+    if report.parent != root or release != report / "output/release" / f"rust-v{version}":
+        raise RuntimeError("Resume requires the original prepared Linux release directory")
+    receipt = _read(_safe_path(report, report / "execution.json"))
+    pins = inputs["pins"]
+    revisions = {"rust": rust_sha, **{name: pins[pin] for name, pin in SOURCE_PINS.items()}}
+    _fields(receipt, {"schema": "emulebb.local-prepared-linux-package/1", "origin": "local-development",
+                      "publicationEligible": False, "version": version, "channel": "nightly", "source": revisions,
+                      "openapiSha256": inputs["openapiSha256"], "producerAttestation": inputs["preparedImageAttestation"],
+                      "releaseRoot": release.relative_to(output).as_posix()}, "Retained prepared Linux package")
+    architecture = receipt.get("architecture")
+    if ("workflow" not in receipt or receipt["workflow"] is not None or architecture not in {"amd64", "arm64"}
+            or receipt.get("imageIdentity", {}).get("image") != inputs["preparedImage"]
+            or receipt.get("imageIdentity", {}).get("mismatches") != []):
+        raise RuntimeError("Retained prepared Linux host or image identity differs from the selected package")
+    members = _check_packages(release, version, architecture, revisions)
+    actual = [{"name": name, "sha256": _sha256(release / name)} for name in (*members, "SHA256SUMS")]
+    if receipt.get("artifacts") != actual:
+        raise RuntimeError("Retained prepared Linux package receipt differs from the actual bytes")
+    return release
+
+
 def package_local_prepared_linux(output: Path, sources: dict[str, Path], *, rust_sha: str,
                                  builder_sha: str, image: str, version: str) -> Path:
     """Return the fresh native DEB/AppImage release root under the caller's existing lock."""

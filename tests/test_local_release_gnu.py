@@ -40,6 +40,8 @@ def test_local_gnu_smoke_isolates_inputs_and_retains_only_verified_lifecycle(tmp
         assert mounts[0] == f"type=bind,source={log.parent.as_posix()}/output,target=/output"
         assert all(mount.endswith(",readonly") for mount in mounts[1:])
         assert f"source={release.as_posix()},target=/input-release,readonly" in mounts[1]
+        assert mounts[2] == f"type=bind,source={log.parent.as_posix()}/controls,target=/controls,readonly"
+        assert (log.parent / "controls/gitconfig").is_file()
         assert "--verify-profile-ownership" in command and "--linux-libc" not in command
         assert command[command.index("--expected-channel") + 1] == "nightly"
         (log.parent / "output/package-smoke.json").write_bytes(b"retained lifecycle")
