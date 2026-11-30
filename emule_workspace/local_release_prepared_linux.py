@@ -19,7 +19,7 @@ from .config import resolve_required_workspace_roots
 from .linux_containers import LinuxDocker, _builder_user, run_owned_container
 from .platform_profiles import package_layout
 from .release import _sha256, _sha256sums_text
-from .release_candidate import SHA, _fields, _read, _validate_package, package_sbom
+from .release_candidate import SHA, _fields, _positive, _read, _validate_package, package_sbom
 from .workstreams import _safe_path
 
 
@@ -100,15 +100,18 @@ def _check_packages(release: Path, version: str, architecture: str, revisions: d
     return tuple(sorted(members))
 
 
-def verify_retained_packages(output: Path, release: Path, *, version: str, rust_sha: str, inputs: dict) -> Path:
-    """Read the original package receipt and revalidate exact bytes before resuming smoke."""
+def _retained_execution(output: Path, release: Path, version: str) -> tuple[Path, Path, dict]:
     output = output.resolve()
     root = output / "reports/local-release-prepared-linux"
     release = _safe_path(root, release.absolute())
     report = release.parents[2]
     if report.parent != root or release != report / "output/release" / f"rust-v{version}":
         raise RuntimeError("Resume requires the original prepared Linux release directory")
-    receipt = _read(_safe_path(report, report / "execution.json"))
+    execution = _safe_path(report, report / "execution.json")
+    return release, execution, _read(execution)
+
+
+def _verify_retained_execution(release: Path, receipt: dict, *, output: Path, version: str, rust_sha: str, inputs: dict) -> None:
     pins = inputs["pins"]
     revisions = {"rust": rust_sha, **{name: pins[pin] for name, pin in SOURCE_PINS.items()}}
     _fields(receipt, {"schema": "emulebb.local-prepared-linux-package/1", "origin": "local-development",
@@ -118,6 +121,9 @@ def verify_retained_packages(output: Path, release: Path, *, version: str, rust_
     architecture = receipt.get("architecture")
     if "workflow" not in receipt or receipt["workflow"] is not None or architecture not in {"amd64", "arm64"}:
         raise RuntimeError("Retained prepared Linux host or image identity differs from the selected package")
+    probe = receipt["runtimeProbe"]
+    _fields(probe, {"status": "passed", "architecture": architecture}, "Retained package execution probe")
+    _positive(probe.get("uid"), "Retained package execution probe non-root user")
     local_proof = inputs.get("localPreparedImage")
     if local_proof is None:
         _fields(receipt, {"producerAttestation": inputs["preparedImageAttestation"]}, "Retained prepared producer")
@@ -133,7 +139,35 @@ def verify_retained_packages(output: Path, release: Path, *, version: str, rust_
     actual = [{"name": name, "sha256": _sha256(release / name)} for name in (*members, "SHA256SUMS")]
     if receipt.get("artifacts") != actual:
         raise RuntimeError("Retained prepared Linux package receipt differs from the actual bytes")
+
+
+def verify_retained_packages(output: Path, release: Path, *, version: str, rust_sha: str, inputs: dict) -> Path:
+    """Revalidate the original package execution and bytes before resuming smoke."""
+    release, _, receipt = _retained_execution(output, release, version)
+    _verify_retained_execution(release, receipt, output=output.resolve(), version=version, rust_sha=rust_sha, inputs=inputs)
     return release
+
+
+def verify_local_image_packages(output: Path, release: Path, *, version: str, rust_sha: str,
+                                inputs: dict, architecture: str, builder_repo: Path) -> dict:
+    """Revalidate imported native package bytes against their original local image and execution."""
+    from .local_prepared_image import read_local_prepared_image
+
+    output = output.resolve()
+    release, execution, receipt = _retained_execution(output, release, version)
+    _fields(receipt, {"architecture": architecture}, "Retained package execution")
+    recorded = receipt.get("localImageProof")
+    if not isinstance(recorded, dict):
+        raise RuntimeError("Retained package execution requires its unpublished prepared image receipt")
+    proof = read_local_prepared_image(output, output / recorded["path"], architecture=architecture,
+                                      source_sha=inputs["pins"]["EMULEBB_BUILD_REF"], builder_repo=builder_repo)
+    _verify_retained_execution(release, receipt, output=output, version=version, rust_sha=rust_sha,
+                               inputs={**inputs, "localPreparedImage": proof})
+    selected = inputs["localPreparedImage"]
+    if selected["architecture"] == architecture and selected != proof:
+        raise RuntimeError("Retained Linux package differs from the admitted image for this CPU")
+    return {"execution": execution.relative_to(output).as_posix(), "executionSha256": _sha256(execution),
+            "imageProof": proof}
 
 
 def _attested_execution(docker, source: Path, *, image: str, architecture: str, builder_sha: str) -> tuple[str, dict, dict]:

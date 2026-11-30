@@ -18,7 +18,8 @@ def test_local_prepared_image_uses_the_real_recipe_and_exact_loaded_id(tmp_path,
     source = "a" * 40
     recipe = "b" * 64
     manifest = "sha256:" + "d" * 64
-    descriptor = {"digest": manifest, "mediaType": "application/vnd.oci.image.manifest.v1+json", "size": 2590}
+    descriptor = {"digest": manifest, "mediaType": "application/vnd.oci.image.manifest.v1+json", "size": 2590,
+                  "platform": {"architecture": "amd64", "os": "linux"}}
     bases = {"RUST_IMAGE": "rust@sha256:" + "e" * 64}
     calls = []
     checked = []

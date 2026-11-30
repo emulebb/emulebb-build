@@ -68,6 +68,10 @@ def collect_candidate_artifacts(output: Path, *, version: str, native: dict, she
             raise RuntimeError(f"Local assembly requires one native smoke report for {platform}")
         smoke_name = f"{stem}-package-smoke-{platform}.json"
         include(smoke_name, root / smoke_name, smoke_digests.pop())
+    for platform, evidence in native.get("localPreparedPackages", {}).items():
+        include(f"{stem}-{platform}-prepared-execution.json", Path(evidence["execution"]), evidence["executionSha256"])
+        proof = evidence["imageProof"]
+        include(f"{stem}-{platform}-prepared-image.json", Path(proof["path"]), proof["sha256"])
 
     abis = set(android_package.TARGETS)
     if shells["directories"].keys() != abis or {item["abi"] for item in shells["packages"]} != abis:

@@ -43,6 +43,7 @@ PIN_REPOS["EMULEBB_APK_BUILD_REF"] = "emulebb-build"
 CANDIDATE_COMPONENTS = {"native": "native-release-packages", "shells": "android-native-shells",
                         "apk": "android-apk-admission", "runtime": "android-apk-runtime", "oci": "oci-release-images"}
 FULL_RELEASE_EVIDENCE = {*CANDIDATE_COMPONENTS.values(), "candidate-assembly"}
+PREPARED_LINUX_PLATFORMS = {"linux-x64": "amd64", "linux-arm64": "arm64"}
 
 
 def _git(repo: Path, *args: str) -> bytes:
@@ -679,8 +680,9 @@ def verify_receipt(workspace: Path, output: Path, rust_sha: str, report: Path, p
         missing = set(plan["requiredEvidence"]) - satisfied
         if missing:
             raise RuntimeError("PR intake still requires local evidence for " + ", ".join(sorted(missing)))
-        if image_receipt is not None:
-            raise RuntimeError("Local prepared image proof requires native package execution linkage for PR intake")
+        if image_receipt is not None and (native_release is None or
+                native_release["evidence"].get("localPreparedPackages", {}).keys() != PREPARED_LINUX_PLATFORMS.keys()):
+            raise RuntimeError("Local prepared image proof requires native package execution linkage for both CPUs")
     windows = stages.get("windows-x64")
     if windows is None:
         if require_windows and native_release is None:
@@ -716,6 +718,8 @@ def qualify_apk_runtime(workspace: Path, output: Path, admission: dict, reports:
 def qualify_native_release_packages(workspace: Path, output: Path, rust_sha: str, inputs: dict,
                                     release_dirs: Path | tuple[tuple[str, Path], ...]) -> dict:
     """Check the complete native portion of a release against its exact package inventory."""
+    from .local_release_prepared_linux import verify_local_image_packages
+
     output = output.resolve()
     version = _local_release_version(workspace / "repos/emulebb-rust", rust_sha)
     required = package_layout(version)
@@ -730,6 +734,7 @@ def qualify_native_release_packages(workspace: Path, output: Path, rust_sha: str
               "emulebbBuildTests": pins["EMULEBB_BUILD_TESTS_REF"]}
     platforms = {}
     retained_dirs = {}
+    local_prepared = {}
     for platform in required:
         release_dir = _safe_path(output, selected[platform].absolute())
         if release_dir.name != f"rust-v{version}":
@@ -738,7 +743,15 @@ def qualify_native_release_packages(workspace: Path, output: Path, rust_sha: str
         platforms[platform] = verify_local_native_packages(release_dir, smoke, platform=platform, version=version,
                                                             source=source, channel="nightly")
         retained_dirs[platform] = release_dir.relative_to(output).as_posix()
-    return {"releaseDirs": retained_dirs, "version": version, "platforms": platforms}
+        if "localPreparedImage" in inputs and platform in PREPARED_LINUX_PLATFORMS:
+            local_prepared[platform] = verify_local_image_packages(
+                output, release_dir, version=version, rust_sha=rust_sha, inputs=inputs,
+                architecture=PREPARED_LINUX_PLATFORMS[platform], builder_repo=workspace / "repos/emulebb-build",
+            )
+    result = {"releaseDirs": retained_dirs, "version": version, "platforms": platforms}
+    if local_prepared:
+        result["localPreparedPackages"] = local_prepared
+    return result
 
 
 def qualify_android_shells(workspace: Path, output: Path, rust_sha: str, inputs: dict,

@@ -166,6 +166,20 @@ def test_local_prepared_linux_checks_and_packages_only_the_exact_native_image(in
     if local_image:
         assert receipt["localImageProof"] == local_proof and "producerAttestation" not in receipt
         selection["localPreparedImage"] = local_proof
+        read_calls = []
+
+        def read_image(managed_output, path, *, source_sha, architecture, builder_repo):
+            read_calls.append((managed_output, path, source_sha, architecture, builder_repo))
+            return local_proof
+
+        monkeypatch.setattr(local_prepared_image, "read_local_prepared_image", read_image)
+        linked = local.verify_local_image_packages(output, release, version=version, rust_sha=revisions["rust"],
+                                                   inputs=selection, architecture="amd64", builder_repo=roots["build"])
+        assert read_calls == [(output, output / local_proof["path"], revisions["build"], "amd64", roots["build"])]
+        assert linked["imageProof"] == local_proof and linked["executionSha256"] == _sha256(output / linked["execution"])
+        with pytest.raises(RuntimeError, match="Retained package execution does not match"):
+            local.verify_local_image_packages(output, release, version=version, rust_sha=revisions["rust"],
+                                             inputs=selection, architecture="arm64", builder_repo=roots["build"])
     assert local.verify_retained_packages(output, release, version=version, rust_sha=revisions["rust"],
                                           inputs=selection) == release
     with pytest.raises(RuntimeError, match="Retained prepared Linux package does not match"):

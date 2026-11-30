@@ -23,7 +23,7 @@ def evidence(tmp_path):
         file.write_bytes(str(file.relative_to(tmp_path)).encode())
         return {"path": file.relative_to(tmp_path).as_posix(), "sha256": _sha256(file)}
 
-    native = {"version": version, "releaseDirs": {}, "platforms": {}}
+    native = {"version": version, "releaseDirs": {}, "platforms": {}, "localPreparedPackages": {}}
     for platform, names in package_layout(version).items():
         root = "native/" + platform
         native["releaseDirs"][platform] = root
@@ -34,6 +34,10 @@ def evidence(tmp_path):
              "sbomSha256": record(root, package_sbom(name))["sha256"]}
             for name in names
         ]
+        if platform in {"linux-x64", "linux-arm64"}:
+            execution = record(f"prepared/{platform}", "execution.json")
+            native["localPreparedPackages"][platform] = {"execution": execution["path"],
+                "executionSha256": execution["sha256"], "imageProof": record(f"prepared/{platform}", "image.json")}
     shells = {"version": version, "directories": {}, "packages": []}
     for abi in android_package.TARGETS:
         root = f"android/{abi}"

@@ -18,25 +18,30 @@ from .rust_images import BUILDKIT_IMAGE
 from .workstreams import _safe_path
 
 
-def _inspect(docker: LinuxDocker, reference: str, *, architecture: str, source_sha: str,
-             recipe_digest: str, result: dict) -> dict:
-    selected, = json.loads(docker.run("image", "inspect", "--platform", f"linux/{architecture}", reference,
-                                     capture=True, timeout=30).stdout)
+def _buildx_identity(result: dict, architecture: str) -> dict:
     manifest = result.get("containerimage.digest")
     # WHY: Buildx --load can omit the config digest. The exact OCI manifest
     # commits to the configuration and layers and is the containerd Image ID.
-    if not isinstance(manifest, str) or DIGEST.fullmatch(manifest) is None or selected.get("Id") != manifest:
-        raise RuntimeError("Loaded prepared image differs from the native Buildx output")
+    if not isinstance(manifest, str) or DIGEST.fullmatch(manifest) is None:
+        raise RuntimeError("Native Buildx output must identify an immutable prepared image")
     descriptor = result["containerimage.descriptor"]
     _fields(descriptor, {"digest": manifest, "mediaType": "application/vnd.oci.image.manifest.v1+json"}, "Buildx image descriptor")
+    _fields(descriptor["platform"], {"architecture": architecture, "os": "linux"}, "Buildx image platform")
     _positive(descriptor.get("size"), "Buildx image manifest size")
-    _fields(selected["Descriptor"], {key: descriptor[key] for key in ("digest", "mediaType", "size")}, "Loaded image descriptor")
-    _fields(selected, {"Architecture": architecture, "Os": "linux"}, "Loaded prepared image")
+    return {"executionId": manifest, "manifestDigest": manifest,
+            "manifestMediaType": descriptor["mediaType"], "manifestSize": descriptor["size"]}
+
+
+def _inspect(docker: LinuxDocker, reference: str, *, architecture: str, source_sha: str,
+             recipe_digest: str, identity: dict) -> None:
+    selected, = json.loads(docker.run("image", "inspect", "--platform", f"linux/{architecture}", reference,
+                                     capture=True, timeout=30).stdout)
+    _fields(selected, {"Id": identity["executionId"], "Architecture": architecture, "Os": "linux"}, "Loaded prepared image")
+    _fields(selected["Descriptor"], {"digest": identity["manifestDigest"], "mediaType": identity["manifestMediaType"],
+                                    "size": identity["manifestSize"]}, "Loaded image descriptor")
     _fields(selected["Config"]["Labels"], {"org.opencontainers.image.source": "https://github.com/emulebb/emulebb-build",
                                          "org.opencontainers.image.revision": source_sha,
                                          "io.emulebb.ci.recipe-sha256": recipe_digest}, "Loaded prepared image labels")
-    return {"executionId": selected["Id"], "manifestDigest": manifest,
-            "manifestMediaType": descriptor["mediaType"], "manifestSize": descriptor["size"]}
 
 
 def build_local_prepared_image(output: Path, checkout: Path, source_sha: str) -> Path:
@@ -75,8 +80,9 @@ def build_local_prepared_image(output: Path, checkout: Path, source_sha: str) ->
             docker.run(*args, "--builder", builder, "--provenance=false", "--load", "--tag", tag, context, timeout=1800)
             result = _read(_safe_path(report, metadata))
             recipe_digest = materials[images.RECIPE]
-            identity = _inspect(docker, tag, architecture=architecture, source_sha=source_sha,
-                                recipe_digest=recipe_digest, result=result)
+            identity = _buildx_identity(result, architecture)
+            _inspect(docker, tag, architecture=architecture, source_sha=source_sha,
+                     recipe_digest=recipe_digest, identity=identity)
             probe = json.loads(run_owned_container(docker, [
                 "--rm", "--pull", "never", "--platform", f"linux/{architecture}", "--network", "none", "--read-only",
                 "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--user", "10000:10000",
@@ -87,9 +93,8 @@ def build_local_prepared_image(output: Path, checkout: Path, source_sha: str) ->
             _fields(probe, {"status": "passed", "architecture": architecture, "uid": 10000}, "Native prepared probe")
             _fields(probe["packagingTools"], {"nonrootAppImagePackaging": "passed", "appimageExtraction": "no-fuse",
                                              "nonrootDebPackaging": "passed"}, "Native prepared packaging probe")
-            if identity != _inspect(docker, identity["executionId"], architecture=architecture, source_sha=source_sha,
-                                    recipe_digest=recipe_digest, result=result):
-                raise RuntimeError("Local prepared image changed during native qualification")
+            _inspect(docker, identity["executionId"], architecture=architecture, source_sha=source_sha,
+                     recipe_digest=recipe_digest, identity=identity)
         finally:
             docker.run("buildx", "rm", builder, capture=True, timeout=60)
 
@@ -107,9 +112,8 @@ def build_local_prepared_image(output: Path, checkout: Path, source_sha: str) ->
     return path
 
 
-def verify_local_prepared_image(docker: LinuxDocker, output: Path, receipt_path: Path, *,
-                                source_sha: str, architecture: str, builder_repo: Path | None = None) -> dict:
-    """Bind a retained image receipt and its unchanged loaded bytes to the selected producer."""
+def _read_local_prepared_image(output: Path, receipt_path: Path, *, source_sha: str, architecture: str,
+                               builder_repo: Path | None) -> tuple[dict, str]:
     output = output.resolve()
     report_root = output / "reports/local-prepared-image"
     path = _safe_path(report_root, receipt_path.absolute())
@@ -135,16 +139,31 @@ def verify_local_prepared_image(docker: LinuxDocker, output: Path, receipt_path:
     if "workflow" not in evidence or evidence["workflow"] is not None:
         raise RuntimeError("Local prepared image receipt requires explicit unpublished provenance")
     result = _read(_safe_path(path.parent, path.parent / "buildx.json"))
-    execution_id = evidence["image"]["executionId"]
-    if DIGEST.fullmatch(execution_id) is None:
-        raise RuntimeError("Local prepared image requires an immutable execution ID")
-    identity = _inspect(docker, execution_id, architecture=architecture, source_sha=source_sha,
-                        recipe_digest=materials[images.RECIPE], result=result)
+    identity = _buildx_identity(result, architecture)
     if identity != evidence["image"]:
         raise RuntimeError("Local prepared image identity changed since its probe")
     probe = evidence["probe"]
     _fields(probe, {"status": "passed", "architecture": architecture, "uid": 10000}, "Native prepared probe")
     _fields(probe["packagingTools"], {"nonrootAppImagePackaging": "passed", "appimageExtraction": "no-fuse",
                                      "nonrootDebPackaging": "passed"}, "Native prepared packaging probe")
-    return {"path": path.relative_to(output).as_posix(), "sha256": _sha256(path), "architecture": architecture,
-            "sourceSha": source_sha, "image": identity}
+    proof = {"path": path.relative_to(output).as_posix(), "sha256": _sha256(path), "architecture": architecture,
+             "sourceSha": source_sha, "image": identity}
+    return proof, materials[images.RECIPE]
+
+
+def read_local_prepared_image(output: Path, receipt_path: Path, *, source_sha: str, architecture: str,
+                              builder_repo: Path) -> dict:
+    """Verify the owned build receipt retained from a native image producer."""
+    proof, _ = _read_local_prepared_image(output, receipt_path, source_sha=source_sha, architecture=architecture,
+                                         builder_repo=builder_repo)
+    return proof
+
+
+def verify_local_prepared_image(docker: LinuxDocker, output: Path, receipt_path: Path, *,
+                                source_sha: str, architecture: str, builder_repo: Path | None = None) -> dict:
+    """Verify the loaded bytes on the native host that will use this receipt."""
+    proof, recipe = _read_local_prepared_image(output, receipt_path, source_sha=source_sha, architecture=architecture,
+                                              builder_repo=builder_repo)
+    _inspect(docker, proof["image"]["executionId"], architecture=architecture, source_sha=source_sha,
+             recipe_digest=recipe, identity=proof["image"])
+    return proof

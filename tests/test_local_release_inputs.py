@@ -265,6 +265,33 @@ def test_native_inventory_is_reverified_and_does_not_stand_for_candidate_assembl
         local.verify_receipt(tmp_path, tmp_path, sha, report, policy)
 
 
+def test_local_prepared_inventory_requires_each_native_cpu_execution(tmp_path, monkeypatch):
+    from emule_workspace import local_release_prepared_linux as prepared
+
+    sha = "a" * 40
+    version = "1.2.3-beta.2.nightly.20000101.g" + sha
+    release = tmp_path / f"rust-v{version}"
+    release.mkdir()
+    pins = dict.fromkeys(("EMULEBB_BUILD_REF", "EMULEBB_BUILD_TESTS_REF", "EMULEBB_TOOLING_REF",
+                         "MINIUPNP_REF", "PCPNATPMP_REF"), "b" * 40)
+    inputs = {"pins": pins, "localPreparedImage": {"architecture": "amd64"}}
+    monkeypatch.setattr(local, "_local_release_version", lambda *args: version)
+    monkeypatch.setattr(local, "verify_local_native_packages", lambda *args, **kwargs: [])
+    calls = []
+
+    def verify(output, directory, **selection):
+        assert output == tmp_path and directory == release
+        assert selection["builder_repo"] == tmp_path / "repos/emulebb-build" and selection["inputs"] is inputs
+        calls.append(selection["architecture"])
+        return {"executionSha256": selection["architecture"]}
+
+    monkeypatch.setattr(prepared, "verify_local_image_packages", verify)
+    result = local.qualify_native_release_packages(tmp_path, tmp_path, sha, inputs, release)
+    assert calls == ["amd64", "arm64"]
+    assert result["localPreparedPackages"] == {"linux-x64": {"executionSha256": "amd64"},
+                                                "linux-arm64": {"executionSha256": "arm64"}}
+
+
 def test_oci_receipt_requires_native_inventory_and_rechecks_the_retained_paths(tmp_path, monkeypatch):
     sha = "a" * 40
     native = {"releaseDirs": {"linux-x64": "native"}, "version": "1.2.3", "platforms": {}}
