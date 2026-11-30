@@ -22,8 +22,16 @@ def _admit_payload():
 def other():
     return "emulebb.android.apk-package/2"
 '''
-    assert local._producer_schemas(producer.encode()) == {"emulebb.android.apk-package/1"}
+    assert local._apk_manifest_schemas(producer.encode()) == {"emulebb.android.apk-package/1"}
     assert local._harness_schema(harness.encode()) == "emulebb.android.apk-package/1"
+
+
+def test_apk_release_validator_uses_its_own_pinned_package_schema():
+    call = b'def verify_apk():\n    _fields(metadata, {"schema": APK_PACKAGE_SCHEMA}, "APK producer")\n'
+    schema = "emulebb.android.apk-package/2"
+    assert local._apk_manifest_schemas(call, package_schema=schema) == set()
+    assert local._apk_manifest_schemas(b"from .android_apk import APK_PACKAGE_SCHEMA\n" + call,
+                                       package_schema=schema) == {schema}
 
 
 def test_download_renderer_exercises_the_pinned_format(monkeypatch):

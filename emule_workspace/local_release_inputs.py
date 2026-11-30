@@ -61,7 +61,7 @@ def _resolve_literal(node: ast.expr, constants: dict) -> object:
     return None
 
 
-def _producer_schemas(source: bytes) -> set[str]:
+def _apk_manifest_schemas(source: bytes, *, package_schema: str | None = None) -> set[str]:
     tree = ast.parse(source)
     constants = {
         node.targets[0].id: node.value.value for node in tree.body
@@ -69,6 +69,12 @@ def _producer_schemas(source: bytes) -> set[str]:
         and isinstance(node.targets[0], ast.Name) and isinstance(node.value, ast.Constant)
         and isinstance(node.value.value, str)
     }
+    if package_schema is not None and any(
+        isinstance(node, ast.ImportFrom) and node.level == 1 and node.module == "android_apk"
+        and any(alias.name == "APK_PACKAGE_SCHEMA" and alias.asname is None for alias in node.names)
+        for node in tree.body
+    ):
+        constants.setdefault("APK_PACKAGE_SCHEMA", package_schema)
     return {
         schema for node in ast.walk(tree) if isinstance(node, ast.Dict)
         for key, value in zip(node.keys, node.values, strict=True)
@@ -233,7 +239,7 @@ def _check_inputs(workspace: Path, output: Path, rust_sha: str) -> dict:
 
     apk_sha = pins["EMULEBB_APK_BUILD_REF"]
     harness_sha = pins["EMULEBB_APK_BUILD_TESTS_REF"]
-    schemas = _producer_schemas(_git(repos / "emulebb-build", "show",
+    schemas = _apk_manifest_schemas(_git(repos / "emulebb-build", "show",
                                     f"{apk_sha}:emule_workspace/android_apk.py"))
     schema = _harness_schema(_git(repos / "emulebb-build-tests", "show",
                                  f"{harness_sha}:emule_test_harness/android_apk_lifecycle.py"))
@@ -241,10 +247,20 @@ def _check_inputs(workspace: Path, output: Path, rust_sha: str) -> dict:
         failures.append(f"APK Builder {apk_sha} declares {sorted(schemas)}; "
                         f"Harness {harness_sha} admits {schema}")
 
+    validator_sha = pins["EMULEBB_RELEASE_VALIDATOR_REF"]
+    builder = repos / "emulebb-build"
+    validator_producer = _apk_manifest_schemas(_git(builder, "show", f"{validator_sha}:emule_workspace/android_apk.py"))
+    validator_schemas = _apk_manifest_schemas(
+        _git(builder, "show", f"{validator_sha}:emule_workspace/android_apk_candidate.py"),
+        package_schema=next(iter(validator_producer)) if len(validator_producer) == 1 else None,
+    )
+    if validator_schemas != schemas:
+        failures.append(f"APK release validator {validator_sha} admits {sorted(validator_schemas)}; "
+                        f"Builder {apk_sha} emits {sorted(schemas)}")
+
     manifest_format = None
     try:
-        manifest_format = _check_download_renderer(rust, rust_sha, repos / "emulebb-build",
-                                                   pins["EMULEBB_RELEASE_VALIDATOR_REF"])
+        manifest_format = _check_download_renderer(rust, rust_sha, builder, validator_sha)
     except RuntimeError as error:
         failures.append(str(error))
     image = env.get("EMULEBB_LINUX_PREPARED_IMAGE")
