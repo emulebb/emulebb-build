@@ -3076,6 +3076,8 @@ def assemble_emulebb_rust_release_ci(*, release_version: str, assets_dir: Path,
 @click.option("--apk-version-code", type=click.IntRange(1, 2_100_000_000), help="Independent Android version code.")
 @click.option("--apk-runtime-report", type=click.Path(path_type=Path, exists=True, dir_okay=False), multiple=True,
               help="Verify an owned local APK runtime report. Supply all seven Android API reports.")
+@click.option("--local-prepared-image-receipt", "local_image", type=click.Path(path_type=Path, exists=True, dir_okay=False),
+              help="Verify a prepared image built locally from the pinned proposed Builder commit.")
 @click.option("--plan-only", is_flag=True, help="List required local PR evidence without running checks.")
 def check_rust_release_inputs(*, rust_sha: str, windows_x64: bool, windows_smoke: Path | None, linux_native: bool,
                               linux_proof: tuple[tuple[Path, Path], ...], native_release_dir: Path | None, plan_only: bool,
@@ -3085,6 +3087,7 @@ def check_rust_release_inputs(*, rust_sha: str, windows_x64: bool, windows_smoke
                               apk_manifest: Path | None, apk_manifest_sha256: str | None,
                               apk_sha256: str | None, apk_version_code: int | None,
                               apk_runtime_report: tuple[Path, ...],
+                              local_image: Path | None,
                               workspace_options: WorkspaceOptions, layout) -> None:
     """Check the exact proposed Rust release inputs without starting a GitHub workflow."""
     from .local_release_inputs import (
@@ -3134,7 +3137,7 @@ def check_rust_release_inputs(*, rust_sha: str, windows_x64: bool, windows_smoke
             raise click.UsageError("Use either --native-release-dir or --native-platform-dir")
         if plan_only:
             if any((windows_x64, windows_smoke, linux_native, linux_proof, native_release_dir,
-                    native_platform_dirs, android_shell_dirs, oci_archives, oci_reports, apk_requested)):
+                    native_platform_dirs, android_shell_dirs, oci_archives, oci_reports, apk_requested, local_image)):
                 raise click.UsageError("Use --plan-only without requesting package qualification")
             click.echo(json.dumps(plan_release_checks(layout.emule_workspace_root, rust_sha, proposals=proposals), indent=2))
             return
@@ -3146,7 +3149,8 @@ def check_rust_release_inputs(*, rust_sha: str, windows_x64: bool, windows_smoke
                             native_release_dir=native_release_dir, native_platform_dirs=native_platform_dirs,
                             android_shell_dirs=android_shell_dirs,
                             oci_archives=oci_archives, oci_reports=oci_reports,
-                            policy=layout.tooling_repo_root / "docs/reference/DELIVERY-POLICY.md", proposals=proposals)
+                            policy=layout.tooling_repo_root / "docs/reference/DELIVERY-POLICY.md", proposals=proposals,
+                            local_prepared_image=local_image)
     except (click.ClickException, OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         for note in getattr(error, "__notes__", ()):
             click.echo(note, err=True)

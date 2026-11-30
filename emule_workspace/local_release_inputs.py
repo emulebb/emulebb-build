@@ -201,7 +201,7 @@ def _check_openapi(workspace: Path, output: Path, rust_sha: str, harness_sha: st
                 "driftReportSha256": hashlib.sha256(result.stdout).hexdigest()}
 
 
-def _check_inputs(workspace: Path, output: Path, rust_sha: str) -> dict:
+def _check_inputs(workspace: Path, output: Path, rust_sha: str, *, local_image: Path | None = None) -> dict:
     """Check Git objects and the existing immutable image without invoking Actions."""
     if not re.fullmatch(r"[0-9a-f]{40}", rust_sha):
         raise ValueError("Pass the proposed Rust commit as a full lowercase SHA")
@@ -278,14 +278,26 @@ def _check_inputs(workspace: Path, output: Path, rust_sha: str) -> dict:
     image = env.get("EMULEBB_LINUX_PREPARED_IMAGE")
     image_pattern = re.escape(prepared_native_ci.PREPARED) + r"@sha256:[0-9a-f]{64}"
     attestation = None
+    local_image_evidence = None
     if not isinstance(image, str) or not re.fullmatch(image_pattern, image):
         failures.append("Release requires the exact prepared Builder image digest")
     else:
         builder_sha = pins["EMULEBB_BUILD_REF"]
         try:
-            attestation = prepared_native_ci.verify_attestation(image, builder_sha)
+            if local_image is None:
+                attestation = prepared_native_ci.verify_attestation(image, builder_sha)
+            else:
+                from .linux_containers import LinuxDocker
+                from .local_prepared_image import verify_local_prepared_image
+
+                with LinuxDocker() as docker:
+                    architecture = docker.run("version", "--format", "{{.Server.Arch}}", capture=True, timeout=30).stdout.strip()
+                    local_image_evidence = verify_local_prepared_image(
+                        docker, output, local_image, source_sha=builder_sha, architecture=architecture,
+                    )
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
-            failures.append(f"Linux image attestation for Builder {builder_sha} failed: {error}")
+            label = "attestation" if local_image is None else "local receipt"
+            failures.append(f"Linux image {label} for Builder {builder_sha} failed: {error}")
     if failures:
         raise RuntimeError("\n".join(failures))
 
@@ -301,6 +313,7 @@ def _check_inputs(workspace: Path, output: Path, rust_sha: str) -> dict:
         "apkSignerSha256": signer,
         "preparedImage": image,
         "preparedImageAttestation": attestation,
+        **({"localPreparedImage": local_image_evidence} if local_image_evidence is not None else {}),
     }
 
 
@@ -324,7 +337,7 @@ def _identity(rust: Path, rust_sha: str, policy: Path | None) -> dict:
         "deliveryPolicySha256": _file_sha256(policy) if policy is not None else None,
         "checkers": {name: _file_sha256(source_dir / name) for name in (
             "android_apk_candidate.py", "android_apk_qualification.py", "android_toolchain.py", "cli.py", "linux_containers.py",
-            "local_release_android.py", "local_release_apk_runtime.py", "local_release_assembly.py",
+            "local_prepared_image.py", "local_release_android.py", "local_release_apk_runtime.py", "local_release_assembly.py",
             "local_release_gnu.py", "local_release_inputs.py",
             "local_release_linux.py", "local_release_linux_driver.py", "local_release_oci.py", "local_release_prepared_linux.py",
             "local_release_prepared_linux_driver.py",
@@ -425,7 +438,8 @@ def check_inputs(workspace: Path, output: Path, rust_sha: str, *,
                  android_shell_dirs: tuple[tuple[str, Path], ...] = (),
                  oci_archives: tuple[tuple[str, Path], ...] = (),
                  oci_reports: tuple[tuple[str, str, Path], ...] = (),
-                 policy: Path | None = None, proposals: dict[str, Path] | None = None) -> Path:
+                 policy: Path | None = None, proposals: dict[str, Path] | None = None,
+                 local_prepared_image: Path | None = None) -> Path:
     """Record every requested check and issue a pass only after all have succeeded."""
     if not re.fullmatch(r"[0-9a-f]{40}", rust_sha):
         raise ValueError("Pass the proposed Rust commit as a full lowercase SHA")
@@ -441,7 +455,8 @@ def check_inputs(workspace: Path, output: Path, rust_sha: str, *,
     report = output / "reports" / "local-release-inputs" / f"{rust_sha[:12]}-{uuid4().hex[:12]}" / "report.json"
     report.parent.mkdir(parents=True)
     identity = _identity(rust, rust_sha, policy)
-    stages = {"inputs": lambda: _check_inputs(workspace, output, rust_sha)}
+    input_options = {"local_image": local_prepared_image} if local_prepared_image is not None else {}
+    stages = {"inputs": lambda: _check_inputs(workspace, output, rust_sha, **input_options)}
     if windows is not None:
         stages["windows-x64"] = lambda: windows(report, receipt["stages"]["inputs"]["evidence"])
     if apk is not None:
@@ -551,8 +566,12 @@ def verify_receipt(workspace: Path, output: Path, rust_sha: str, report: Path, p
     stages = receipt.get("stages", {})
     if stages.get("inputs", {}).get("status") != "passed":
         raise RuntimeError("Local release inputs did not pass")
-    if for_pr and _check_inputs(workspace, output, rust_sha) != stages["inputs"]["evidence"]:
-        raise RuntimeError("Local release input evidence differs from the selected sources and pins")
+    input_evidence = stages["inputs"]["evidence"]
+    image_receipt = input_evidence.get("localPreparedImage")
+    if for_pr or image_receipt is not None:
+        options = {"local_image": _safe_path(output, output / image_receipt["path"])} if image_receipt is not None else {}
+        if _check_inputs(workspace, output, rust_sha, **options) != input_evidence:
+            raise RuntimeError("Local release input evidence differs from the selected sources and pins")
     if plan is not None and plan["proposals"]:
         _verify_proposal_pins(plan, stages["inputs"]["evidence"]["pins"])
     android_shells = stages.get("android-native-shells")
@@ -660,6 +679,8 @@ def verify_receipt(workspace: Path, output: Path, rust_sha: str, report: Path, p
         missing = set(plan["requiredEvidence"]) - satisfied
         if missing:
             raise RuntimeError("PR intake still requires local evidence for " + ", ".join(sorted(missing)))
+        if image_receipt is not None:
+            raise RuntimeError("Local prepared image proof requires native package execution linkage for PR intake")
     windows = stages.get("windows-x64")
     if windows is None:
         if require_windows and native_release is None:

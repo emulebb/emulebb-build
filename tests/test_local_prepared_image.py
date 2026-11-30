@@ -17,8 +17,8 @@ def test_local_prepared_image_uses_the_real_recipe_and_exact_loaded_id(tmp_path,
     output.mkdir()
     source = "a" * 40
     recipe = "b" * 64
-    config = "sha256:" + "c" * 64
     manifest = "sha256:" + "d" * 64
+    descriptor = {"digest": manifest, "mediaType": "application/vnd.oci.image.manifest.v1+json", "size": 2590}
     bases = {"RUST_IMAGE": "rust@sha256:" + "e" * 64}
     calls = []
     checked = []
@@ -49,16 +49,17 @@ def test_local_prepared_image_uses_the_real_recipe_and_exact_loaded_id(tmp_path,
                 assert "RUST_IMAGE=" + bases["RUST_IMAGE"] in args
                 assert args[args.index("--file") + 1] == (checkout / local.images.RECIPE).as_posix()
                 metadata = Path(args[args.index("--metadata-file") + 1])
-                metadata.write_text(json.dumps({"containerimage.config.digest": config,
+                metadata.write_text(json.dumps({"containerimage.descriptor": descriptor,
                                                 "containerimage.digest": manifest}), encoding="utf-8")
             if args[:2] == ("image", "inspect"):
                 labels = {"org.opencontainers.image.source": "https://github.com/emulebb/emulebb-build",
                           "org.opencontainers.image.revision": source, "io.emulebb.ci.recipe-sha256": recipe}
                 return SimpleNamespace(stdout=json.dumps([{"Architecture": "amd64", "Os": "linux",
-                    "Id": "sha256:" + "f" * 64 if fault == "wrong-image" else config, "Config": {"Labels": labels}}]))
+                    "Id": "sha256:" + "f" * 64 if fault == "wrong-image" else manifest,
+                    "Descriptor": descriptor, "Config": {"Labels": labels}}]))
 
     def probe(docker, args, report, **kwargs):
-        assert config in args and "none" in args and "never" in args
+        assert manifest in args and "none" in args and "never" in args
         tools = {"nonrootAppImagePackaging": "passed", "appimageExtraction": "no-fuse", "nonrootDebPackaging": "passed"}
         return json.dumps({"status": "failed" if fault == "failed-probe" else "passed", "architecture": "amd64",
                            "uid": 10000, "packagingTools": tools})
@@ -76,10 +77,15 @@ def test_local_prepared_image_uses_the_real_recipe_and_exact_loaded_id(tmp_path,
             local.build_local_prepared_image(output, checkout, source)
         assert not list(output.rglob("image.json"))
     else:
-        receipt = json.loads(local.build_local_prepared_image(output, checkout, source).read_bytes())
-        assert receipt["builderSha"] == source and receipt["image"]["executionId"] == config
+        path = local.build_local_prepared_image(output, checkout, source)
+        receipt = json.loads(path.read_bytes())
+        assert receipt["builderSha"] == source and receipt["image"]["executionId"] == manifest
         assert receipt["publicationEligible"] is False and receipt["workflow"] is None
         assert checked == [(checkout, source), (checkout, source)]
+        verified = local.verify_local_prepared_image(Docker(), output, path, source_sha=source, architecture="amd64")
+        assert verified["image"] == receipt["image"] and verified["path"].endswith("/image.json")
+        with pytest.raises(RuntimeError, match="Local prepared image receipt does not match"):
+            local.verify_local_prepared_image(Docker(), output, path, source_sha=source, architecture="arm64")
     if fault != "wrong-cpu":
-        assert ("image", "inspect", "--platform", "linux/amd64", config) in calls or fault is not None
-        assert calls[-1][:2] == ("buildx", "rm")
+        assert ("image", "inspect", "--platform", "linux/amd64", manifest) in calls or fault is not None
+        assert any(call[:2] == ("buildx", "rm") for call in calls)
