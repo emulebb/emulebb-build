@@ -3175,9 +3175,10 @@ def check_rust_release_inputs(*, rust_sha: str, windows_x64: bool, windows_smoke
 @click.option("--receipt", required=True, type=click.Path(path_type=Path, exists=True, dir_okay=False))
 @click.option("--require-windows-x64", is_flag=True)
 @click.option("--require-android-apk-admission", is_flag=True)
-@click.option("--for-pr", is_flag=True, help="Require all release evidence affected by the proposed change range.")
+@click.option("--for-pr", is_flag=True, help="Require exact static release inputs and current pushed batch revisions.")
+@click.option("--require-full-candidate", is_flag=True, help="Require the complete planned local candidate evidence.")
 def verify_rust_release_inputs(*, rust_sha: str, receipt: Path, require_windows_x64: bool, require_android_apk_admission: bool,
-                               for_pr: bool, workspace_options: WorkspaceOptions, layout) -> None:
+                               for_pr: bool, require_full_candidate: bool, workspace_options: WorkspaceOptions, layout) -> None:
     """Verify local release evidence without starting a new build."""
     from .local_release_inputs import release_proposal_checkouts, verify_receipt
 
@@ -3188,7 +3189,7 @@ def verify_rust_release_inputs(*, rust_sha: str, receipt: Path, require_windows_
         verify_receipt(layout.emule_workspace_root, layout.output_root, rust_sha, receipt,
                        layout.tooling_repo_root / "docs/reference/DELIVERY-POLICY.md",
                        require_windows=require_windows_x64, require_apk=require_android_apk_admission, for_pr=for_pr,
-                       proposals=proposals)
+                       require_full_candidate=require_full_candidate, proposals=proposals)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         raise click.ClickException(str(error)) from error
     click.echo("Local release receipt matches the selected inputs")

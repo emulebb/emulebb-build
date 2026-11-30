@@ -497,6 +497,7 @@ def check_inputs(workspace: Path, output: Path, rust_sha: str, *,
 
 def verify_receipt(workspace: Path, output: Path, rust_sha: str, report: Path, policy: Path, *,
                    require_windows: bool = False, require_apk: bool = False, for_pr: bool = False,
+                   require_full_candidate: bool = False,
                    proposals: dict[str, Path] | None = None) -> dict | None:
     """Fail if a requested local proof is stale, incomplete or has changed bytes."""
     if not re.fullmatch(r"[0-9a-f]{40}", rust_sha):
@@ -515,7 +516,7 @@ def verify_receipt(workspace: Path, output: Path, rust_sha: str, report: Path, p
     if receipt.get("status") != "passed":
         raise RuntimeError("Local release receipt did not pass all its requested stages")
     plan = None
-    if for_pr:
+    if for_pr or require_full_candidate:
         plan = plan_release_checks(workspace, rust_sha, proposals=proposals, verify_remote=True)
         if proposals and receipt.get("proposalPlanSha256") != _plan_digest(plan):
             raise RuntimeError("Local release receipt does not match the selected batch revisions")
@@ -528,7 +529,7 @@ def verify_receipt(workspace: Path, output: Path, rust_sha: str, report: Path, p
     input_evidence = stages["inputs"]["evidence"]
     image_receipt = input_evidence.get("localPreparedImage")
     local_apk_signer = input_evidence.get("localApkSignerSha256")
-    if for_pr or image_receipt is not None or local_apk_signer is not None:
+    if plan is not None or image_receipt is not None or local_apk_signer is not None:
         options = {"local_image": _safe_path(output, output / image_receipt["path"])} if image_receipt is not None else {}
         if local_apk_signer is not None:
             options["local_apk_signer"] = local_apk_signer
@@ -629,7 +630,7 @@ def verify_receipt(workspace: Path, output: Path, rust_sha: str, report: Path, p
                                  _release_renderer(rust, rust_sha), verify=True)
         if actual != assembly["evidence"]:
             raise RuntimeError("Local release notes evidence changed")
-    if plan is not None:
+    if require_full_candidate:
         # WHY: the portable Linux pair covers one CPU. A complete release
         # requires the verified package inventory and OCI proofs independently.
         satisfied = {"inputs"}
@@ -640,7 +641,7 @@ def verify_receipt(workspace: Path, output: Path, rust_sha: str, report: Path, p
             satisfied.add("windows-x64")
         missing = set(plan["requiredEvidence"]) - satisfied
         if missing:
-            raise RuntimeError("PR intake still requires local evidence for " + ", ".join(sorted(missing)))
+            raise RuntimeError("Full local candidate still requires evidence for " + ", ".join(sorted(missing)))
         if image_receipt is not None and (native_release is None or
                 native_release["evidence"].get("localPreparedPackages", {}).keys() != PREPARED_LINUX_PLATFORMS.keys()):
             raise RuntimeError("Local prepared image proof requires native package execution linkage for both CPUs")
