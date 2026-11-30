@@ -1,0 +1,127 @@
+"""Cross-check hosted release checkout roles and qualification dependencies."""
+
+from __future__ import annotations
+
+from itertools import chain
+import re
+
+
+NATIVE_CODE = {
+    ".ci/emulebb-miniupnp": ("emulebb-miniupnp", "MINIUPNP_REF"),
+    ".ci/emulebb-libpcpnatpmp": ("emulebb-libpcpnatpmp", "PCPNATPMP_REF"),
+}
+PRODUCER = ("emulebb-build", "EMULEBB_BUILD_REF")
+VALIDATOR = ("emulebb-build", "EMULEBB_RELEASE_VALIDATOR_REF")
+APK_BUILDER = ("emulebb-build", "EMULEBB_APK_BUILD_REF")
+HARNESS = ("emulebb-build-tests", "EMULEBB_BUILD_TESTS_REF")
+APK_HARNESS = ("emulebb-build-tests", "EMULEBB_APK_BUILD_TESTS_REF")
+TOOLING = ("emulebb-tooling", "EMULEBB_TOOLING_REF")
+NATIVE = {**NATIVE_CODE, ".ci/emulebb-build": PRODUCER, ".ci/emulebb-tooling": TOOLING}
+SMOKE = {".ci/emulebb-build-tests": HARNESS, ".ci/emulebb-tooling": TOOLING}
+APK = {**NATIVE, ".ci/emulebb-build": APK_BUILDER}
+PUBLICATION = {
+    "emulebb-build": VALIDATOR, "emulebb-image-build": PRODUCER, "emulebb-apk-tests": APK_HARNESS,
+}
+CHECKOUTS = {
+    "native-package": NATIVE,
+    "native-package-smoke": SMOKE,
+    "optional-macos-package": NATIVE,
+    "optional-macos-smoke": SMOKE,
+    "musl-package": {**NATIVE, **SMOKE},
+    "android-package": NATIVE,
+    "android-apk-package": APK,
+    "android-apk-qualification": {**APK, ".ci/emulebb-build-tests": APK_HARNESS},
+    "image-candidate": {".ci/emulebb-build": PRODUCER},
+    "image-native-validation": {".ci/emulebb-build": PRODUCER, ".ci/emulebb-build-tests": HARNESS},
+    "assemble-candidate": {
+        **PUBLICATION, **NATIVE_CODE, "emulebb-build-tests": HARNESS, "emulebb-tooling": TOOLING,
+    },
+    "publish-image": {**PUBLICATION, "emulebb-build-tests": HARNESS},
+    "publish-native": PUBLICATION,
+}
+REQUIRED_DEPENDENCIES = {
+    **{job: {"prepare", "verify-source"} for job in (
+        "native-package", "optional-macos-package", "musl-package", "android-package", "android-apk-package",
+    )},
+    "native-package-smoke": {"prepare", "native-package"},
+    "optional-macos-smoke": {"prepare", "optional-macos-package"},
+    "android-apk-qualification": {"prepare", "android-apk-package", "android-package"},
+    "image-candidate": {"prepare", "native-package", "musl-package"},
+    "image-native-validation": {"prepare", "image-candidate"},
+    "assemble-candidate": {
+        "native-package-smoke", "musl-package", "image-native-validation",
+        "android-package", "android-apk-package", "android-apk-qualification",
+    },
+    "publish-image": {"prepare", "image-candidate", "assemble-candidate"},
+    "publish-native": {"prepare", "assemble-candidate", "publish-image"},
+    "publish-nightly-channel": {"prepare", "publish-image", "publish-native"},
+}
+
+
+def check_workflow(workflow: dict) -> None:
+    """Require each support checkout to consume its intended immutable pin."""
+    jobs = workflow.get("jobs", {})
+    pin_names = {pin for checkouts in CHECKOUTS.values() for _, pin in checkouts.values()}
+    errors = []
+    for name, job in jobs.items():
+        steps = job.get("steps", ())
+        expected = CHECKOUTS.get(name, {})
+        found = set()
+        for step in steps:
+            if not step.get("uses", "").startswith("actions/checkout@"):
+                continue
+            options = step.get("with", {})
+            if "repository" not in options:
+                continue
+            path = options.get("path")
+            if path not in expected or path in found:
+                errors.append(f"{name}: unexpected or duplicate support checkout path {path!r}")
+                continue
+            found.add(path)
+            repo, pin = expected[path]
+            if options["repository"] != f"emulebb/{repo}" or options.get("ref") != "${{ env." + pin + " }}":
+                errors.append(f"{name}: {path} must check out emulebb/{repo} at {pin}")
+        for path in sorted(set(expected) - found):
+            errors.append(f"{name}: missing {path} support checkout")
+        shadowed = pin_names.intersection(chain(job.get("env", ()), *(step.get("env", ()) for step in steps)))
+        if shadowed:
+            errors.append(f"{name}: shadows release pins {', '.join(sorted(shadowed))}")
+
+    for name, required in REQUIRED_DEPENDENCIES.items():
+        needs = jobs.get(name, {}).get("needs", ())
+        missing = required - set([needs] if isinstance(needs, str) else needs)
+        if missing:
+            errors.append(f"{name}: missing dependencies {', '.join(sorted(missing))}")
+    matrix = jobs.get("android-apk-qualification", {}).get("strategy", {}).get("matrix")
+    if matrix != {"image": [f"apk{api}" for api in range(31, 38)]}:
+        errors.append("android-apk-qualification: expected every Android API 31 through 37")
+    for name, condition in {
+        "publish-image": "github.event_name == 'push' || inputs.publish",
+        "publish-native": "github.event_name == 'push' || inputs.publish",
+        "publish-nightly-channel": "inputs.channel == 'nightly' && inputs.publish",
+    }.items():
+        actual = jobs.get(name, {}).get("if", "").removeprefix("${{").removesuffix("}}").strip()
+        if " ".join(actual.split()) != condition:
+            errors.append(f"{name}: publication condition differs from the reviewed release condition")
+    events = workflow.get("on", workflow.get(True, {}))
+    if events.get("push") != {"tags": ["rust-v*"]}:
+        errors.append("release push trigger must be limited to rust-v tags")
+    if errors:
+        raise RuntimeError("Release workflow contract failed:\n" + "\n".join(errors))
+
+
+def check_nightly(workflow: dict) -> None:
+    """Bind optional distribution's implementation and declared checkout to the same SHA."""
+    jobs = workflow.get("jobs", {})
+    package = jobs.get("package", {})
+    candidates = jobs.get("distribution-candidates", {})
+    if (package.get("uses") != "./.github/workflows/release.yml"
+            or package.get("with", {}).get("source_ref") != "${{ needs.prepare.outputs.sha }}"
+            or not {"prepare", "verify-source"}.issubset(package.get("needs", ()))):
+        raise RuntimeError("Nightly must call the release workflow with the actual verified source SHA")
+    pattern = r"emulebb/emulebb-build/\.github/workflows/rust-distribution-candidates\.yml@([0-9a-f]{40})"
+    ref = re.fullmatch(pattern, candidates.get("uses", ""))
+    if ref is None or ref[1] != candidates.get("with", {}).get("builder_ref"):
+        raise RuntimeError("Nightly distribution workflow and Builder checkout must use the same SHA")
+    if not {"prepare", "package"}.issubset(candidates.get("needs", ())):
+        raise RuntimeError("Nightly distribution candidates require the published package workflow")

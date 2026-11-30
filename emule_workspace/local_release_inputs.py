@@ -23,6 +23,7 @@ import yaml
 from . import prepared_native_ci
 from .git_environment import git_environment
 from .nightly_replay import REPOSITORIES
+from .release_workflow_contract import check_nightly, check_workflow
 
 
 OPENAPI = "docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml"
@@ -141,6 +142,8 @@ def _check_inputs(workspace: Path, rust_sha: str) -> dict:
     rust = repos / "emulebb-rust"
     release_bytes = _git(rust, "show", f"{rust_sha}:.github/workflows/release.yml")
     release = yaml.safe_load(release_bytes)
+    nightly_bytes = _git(rust, "show", f"{rust_sha}:.github/workflows/nightly.yml")
+    nightly = yaml.safe_load(nightly_bytes)
     env = release["env"]
     pins = {}
     for key, repo in sorted(PIN_REPOS.items()):
@@ -157,6 +160,11 @@ def _check_inputs(workspace: Path, rust_sha: str) -> dict:
     toolchain_bytes = _git(rust, "show", f"{rust_sha}:tools/ci-toolchain.json")
     toolchain = json.loads(toolchain_bytes)
     failures = []
+    for check, workflow in ((check_workflow, release), (check_nightly, nightly)):
+        try:
+            check(workflow)
+        except RuntimeError as error:
+            failures.append(str(error))
     tooling_sha = pins["EMULEBB_TOOLING_REF"]
     contract = _git(repos / "emulebb-tooling", "show", f"{tooling_sha}:{OPENAPI}")
     contract_sha = hashlib.sha256(contract).hexdigest()
@@ -197,6 +205,7 @@ def _check_inputs(workspace: Path, rust_sha: str) -> dict:
     return {
         "pins": pins,
         "releaseWorkflowSha256": hashlib.sha256(release_bytes).hexdigest(),
+        "nightlyWorkflowSha256": hashlib.sha256(nightly_bytes).hexdigest(),
         "toolchainLockSha256": hashlib.sha256(toolchain_bytes).hexdigest(),
         "openapiSha256": contract_sha,
         "apkSchema": schema,
