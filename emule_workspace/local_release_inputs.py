@@ -497,7 +497,7 @@ def check_inputs(workspace: Path, output: Path, rust_sha: str, *,
 
 def verify_receipt(workspace: Path, output: Path, rust_sha: str, report: Path, policy: Path, *,
                    require_windows: bool = False, require_apk: bool = False, for_pr: bool = False,
-                   proposals: dict[str, Path] | None = None) -> None:
+                   proposals: dict[str, Path] | None = None) -> dict | None:
     """Fail if a requested local proof is stale, incomplete or has changed bytes."""
     if not re.fullmatch(r"[0-9a-f]{40}", rust_sha):
         raise ValueError("Pass the proposed Rust commit as a full lowercase SHA")
@@ -648,7 +648,7 @@ def verify_receipt(workspace: Path, output: Path, rust_sha: str, report: Path, p
     if windows is None:
         if require_windows and native_release is None:
             raise RuntimeError("The selected changes require Windows x64 package evidence")
-        return
+        return plan
     if windows.get("status") != "passed":
         raise RuntimeError("Local Windows x64 package did not pass")
     evidence = windows["evidence"]
@@ -661,6 +661,45 @@ def verify_receipt(workspace: Path, output: Path, rust_sha: str, report: Path, p
         (sbom, "sbomSha256"), (smoke, "smokeSha256"),
     )):
         raise RuntimeError("Local Windows package or smoke receipt bytes changed")
+    return plan
+
+
+def create_release_pull_request(layout, *, repository: str, approved_head: str, rust_sha: str,
+                                receipt: Path, title: str, body: Path, draft: bool) -> str:
+    """Open one approved release batch PR after verifying its original evidence."""
+    proposals = release_proposal_checkouts(layout)
+    if "emulebb-rust" not in proposals or repository not in proposals:
+        raise RuntimeError("Release PR creation requires the Rust and target repositories in one registered workstream")
+    checkout = proposals[repository]
+    if re.fullmatch(r"[0-9a-f]{40}", approved_head) is None:
+        raise ValueError("Pass the full approved repository head SHA")
+    if _git(checkout, "rev-parse", "HEAD").decode().strip() != approved_head:
+        raise RuntimeError("Target checkout differs from the approved PR head")
+    plan = verify_receipt(layout.emule_workspace_root, layout.output_root, rust_sha, receipt,
+                          layout.tooling_repo_root / "docs/reference/DELIVERY-POLICY.md",
+                          for_pr=True, proposals=proposals)
+    if plan is None or plan["proposals"][repository]["headSha"] != approved_head:
+        raise RuntimeError("Verified release evidence differs from the approved PR head")
+    sources = plan["proposals"]
+    for name, source in sources.items():
+        revisions = f"{source['baseSha']}..{source['headSha']}"
+        count = int(_git(proposals[name], "rev-list", "--count", revisions))
+        if count > 100 or (name == repository and count == 0):
+            raise RuntimeError(f"{name}: {count} proposal commits against main, expected 1 to 100 for PR creation")
+    # WHY: artifact verification may take time. Recheck live refs immediately
+    # before the GitHub write so an old receipt cannot authorize a moved branch.
+    if _selected_sources(proposals, rust_sha, verify_remote=True) != sources:
+        raise RuntimeError("The selected batch changed during PR verification")
+    target = sources[repository]
+    command = ["gh", "pr", "create", "--repo", f"emulebb/{repository}", "--base", "main",
+               "--head", target["headRef"].removeprefix("refs/heads/"), "--title", title,
+               "--body-file", str(body.resolve())]
+    if draft:
+        command.append("--draft")
+    result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", timeout=60)
+    if result.returncode:
+        raise RuntimeError(f"GitHub rejected the release PR: {result.stderr.strip()}")
+    return result.stdout.strip()
 
 
 def qualify_apk_runtime(workspace: Path, output: Path, admission: dict, reports: tuple[Path, ...]) -> dict:

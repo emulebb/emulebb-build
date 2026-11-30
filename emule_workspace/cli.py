@@ -3194,6 +3194,25 @@ def verify_rust_release_inputs(*, rust_sha: str, receipt: Path, require_windows_
     click.echo("Local release receipt matches the selected inputs")
 
 
+@main.command("create-release-pr")
+@_common_options
+@click.option("--repository", required=True, help="Repository in the registered Rust release workstream.")
+@click.option("--approved-head", required=True, help="Full target repository SHA approved for PR creation.")
+@click.option("--rust-sha", required=True, help="Full Rust source SHA from the original release receipt.")
+@click.option("--receipt", required=True, type=click.Path(path_type=Path, exists=True, dir_okay=False))
+@click.option("--title", required=True)
+@click.option("--body-file", "body", required=True, type=click.Path(path_type=Path, exists=True, dir_okay=False))
+@click.option("--draft", is_flag=True)
+def create_release_pr(*, workspace_options: WorkspaceOptions, layout, **options) -> None:
+    """Open an approved release batch PR after checking its original local receipt."""
+    from .local_release_inputs import create_release_pull_request
+
+    def create(**kwargs):
+        return create_release_pull_request(kwargs["layout"], **options)
+
+    click.echo(_locked("create-release-pr", create)(workspace_options=workspace_options, layout=layout))
+
+
 @main.command("replay-rust-nightly")
 @click.option("--run-id", type=click.IntRange(min=1), required=True)
 @click.option("--attempt", type=click.IntRange(min=1), required=True)

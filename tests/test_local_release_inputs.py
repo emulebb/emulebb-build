@@ -1,10 +1,69 @@
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from emule_workspace import local_release_inputs as local
 from emule_workspace.android_release_contract import _apk_manifest_schemas, _harness_schema, check_apk_manifest_contract
+
+
+@pytest.mark.parametrize(("defect", "message"), [
+    (None, None),
+    ("wrong approval", "differs from the approved PR head"),
+    ("missing evidence", "requires local evidence"),
+    ("too many commits", "101 proposal commits"),
+    ("moved after verification", "changed during PR verification"),
+])
+def test_release_pr_creation_is_guarded_even_for_drafts(tmp_path, monkeypatch, defect, message):
+    repository = "emulebb-build"
+    rust_sha, approved_head, base = (digit * 40 for digit in "abc")
+    branch = "refs/heads/chore/release-gate"
+    proposals = {name: tmp_path / name for name in ("emulebb-rust", repository)}
+    layout = SimpleNamespace(emule_workspace_root=tmp_path, output_root=tmp_path, tooling_repo_root=tmp_path)
+    sources = {name: {"headSha": sha, "baseSha": base, "headRef": branch}
+               for name, sha in (("emulebb-rust", rust_sha), (repository, approved_head))}
+    receipt, body = tmp_path / "report.json", tmp_path / "body.md"
+    expected_url = "https://github.com/emulebb/emulebb-build/pull/123"
+    writes = []
+
+    def git(_, command, *args):
+        if command == "rev-parse":
+            assert args == ("HEAD",)
+            return (rust_sha if defect == "wrong approval" else approved_head).encode()
+        assert command == "rev-list" and args[0] == "--count"
+        return b"101" if defect == "too many commits" else b"12"
+
+    def verify(*args, **kwargs):
+        assert args[2:4] == (rust_sha, receipt)
+        assert kwargs == {"for_pr": True, "proposals": proposals}
+        if defect == "missing evidence":
+            raise RuntimeError("PR intake still requires local evidence")
+        return {"proposals": sources}
+
+    def remote(checkouts, sha, *, verify_remote):
+        assert checkouts == proposals and sha == rust_sha and verify_remote
+        return {} if defect == "moved after verification" else sources
+
+    def run(command, **kwargs):
+        writes.append(command)
+        return SimpleNamespace(returncode=0, stdout=expected_url, stderr="")
+
+    monkeypatch.setattr(local, "release_proposal_checkouts", lambda _: proposals)
+    monkeypatch.setattr(local, "_git", git)
+    monkeypatch.setattr(local, "verify_receipt", verify)
+    monkeypatch.setattr(local, "_selected_sources", remote)
+    monkeypatch.setattr(local.subprocess, "run", run)
+    options = dict(repository=repository, approved_head=approved_head, rust_sha=rust_sha,
+                   receipt=receipt, title="Release gate", body=body, draft=True)
+    if message:
+        with pytest.raises(RuntimeError, match=message):
+            local.create_release_pull_request(layout, **options)
+        assert writes == []
+    else:
+        assert local.create_release_pull_request(layout, **options) == expected_url
+        assert writes == [["gh", "pr", "create", "--repo", "emulebb/emulebb-build", "--base", "main",
+                           "--head", "chore/release-gate", "--title", "Release gate", "--body-file", str(body), "--draft"]]
 
 
 @pytest.mark.parametrize("expression, declaration", [
