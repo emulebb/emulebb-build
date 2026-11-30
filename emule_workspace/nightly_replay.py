@@ -27,6 +27,7 @@ REPOSITORIES = {
     "rust": ("emulebb-rust", None),
     "producer": ("emulebb-build", "EMULEBB_BUILD_REF"),
     "validator": ("emulebb-build", "EMULEBB_RELEASE_VALIDATOR_REF"),
+    "apk-producer": ("emulebb-build", "EMULEBB_APK_BUILD_REF"),
     "image-tests": ("emulebb-build-tests", "EMULEBB_BUILD_TESTS_REF"),
     "apk-tests": ("emulebb-build-tests", "EMULEBB_APK_BUILD_TESTS_REF"),
     "tooling": ("emulebb-tooling", "EMULEBB_TOOLING_REF"),
@@ -174,9 +175,7 @@ def _pins(source: Path) -> dict[str, str]:
     import yaml
 
     release = yaml.safe_load((source / ".github/workflows/release.yml").read_text(encoding="utf-8"))
-    keys = {key for _, key in REPOSITORIES.values() if key} | {
-        "EMULEBB_APK_BUILD_REF", "EMULEBB_ANDROID_SIGNER_SHA256",
-    }
+    keys = {key for _, key in REPOSITORIES.values() if key} | {"EMULEBB_ANDROID_SIGNER_SHA256"}
     pins = {}
     for key in sorted(keys):
         size = 64 if key == "EMULEBB_ANDROID_SIGNER_SHA256" else 40
@@ -267,7 +266,7 @@ def _replay(run: dict, workspace: Path, scratch: Path, source_root: Path) -> dic
             _linux_image_output(release, f"{stem}-{variant}")
 
     validator = sources["validator"]
-    _invoke(validator, environment, "Assemble Android APK evidence",
+    _invoke(sources["apk-producer"], environment, "Assemble Android APK evidence",
             "-m", "emule_workspace", "assemble-rust-android-apk-evidence-ci",
             "--apk-payload", release, "--apk-manifest-name", apk.name, "--apk-manifest-sha256", _sha256(apk),
             "--apk-source-sha", source_sha, "--expected-cert-sha256", pins["EMULEBB_ANDROID_SIGNER_SHA256"],

@@ -40,7 +40,6 @@ from .workstreams import CORE_REPOSITORY_FIELDS, _safe_path
 
 OPENAPI = "docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml"
 PIN_REPOS = {key: repo for repo, key in REPOSITORIES.values() if key}
-PIN_REPOS["EMULEBB_APK_BUILD_REF"] = "emulebb-build"
 CANDIDATE_COMPONENTS = {"native": "native-release-packages", "shells": "android-native-shells",
                         "apk": "android-apk-admission", "runtime": "android-apk-runtime", "oci": "oci-release-images"}
 FULL_RELEASE_EVIDENCE = {*CANDIDATE_COMPONENTS.values(), "candidate-assembly"}
