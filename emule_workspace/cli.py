@@ -2992,11 +2992,18 @@ def assemble_emulebb_rust_release_ci(*, release_version: str, assets_dir: Path,
 @_common_options
 @click.option("--rust-sha", required=True, help="Full proposed Rust commit SHA in the local Git object store.")
 @click.option("--windows-x64", is_flag=True, help="Also build and render-smoke the exact local Windows candidate.")
+@click.option("--apk-manifest", type=click.Path(path_type=Path, exists=True, dir_okay=False),
+              help="Admit an existing release-flavor Android APK manifest under managed output.")
+@click.option("--apk-manifest-sha256", help="Independent staged APK manifest SHA-256.")
+@click.option("--apk-sha256", help="Independent staged APK payload SHA-256.")
+@click.option("--apk-version-code", type=click.IntRange(1, 2_100_000_000), help="Independent Android version code.")
 @click.option("--plan-only", is_flag=True, help="List required local PR evidence without running checks.")
 def check_rust_release_inputs(*, rust_sha: str, windows_x64: bool, plan_only: bool,
+                              apk_manifest: Path | None, apk_manifest_sha256: str | None,
+                              apk_sha256: str | None, apk_version_code: int | None,
                               workspace_options: WorkspaceOptions, layout) -> None:
     """Check the exact proposed Rust release inputs without starting a GitHub workflow."""
-    from .local_release_inputs import check_inputs, plan_release_checks, qualify_windows
+    from .local_release_inputs import admit_local_apk, check_inputs, plan_release_checks, qualify_windows
 
     def windows_runner(report: Path, inputs: dict) -> dict:
         rust = layout.emulebb_rust_repo_root
@@ -3007,14 +3014,24 @@ def check_rust_release_inputs(*, rust_sha: str, windows_x64: bool, plan_only: bo
             rust_sha, layout.workspace_name, rust,
         ))(workspace_options=workspace_options, layout=layout)
 
+    def apk_runner(inputs: dict) -> dict:
+        return admit_local_apk(layout.emule_workspace_root, layout.output_root, rust_sha, inputs,
+                               manifest=apk_manifest, manifest_sha256=apk_manifest_sha256,
+                               apk_sha256=apk_sha256, version_code=apk_version_code)
+
     try:
+        apk_options = (apk_manifest, apk_manifest_sha256, apk_sha256, apk_version_code)
+        apk_requested = any(value is not None for value in apk_options)
+        if apk_requested and any(value is None for value in apk_options):
+            raise click.UsageError("Use --apk-manifest, --apk-manifest-sha256, --apk-sha256 and --apk-version-code together")
         if plan_only:
-            if windows_x64:
-                raise click.UsageError("Use either --plan-only or --windows-x64")
+            if windows_x64 or apk_requested:
+                raise click.UsageError("Use --plan-only without requesting a Windows or Android APK check")
             click.echo(json.dumps(plan_release_checks(layout.emule_workspace_root, rust_sha), indent=2))
             return
         path = check_inputs(layout.emule_workspace_root, layout.output_root, rust_sha,
                             windows=windows_runner if windows_x64 else None,
+                            apk=apk_runner if apk_requested else None,
                             policy=layout.tooling_repo_root / "docs/reference/DELIVERY-POLICY.md")
     except (click.ClickException, OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         for note in getattr(error, "__notes__", ()):
@@ -3030,16 +3047,17 @@ def check_rust_release_inputs(*, rust_sha: str, windows_x64: bool, plan_only: bo
 @click.option("--rust-sha", required=True)
 @click.option("--receipt", required=True, type=click.Path(path_type=Path, exists=True, dir_okay=False))
 @click.option("--require-windows-x64", is_flag=True)
+@click.option("--require-android-apk-admission", is_flag=True)
 @click.option("--for-pr", is_flag=True, help="Require all release evidence affected by the proposed change range.")
-def verify_rust_release_inputs(*, rust_sha: str, receipt: Path, require_windows_x64: bool,
+def verify_rust_release_inputs(*, rust_sha: str, receipt: Path, require_windows_x64: bool, require_android_apk_admission: bool,
                                for_pr: bool, workspace_options: WorkspaceOptions, layout) -> None:
-    """Verify local input and Windows receipts without starting a new build."""
+    """Verify local release evidence without starting a new build."""
     from .local_release_inputs import verify_receipt
 
     try:
         verify_receipt(layout.emule_workspace_root, layout.output_root, rust_sha, receipt,
                        layout.tooling_repo_root / "docs/reference/DELIVERY-POLICY.md",
-                       require_windows=require_windows_x64, for_pr=for_pr)
+                       require_windows=require_windows_x64, require_apk=require_android_apk_admission, for_pr=for_pr)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         raise click.ClickException(str(error)) from error
     click.echo("Local release receipt matches the selected inputs")

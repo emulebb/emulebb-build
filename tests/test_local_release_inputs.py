@@ -121,7 +121,118 @@ def test_release_workflow_changes_require_real_artifact_evidence_at_pr_intake(tm
     policy.write_text("Current policy")
     sha = "a" * 40
     plan = local.plan_release_checks(tmp_path, sha)
-    assert plan["requiredEvidence"] == ["android-apk", "candidate-assembly", "inputs", "linux-native", "windows-x64"]
+    assert plan["requiredEvidence"] == [
+        "android-apk-admission", "android-apk-runtime", "candidate-assembly", "inputs", "linux-native", "windows-x64",
+    ]
     receipt = local.check_inputs(tmp_path, tmp_path, sha, policy=policy)
-    with pytest.raises(RuntimeError, match="android-apk, candidate-assembly, linux-native, windows-x64"):
+    with pytest.raises(RuntimeError, match="android-apk-admission, android-apk-runtime, candidate-assembly, linux-native, windows-x64"):
         local.verify_receipt(tmp_path, tmp_path, sha, receipt, policy, for_pr=True)
+
+
+@pytest.fixture
+def staged_apk(tmp_path, monkeypatch):
+    output = tmp_path / "output"
+    rust_sha = "a" * 40
+    version = "0.1.0-beta.2.nightly.20000101.gaaaaaaa"
+    pins = {
+        "EMULEBB_APK_BUILD_REF": "b" * 40,
+        "EMULEBB_APK_BUILD_TESTS_REF": "c" * 40,
+        "EMULEBB_TOOLING_REF": "d" * 40,
+        "MINIUPNP_REF": "e" * 40,
+        "PCPNATPMP_REF": "f" * 40,
+    }
+    inputs = {"pins": pins, "apkSignerSha256": "0" * 64}
+    release = output / "packages/rust-android-apk" / version
+    release.mkdir(parents=True)
+    names = local.android_apk.public_names(version)
+    apk, manifest, sbom = (release / names[key] for key in ("apk", "manifest", "sbom"))
+    apk.write_bytes(b"local APK fixture")
+    sbom.write_text('{"spdxVersion": "SPDX-2.3"}', encoding="utf-8")
+    payload = {
+        "apk": {"path": apk.name, "sha256": local._file_sha256(apk)},
+        "buildIdentity": {"sourceRevision": rust_sha, "version": version, "channel": "nightly"},
+        "source": {name: {"commit": sha} for name, sha in local._apk_materials(rust_sha, pins).items()},
+        "signerSha256": inputs["apkSignerSha256"], "sourceDirty": False,
+        "origin": "local-development", "workflow": None, "runtimeExecution": "not-run",
+        "versionCode": 123, "sbom": sbom.name, "sbomSha256": local._file_sha256(sbom),
+    }
+
+    def git(repo, command, *args):
+        if command == "show":
+            return b'[workspace.package]\nversion = "0.1.0-beta.2"\n'
+        if command == "diff":
+            return b"android/build.gradle.kts\0"
+        return b"b" * 40
+
+    def checkout(repo, revision, destination):
+        assert repo == tmp_path / "repos/emulebb-build-tests"
+        assert revision == pins["EMULEBB_APK_BUILD_TESTS_REF"]
+        destination.mkdir()
+
+    def load_harness(path):
+        assert Path(path).is_relative_to(output / "tmp")
+        assert Path(path).name == "android_apk_lifecycle.py"
+
+        def admit(root, name, *, source_sha, manifest_sha256, expected_cert_sha256):
+            assert root == release and name == manifest.name
+            assert source_sha == rust_sha and expected_cert_sha256 == inputs["apkSignerSha256"]
+            assert manifest_sha256 == local._file_sha256(manifest)
+            return json.loads(manifest.read_bytes())
+
+        return {"admit_payload": admit}
+
+    monkeypatch.setattr(local, "_git", git)
+    monkeypatch.setattr(local, "_checkout", checkout)
+    monkeypatch.setattr(local, "_checked_checkout", lambda root, revision, label: root)
+    monkeypatch.setattr(local.runpy, "run_path", load_harness)
+    monkeypatch.setattr(local, "_check_inputs", lambda *args: inputs)
+
+    def admit(options, **overrides):
+        manifest.write_text(json.dumps(payload), encoding="utf-8")
+        expected = {"manifest": manifest, "manifest_sha256": local._file_sha256(manifest),
+                    "apk_sha256": local._file_sha256(apk), "version_code": 123, **overrides}
+        return local.admit_local_apk(tmp_path, output, rust_sha, options, **expected)
+
+    return output, rust_sha, (apk, manifest, sbom), payload, admit
+
+
+def test_apk_admission_rehashes_data_and_never_satisfies_android_runtime(tmp_path, staged_apk):
+    output, sha, files, _, admit = staged_apk
+    policy = tmp_path / "policy.md"
+    policy.write_text("Current policy", encoding="utf-8")
+    report = local.check_inputs(tmp_path, output, sha, policy=policy, apk=admit)
+    saved = json.loads(report.read_bytes())
+    assert saved["stages"]["android-apk-admission"]["evidence"]["runtimeExecution"] == "not-run"
+    assert saved["publicationEligible"] is False
+    local.verify_receipt(tmp_path, output, sha, report, policy, require_apk=True)
+    with pytest.raises(RuntimeError, match="still requires local evidence for android-apk-runtime$"):
+        local.verify_receipt(tmp_path, output, sha, report, policy, for_pr=True)
+    for file, name in zip(files, ("apk", "manifest", "sbom"), strict=True):
+        original = file.read_bytes()
+        file.write_bytes(b"changed after admission")
+        with pytest.raises(RuntimeError, match=f"{name} bytes changed"):
+            local.verify_receipt(tmp_path, output, sha, report, policy, require_apk=True)
+        file.write_bytes(original)
+
+
+@pytest.mark.parametrize("key, value, message", [
+    ("origin", "github-actions", "local-development provenance"),
+    ("workflow", {"runId": "1"}, "local-development provenance"),
+    ("runtimeExecution", "simulated", "selected local release identity"),
+    ("sourceDirty", True, "selected local release identity"),
+    ("sbomSha256", "0" * 64, "SBOM does not match"),
+])
+def test_apk_admission_rejects_wrong_origins_and_unbound_sidecars(staged_apk, key, value, message):
+    _, _, _, payload, admit = staged_apk
+    payload[key] = value
+    with pytest.raises(RuntimeError, match=message):
+        admit(local._check_inputs())
+
+
+def test_apk_admission_rejects_moved_builder_pin_or_unbound_apk_bytes(staged_apk):
+    _, _, _, payload, admit = staged_apk
+    with pytest.raises(RuntimeError, match="independent payload digest"):
+        admit(local._check_inputs(), apk_sha256="0" * 64)
+    payload["source"]["emulebbBuild"]["commit"] = "0" * 40
+    with pytest.raises(RuntimeError, match="pinned production sources"):
+        admit(local._check_inputs())

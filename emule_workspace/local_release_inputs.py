@@ -8,6 +8,7 @@ import json
 import os
 import platform
 import re
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -20,10 +21,11 @@ from uuid import uuid4
 
 import yaml
 
-from . import prepared_native_ci
+from . import android_apk, android_package, prepared_native_ci
 from .git_environment import git_environment
+from .image_security import _material_commits
 from .nightly_replay import REPOSITORIES
-from .release_candidate import package_sbom, verify_local_windows_package
+from .release_candidate import _checked_checkout, _read, package_sbom, verify_local_windows_package
 from .release_workflow_contract import check_nightly, check_workflow
 from .workstreams import _safe_path
 
@@ -312,9 +314,10 @@ def plan_release_checks(workspace: Path, rust_sha: str) -> dict:
         if path in {".github/workflows/release.yml", ".github/workflows/nightly.yml"} or path.startswith(
             ("tools/release_publish", "tools/nightly_release"),
         ):
-            evidence.update(("windows-x64", "linux-native", "android-apk", "candidate-assembly"))
+            evidence.update(("windows-x64", "linux-native", "android-apk-admission", "android-apk-runtime",
+                             "candidate-assembly"))
         elif path.startswith(("android/", "crates/emulebb-android/", "tools/check_release_apk")):
-            evidence.add("android-apk")
+            evidence.update(("android-apk-admission", "android-apk-runtime"))
         elif path.startswith("webui/"):
             evidence.add("windows-x64")
         elif path.startswith("packaging/"):
@@ -322,12 +325,13 @@ def plan_release_checks(workspace: Path, rust_sha: str) -> dict:
         elif path in {"Cargo.toml", "Cargo.lock", "rust-toolchain.toml"} or (
             path.startswith("crates/") and "/tests/" not in path
         ):
-            evidence.update(("windows-x64", "linux-native", "android-apk"))
+            evidence.update(("windows-x64", "linux-native", "android-apk-admission", "android-apk-runtime"))
     return {"rustSha": rust_sha, "baseSha": base, "changedPaths": paths, "requiredEvidence": sorted(evidence)}
 
 
 def check_inputs(workspace: Path, output: Path, rust_sha: str, *,
-                 windows: Callable[[Path, dict], dict] | None = None, policy: Path | None = None) -> Path:
+                 windows: Callable[[Path, dict], dict] | None = None,
+                 apk: Callable[[dict], dict] | None = None, policy: Path | None = None) -> Path:
     """Record every requested check and issue a pass only after all have succeeded."""
     if not re.fullmatch(r"[0-9a-f]{40}", rust_sha):
         raise ValueError("Pass the proposed Rust commit as a full lowercase SHA")
@@ -338,9 +342,11 @@ def check_inputs(workspace: Path, output: Path, rust_sha: str, *,
     stages = {"inputs": lambda: _check_inputs(workspace, output, rust_sha)}
     if windows is not None:
         stages["windows-x64"] = lambda: windows(report, receipt["stages"]["inputs"]["evidence"])
+    if apk is not None:
+        stages["android-apk-admission"] = lambda: apk(receipt["stages"]["inputs"]["evidence"])
     receipt = {
         "schema": "emulebb.rust-local-release-inputs/2",
-        "scope": "inputs-and-windows-x64" if windows is not None else "inputs",
+        "scope": "-and-".join(stages),
         "status": "running",
         "publicationEligible": False,
         "identity": identity,
@@ -371,7 +377,7 @@ def check_inputs(workspace: Path, output: Path, rust_sha: str, *,
 
 
 def verify_receipt(workspace: Path, output: Path, rust_sha: str, report: Path, policy: Path, *,
-                   require_windows: bool = False, for_pr: bool = False) -> None:
+                   require_windows: bool = False, require_apk: bool = False, for_pr: bool = False) -> None:
     """Fail if a requested local proof is stale, incomplete or has changed bytes."""
     if not re.fullmatch(r"[0-9a-f]{40}", rust_sha):
         raise ValueError("Pass the proposed Rust commit as a full lowercase SHA")
@@ -394,10 +400,30 @@ def verify_receipt(workspace: Path, output: Path, rust_sha: str, report: Path, p
     stages = receipt.get("stages", {})
     if stages.get("inputs", {}).get("status") != "passed":
         raise RuntimeError("Local release inputs did not pass")
+    apk = stages.get("android-apk-admission")
+    if apk is not None:
+        if apk.get("status") != "passed":
+            raise RuntimeError("Local Android APK admission did not pass")
+        evidence = apk["evidence"]
+        inputs = stages["inputs"]["evidence"]
+        if (evidence.get("runtimeExecution") != "not-run"
+                or evidence.get("harnessSha") != inputs["pins"]["EMULEBB_APK_BUILD_TESTS_REF"]
+                or evidence.get("signerSha256") != inputs["apkSignerSha256"]
+                or evidence.get("source") != _apk_materials(rust_sha, inputs["pins"])):
+            raise RuntimeError("Local Android APK admission differs from its exact inputs")
+        for key in ("apk", "manifest", "sbom"):
+            path = _safe_path(output, output / evidence[key])
+            if _file_sha256(path) != evidence[key + "Sha256"]:
+                raise RuntimeError(f"Local Android APK {key} bytes changed")
+    elif require_apk:
+        raise RuntimeError("The selected changes require local Android APK admission")
     if for_pr:
         plan = plan_release_checks(workspace, rust_sha)
         # Each evidence kind needs a verifier before it can satisfy PR intake.
-        missing = set(plan["requiredEvidence"]) - {"inputs", "windows-x64"}
+        satisfied = {"inputs", "windows-x64"}
+        if apk is not None:
+            satisfied.add("android-apk-admission")
+        missing = set(plan["requiredEvidence"]) - satisfied
         if "windows-x64" in plan["requiredEvidence"] and stages.get("windows-x64", {}).get("status") != "passed":
             missing.add("windows-x64")
         if missing:
@@ -419,6 +445,76 @@ def verify_receipt(workspace: Path, output: Path, rust_sha: str, report: Path, p
         (sbom, "sbomSha256"), (smoke, "smokeSha256"),
     )):
         raise RuntimeError("Local Windows package or smoke receipt bytes changed")
+
+
+def _apk_materials(rust_sha: str, pins: dict[str, str]) -> dict[str, str]:
+    return {
+        "emulebbRust": rust_sha, "emulebbBuild": pins["EMULEBB_APK_BUILD_REF"],
+        "emulebbTooling": pins["EMULEBB_TOOLING_REF"], "emulebbMiniupnp": pins["MINIUPNP_REF"],
+        "emulebbLibpcpnatpmp": pins["PCPNATPMP_REF"],
+    }
+
+
+def admit_local_apk(workspace: Path, output: Path, rust_sha: str, inputs: dict, *, manifest: Path,
+                    manifest_sha256: str, apk_sha256: str, version_code: int) -> dict:
+    """Admit retained release-flavor APK bytes with the pinned runtime Harness."""
+    if any(re.fullmatch(r"[0-9a-f]{64}", digest) is None for digest in (manifest_sha256, apk_sha256)):
+        raise ValueError("APK admission requires independent lowercase SHA-256 digests")
+    if type(version_code) is not int or not 1 <= version_code <= 2_100_000_000:
+        raise ValueError("APK admission requires the independent Android version code")
+    output = output.resolve()
+    manifest = _safe_path(output, manifest.absolute())
+    match = re.fullmatch(r"emulebb-rust-v(.+)-android-universal\.apk\.manifest\.json", manifest.name)
+    if match is None:
+        raise RuntimeError("APK admission requires a canonical universal APK manifest")
+    version = match[1]
+    android_package.identity(version, "nightly", rust_sha)
+    repos = workspace / "repos"
+    cargo = tomllib.loads(_git(repos / "emulebb-rust", "show", f"{rust_sha}:Cargo.toml").decode())
+    if not version.startswith(cargo["workspace"]["package"]["version"] + ".nightly."):
+        raise RuntimeError("APK release version differs from the selected Cargo version")
+    names = android_apk.public_names(version)
+    apk = _safe_path(output, manifest.with_name(names["apk"]))
+    sbom = _safe_path(output, manifest.with_name(names["sbom"]))
+    pins = inputs["pins"]
+    materials = _apk_materials(rust_sha, pins)
+    harness_sha = pins["EMULEBB_APK_BUILD_TESTS_REF"]
+    signer = inputs["apkSignerSha256"]
+    scratch = output / "tmp"
+    scratch.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=scratch, prefix="local-release-apk-") as temporary:
+        harness = Path(temporary) / "harness"
+        _checkout(repos / "emulebb-build-tests", harness_sha, harness)
+        _checked_checkout(harness, harness_sha, "Local APK Harness")
+        owner = _safe_path(harness, harness / "emule_test_harness/android_apk_lifecycle.py")
+        admit = runpy.run_path(str(owner)).get("admit_payload")
+        if not callable(admit):
+            raise RuntimeError("The selected Harness does not export signed APK admission")
+        value = admit(manifest.parent, names["manifest"], source_sha=rust_sha, manifest_sha256=manifest_sha256,
+                      expected_cert_sha256=signer)
+        _checked_checkout(harness, harness_sha, "Local APK Harness")
+    identity = {"sourceRevision": rust_sha, "version": version, "channel": "nightly"}
+    if value.get("origin") != "local-development" or "workflow" not in value or value["workflow"] is not None:
+        raise RuntimeError("Local APK admission requires explicit local-development provenance")
+    if (value.get("sourceDirty") is not False or value.get("buildIdentity") != identity
+            or type(value.get("versionCode")) is not int or value["versionCode"] != version_code
+            or value.get("runtimeExecution") != "not-run"):
+        raise RuntimeError("Signed APK does not match the selected local release identity")
+    if _material_commits(value.get("source")) != materials:
+        raise RuntimeError("Signed APK does not match the pinned production sources")
+    if value["apk"].get("path") != apk.name or value["apk"].get("sha256") != apk_sha256:
+        raise RuntimeError("Signed APK does not match the independent payload digest")
+    sbom_sha256 = _file_sha256(sbom)
+    if (value.get("sbom") != sbom.name or value.get("sbomSha256") != sbom_sha256
+            or _read(sbom).get("spdxVersion") != "SPDX-2.3"):
+        raise RuntimeError("Signed APK SBOM does not match the verified manifest")
+    return {
+        "apk": apk.relative_to(output).as_posix(), "apkSha256": apk_sha256,
+        "manifest": manifest.relative_to(output).as_posix(), "manifestSha256": manifest_sha256,
+        "sbom": sbom.relative_to(output).as_posix(), "sbomSha256": sbom_sha256,
+        "source": materials, "harnessSha": harness_sha, "signerSha256": signer,
+        "version": version, "versionCode": version_code, "runtimeExecution": "not-run",
+    }
 
 
 def qualify_windows(workspace: Path, output: Path, report: Path, evidence: dict,
