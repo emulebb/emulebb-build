@@ -821,6 +821,30 @@ def qualify_rust_android_apk_ci(**values) -> None:
     _locked("qualify-rust-android-apk-ci", probe)(workspace_options=options, layout=layout)
 
 
+@main.command("qualify-rust-android-apk-local")
+@_common_options
+@click.option("--image", required=True, type=click.Choice(APK_IMAGES))
+@click.option("--rust-sha", required=True)
+@click.option("--apk-manifest", "manifest", required=True, type=click.Path(path_type=Path, exists=True, dir_okay=False))
+@click.option("--apk-manifest-sha256", "manifest_sha256", required=True)
+@click.option("--apk-sha256", required=True)
+@click.option("--apk-version-code", "version_code", required=True, type=click.IntRange(1, 2_100_000_000))
+@click.option("--peer-manifest", required=True, type=click.Path(path_type=Path, exists=True, dir_okay=False))
+@click.option("--peer-manifest-sha256", required=True)
+@click.option("--local-apk-signer-sha256", "local_apk_signer", help="Independently selected unpublished candidate certificate SHA-256.")
+@click.option("--local-prepared-image-receipt", "local_image", type=click.Path(path_type=Path, exists=True, dir_okay=False),
+              help="Verify a prepared image built locally from the pinned proposed Builder commit.")
+def qualify_rust_android_apk_local(*, workspace_options: WorkspaceOptions, layout, **inputs) -> None:
+    """Run and retain the full local signed APK lifecycle on one isolated API."""
+    from .local_release_android import qualify_local_apk
+
+    if layout.emulebb_rust_repo_root is None:
+        raise click.ClickException("Select the managed Rust workstream for local Android runtime qualification")
+    _locked("qualify-rust-android-apk-local", lambda **kwargs: print(qualify_local_apk(kwargs["layout"], **inputs)))(
+        workspace_options=workspace_options, layout=layout,
+    )
+
+
 @main.command("diagnose-rust-android-apk-ci")
 @click.option("--producer-run-id", required=True)
 @click.option("--producer-source-sha", required=True)
@@ -2630,18 +2654,53 @@ def validate_emulebb_rust_linux(*, scope: str, workspace_options: WorkspaceOptio
     _locked("validate emulebb-rust linux", validate)(workspace_options=workspace_options, layout=layout)
 
 
+@main.command("build-local-prepared-linux-image")
+@_common_options
+@click.option("--builder-sha", required=True)
+def build_local_prepared_linux_image(*, builder_sha: str, workspace_options: WorkspaceOptions, layout) -> None:
+    """Build and probe the exact Builder proposal's unpublished native image."""
+    from .local_prepared_image import build_local_prepared_image
+
+    _locked("build-local-prepared-linux-image", lambda **kwargs: print(build_local_prepared_image(
+        kwargs["layout"].output_root, kwargs["layout"].build_repo_root, builder_sha,
+    )))(workspace_options=workspace_options, layout=layout)
+
+
+@main.command("qualify-rust-linux-release-packages-local")
+@_common_options
+@click.option("--rust-sha", required=True)
+@click.option("--resume-release-dir", type=click.Path(path_type=Path, exists=True, file_okay=False),
+              help="Revalidate existing local DEB and AppImage bytes and resume their smoke tests.")
+@click.option("--local-prepared-image-receipt", "local_image", type=click.Path(path_type=Path, exists=True, dir_okay=False),
+              help="Use the exact unpublished image built from the proposed Builder revision.")
+def qualify_rust_linux_release_packages_local(*, rust_sha: str, resume_release_dir: Path | None,
+                                             local_image: Path | None,
+                                             workspace_options: WorkspaceOptions, layout) -> None:
+    """Build and smoke the exact Linux DEB and AppImage on native Docker."""
+    from .local_release_gnu import qualify_local_gnu
+
+    if layout.emulebb_rust_repo_root is None:
+        raise click.ClickException("Select the managed Rust workstream for local GNU package qualification")
+    _locked("qualify-rust-linux-release-packages-local", lambda **kwargs: print(
+        qualify_local_gnu(kwargs["layout"], rust_sha=rust_sha, resume_release_dir=resume_release_dir,
+                          local_image=local_image),
+    ))(workspace_options=workspace_options, layout=layout)
+
+
 @main.command("smoke-emulebb-rust-linux")
 @_common_options
 @click.option("--archive", type=click.Path(path_type=Path), required=True)
 @click.option("--libc", type=click.Choice(["gnu", "musl"]), required=True)
 @click.option("--architecture", type=click.Choice(["amd64", "arm64"]), required=True)
-def smoke_emulebb_rust_linux(*, archive: Path, libc: str, architecture: str,
+@click.option("--expected-channel", type=click.Choice(["nightly"]))
+def smoke_emulebb_rust_linux(*, archive: Path, libc: str, architecture: str, expected_channel: str | None,
                             workspace_options: WorkspaceOptions, layout) -> None:
     """Test an existing source-verified archive without rebuilding its bytes."""
     from .linux_containers import smoke_linux_archive
 
     def smoke(**kwargs: Any) -> None:
-        smoke_linux_archive(kwargs["layout"], archive=archive, libc=libc, architecture=architecture)
+        smoke_linux_archive(kwargs["layout"], archive=archive, libc=libc, architecture=architecture,
+                            expected_channel=expected_channel)
 
     _locked("smoke emulebb-rust linux", smoke)(workspace_options=workspace_options, layout=layout)
 
@@ -2652,17 +2711,21 @@ def smoke_emulebb_rust_linux(*, archive: Path, libc: str, architecture: str,
 @click.option("--architecture", type=click.Choice(["amd64", "arm64"]), required=True)
 @click.option("--webui-dist", type=click.Path(path_type=Path))
 @click.option("--release-version")
+@click.option("--release-channel", type=click.Choice(["nightly"]),
+              help="Build a source-bound local musl release artifact with --test-scope full.")
 @click.option("--smoke", is_flag=True, help="Run the shared non-root runtime and local-transfer gate.")
 @click.option("--test-scope", type=click.Choice(["portable", "full"]), default="portable", show_default=True,
               help="Full compiles every test; native CPUs execute the workspace, cross CPUs execute portable libraries.")
 def package_emulebb_rust_linux(*, libc: str, architecture: str, webui_dist: Path | None,
-                              release_version: str | None, smoke: bool, test_scope: str, workspace_options: WorkspaceOptions, layout) -> None:
+                              release_version: str | None, release_channel: str | None, smoke: bool, test_scope: str,
+                              workspace_options: WorkspaceOptions, layout) -> None:
     """Build a verified native GNU/musl archive through Linux/WSL Docker."""
     from .linux_containers import build_linux_artifacts
 
     def package(**kwargs: Any) -> None:
         build_linux_artifacts(kwargs["layout"], libc=libc, architecture=architecture,
-                              webui_dist=webui_dist, release_version=release_version, smoke=smoke, test_scope=test_scope)
+                              webui_dist=webui_dist, release_version=release_version, smoke=smoke,
+                              test_scope=test_scope, release_channel=release_channel)
 
     _locked("package emulebb-rust linux", package)(workspace_options=workspace_options, layout=layout)
 
@@ -2986,6 +3049,169 @@ def assemble_emulebb_rust_release_ci(*, release_version: str, assets_dir: Path,
     except Exception as exc:
         raise click.ClickException(str(exc)) from exc
     print(f"Rust release checksums: {sums}")
+
+
+@main.command("check-rust-release-inputs")
+@_common_options
+@click.option("--rust-sha", required=True, help="Full proposed Rust commit SHA in the local Git object store.")
+@click.option("--windows-x64", is_flag=True, help="Also build and render-smoke the exact local Windows candidate.")
+@click.option("--windows-smoke", type=click.Path(path_type=Path, exists=True, dir_okay=False),
+              help="Verify an existing local rendered Windows smoke report and its exact package.")
+@click.option("--linux-native", is_flag=True, help="Build and smoke exact local GNU and musl packages on native Docker.")
+@click.option("--linux-proof", multiple=True, type=(click.Path(path_type=Path, exists=True, dir_okay=False),
+              click.Path(path_type=Path, exists=True, dir_okay=False)), metavar="ARCHIVE SMOKE",
+              help="Verify retained local Linux archive and smoke evidence. Supply a GNU/musl pair.")
+@click.option("--native-release-dir", type=click.Path(path_type=Path, exists=True, file_okay=False),
+              help="Verify the full local native package inventory and its lifecycle reports.")
+@click.option("--native-platform-dir", "native_platform_dirs", multiple=True,
+              type=(str, click.Path(path_type=Path, exists=True, file_okay=False)), metavar="PLATFORM DIRECTORY",
+              help="Verify a complete native inventory from separate managed per-platform directories.")
+@click.option("--android-shell-dir", "android_shell_dirs", multiple=True,
+              type=(click.Choice(["arm64-v8a", "x86_64"]), click.Path(path_type=Path, exists=True, file_okay=False)),
+              metavar="ABI DIRECTORY", help="Verify one native Android archive and compile/ELF proof per ABI.")
+@click.option("--oci-archive", "oci_archives", multiple=True,
+              type=(click.Choice(["ubuntu", "alpine"]), click.Path(path_type=Path, exists=True, dir_okay=False)),
+              metavar="VARIANT ARCHIVE", help="Verify an exact OCI release archive against its native package inputs.")
+@click.option("--oci-report", "oci_reports", multiple=True,
+              type=(click.Choice(["ubuntu", "alpine"]), click.Choice(["amd64", "arm64"]),
+                    click.Path(path_type=Path, exists=True, dir_okay=False)), metavar="VARIANT CPU REPORT",
+              help="Verify the native security and lifecycle evidence for one OCI variant and CPU.")
+@click.option("--apk-manifest", type=click.Path(path_type=Path, exists=True, dir_okay=False),
+              help="Admit an existing release-flavor Android APK manifest under managed output.")
+@click.option("--apk-manifest-sha256", help="Independent staged APK manifest SHA-256.")
+@click.option("--apk-sha256", help="Independent staged APK payload SHA-256.")
+@click.option("--apk-version-code", type=click.IntRange(1, 2_100_000_000), help="Independent Android version code.")
+@click.option("--apk-runtime-report", type=click.Path(path_type=Path, exists=True, dir_okay=False), multiple=True,
+              help="Verify an owned local APK runtime report. Supply all seven Android API reports.")
+@click.option("--local-prepared-image-receipt", "local_image", type=click.Path(path_type=Path, exists=True, dir_okay=False),
+              help="Verify a prepared image built locally from the pinned proposed Builder commit.")
+@click.option("--local-apk-signer-sha256", "local_apk_signer", help="Independently selected unpublished candidate certificate SHA-256.")
+@click.option("--plan-only", is_flag=True, help="List required local PR evidence without running checks.")
+def check_rust_release_inputs(*, rust_sha: str, windows_x64: bool, windows_smoke: Path | None, linux_native: bool,
+                              linux_proof: tuple[tuple[Path, Path], ...], native_release_dir: Path | None, plan_only: bool,
+                              native_platform_dirs: tuple[tuple[str, Path], ...],
+                              android_shell_dirs: tuple[tuple[str, Path], ...],
+                              oci_archives: tuple[tuple[str, Path], ...], oci_reports: tuple[tuple[str, str, Path], ...],
+                              apk_manifest: Path | None, apk_manifest_sha256: str | None,
+                              apk_sha256: str | None, apk_version_code: int | None,
+                              apk_runtime_report: tuple[Path, ...],
+                              local_image: Path | None, local_apk_signer: str | None,
+                              workspace_options: WorkspaceOptions, layout) -> None:
+    """Check the exact proposed Rust release inputs without starting a GitHub workflow."""
+    from .local_release_inputs import (
+        admit_local_apk, admit_windows_smoke, build_local_linux, check_inputs, plan_release_checks, qualify_windows,
+        release_proposal_checkouts,
+    )
+
+    def windows_runner(report: Path, inputs: dict) -> dict:
+        if windows_smoke is not None:
+            return admit_windows_smoke(layout.emule_workspace_root, layout.output_root, report, inputs, rust_sha,
+                                       windows_smoke)
+        rust = layout.emulebb_rust_repo_root
+        if rust is None:
+            raise click.ClickException("Select a managed Rust source checkout for Windows qualification")
+        return _locked("qualify local Windows Rust package", lambda **_: qualify_windows(
+            layout.emule_workspace_root, layout.output_root, report, inputs,
+            rust_sha, layout.workspace_name, rust,
+        ))(workspace_options=workspace_options, layout=layout)
+
+    def apk_runner(inputs: dict) -> dict:
+        return admit_local_apk(layout.emule_workspace_root, layout.output_root, rust_sha, inputs,
+                               manifest=apk_manifest, manifest_sha256=apk_manifest_sha256,
+                               apk_sha256=apk_sha256, version_code=apk_version_code)
+
+    def linux_runner(inputs: dict) -> tuple[tuple[Path, Path], ...]:
+        rust = layout.emulebb_rust_repo_root
+        if rust is None:
+            raise click.ClickException("Select a managed Rust workstream for local Linux qualification")
+        return _locked("exact local Linux release candidate", lambda **kwargs: build_local_linux(
+            layout.emule_workspace_root, layout.output_root, inputs,
+            rust_sha, layout.workspace_name, rust,
+        ))(workspace_options=workspace_options, layout=layout)
+
+    try:
+        proposals = release_proposal_checkouts(layout)
+        apk_options = (apk_manifest, apk_manifest_sha256, apk_sha256, apk_version_code)
+        apk_requested = any(value is not None for value in apk_options)
+        if apk_requested and any(value is None for value in apk_options):
+            raise click.UsageError("Use --apk-manifest, --apk-manifest-sha256, --apk-sha256 and --apk-version-code together")
+        if apk_runtime_report and not apk_requested:
+            raise click.UsageError("Use --apk-runtime-report with the admission options for the same APK")
+        if windows_x64 and windows_smoke is not None:
+            raise click.UsageError("Use either --windows-x64 or --windows-smoke")
+        if linux_native and linux_proof:
+            raise click.UsageError("Use either --linux-native or --linux-proof")
+        if native_release_dir is not None and native_platform_dirs:
+            raise click.UsageError("Use either --native-release-dir or --native-platform-dir")
+        if plan_only:
+            if any((windows_x64, windows_smoke, linux_native, linux_proof, native_release_dir,
+                    native_platform_dirs, android_shell_dirs, oci_archives, oci_reports, apk_requested, local_image,
+                    local_apk_signer)):
+                raise click.UsageError("Use --plan-only without requesting package qualification")
+            click.echo(json.dumps(plan_release_checks(layout.emule_workspace_root, rust_sha, proposals=proposals), indent=2))
+            return
+        path = check_inputs(layout.emule_workspace_root, layout.output_root, rust_sha,
+                            windows=windows_runner if windows_x64 or windows_smoke is not None else None,
+                            linux=linux_proof,
+                            linux_build=linux_runner if linux_native else None,
+                            apk=apk_runner if apk_requested else None, apk_runtime=apk_runtime_report,
+                            native_release_dir=native_release_dir, native_platform_dirs=native_platform_dirs,
+                            android_shell_dirs=android_shell_dirs,
+                            oci_archives=oci_archives, oci_reports=oci_reports,
+                            policy=layout.tooling_repo_root / "docs/reference/DELIVERY-POLICY.md", proposals=proposals,
+                            local_prepared_image=local_image, local_apk_signer=local_apk_signer)
+    except (click.ClickException, OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        for note in getattr(error, "__notes__", ()):
+            click.echo(note, err=True)
+        if isinstance(error, click.ClickException):
+            raise
+        raise click.ClickException(str(error)) from error
+    click.echo(path)
+
+
+@main.command("verify-rust-release-inputs")
+@_common_options
+@click.option("--rust-sha", required=True)
+@click.option("--receipt", required=True, type=click.Path(path_type=Path, exists=True, dir_okay=False))
+@click.option("--require-windows-x64", is_flag=True)
+@click.option("--require-android-apk-admission", is_flag=True)
+@click.option("--for-pr", is_flag=True, help="Require exact static release inputs and current pushed batch revisions.")
+@click.option("--require-full-candidate", is_flag=True, help="Require the complete planned local candidate evidence.")
+def verify_rust_release_inputs(*, rust_sha: str, receipt: Path, require_windows_x64: bool, require_android_apk_admission: bool,
+                               for_pr: bool, require_full_candidate: bool, workspace_options: WorkspaceOptions, layout) -> None:
+    """Verify local release evidence without starting a new build."""
+    from .local_release_inputs import release_proposal_checkouts, verify_receipt
+
+    try:
+        proposals = release_proposal_checkouts(layout)
+        if for_pr and "emulebb-rust" not in proposals:
+            raise click.UsageError("PR intake requires a registered Rust proposal workstream")
+        verify_receipt(layout.emule_workspace_root, layout.output_root, rust_sha, receipt,
+                       layout.tooling_repo_root / "docs/reference/DELIVERY-POLICY.md",
+                       require_windows=require_windows_x64, require_apk=require_android_apk_admission, for_pr=for_pr,
+                       require_full_candidate=require_full_candidate, proposals=proposals)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        raise click.ClickException(str(error)) from error
+    click.echo("Local release receipt matches the selected inputs")
+
+
+@main.command("create-release-pr")
+@_common_options
+@click.option("--repository", required=True, help="Repository in the registered Rust release workstream.")
+@click.option("--approved-head", required=True, help="Full target repository SHA approved for PR creation.")
+@click.option("--rust-sha", required=True, help="Full Rust source SHA from the original release receipt.")
+@click.option("--receipt", required=True, type=click.Path(path_type=Path, exists=True, dir_okay=False))
+@click.option("--title", required=True)
+@click.option("--body-file", "body", required=True, type=click.Path(path_type=Path, exists=True, dir_okay=False))
+@click.option("--draft", is_flag=True)
+def create_release_pr(*, workspace_options: WorkspaceOptions, layout, **options) -> None:
+    """Open an approved release batch PR after checking its original local receipt."""
+    from .local_release_inputs import create_release_pull_request
+
+    def create(**kwargs):
+        return create_release_pull_request(kwargs["layout"], **options)
+
+    click.echo(_locked("create-release-pr", create)(workspace_options=workspace_options, layout=layout))
 
 
 @main.command("replay-rust-nightly")

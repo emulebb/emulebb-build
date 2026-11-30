@@ -207,14 +207,12 @@ def bootstrap(*, update_lock: bool = False, reinstall: bool = False) -> Path:
     if reinstall and Path(sys.base_prefix).resolve().is_relative_to((output / "tools/python/managed").resolve()):
         raise RuntimeError("Run private interpreter reinstallation from the external bootstrap Python")
     uv = ensure_uv(output)
-    environment = environment_root(output)
     child_env = os.environ.copy()
     # These configure this manager invocation only; inherited workspace roots,
     # Cargo targets, operator Python and global PATH remain operator state.
     child_env.update(UV_PYTHON_INSTALL_DIR=str(output / "tools/python/managed"),
                      UV_PYTHON_BIN_DIR=str(output / "tools/python/bin"),
                      UV_CACHE_DIR=str(output / "cache/uv"),
-                     UV_PROJECT_ENVIRONMENT=str(environment),
                      PYTHONDONTWRITEBYTECODE="1")
     scratch = output / "tmp/workspace-python"
     scratch.mkdir(parents=True, exist_ok=True)
@@ -226,6 +224,9 @@ def bootstrap(*, update_lock: bool = False, reinstall: bool = False) -> Path:
     run("python", "install", "--no-bin", "--no-registry", python_version())
     if update_lock:
         run("lock", "--python", python_version())
+    # The managed workstream environment is keyed by the lockfile bytes.
+    environment = environment_root(output)
+    child_env["UV_PROJECT_ENVIRONMENT"] = str(environment)
     run("sync", "--locked", "--extra", "dev", "--no-install-project", "--managed-python", "--python", python_version())
     executable = environment_python(environment)
     probe = json.loads(subprocess.check_output([str(executable), "-I", "-B", "-c",

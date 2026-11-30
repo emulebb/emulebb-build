@@ -1,0 +1,198 @@
+"""Cross-check hosted release checkout roles and qualification dependencies."""
+
+from __future__ import annotations
+
+from itertools import chain
+import re
+import shlex
+
+
+NATIVE_CODE = {
+    ".ci/emulebb-miniupnp": ("emulebb-miniupnp", "MINIUPNP_REF"),
+    ".ci/emulebb-libpcpnatpmp": ("emulebb-libpcpnatpmp", "PCPNATPMP_REF"),
+}
+PRODUCER = ("emulebb-build", "EMULEBB_BUILD_REF")
+VALIDATOR = ("emulebb-build", "EMULEBB_RELEASE_VALIDATOR_REF")
+APK_BUILDER = ("emulebb-build", "EMULEBB_APK_BUILD_REF")
+HARNESS = ("emulebb-build-tests", "EMULEBB_BUILD_TESTS_REF")
+APK_HARNESS = ("emulebb-build-tests", "EMULEBB_APK_BUILD_TESTS_REF")
+TOOLING = ("emulebb-tooling", "EMULEBB_TOOLING_REF")
+RELEASE_PREFLIGHT_SCRIPT = "tools/check_release_preflight.py"
+RELEASE_PREFLIGHT_CHECKOUTS = {".ci/emulebb-build": PRODUCER, ".ci/emulebb-build-tests": HARNESS,
+                               ".ci/emulebb-tooling": TOOLING}
+RELEASE_PREFLIGHT_COMMAND = [
+    "python", "-B", RELEASE_PREFLIGHT_SCRIPT, "--source-sha", "$EXPECTED_SOURCE_SHA",
+    "--builder-repo", ".ci/emulebb-build", "--builder-sha", "$EMULEBB_BUILD_REF",
+    "--harness-repo", ".ci/emulebb-build-tests", "--harness-sha", "$EMULEBB_BUILD_TESTS_REF",
+    "--tooling-repo", ".ci/emulebb-tooling", "--tooling-sha", "$EMULEBB_TOOLING_REF",
+    "--prepared-image", "$EMULEBB_LINUX_PREPARED_IMAGE",
+]
+APK_PREFLIGHT_CHECKOUTS = {
+    ".ci/emulebb-apk-builder": APK_BUILDER, ".ci/emulebb-apk-harness": APK_HARNESS,
+    ".ci/emulebb-release-validator": VALIDATOR,
+}
+APK_PREFLIGHT_ARGUMENTS = [
+    "--apk-builder-repo", ".ci/emulebb-apk-builder", "--apk-builder-sha", "$EMULEBB_APK_BUILD_REF",
+    "--apk-harness-repo", ".ci/emulebb-apk-harness", "--apk-harness-sha", "$EMULEBB_APK_BUILD_TESTS_REF",
+    "--validator-repo", ".ci/emulebb-release-validator", "--validator-sha", "$EMULEBB_RELEASE_VALIDATOR_REF",
+]
+NATIVE = {**NATIVE_CODE, ".ci/emulebb-build": PRODUCER, ".ci/emulebb-tooling": TOOLING}
+SMOKE = {".ci/emulebb-build-tests": HARNESS, ".ci/emulebb-tooling": TOOLING}
+APK = {**NATIVE, ".ci/emulebb-build": APK_BUILDER}
+PUBLICATION = {
+    "emulebb-build": VALIDATOR, "emulebb-image-build": PRODUCER, "emulebb-apk-tests": APK_HARNESS,
+}
+CHECKOUTS = {
+    "native-package": NATIVE,
+    "native-package-smoke": SMOKE,
+    "optional-macos-package": NATIVE,
+    "optional-macos-smoke": SMOKE,
+    "musl-package": {**NATIVE, **SMOKE},
+    "android-package": NATIVE,
+    "android-apk-package": APK,
+    "android-apk-qualification": {**APK, ".ci/emulebb-build-tests": APK_HARNESS},
+    "image-candidate": {".ci/emulebb-build": PRODUCER},
+    "image-native-validation": {".ci/emulebb-build": PRODUCER, ".ci/emulebb-build-tests": HARNESS},
+    "assemble-candidate": {
+        **PUBLICATION, **NATIVE_CODE, "emulebb-build-tests": HARNESS, "emulebb-tooling": TOOLING,
+    },
+    "publish-image": {**PUBLICATION, "emulebb-build-tests": HARNESS},
+    "publish-native": PUBLICATION,
+}
+REQUIRED_DEPENDENCIES = {
+    **{job: {"prepare", "verify-source"} for job in (
+        "native-package", "optional-macos-package", "musl-package", "android-package", "android-apk-package",
+    )},
+    "native-package-smoke": {"prepare", "native-package"},
+    "optional-macos-smoke": {"prepare", "optional-macos-package"},
+    "android-apk-qualification": {"prepare", "android-apk-package", "android-package"},
+    "image-candidate": {"prepare", "native-package", "musl-package"},
+    "image-native-validation": {"prepare", "image-candidate"},
+    "assemble-candidate": {
+        "native-package-smoke", "musl-package", "image-native-validation",
+        "android-package", "android-apk-package", "android-apk-qualification",
+    },
+    "publish-image": {"prepare", "image-candidate", "assemble-candidate"},
+    "publish-native": {"prepare", "assemble-candidate", "publish-image"},
+    "publish-nightly-channel": {"prepare", "publish-image", "publish-native"},
+}
+
+
+def has_release_preflight(workflow: dict) -> bool:
+    """Identify workflows that already introduced the shared input gate."""
+    source = workflow.get("jobs", {}).get("verify-source", {})
+    return any(RELEASE_PREFLIGHT_SCRIPT in step.get("run", "") for step in source.get("steps", ()))
+
+
+def has_apk_schema_preflight(workflow: dict) -> bool:
+    """Identify the common source gate's signed APK source contract."""
+    source = workflow.get("jobs", {}).get("verify-source", {})
+    return any(RELEASE_PREFLIGHT_SCRIPT in step.get("run", "") and "--apk-builder-repo" in step["run"]
+               for step in source.get("steps", ()))
+
+
+def check_workflow(workflow: dict, *, require_apk_admission: bool = False,
+                   require_release_preflight: bool = False, require_apk_schema_preflight: bool = False) -> None:
+    """Require each support checkout to consume its intended immutable pin."""
+    jobs = workflow.get("jobs", {})
+    checkouts = CHECKOUTS
+    dependencies = REQUIRED_DEPENDENCIES
+    if require_apk_admission or "android-apk-admission" in jobs:
+        checkouts = {**CHECKOUTS, "android-apk-admission": {".ci/emulebb-build-tests": APK_HARNESS}}
+        dependencies = {
+            **REQUIRED_DEPENDENCIES,
+            "android-apk-admission": {"prepare", "android-apk-package"},
+            "android-apk-qualification": REQUIRED_DEPENDENCIES["android-apk-qualification"] | {"android-apk-admission"},
+            "assemble-candidate": REQUIRED_DEPENDENCIES["assemble-candidate"] | {"android-apk-admission"},
+        }
+    pin_names = {pin for checkouts in CHECKOUTS.values() for _, pin in checkouts.values()}
+    errors = []
+    apk_preflight = require_apk_schema_preflight or has_apk_schema_preflight(workflow)
+    if apk_preflight or require_release_preflight or has_release_preflight(workflow):
+        expected_checkouts = dict(RELEASE_PREFLIGHT_CHECKOUTS)
+        expected_command = list(RELEASE_PREFLIGHT_COMMAND)
+        if apk_preflight:
+            expected_checkouts.update(APK_PREFLIGHT_CHECKOUTS)
+            expected_command.extend(APK_PREFLIGHT_ARGUMENTS)
+        checkouts = {**checkouts, "verify-source": expected_checkouts}
+        dependencies = {**dependencies, "verify-source": {"prepare"}}
+        pin_names.add("EMULEBB_LINUX_PREPARED_IMAGE")
+        source = jobs.get("verify-source", {})
+        commands = [step for step in source.get("steps", ()) if RELEASE_PREFLIGHT_SCRIPT in step.get("run", "")]
+        if (source.get("if") or source.get("continue-on-error") or len(commands) != 1
+                or not _matches_preflight(commands[0], expected_command)):
+            errors.append("verify-source: must run the exact release input gate before packaging")
+    for name, job in jobs.items():
+        steps = job.get("steps", ())
+        expected = checkouts.get(name, {})
+        found = set()
+        for step in steps:
+            if not step.get("uses", "").startswith("actions/checkout@"):
+                continue
+            options = step.get("with", {})
+            if "repository" not in options:
+                continue
+            path = options.get("path")
+            if path not in expected or path in found:
+                errors.append(f"{name}: unexpected or duplicate support checkout path {path!r}")
+                continue
+            found.add(path)
+            repo, pin = expected[path]
+            if options["repository"] != f"emulebb/{repo}" or options.get("ref") != "${{ env." + pin + " }}":
+                errors.append(f"{name}: {path} must check out emulebb/{repo} at {pin}")
+            if name == "verify-source" and (step.get("if") or step.get("continue-on-error")
+                                            or options.get("persist-credentials") is not False):
+                errors.append(f"{name}: {path} must be a required checkout without persisted credentials")
+        for path in sorted(set(expected) - found):
+            errors.append(f"{name}: missing {path} support checkout")
+        shadowed = pin_names.intersection(chain(job.get("env", ()), *(step.get("env", ()) for step in steps)))
+        if shadowed:
+            errors.append(f"{name}: shadows release pins {', '.join(sorted(shadowed))}")
+
+    for name, required in dependencies.items():
+        needs = jobs.get(name, {}).get("needs", ())
+        missing = required - set([needs] if isinstance(needs, str) else needs)
+        if missing:
+            errors.append(f"{name}: missing dependencies {', '.join(sorted(missing))}")
+    matrix = jobs.get("android-apk-qualification", {}).get("strategy", {}).get("matrix")
+    if matrix != {"image": [f"apk{api}" for api in range(31, 38)]}:
+        errors.append("android-apk-qualification: expected every Android API 31 through 37")
+    for name, condition in {
+        "publish-image": "github.event_name == 'push' || inputs.publish",
+        "publish-native": "github.event_name == 'push' || inputs.publish",
+        "publish-nightly-channel": "inputs.channel == 'nightly' && inputs.publish",
+    }.items():
+        actual = jobs.get(name, {}).get("if", "").removeprefix("${{").removesuffix("}}").strip()
+        if " ".join(actual.split()) != condition:
+            errors.append(f"{name}: publication condition differs from the reviewed release condition")
+    events = workflow.get("on", workflow.get(True, {}))
+    if events.get("push") != {"tags": ["rust-v*"]}:
+        errors.append("release push trigger must be limited to rust-v tags")
+    if errors:
+        raise RuntimeError("Release workflow contract failed:\n" + "\n".join(errors))
+
+
+def _matches_preflight(step: dict, expected: list[str]) -> bool:
+    try:
+        command = shlex.split(step["run"])
+    except ValueError:
+        return False
+    return (command == expected and not step.get("if") and not step.get("continue-on-error")
+            and step.get("env", {}).get("EXPECTED_SOURCE_SHA") == "${{ needs.prepare.outputs.source_sha }}")
+
+
+def check_nightly(workflow: dict) -> None:
+    """Bind optional distribution's implementation and declared checkout to the same SHA."""
+    jobs = workflow.get("jobs", {})
+    package = jobs.get("package", {})
+    candidates = jobs.get("distribution-candidates", {})
+    if (package.get("uses") != "./.github/workflows/release.yml"
+            or package.get("with", {}).get("source_ref") != "${{ needs.prepare.outputs.sha }}"
+            or not {"prepare", "verify-source"}.issubset(package.get("needs", ()))):
+        raise RuntimeError("Nightly must call the release workflow with the actual verified source SHA")
+    pattern = r"emulebb/emulebb-build/\.github/workflows/rust-distribution-candidates\.yml@([0-9a-f]{40})"
+    ref = re.fullmatch(pattern, candidates.get("uses", ""))
+    if ref is None or ref[1] != candidates.get("with", {}).get("builder_ref"):
+        raise RuntimeError("Nightly distribution workflow and Builder checkout must use the same SHA")
+    if not {"prepare", "package"}.issubset(candidates.get("needs", ())):
+        raise RuntimeError("Nightly distribution candidates require the published package workflow")

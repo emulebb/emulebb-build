@@ -13,7 +13,7 @@ dev = [
     "pytest>=8",
     "editorconfig>=0.17",
     "charset-normalizer>=3.4",
-    "PyYAML==6.0.3",
+    "PyYAML==6.0.4",
     "jsonschema==4.26.0",
     "psutil>=6",
     "playwright==1.59.0",

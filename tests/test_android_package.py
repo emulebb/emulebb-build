@@ -65,6 +65,45 @@ def test_android_developer_toolchain_follows_its_checked_producer_checkout(tmp_p
     assert checked == [(producer_root, SOURCE["emulebbBuild"], "Android native shell producer")]
 
 
+def test_local_shell_admission_checks_both_abis_and_rejects_hosted_metadata(tmp_path, monkeypatch):
+    root = stage_pair(tmp_path, monkeypatch)
+    directories = dict.fromkeys(package.TARGETS, root)
+    producer = tmp_path / "producer"
+    config = producer / "emule_workspace/release_assets/android/toolchain.json"
+    config.parent.mkdir(parents=True)
+    config.write_text(json.dumps(candidate.tool_inputs()), encoding="utf-8")
+    monkeypatch.setattr(candidate, "_checked_checkout", lambda checkout, revision, label: checkout)
+
+    def verify(selected):
+        return candidate.verify_local_android_shells(selected, version=VERSION, source=SOURCE, producer_root=producer)
+
+    with pytest.raises(RuntimeError, match="both supported ABIs"):
+        verify({"x86_64": root})
+    with pytest.raises(RuntimeError, match="explicit local-development provenance"):
+        verify(directories)
+    for abi in package.TARGETS:
+        names = package.names(VERSION, abi)
+        for key in ("proof", "manifest"):
+            path = root / names[key]
+            value = json.loads(path.read_bytes())
+            value.update(origin="local-development", workflow=None)
+            if key == "manifest":
+                value["compileProofSha256"] = release._sha256(root / names["proof"])
+            path.write_text(json.dumps(value), encoding="utf-8")
+    evidence = verify(directories)
+    assert {item["abi"] for item in evidence} == set(package.TARGETS)
+    for item in evidence:
+        assert item["runtimeExecution"] == "not-run"
+        assert item["artifacts"] == {name: release._sha256(root / name)
+                                     for name in package.names(VERSION, item["abi"]).values()}
+    manifest = root / package.names(VERSION, "x86_64")["manifest"]
+    value = json.loads(manifest.read_bytes())
+    del value["workflow"]
+    manifest.write_text(json.dumps(value), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="explicit local-development provenance"):
+        verify(directories)
+
+
 @pytest.mark.parametrize("field,value", [
     ("minApi", 27), ("pageSize", 4096), ("channel", "development"),
     ("runtimeExecution", "passed"), ("abi", "armeabi-v7a"), ("experimental", True),
