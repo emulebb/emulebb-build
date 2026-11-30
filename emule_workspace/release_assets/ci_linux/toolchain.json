@@ -11,7 +11,7 @@
   "pythonPackages": {
     "click": "8.4.1",
     "pydantic": "2.14.3",
-    "PyYAML": "6.0.3",
+    "PyYAML": "6.0.4",
     "jsonschema": "4.26.0"
   },
   "appimagetool": {

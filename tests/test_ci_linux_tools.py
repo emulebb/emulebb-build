@@ -22,6 +22,9 @@ def test_exported_python_dependencies_are_hash_locked_to_workspace_authority():
             assert versions[name] == version
             packages[name] = version
     assert {"click", "pydantic", "pyyaml", "jsonschema"} <= packages.keys()
+    assert {name.lower(): version for name, version in tools.tool_inputs()["pythonPackages"].items()} == {
+        name: packages[name] for name in ("click", "pydantic", "pyyaml", "jsonschema")
+    }
     assert requirements.count("--hash=sha256:") >= len(packages)
     assert "file:" not in requirements and "C:\\" not in requirements
 

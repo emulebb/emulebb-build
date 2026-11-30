@@ -65,7 +65,7 @@ jobs:
         with:
           python-version: '3.15.2'
       - name: Install focused unit-test dependencies
-        run: python -m pip install click==8.4.1 pydantic==2.14.3 PyYAML==6.0.3 pytest==9.1.1
+        run: python -m pip install click==8.4.1 pydantic==2.14.3 PyYAML==6.0.4 pytest==9.1.1
       - name: Verify source, graph and real process deadlines without APT or Docker
         run: >-
           python -B -m pytest tests/test_ubuntu_ci.py tests/test_ci_linux_images.py tests/test_ci_linux_image_probe.py tests/test_ci_linux_tools.py tests/test_prepared_native_ci.py
@@ -92,7 +92,7 @@ jobs:
         with:
           python-version: '3.15.2'
       - name: Install focused conformance dependencies
-        run: python -m pip install click==8.4.1 pydantic==2.14.3 PyYAML==6.0.3 pytest==9.1.1
+        run: python -m pip install click==8.4.1 pydantic==2.14.3 PyYAML==6.0.4 pytest==9.1.1
       - uses: docker/setup-docker-action@3f1ab1ab0e29231562e4db4ca600c1a49653bac6 # v5.7.0
         with:
           version: v29.6.1

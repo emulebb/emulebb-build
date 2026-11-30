@@ -189,9 +189,14 @@ def _direct_python_tests(repo: Path, paths: set[str]) -> set[str]:
             continue
         if (repo / candidate).is_file():
             tests.add(candidate)
-    if repo.name == "emulebb-build" and "emule_workspace/topology.py" in paths:
-        tests.update(path for path in ("tests/test_layout.py", "tests/test_materialize.py",
-                     "tests/test_validation.py", "tests/test_setup_commands.py") if (repo / path).is_file())
+    if repo.name == "emulebb-build":
+        if "emule_workspace/topology.py" in paths:
+            tests.update(path for path in ("tests/test_layout.py", "tests/test_materialize.py",
+                         "tests/test_validation.py", "tests/test_setup_commands.py") if (repo / path).is_file())
+        image_inputs = {"uv.lock", "pyproject.toml", "emule_workspace/release_assets/ci_linux/requirements.txt",
+                        "emule_workspace/release_assets/ci_linux/toolchain.json"}
+        if paths & image_inputs and (repo / "tests/test_ci_linux_tools.py").is_file():
+            tests.add("tests/test_ci_linux_tools.py")
     elif repo.name == "emulebb-build-tests":
         tests.update(_declared_harness_python_tests(repo, paths))
     return tests
