@@ -153,6 +153,7 @@ COMPLETE_RELEASE = {"native-release-packages", "oci-release-images", "android-ap
     (".github/workflows/ci-preflight.yml", COMPLETE_RELEASE),
     ("Cargo.lock", COMPLETE_RELEASE),
     ("crates/emulebb-core/src/lib.rs", COMPLETE_RELEASE),
+    ("tools/new-release-input.py", COMPLETE_RELEASE),
     ("webui/package-lock.json", {"windows-x64", "android-apk-admission", "android-apk-runtime"}),
     ("README.md", set()),
 ])
@@ -165,6 +166,54 @@ def test_release_plan_covers_shared_packaged_inputs(tmp_path, monkeypatch, path,
 
     monkeypatch.setattr(local, "_git", git)
     assert set(local.plan_release_checks(tmp_path, "a" * 40)["requiredEvidence"]) == {"inputs"} | required
+
+
+def test_pr_intake_requires_the_same_pushed_batch_and_remote_base(tmp_path, monkeypatch):
+    rust_sha, base_sha, harness_sha = (digit * 40 for digit in "abc")
+    branch = "refs/heads/chore/release-gate"
+    rust = tmp_path / "workstreams/emulebb-rust"
+    harness = tmp_path / "workstreams/emulebb-build-tests"
+    proposals = {repo.name: repo for repo in (rust, harness)}
+    heads = {rust: rust_sha, harness: harness_sha}
+    remote = {rust: (base_sha, rust_sha), harness: (base_sha, harness_sha)}
+
+    def git(repo, command, *args):
+        if command == "status":
+            return b""
+        if command == "symbolic-ref":
+            return branch.encode()
+        if command == "rev-parse":
+            return (heads[repo] if args == ("HEAD",) else base_sha).encode()
+        if command == "diff":
+            return b"scripts/smoke-rust-release-package.py\0" if repo == harness else b"README.md\0"
+        if command == "ls-remote":
+            remote_base, remote_head = remote[repo]
+            return f"{remote_base}\trefs/heads/main\n{remote_head}\t{branch}\n".encode()
+        assert command == "merge-base"
+        return b""
+
+    monkeypatch.setattr(local, "_git", git)
+    pins = {"EMULEBB_BUILD_TESTS_REF": "d" * 40}
+    monkeypatch.setattr(local, "_check_inputs", lambda *args: {"pins": pins})
+    plan = local.plan_release_checks(tmp_path, rust_sha, proposals=proposals)
+    assert set(plan["requiredEvidence"]) == {"inputs"} | COMPLETE_RELEASE
+    assert plan["proposals"][harness.name]["headSha"] == harness_sha
+    unpinned = local.check_inputs(tmp_path, tmp_path, rust_sha, proposals=proposals)
+    with pytest.raises(RuntimeError, match="selected proposal revision is absent from the release input pins"):
+        local.verify_receipt(tmp_path, tmp_path, rust_sha, unpinned, None, for_pr=True, proposals=proposals)
+    pins["EMULEBB_BUILD_TESTS_REF"] = harness_sha
+    receipt = local.check_inputs(tmp_path, tmp_path, rust_sha, proposals=proposals)
+    with pytest.raises(RuntimeError, match="PR intake still requires local evidence"):
+        local.verify_receipt(tmp_path, tmp_path, rust_sha, receipt, None, for_pr=True, proposals=proposals)
+    remote[harness] = ("d" * 40, harness_sha)
+    with pytest.raises(RuntimeError, match="remote base or pushed proposal changed"):
+        local.verify_receipt(tmp_path, tmp_path, rust_sha, receipt, None, for_pr=True, proposals=proposals)
+    remote[harness] = (base_sha, "d" * 40)
+    with pytest.raises(RuntimeError, match="remote base or pushed proposal changed"):
+        local.verify_receipt(tmp_path, tmp_path, rust_sha, receipt, None, for_pr=True, proposals=proposals)
+    heads[harness] = "d" * 40
+    with pytest.raises(RuntimeError, match="does not match the selected batch revisions"):
+        local.verify_receipt(tmp_path, tmp_path, rust_sha, receipt, None, for_pr=True, proposals=proposals)
 
 
 @pytest.mark.parametrize("separate", [False, True])

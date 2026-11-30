@@ -3074,6 +3074,7 @@ def check_rust_release_inputs(*, rust_sha: str, windows_x64: bool, windows_smoke
     """Check the exact proposed Rust release inputs without starting a GitHub workflow."""
     from .local_release_inputs import (
         admit_local_apk, admit_windows_smoke, build_local_linux, check_inputs, plan_release_checks, qualify_windows,
+        release_proposal_checkouts,
     )
 
     def windows_runner(report: Path, inputs: dict) -> dict:
@@ -3103,6 +3104,7 @@ def check_rust_release_inputs(*, rust_sha: str, windows_x64: bool, windows_smoke
         ))(workspace_options=workspace_options, layout=layout)
 
     try:
+        proposals = release_proposal_checkouts(layout)
         apk_options = (apk_manifest, apk_manifest_sha256, apk_sha256, apk_version_code)
         apk_requested = any(value is not None for value in apk_options)
         if apk_requested and any(value is None for value in apk_options):
@@ -3119,7 +3121,7 @@ def check_rust_release_inputs(*, rust_sha: str, windows_x64: bool, windows_smoke
             if any((windows_x64, windows_smoke, linux_native, linux_proof, native_release_dir,
                     native_platform_dirs, android_shell_dirs, oci_archives, oci_reports, apk_requested)):
                 raise click.UsageError("Use --plan-only without requesting package qualification")
-            click.echo(json.dumps(plan_release_checks(layout.emule_workspace_root, rust_sha), indent=2))
+            click.echo(json.dumps(plan_release_checks(layout.emule_workspace_root, rust_sha, proposals=proposals), indent=2))
             return
         path = check_inputs(layout.emule_workspace_root, layout.output_root, rust_sha,
                             windows=windows_runner if windows_x64 or windows_smoke is not None else None,
@@ -3129,7 +3131,7 @@ def check_rust_release_inputs(*, rust_sha: str, windows_x64: bool, windows_smoke
                             native_release_dir=native_release_dir, native_platform_dirs=native_platform_dirs,
                             android_shell_dirs=android_shell_dirs,
                             oci_archives=oci_archives, oci_reports=oci_reports,
-                            policy=layout.tooling_repo_root / "docs/reference/DELIVERY-POLICY.md")
+                            policy=layout.tooling_repo_root / "docs/reference/DELIVERY-POLICY.md", proposals=proposals)
     except (click.ClickException, OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         for note in getattr(error, "__notes__", ()):
             click.echo(note, err=True)
@@ -3149,12 +3151,16 @@ def check_rust_release_inputs(*, rust_sha: str, windows_x64: bool, windows_smoke
 def verify_rust_release_inputs(*, rust_sha: str, receipt: Path, require_windows_x64: bool, require_android_apk_admission: bool,
                                for_pr: bool, workspace_options: WorkspaceOptions, layout) -> None:
     """Verify local release evidence without starting a new build."""
-    from .local_release_inputs import verify_receipt
+    from .local_release_inputs import release_proposal_checkouts, verify_receipt
 
     try:
+        proposals = release_proposal_checkouts(layout)
+        if for_pr and "emulebb-rust" not in proposals:
+            raise click.UsageError("PR intake requires a registered Rust proposal workstream")
         verify_receipt(layout.emule_workspace_root, layout.output_root, rust_sha, receipt,
                        layout.tooling_repo_root / "docs/reference/DELIVERY-POLICY.md",
-                       require_windows=require_windows_x64, require_apk=require_android_apk_admission, for_pr=for_pr)
+                       require_windows=require_windows_x64, require_apk=require_android_apk_admission, for_pr=for_pr,
+                       proposals=proposals)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         raise click.ClickException(str(error)) from error
     click.echo("Local release receipt matches the selected inputs")

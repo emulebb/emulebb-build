@@ -34,7 +34,7 @@ from .release_candidate import (
     verify_local_windows_package,
 )
 from .release_workflow_contract import check_nightly, check_workflow, has_release_preflight
-from .workstreams import _safe_path
+from .workstreams import CORE_REPOSITORY_FIELDS, _safe_path
 
 
 OPENAPI = "docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml"
@@ -42,6 +42,7 @@ PIN_REPOS = {key: repo for repo, key in REPOSITORIES.values() if key}
 PIN_REPOS["EMULEBB_APK_BUILD_REF"] = "emulebb-build"
 CANDIDATE_COMPONENTS = {"native": "native-release-packages", "shells": "android-native-shells",
                         "apk": "android-apk-admission", "runtime": "android-apk-runtime", "oci": "oci-release-images"}
+FULL_RELEASE_EVIDENCE = {*CANDIDATE_COMPONENTS.values(), "candidate-assembly"}
 
 
 def _git(repo: Path, *args: str) -> bytes:
@@ -330,34 +331,84 @@ def _identity(rust: Path, rust_sha: str, policy: Path | None) -> dict:
     }
 
 
-def plan_release_checks(workspace: Path, rust_sha: str) -> dict:
+def _paths_between(repo: Path, base: str, head: str) -> list[str]:
+    _git(repo, "merge-base", "--is-ancestor", base, head)
+    # Inspect both names of moved files so retiring an input cannot skip proof.
+    names = _git(repo, "diff", "--no-renames", "--name-only", "-z", base, head).decode().split("\0")
+    return sorted(name for name in names if name)
+
+
+def release_proposal_checkouts(layout) -> dict[str, Path]:
+    """Get the selected core workstream repositories from the resolved layout."""
+    boundary = layout.emule_workspace_root / "workspaces/agents"
+    return {name: path for name, field in CORE_REPOSITORY_FIELDS.items()
+            if (path := getattr(layout, field, None)) is not None and path.is_relative_to(boundary)}
+
+
+def _selected_sources(proposals: dict[str, Path], rust_sha: str, *, verify_remote: bool) -> dict:
+    sources = {}
+    base_ref = "refs/heads/main"
+    for name, checkout in sorted(proposals.items()):
+        if _git(checkout, "status", "--porcelain", "--untracked-files=all"):
+            raise RuntimeError(f"{name}: release planning requires a clean proposal checkout")
+        head = _git(checkout, "rev-parse", "HEAD").decode().strip()
+        base = _git(checkout, "rev-parse", "refs/remotes/origin/main").decode().strip()
+        ref = _git(checkout, "symbolic-ref", "--quiet", "HEAD").decode().strip()
+        if name == "emulebb-rust" and head != rust_sha:
+            raise RuntimeError("Selected Rust proposal checkout differs from --rust-sha")
+        if verify_remote:
+            remote = _git(checkout, "ls-remote", "--refs", "origin", base_ref, ref).decode().splitlines()
+            remote_refs = {ref_name: sha for sha, ref_name in (line.split("\t", 1) for line in remote)}
+            if remote_refs.get(base_ref) != base or remote_refs.get(ref) != head:
+                raise RuntimeError(f"{name}: remote base or pushed proposal changed since local selection")
+        sources[name] = {"headSha": head, "baseSha": base, "headRef": ref,
+                         "changedPaths": _paths_between(checkout, base, head)}
+    return sources
+
+
+def _documentation_path(path: str) -> bool:
+    return path in {"AGENTS.md", "README.md", "CONTRIBUTING.md"} or (path.startswith("docs/") and path.endswith(".md"))
+
+
+def plan_release_checks(workspace: Path, rust_sha: str, *, proposals: dict[str, Path] | None = None,
+                        verify_remote: bool = False) -> dict:
     """Select affected release evidence from the exact proposed change range."""
     if not re.fullmatch(r"[0-9a-f]{40}", rust_sha):
         raise ValueError("Pass the proposed Rust commit as a full lowercase SHA")
     rust = workspace / "repos/emulebb-rust"
     base = _git(rust, "rev-parse", "refs/remotes/origin/main").decode().strip()
-    _git(rust, "merge-base", "--is-ancestor", base, rust_sha)
-    # Inspect both names of a moved file so retiring a release input cannot skip its proof.
-    paths = _git(rust, "diff", "--no-renames", "--name-only", "-z", base, rust_sha).decode().split("\0")
-    paths = sorted(path for path in paths if path)
+    batch = _selected_sources(proposals, rust_sha, verify_remote=verify_remote) if proposals else {}
+    rust_proposal = batch.get("emulebb-rust")
+    if rust_proposal is not None and rust_proposal["baseSha"] != base:
+        raise RuntimeError("Rust proposal and canonical source disagree on the current base")
+    paths = rust_proposal["changedPaths"] if rust_proposal is not None else _paths_between(rust, base, rust_sha)
     evidence = {"inputs"}
     android = {"android-apk-admission", "android-apk-runtime"}
-    complete = android | {"android-native-shells", "native-release-packages", "oci-release-images", "candidate-assembly"}
     for path in paths:
-        if path in {
-            "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "tools/ci-toolchain.json", "tools/requirements-ci.txt",
-        } or path.startswith(
-            (".github/", "packaging/", "tools/release_publish", "tools/nightly_release", "tools/check_release",
-             "tools/package_release", "tools/build_webui"),
-        ):
-            evidence.update(complete)
-        elif path.startswith(("android/", "crates/emulebb-android/")):
+        if path.startswith(("android/", "crates/emulebb-android/")):
             evidence.update(android, {"android-native-shells"})
         elif path.startswith("webui/"):
             evidence.update(android, {"windows-x64"})
-        elif path.startswith("crates/") and "/tests/" not in path:
-            evidence.update(complete)
-    return {"rustSha": rust_sha, "baseSha": base, "changedPaths": paths, "requiredEvidence": sorted(evidence)}
+        elif not _documentation_path(path):
+            evidence.update(FULL_RELEASE_EVIDENCE)
+    if any(not _documentation_path(path) for name, proposal in batch.items() if name != "emulebb-rust"
+           for path in proposal["changedPaths"]):
+        evidence.update(FULL_RELEASE_EVIDENCE)
+    return {"rustSha": rust_sha, "baseSha": base, "changedPaths": paths, "proposals": batch,
+            "requiredEvidence": sorted(evidence)}
+
+
+def _plan_digest(plan: dict) -> str:
+    return hashlib.sha256(json.dumps(plan, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def _verify_proposal_pins(plan: dict, pins: dict[str, str]) -> None:
+    for name, proposal in plan["proposals"].items():
+        if name == "emulebb-rust" or all(_documentation_path(path) for path in proposal["changedPaths"]):
+            continue
+        selected = {pins[pin] for pin, repo in PIN_REPOS.items() if repo == name and pin in pins}
+        if proposal["headSha"] not in selected:
+            raise RuntimeError(f"{name}: selected proposal revision is absent from the release input pins")
 
 
 def check_inputs(workspace: Path, output: Path, rust_sha: str, *,
@@ -370,7 +421,7 @@ def check_inputs(workspace: Path, output: Path, rust_sha: str, *,
                  android_shell_dirs: tuple[tuple[str, Path], ...] = (),
                  oci_archives: tuple[tuple[str, Path], ...] = (),
                  oci_reports: tuple[tuple[str, str, Path], ...] = (),
-                 policy: Path | None = None) -> Path:
+                 policy: Path | None = None, proposals: dict[str, Path] | None = None) -> Path:
     """Record every requested check and issue a pass only after all have succeeded."""
     if not re.fullmatch(r"[0-9a-f]{40}", rust_sha):
         raise ValueError("Pass the proposed Rust commit as a full lowercase SHA")
@@ -382,6 +433,7 @@ def check_inputs(workspace: Path, output: Path, rust_sha: str, *,
     if oci_requested and not (oci_archives and oci_reports and (native_release_dir is not None or native_platform_dirs)):
         raise ValueError("Local OCI images require both archives, their native reports and the exact native package inventory")
     rust = workspace / "repos/emulebb-rust"
+    batch_plan = _plan_digest(plan_release_checks(workspace, rust_sha, proposals=proposals)) if proposals else None
     report = output / "reports" / "local-release-inputs" / f"{rust_sha[:12]}-{uuid4().hex[:12]}" / "report.json"
     report.parent.mkdir(parents=True)
     identity = _identity(rust, rust_sha, policy)
@@ -426,6 +478,7 @@ def check_inputs(workspace: Path, output: Path, rust_sha: str, *,
         "status": "running",
         "publicationEligible": False,
         "identity": identity,
+        "proposalPlanSha256": batch_plan,
         "stages": {name: {"status": "pending"} for name in stages},
     }
     for name, run in stages.items():
@@ -447,13 +500,22 @@ def check_inputs(workspace: Path, output: Path, rust_sha: str, *,
         receipt["stages"][name] = {
             "status": "passed", "seconds": round(perf_counter() - started, 3), "evidence": evidence,
         }
+    if proposals:
+        try:
+            if _plan_digest(plan_release_checks(workspace, rust_sha, proposals=proposals)) != batch_plan:
+                raise RuntimeError("Local release batch changed during qualification")
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+            receipt["status"] = "stale"
+            _write_receipt(report, receipt)
+            raise
     receipt["status"] = "passed"
     _write_receipt(report, receipt)
     return report
 
 
 def verify_receipt(workspace: Path, output: Path, rust_sha: str, report: Path, policy: Path, *,
-                   require_windows: bool = False, require_apk: bool = False, for_pr: bool = False) -> None:
+                   require_windows: bool = False, require_apk: bool = False, for_pr: bool = False,
+                   proposals: dict[str, Path] | None = None) -> None:
     """Fail if a requested local proof is stale, incomplete or has changed bytes."""
     if not re.fullmatch(r"[0-9a-f]{40}", rust_sha):
         raise ValueError("Pass the proposed Rust commit as a full lowercase SHA")
@@ -470,6 +532,11 @@ def verify_receipt(workspace: Path, output: Path, rust_sha: str, report: Path, p
         raise RuntimeError("Local release receipt is stale or has the wrong identity")
     if receipt.get("status") != "passed":
         raise RuntimeError("Local release receipt did not pass all its requested stages")
+    plan = None
+    if for_pr:
+        plan = plan_release_checks(workspace, rust_sha, proposals=proposals, verify_remote=True)
+        if proposals and receipt.get("proposalPlanSha256") != _plan_digest(plan):
+            raise RuntimeError("Local release receipt does not match the selected batch revisions")
     # The checked head itself is the integration tree only when it contains the
     # selected base. Do not transfer evidence from a divergent topic.
     _git(rust, "merge-base", "--is-ancestor", identity["baseSha"], rust_sha)
@@ -478,6 +545,8 @@ def verify_receipt(workspace: Path, output: Path, rust_sha: str, report: Path, p
         raise RuntimeError("Local release inputs did not pass")
     if for_pr and _check_inputs(workspace, output, rust_sha) != stages["inputs"]["evidence"]:
         raise RuntimeError("Local release input evidence differs from the selected sources and pins")
+    if plan is not None and plan["proposals"]:
+        _verify_proposal_pins(plan, stages["inputs"]["evidence"]["pins"])
     android_shells = stages.get("android-native-shells")
     if android_shells is not None:
         if android_shells.get("status") != "passed":
@@ -563,7 +632,7 @@ def verify_receipt(workspace: Path, output: Path, rust_sha: str, report: Path, p
                                      verify=True)
         if actual != inventory["evidence"]:
             raise RuntimeError("Local candidate inventory and checksum evidence changed")
-    if for_pr:
+    if plan is not None:
         # WHY: the portable Linux pair covers one CPU. A complete release
         # requires the verified package inventory and OCI proofs independently.
         satisfied = {"inputs"}
@@ -573,7 +642,7 @@ def verify_receipt(workspace: Path, output: Path, rust_sha: str, report: Path, p
                 satisfied.add(stage)
         if native_release is not None or stages.get("windows-x64", {}).get("status") == "passed":
             satisfied.add("windows-x64")
-        missing = set(plan_release_checks(workspace, rust_sha)["requiredEvidence"]) - satisfied
+        missing = set(plan["requiredEvidence"]) - satisfied
         if missing:
             raise RuntimeError("PR intake still requires local evidence for " + ", ".join(sorted(missing)))
     windows = stages.get("windows-x64")
