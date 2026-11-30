@@ -3,6 +3,7 @@ from __future__ import annotations
 import configparser
 import hashlib
 import json
+import shutil
 import subprocess
 import struct
 import tarfile
@@ -1660,9 +1661,8 @@ def test_dmg_retry_is_limited_to_resource_contention(tmp_path, monkeypatch, fail
     assert commands == [commands[0]] * (len(delays) + 1)
 
 
-def _write_rust_release_assembly_inputs(tmp_path: Path):
+def _write_rust_release_assembly_inputs(tmp_path: Path, version: str = "0.1.0-beta.1"):
     """Create the native and musl payload/manifest/SBOM boundaries for assembly."""
-    version = "0.1.0-beta.1"
     stem = f"emulebb-rust-v{version}"
     names = (
         f"{stem}-windows-x64.zip",
@@ -1692,6 +1692,52 @@ def _write_rust_release_assembly_inputs(tmp_path: Path):
             encoding="utf-8",
         )
     return version, names
+
+
+@pytest.mark.parametrize("schema_swap", [None, "arm64-v8a", "x86_64", "desktop"])
+def test_nightly_release_assembly_requires_the_schema_of_each_asset(tmp_path, monkeypatch, schema_swap):
+    from android_package_fixtures import VERSION, synthetic_bundle
+    from emule_workspace import android_package
+
+    assets = tmp_path / "assets"
+    assets.mkdir()
+    version, native_names = _write_rust_release_assembly_inputs(assets, VERSION)
+    for abi in android_package.TARGETS:
+        directory, _, _, _ = synthetic_bundle(tmp_path / abi, monkeypatch, abi=abi)
+        for name in android_package.names(version, abi).values():
+            shutil.copy2(directory / name, assets / name)
+    monkeypatch.setattr(release, "_emulebb_rust_artifact_origin", lambda: {"origin": "local-development"})
+
+    if schema_swap is None:
+        sums = release.assemble_emulebb_rust_release_assets(assets, version).read_text(encoding="ascii")
+        for abi in android_package.TARGETS:
+            for name in android_package.names(version, abi).values():
+                assert f"  {name}\n" in sums
+        return
+
+    if schema_swap == "desktop":
+        name, schema = f"{native_names[0]}.manifest.json", android_package.NATIVE_PACKAGE_SCHEMA
+    else:
+        name = android_package.names(version, schema_swap)["manifest"]
+        schema = "emulebb.rust.package/2"
+    manifest = assets / name
+    value = json.loads(manifest.read_text(encoding="utf-8"))
+    manifest.write_text(json.dumps({**value, "schema": schema}), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="provenance mismatch"):
+        release.assemble_emulebb_rust_release_assets(assets, version)
+    assert not (assets / "SHA256SUMS").exists()
+
+
+def test_shell_assembly_preflight_reads_the_schema_emitted_by_the_producer():
+    from emule_workspace import android_package
+    from emule_workspace.android_release_contract import check_shell_manifest_contract
+
+    source = Path(android_package.__file__).read_bytes()
+    schema = android_package.NATIVE_PACKAGE_SCHEMA
+    assert check_shell_manifest_contract(source) == schema
+    changed = source.replace(schema.encode(), b"emulebb.android.native-package/999")
+    with pytest.raises(RuntimeError, match="producer emits.*assembly requires"):
+        check_shell_manifest_contract(changed)
 
 
 @pytest.fixture(params=[False, True], ids=["local-host", "github-host"])
