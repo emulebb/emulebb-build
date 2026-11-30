@@ -58,7 +58,9 @@ def evidence(tmp_path):
         archive = record(root, f"{prefix}-multiarch.oci.tar")
         oci["images"][variant] = {"archive": archive["path"], "archiveSha256": archive["sha256"],
                                   "manifest": record(root, f"{prefix}-multiarch.oci.tar.manifest.json"),
-                                  "digest": record(root, f"{prefix}-multiarch.oci.digest"), "reports": {}}
+                                  "digest": record(root, f"{prefix}-multiarch.oci.digest"), "reports": {},
+                                  "ociManifestDigest": "sha256:" + "a" * 64,
+                                  "platforms": {"linux/amd64": {}, "linux/arm64": {}}}
         for cpu in ("amd64", "arm64"):
             reports = [record(f"{root}/{cpu}", f"{prefix}-image-{cpu}{suffix}") for suffix in PROOF_SUFFIXES]
             oci["images"][variant]["reports"][cpu] = {"artifacts": reports}
@@ -92,6 +94,30 @@ def test_unpublished_inventory_binds_files_and_checksums(tmp_path, evidence):
     (directory / "SHA256SUMS").write_bytes(b"replaced")
     with pytest.raises(RuntimeError, match="checksums differs"):
         assembly.candidate_inventory(tmp_path, directory, **identity, **evidence, verify=True)
+
+
+def test_unpublished_notes_bind_every_local_artifact(tmp_path, evidence):
+    directory = tmp_path / "reports/candidate"
+    directory.mkdir(parents=True)
+    identity = {"rust_sha": "a" * 40, "inputs": {"pins": {"builder": "b" * 40}, "openapiSha256": "c" * 64}}
+    evidence.pop("version")
+    inventory = assembly.candidate_inventory(tmp_path, directory, **identity, **evidence)
+
+    def renderer(payload, _layout, manifest, *, local_asset_urls):
+        assert payload["publicationEligible"] is False and payload["workflow"] is None
+        assert "archiveName" in payload["images"]["ubuntu"]
+        assert local_asset_urls[manifest] == manifest
+        return "\n".join(f"[{name}]({url})" for name, url in local_asset_urls.items())
+
+    result = assembly.candidate_notes(tmp_path, directory, inventory, evidence["oci"], renderer)
+    assert assembly.candidate_notes(tmp_path, directory, inventory, evidence["oci"], renderer, verify=True) == result
+    path = tmp_path / result["notes"]["path"]
+    assert "../../native/" in path.read_text(encoding="utf-8")
+    path.write_bytes(b"changed")
+    with pytest.raises(RuntimeError, match="notes differ"):
+        assembly.candidate_notes(tmp_path, directory, inventory, evidence["oci"], renderer, verify=True)
+    with pytest.raises(RuntimeError, match="do not link the exact verified candidate inventory"):
+        assembly.candidate_notes(tmp_path, directory, inventory, evidence["oci"], lambda *args, **kwargs: "[Wrong](other.zip)")
 
 
 @pytest.mark.parametrize("problem, message", [

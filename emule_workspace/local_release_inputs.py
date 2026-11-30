@@ -25,7 +25,7 @@ import yaml
 from . import android_apk, android_package, prepared_native_ci
 from .git_environment import git_environment
 from .image_security import _material_commits
-from .local_release_assembly import candidate_inventory
+from .local_release_assembly import candidate_inventory, candidate_notes
 from .local_release_linux import verify_local_linux_archive
 from .nightly_replay import REPOSITORIES
 from .platform_profiles import package_layout
@@ -59,6 +59,13 @@ def _git(repo: Path, *args: str) -> bytes:
 def _checkout(repo: Path, sha: str, destination: Path, *, portable: bool = False) -> None:
     _git(repo, "clone", "--quiet", "--no-local" if portable else "--shared", "--no-checkout", ".", str(destination))
     _git(destination, "-c", "core.autocrlf=false", "checkout", "--quiet", "--detach", sha)
+
+
+def _release_renderer(rust: Path, rust_sha: str) -> Callable[..., str]:
+    path = "tools/release_publish.py"
+    namespace = {"__file__": str(rust / path), "__name__": "local_release_renderer"}
+    exec(compile(_git(rust, "show", f"{rust_sha}:{path}"), path, "exec"), namespace)
+    return namespace["release_download_guidance"]
 
 
 def _resolve_literal(node: ast.expr, constants: dict) -> object:
@@ -147,11 +154,8 @@ def _check_download_renderer(rust: Path, rust_sha: str, builder: Path, validator
     }
     # Use the proposed renderer itself. This is an inventory contract fixture;
     # archive, signature and publication checks still require real artifacts.
-    renderer_path = "tools/release_publish.py"
-    renderer = {"__file__": str(rust / renderer_path), "__name__": "local_release_renderer"}
-    exec(compile(_git(rust, "show", f"{rust_sha}:{renderer_path}"), renderer_path, "exec"), renderer)
     try:
-        rendered = renderer["release_download_guidance"](fixture, layout, f"{stem}-candidate-manifest.json")
+        rendered = _release_renderer(rust, rust_sha)(fixture, layout, f"{stem}-candidate-manifest.json")
     except (KeyError, RuntimeError, ValueError) as error:
         raise RuntimeError(f"Release downloads rejected the pinned validator's format {manifest_format}: {error}") from error
     if any(f"/{quote(name, safe='')})" not in rendered for name in names) or "/actions/runs/1#artifacts)" not in rendered:
@@ -472,6 +476,10 @@ def check_inputs(workspace: Path, output: Path, rust_sha: str, *,
             output, report.parent, rust_sha=rust_sha, inputs=receipt["stages"]["inputs"]["evidence"],
             **{key: receipt["stages"][stage]["evidence"] for key, stage in CANDIDATE_COMPONENTS.items()},
         )
+        stages["candidate-assembly"] = lambda: candidate_notes(
+            output, report.parent, receipt["stages"]["candidate-inventory"]["evidence"],
+            receipt["stages"]["oci-release-images"]["evidence"], _release_renderer(rust, rust_sha),
+        )
     receipt = {
         "schema": "emulebb.rust-local-release-inputs/2",
         "scope": "-and-".join(stages),
@@ -632,12 +640,19 @@ def verify_receipt(workspace: Path, output: Path, rust_sha: str, report: Path, p
                                      verify=True)
         if actual != inventory["evidence"]:
             raise RuntimeError("Local candidate inventory and checksum evidence changed")
+    assembly = stages.get("candidate-assembly")
+    if assembly is not None:
+        if assembly.get("status") != "passed" or inventory is None:
+            raise RuntimeError("Local candidate assembly requires the verified artifact inventory")
+        actual = candidate_notes(output, report.parent, inventory["evidence"], stages["oci-release-images"]["evidence"],
+                                 _release_renderer(rust, rust_sha), verify=True)
+        if actual != assembly["evidence"]:
+            raise RuntimeError("Local release notes evidence changed")
     if plan is not None:
         # WHY: the portable Linux pair covers one CPU. A complete release
         # requires the verified package inventory and OCI proofs independently.
         satisfied = {"inputs"}
-        for stage in ("native-release-packages", "oci-release-images", "android-apk-admission", "android-apk-runtime",
-                      "android-native-shells"):
+        for stage in FULL_RELEASE_EVIDENCE:
             if stages.get(stage) is not None:
                 satisfied.add(stage)
         if native_release is not None or stages.get("windows-x64", {}).get("status") == "passed":

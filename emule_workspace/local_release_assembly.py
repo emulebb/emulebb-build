@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
+import re
+from urllib.parse import quote
 
 from . import android_apk, android_package
 from .platform_profiles import package_layout
@@ -132,3 +135,38 @@ def candidate_inventory(output: Path, directory: Path, *, rust_sha: str, inputs:
                 stream.write(content)
         evidence[label] = {"path": path.relative_to(output).as_posix(), "sha256": _sha256(path)}
     return evidence
+
+
+def candidate_notes(output: Path, directory: Path, inventory: dict, oci: dict, renderer, *, verify: bool = False) -> dict:
+    """Render the pinned Rust download table and verify that it links every exact local file."""
+    output = output.resolve()
+    directory = _safe_path(output, directory)
+    manifest = _safe_path(directory, output / inventory["inventory"]["path"])
+    checksums = _safe_path(directory, output / inventory["checksums"]["path"])
+    payload = json.loads(manifest.read_bytes())
+    version = payload["releaseVersion"]
+    payload["images"] = {variant: {"archiveName": Path(image["archive"]).name,
+                                     "ociManifestDigest": image["ociManifestDigest"], "platforms": image["platforms"]}
+                         for variant, image in oci["images"].items()}
+
+    def url(file: Path) -> str:
+        path = _safe_path(output, file)
+        return quote(Path(os.path.relpath(path, directory)).as_posix(), safe="/")
+
+    links = {item["name"]: url(output / item["path"]) for item in payload["artifacts"]}
+    links.update({manifest.name: url(manifest), checksums.name: url(checksums)})
+    payload["artifacts"].append({"name": checksums.name})
+    document = renderer(payload, package_layout(version), manifest.name, local_asset_urls=links)
+    targets = re.findall(r"\]\(([^)\s]+)\)", document)
+    if sorted(targets) != sorted(links.values()):
+        raise RuntimeError("Local release notes do not link the exact verified candidate inventory")
+    path = _safe_path(directory, directory / f"RELEASE-{version}-NOTES.md")
+    content = (document.rstrip() + "\n").encode("utf-8")
+    if verify:
+        if not path.is_file() or path.stat().st_size != len(content) or path.read_bytes() != content:
+            raise RuntimeError("Local release notes differ from the verified download table")
+    else:
+        with path.open("xb") as stream:
+            stream.write(content)
+    return {"notes": {"path": path.relative_to(output).as_posix(), "sha256": _sha256(path)},
+            "inventorySha256": inventory["inventory"]["sha256"], "checksumsSha256": inventory["checksums"]["sha256"]}
