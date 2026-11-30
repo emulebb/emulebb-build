@@ -58,6 +58,129 @@ def test_managed_debug_smoke_rejects_changed_manifest_before_boot(tmp_path):
     assert not report.parent.exists()
 
 
+def test_managed_debug_smoke_uses_existing_emulator_defaults(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    import json
+    from emule_workspace import android_debug_smoke as smoke
+
+    manifest = tmp_path / "apk.manifest.json"
+    manifest.write_text(json.dumps({"buildIdentity": {"sourceRevision": "a" * 40},
+                                    "signerSha256": "b" * 64, "debug": True, "abis": ["x86_64"]}),
+                        encoding="utf-8")
+    report = tmp_path / "reports/smoke.json"
+    facts = {"api": 37, "pageSizeBytes": 16384, "systemImageFingerprint": "system/image",
+             "emulatorVersion": "36.1.2", "accelerator": "accelerated"}
+
+    @contextmanager
+    def owned(**options):
+        assert (options["avd"], options["expected_api"], options["expected_page_size"]) == (
+            "emulebb-smoke-x64", 37, 16384,
+        )
+        assert options["directory"] == report.parent
+        options["directory"].mkdir()
+        yield smoke.OwnedEmulator(tmp_path / "adb", "emulator-5580", 49153, {}, facts)
+
+    def run(harness, *, environment, **inputs):
+        assert environment == {}
+        assert (inputs["abi"], inputs["serial"], inputs["server_port"]) == ("x86_64", "emulator-5580", 49153)
+        assert inputs["manifest"] == manifest and inputs["report"] == report
+
+    monkeypatch.setattr(smoke, "owned_emulator", owned)
+    monkeypatch.setattr(smoke, "run_smoke", run)
+    assert smoke.boot_and_smoke(tmp_path / "harness", output=tmp_path, sdk=tmp_path / "sdk",
+                                user_home=tmp_path / "user", avd_home=tmp_path / "user/avd",
+                                manifest=manifest, report=report) == report
+    assert json.loads(report.with_name("emulator.json").read_bytes()) == facts
+
+
+@pytest.mark.parametrize("scenario", ["expected-guest", "wrong-api", "outside-avd"])
+def test_managed_emulator_checks_selected_guest_and_cleans_up(tmp_path, monkeypatch, scenario):
+    from contextlib import contextmanager, nullcontext
+    from types import SimpleNamespace
+    from emule_workspace import android_debug_smoke as smoke
+
+    sdk = tmp_path / "sdk"
+    suffix = ".exe" if smoke.os.name == "nt" else ""
+    adb = sdk / f"platform-tools/adb{suffix}"
+    emulator = sdk / f"emulator/emulator{suffix}"
+    for tool in (adb, emulator):
+        tool.parent.mkdir(parents=True)
+        tool.touch()
+    user_home = tmp_path / "user"
+    avd_home = user_home / "avd"
+    avd_home.mkdir(parents=True)
+    avd = (avd_home if scenario != "outside-avd" else tmp_path) / "owned-api35.avd"
+    avd.mkdir(parents=True)
+    (avd_home / "owned-api35.ini").write_text(f"path={avd}\n", encoding="utf-8")
+    adb_selectors = {"ADB_SERVER_SOCKET": "tcp:unrelated-host:5037",
+                     "ANDROID_ADB_SERVER_ADDRESS": "unrelated-host", "ANDROID_SERIAL": "physical-device"}
+    for key, value in adb_selectors.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(smoke, "_private_port", lambda: 49153)
+    events = []
+
+    def connect(address, *, timeout):
+        assert address == ("127.0.0.1", 49153)
+        return nullcontext()
+
+    @contextmanager
+    def owned(command, environment, log):
+        assert not adb_selectors.keys() & environment.keys()
+        assert environment["ANDROID_ADB_SERVER_PORT"] == "49153"
+        assert environment["ADB_USB"] == environment["ADB_MDNS"] == "0"
+        if log.name == "emulator.log":
+            assert command[1:5] == ["-avd", "owned-api35", "-port", "5580"]
+            assert "-read-only" in command
+        else:
+            assert command == [adb, "-P", "49153", "server", "nodaemon"]
+        try:
+            yield SimpleNamespace(poll=lambda: None, wait=lambda **kwargs: None)
+        finally:
+            events.append(log.name)
+
+    def run(command, **kwargs):
+        match command:
+            case [tool, "-accel-check"] if tool == emulator:
+                stdout = "accel:\n0\naccelerated\n"
+            case [tool, "-version"] if tool == emulator:
+                stdout = "Android emulator version 36.1.2\n"
+            case [tool, "-P", "49153", "-s", "emulator-5580", *args] if tool == adb:
+                stdout = {
+                    ("shell", "getprop", "sys.boot_completed"): "1",
+                    ("emu", "avd", "name"): "owned-api35\nOK\n",
+                    ("shell", "getprop", "ro.build.version.sdk"): "36" if scenario == "wrong-api" else "35",
+                    ("shell", "getconf", "PAGE_SIZE"): "4096",
+                    ("shell", "getprop", "ro.build.fingerprint"): "google/test:15/test",
+                    ("emu", "kill"): "OK",
+                }[tuple(args)]
+                events.append(tuple(args))
+            case _:
+                raise AssertionError(command)
+        return SimpleNamespace(stdout=stdout, stderr="")
+
+    monkeypatch.setattr(smoke.socket, "create_connection", connect)
+    monkeypatch.setattr(smoke, "_owned_process", owned)
+    monkeypatch.setattr(smoke.subprocess, "run", run)
+    session = smoke.owned_emulator(output=tmp_path, sdk=sdk, user_home=user_home, avd_home=avd_home,
+                                   directory=tmp_path / "report", avd="owned-api35",
+                                   expected_api=35, expected_page_size=4096)
+    if scenario == "outside-avd":
+        with pytest.raises(RuntimeError, match="isolated Android AVD home"), session:
+            pytest.fail("An external AVD must not be yielded")
+        assert not events
+        return
+    if scenario == "expected-guest":
+        with session as guest:
+            assert (guest.adb, guest.serial, guest.server_port) == (adb, "emulator-5580", 49153)
+            assert guest.guest_facts == {"api": 35, "pageSizeBytes": 4096, "systemImageFingerprint": "google/test:15/test",
+                                         "emulatorVersion": "36.1.2", "accelerator": "accelerated"}
+            assert ("emu", "kill") not in events
+    else:
+        with pytest.raises(RuntimeError, match="API 35 emulator image with 4 KiB pages"), session:
+            pytest.fail("An unexpected Android API must not be yielded")
+    assert events[-3:] == [("emu", "kill"), "emulator.log", "adb.log"]
+
+
 def test_physical_android_apk_adapter_uses_exact_harness_owner_under_lock_without_logging_serial(tmp_path, monkeypatch):
     from types import SimpleNamespace
     adb = tmp_path / "adb.exe"
