@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 import pytest
@@ -45,3 +46,26 @@ def release_download_guidance(data, layout, name):
     monkeypatch.setattr(local, "_git", git_show)
     with pytest.raises(RuntimeError, match="pinned validator's format 4"):
         local._check_download_renderer(Path("rust"), "a" * 40, Path("builder"), "b" * 40)
+
+
+@pytest.mark.parametrize("error, status", [
+    (RuntimeError("smoke failed"), "failed"),
+    (KeyboardInterrupt(), "interrupted"),
+])
+def test_release_receipt_never_passes_when_requested_runtime_did_not_pass(tmp_path, monkeypatch, error, status):
+    monkeypatch.setattr(local, "_git", lambda *args: b"b" * 40)
+    monkeypatch.setattr(local, "_check_inputs", lambda *args: {"pins": {"selected": "c" * 40}})
+
+    def windows(report, inputs):
+        saved = json.loads(report.read_bytes())
+        assert saved["status"] == "running"
+        assert saved["stages"]["inputs"]["evidence"] == inputs
+        raise error
+
+    with pytest.raises(type(error)):
+        local.check_inputs(tmp_path, tmp_path, "a" * 40, windows=windows)
+    report, = tmp_path.glob("reports/local-release-inputs/*/report.json")
+    saved = json.loads(report.read_bytes())
+    assert saved["status"] == status
+    assert saved["stages"]["windows-x64"]["status"] == status
+    assert saved["publicationEligible"] is False

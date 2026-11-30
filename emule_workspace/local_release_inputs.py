@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
+import os
 import platform
 import re
 import subprocess
@@ -12,6 +13,8 @@ import sys
 import tempfile
 import tomllib
 from pathlib import Path
+from time import perf_counter
+from typing import Callable
 from urllib.parse import quote
 from uuid import uuid4
 
@@ -130,13 +133,14 @@ def _check_download_renderer(rust: Path, rust_sha: str, builder: Path, validator
     return manifest_format
 
 
-def check_inputs(workspace: Path, output: Path, rust_sha: str) -> Path:
+def _check_inputs(workspace: Path, rust_sha: str) -> dict:
     """Check Git objects and the existing immutable image without invoking Actions."""
     if not re.fullmatch(r"[0-9a-f]{40}", rust_sha):
         raise ValueError("Pass the proposed Rust commit as a full lowercase SHA")
     repos = workspace / "repos"
     rust = repos / "emulebb-rust"
-    release = yaml.safe_load(_git(rust, "show", f"{rust_sha}:.github/workflows/release.yml"))
+    release_bytes = _git(rust, "show", f"{rust_sha}:.github/workflows/release.yml")
+    release = yaml.safe_load(release_bytes)
     env = release["env"]
     pins = {}
     for key, repo in sorted(PIN_REPOS.items()):
@@ -150,7 +154,8 @@ def check_inputs(workspace: Path, output: Path, rust_sha: str) -> Path:
     signer = env.get("EMULEBB_ANDROID_SIGNER_SHA256")
     if not isinstance(signer, str) or not re.fullmatch(r"[0-9a-f]{64}", signer):
         raise RuntimeError("Release requires a pinned APK signer SHA-256")
-    toolchain = json.loads(_git(rust, "show", f"{rust_sha}:tools/ci-toolchain.json"))
+    toolchain_bytes = _git(rust, "show", f"{rust_sha}:tools/ci-toolchain.json")
+    toolchain = json.loads(toolchain_bytes)
     failures = []
     tooling_sha = pins["EMULEBB_TOOLING_REF"]
     contract = _git(repos / "emulebb-tooling", "show", f"{tooling_sha}:{OPENAPI}")
@@ -189,14 +194,10 @@ def check_inputs(workspace: Path, output: Path, rust_sha: str) -> Path:
     if failures:
         raise RuntimeError("\n".join(failures))
 
-    report = output / "reports" / "local-release-inputs" / f"{rust_sha[:12]}-{uuid4().hex[:12]}" / "report.json"
-    report.parent.mkdir(parents=True)
-    evidence = {
-        "schema": "emulebb.rust-local-release-inputs/1",
-        "status": "passed",
-        "publicationEligible": False,
-        "rustSha": rust_sha,
+    return {
         "pins": pins,
+        "releaseWorkflowSha256": hashlib.sha256(release_bytes).hexdigest(),
+        "toolchainLockSha256": hashlib.sha256(toolchain_bytes).hexdigest(),
         "openapiSha256": contract_sha,
         "apkSchema": schema,
         "candidateManifestFormat": manifest_format,
@@ -204,19 +205,72 @@ def check_inputs(workspace: Path, output: Path, rust_sha: str) -> Path:
         "preparedImage": image,
         "preparedImageAttestation": attestation,
     }
-    report.write_text(json.dumps(evidence, indent=2) + "\n", encoding="utf-8")
+
+
+def _write_receipt(report: Path, receipt: dict) -> None:
+    pending = report.with_suffix(".pending")
+    pending.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+    os.replace(pending, report)
+
+
+def check_inputs(workspace: Path, output: Path, rust_sha: str, *,
+                 windows: Callable[[Path, dict], dict] | None = None) -> Path:
+    """Record every requested check and issue a pass only after all have succeeded."""
+    if not re.fullmatch(r"[0-9a-f]{40}", rust_sha):
+        raise ValueError("Pass the proposed Rust commit as a full lowercase SHA")
+    rust = workspace / "repos/emulebb-rust"
+    report = output / "reports" / "local-release-inputs" / f"{rust_sha[:12]}-{uuid4().hex[:12]}" / "report.json"
+    report.parent.mkdir(parents=True)
+    identity = {
+        "rustSha": rust_sha,
+        "rustTree": _git(rust, "rev-parse", f"{rust_sha}^{{tree}}").decode().strip(),
+        "baseSha": _git(rust, "rev-parse", "refs/remotes/origin/main").decode().strip(),
+        "python": platform.python_version(),
+        "host": {"os": platform.system(), "machine": platform.machine()},
+    }
+    stages = {"inputs": lambda: _check_inputs(workspace, rust_sha)}
+    if windows is not None:
+        stages["windows-x64"] = lambda: windows(report, receipt["stages"]["inputs"]["evidence"])
+    receipt = {
+        "schema": "emulebb.rust-local-release-inputs/2",
+        "scope": "inputs-and-windows-x64" if windows is not None else "inputs",
+        "status": "running",
+        "publicationEligible": False,
+        "identity": identity,
+        "stages": {name: {"status": "pending"} for name in stages},
+    }
+    for name, run in stages.items():
+        receipt["stages"][name] = {"status": "running"}
+        _write_receipt(report, receipt)
+        started = perf_counter()
+        try:
+            evidence = run()
+        except BaseException as error:
+            receipt["stages"][name] = {
+                "status": "failed" if isinstance(error, Exception) else "interrupted",
+                "seconds": round(perf_counter() - started, 3),
+                "errorType": type(error).__name__,
+            }
+            receipt["status"] = receipt["stages"][name]["status"]
+            _write_receipt(report, receipt)
+            error.add_note(f"Local release evidence: {report}")
+            raise
+        receipt["stages"][name] = {
+            "status": "passed", "seconds": round(perf_counter() - started, 3), "evidence": evidence,
+        }
+    receipt["status"] = "passed"
+    _write_receipt(report, receipt)
     return report
 
 
-def qualify_windows(workspace: Path, output: Path, report: Path, workspace_name: str, rust: Path) -> None:
+def qualify_windows(workspace: Path, output: Path, report: Path, evidence: dict,
+                    rust_sha: str, workspace_name: str, rust: Path) -> dict:
     """Build and smoke the proposed Windows package with its exact release support."""
     if platform.system() != "Windows" or platform.machine().lower() not in {"amd64", "x86_64"}:
         raise RuntimeError("Windows x64 qualification requires a Windows x64 host")
     from .config import resolve_required_cargo_target_dir
 
     resolve_required_cargo_target_dir(output)
-    evidence = json.loads(report.read_text(encoding="utf-8"))
-    rust_sha = evidence["rustSha"]
     pins = evidence["pins"]
     if _git(rust, "rev-parse", "HEAD").decode().strip() != rust_sha or _git(rust, "status", "--porcelain"):
         raise RuntimeError("Select a clean managed Rust checkout at --rust-sha for native qualification")
@@ -279,7 +333,9 @@ def qualify_windows(workspace: Path, output: Path, report: Path, workspace_name:
                 or [(row["asset"], row["assetSha256"], row["renderedWebui"]) for row in smoke["results"]]
                 != [(package.name, sha256, True)]):
             raise RuntimeError("Local smoke receipt differs from the selected Windows package and Harness")
-        evidence["windowsX64"] = {
-            "status": "passed", "package": package.name, "sha256": sha256, "smoke": smoke_receipt.name,
+        with smoke_receipt.open("rb") as stream:
+            smoke_sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
+        return {
+            "package": package.relative_to(output).as_posix(), "sha256": sha256,
+            "smoke": smoke_receipt.name, "smokeSha256": smoke_sha256,
         }
-        report.write_text(json.dumps(evidence, indent=2) + "\n", encoding="utf-8")

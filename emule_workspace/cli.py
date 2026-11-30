@@ -2996,15 +2996,23 @@ def check_rust_release_inputs(*, rust_sha: str, windows_x64: bool, workspace_opt
     """Check the exact proposed Rust release inputs without starting a GitHub workflow."""
     from .local_release_inputs import check_inputs, qualify_windows
 
+    def windows_runner(report: Path, inputs: dict) -> dict:
+        rust = layout.emulebb_rust_repo_root
+        if rust is None:
+            raise click.ClickException("Select a managed Rust source checkout for Windows qualification")
+        return _locked("qualify local Windows Rust package", lambda **_: qualify_windows(
+            layout.emule_workspace_root, layout.output_root, report, inputs,
+            rust_sha, layout.workspace_name, rust,
+        ))(workspace_options=workspace_options, layout=layout)
+
     try:
-        path = check_inputs(layout.emule_workspace_root, layout.output_root, rust_sha)
-        if windows_x64:
-            if layout.emulebb_rust_repo_root is None:
-                raise click.ClickException("Select a managed Rust source checkout for Windows qualification")
-            _locked("qualify local Windows Rust package", lambda **_: qualify_windows(
-                layout.emule_workspace_root, layout.output_root, path, layout.workspace_name, layout.emulebb_rust_repo_root,
-            ))(workspace_options=workspace_options, layout=layout)
-    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        path = check_inputs(layout.emule_workspace_root, layout.output_root, rust_sha,
+                            windows=windows_runner if windows_x64 else None)
+    except (click.ClickException, OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        for note in getattr(error, "__notes__", ()):
+            click.echo(note, err=True)
+        if isinstance(error, click.ClickException):
+            raise
         raise click.ClickException(str(error)) from error
     click.echo(path)
 
