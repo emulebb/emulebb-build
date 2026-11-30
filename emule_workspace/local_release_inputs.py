@@ -44,6 +44,11 @@ def _git(repo: Path, *args: str) -> bytes:
     return result.stdout
 
 
+def _checkout(repo: Path, sha: str, destination: Path) -> None:
+    _git(repo, "clone", "--quiet", "--shared", "--no-checkout", ".", str(destination))
+    _git(destination, "-c", "core.autocrlf=false", "checkout", "--quiet", "--detach", sha)
+
+
 def _resolve_literal(node: ast.expr, constants: dict) -> object:
     if isinstance(node, ast.Name):
         return constants.get(node.id)
@@ -136,7 +141,45 @@ def _check_download_renderer(rust: Path, rust_sha: str, builder: Path, validator
     return manifest_format
 
 
-def _check_inputs(workspace: Path, rust_sha: str) -> dict:
+def _check_openapi(workspace: Path, output: Path, rust_sha: str, harness_sha: str, contract: bytes) -> dict:
+    repos = workspace / "repos"
+    scratch = output / "tmp"
+    scratch.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=scratch, prefix="local-release-openapi-") as temporary:
+        directory = Path(temporary)
+        harness = directory / "harness"
+        _checkout(repos / "emulebb-build-tests", harness_sha, harness)
+        contract_path = directory / "openapi.yaml"
+        contract_path.write_bytes(contract)
+        command = [sys.executable, "-I", "-B", str(harness / "scripts/check-rust-openapi-routes.py"),
+                   "--json", "--openapi", str(contract_path)]
+        for option, source in (
+            ("--rust-routes", "crates/emulebb-rest/src/routes.rs"),
+            ("--route-metadata", "crates/emulebb-rest/src/route_metadata.rs"),
+            ("--route-body-metadata", "crates/emulebb-rest/src/route_body_metadata.rs"),
+            ("--rust-responses", "crates/emulebb-rest/src/responses.rs"),
+            ("--settings-surface", "crates/emulebb-settings/src/surface.rs"),
+        ):
+            path = directory / Path(source).name
+            path.write_bytes(_git(repos / "emulebb-rust", "show", f"{rust_sha}:{source}"))
+            command.extend([option, str(path)])
+        result = subprocess.run(command, cwd=harness, env=git_environment(),
+                                capture_output=True, timeout=60)
+        try:
+            report = json.loads(result.stdout)
+        except ValueError as error:
+            raise RuntimeError("The selected Harness OpenAPI checker did not emit a drift report") from error
+        if not isinstance(report, dict) or not report or any(not isinstance(items, list) for items in report.values()):
+            raise RuntimeError("The selected Harness OpenAPI checker emitted invalid evidence")
+        if result.returncode or any(report.values()):
+            differences = {name: items for name, items in report.items() if items}
+            raise RuntimeError(f"OpenAPI metadata drift with Harness {harness_sha}: "
+                               f"{json.dumps(differences, ensure_ascii=True)[:1600]}")
+        return {"harnessSha": harness_sha, "checks": sorted(report),
+                "driftReportSha256": hashlib.sha256(result.stdout).hexdigest()}
+
+
+def _check_inputs(workspace: Path, output: Path, rust_sha: str) -> dict:
     """Check Git objects and the existing immutable image without invoking Actions."""
     if not re.fullmatch(r"[0-9a-f]{40}", rust_sha):
         raise ValueError("Pass the proposed Rust commit as a full lowercase SHA")
@@ -177,6 +220,11 @@ def _check_inputs(workspace: Path, rust_sha: str) -> dict:
     if contract_sha != toolchain["openapi_sha256"]:
         failures.append(f"OpenAPI at Tooling {tooling_sha} has SHA-256 {contract_sha}, "
                         f"expected {toolchain['openapi_sha256']}")
+    openapi_evidence = None
+    try:
+        openapi_evidence = _check_openapi(workspace, output, rust_sha, pins["EMULEBB_BUILD_TESTS_REF"], contract)
+    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+        failures.append(str(error))
 
     apk_sha = pins["EMULEBB_APK_BUILD_REF"]
     harness_sha = pins["EMULEBB_APK_BUILD_TESTS_REF"]
@@ -214,6 +262,7 @@ def _check_inputs(workspace: Path, rust_sha: str) -> dict:
         "nightlyWorkflowSha256": hashlib.sha256(nightly_bytes).hexdigest(),
         "toolchainLockSha256": hashlib.sha256(toolchain_bytes).hexdigest(),
         "openapiSha256": contract_sha,
+        "openapiMetadata": openapi_evidence,
         "apkSchema": schema,
         "candidateManifestFormat": manifest_format,
         "apkSignerSha256": signer,
@@ -258,7 +307,7 @@ def check_inputs(workspace: Path, output: Path, rust_sha: str, *,
     report = output / "reports" / "local-release-inputs" / f"{rust_sha[:12]}-{uuid4().hex[:12]}" / "report.json"
     report.parent.mkdir(parents=True)
     identity = _identity(rust, rust_sha, policy)
-    stages = {"inputs": lambda: _check_inputs(workspace, rust_sha)}
+    stages = {"inputs": lambda: _check_inputs(workspace, output, rust_sha)}
     if windows is not None:
         stages["windows-x64"] = lambda: windows(report, receipt["stages"]["inputs"]["evidence"])
     receipt = {
@@ -363,9 +412,7 @@ def qualify_windows(workspace: Path, output: Path, report: Path, evidence: dict,
     with tempfile.TemporaryDirectory(dir=scratch_root, prefix="local-release-") as temporary:
         root = Path(temporary)
         for name, (repo, sha) in sources.items():
-            _git(workspace / "repos" / repo, "clone", "--quiet", "--shared", "--no-checkout",
-                 ".", str(root / name))
-            _git(root / name, "-c", "core.autocrlf=false", "checkout", "--quiet", "--detach", sha)
+            _checkout(workspace / "repos" / repo, sha, root / name)
         cargo = tomllib.loads((rust / "Cargo.toml").read_text(encoding="utf-8"))
         toolchain = tomllib.loads((rust / "rust-toolchain.toml").read_text(encoding="utf-8"))
         # A reserved test date keeps these bytes away from publication output.
