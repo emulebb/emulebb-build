@@ -202,10 +202,13 @@ def _check_openapi(workspace: Path, output: Path, rust_sha: str, harness_sha: st
                 "driftReportSha256": hashlib.sha256(result.stdout).hexdigest()}
 
 
-def _check_inputs(workspace: Path, output: Path, rust_sha: str, *, local_image: Path | None = None) -> dict:
+def _check_inputs(workspace: Path, output: Path, rust_sha: str, *, local_image: Path | None = None,
+                  local_apk_signer: str | None = None) -> dict:
     """Check Git objects and the existing immutable image without invoking Actions."""
     if not re.fullmatch(r"[0-9a-f]{40}", rust_sha):
         raise ValueError("Pass the proposed Rust commit as a full lowercase SHA")
+    if local_apk_signer is not None and re.fullmatch(r"[0-9a-f]{64}", local_apk_signer) is None:
+        raise ValueError("Local APK signer must be an independently selected lowercase certificate SHA-256")
     repos = workspace / "repos"
     rust = repos / "emulebb-rust"
     release_bytes = _git(rust, "show", f"{rust_sha}:.github/workflows/release.yml")
@@ -312,6 +315,7 @@ def _check_inputs(workspace: Path, output: Path, rust_sha: str, *, local_image: 
         "apkSchema": schema,
         "candidateManifestFormat": manifest_format,
         "apkSignerSha256": signer,
+        **({"localApkSignerSha256": local_apk_signer} if local_apk_signer is not None else {}),
         "preparedImage": image,
         "preparedImageAttestation": attestation,
         **({"localPreparedImage": local_image_evidence} if local_image_evidence is not None else {}),
@@ -440,7 +444,7 @@ def check_inputs(workspace: Path, output: Path, rust_sha: str, *,
                  oci_archives: tuple[tuple[str, Path], ...] = (),
                  oci_reports: tuple[tuple[str, str, Path], ...] = (),
                  policy: Path | None = None, proposals: dict[str, Path] | None = None,
-                 local_prepared_image: Path | None = None) -> Path:
+                 local_prepared_image: Path | None = None, local_apk_signer: str | None = None) -> Path:
     """Record every requested check and issue a pass only after all have succeeded."""
     if not re.fullmatch(r"[0-9a-f]{40}", rust_sha):
         raise ValueError("Pass the proposed Rust commit as a full lowercase SHA")
@@ -457,6 +461,8 @@ def check_inputs(workspace: Path, output: Path, rust_sha: str, *,
     report.parent.mkdir(parents=True)
     identity = _identity(rust, rust_sha, policy)
     input_options = {"local_image": local_prepared_image} if local_prepared_image is not None else {}
+    if local_apk_signer is not None:
+        input_options["local_apk_signer"] = local_apk_signer
     stages = {"inputs": lambda: _check_inputs(workspace, output, rust_sha, **input_options)}
     if windows is not None:
         stages["windows-x64"] = lambda: windows(report, receipt["stages"]["inputs"]["evidence"])
@@ -569,8 +575,11 @@ def verify_receipt(workspace: Path, output: Path, rust_sha: str, report: Path, p
         raise RuntimeError("Local release inputs did not pass")
     input_evidence = stages["inputs"]["evidence"]
     image_receipt = input_evidence.get("localPreparedImage")
-    if for_pr or image_receipt is not None:
+    local_apk_signer = input_evidence.get("localApkSignerSha256")
+    if for_pr or image_receipt is not None or local_apk_signer is not None:
         options = {"local_image": _safe_path(output, output / image_receipt["path"])} if image_receipt is not None else {}
+        if local_apk_signer is not None:
+            options["local_apk_signer"] = local_apk_signer
         if _check_inputs(workspace, output, rust_sha, **options) != input_evidence:
             raise RuntimeError("Local release input evidence differs from the selected sources and pins")
     if plan is not None and plan["proposals"]:
@@ -625,7 +634,7 @@ def verify_receipt(workspace: Path, output: Path, rust_sha: str, report: Path, p
         inputs = stages["inputs"]["evidence"]
         if (evidence.get("runtimeExecution") != "not-run"
                 or evidence.get("harnessSha") != inputs["pins"]["EMULEBB_APK_BUILD_TESTS_REF"]
-                or evidence.get("signerSha256") != inputs["apkSignerSha256"]
+                or evidence.get("signerSha256") != _local_apk_signer(inputs)
                 or evidence.get("source") != _release_materials(rust_sha, inputs["pins"], "EMULEBB_APK_BUILD_REF")):
             raise RuntimeError("Local Android APK admission differs from its exact inputs")
         for key in ("apk", "manifest", "sbom"):
@@ -874,6 +883,10 @@ def build_local_linux(workspace: Path, output: Path, evidence: dict,
         return tuple((Path(archive), Path(smoke)) for archive, smoke in json.loads(artifact_paths.read_bytes()))
 
 
+def _local_apk_signer(inputs: dict) -> str:
+    return inputs.get("localApkSignerSha256", inputs["apkSignerSha256"])
+
+
 def admit_local_apk(workspace: Path, output: Path, rust_sha: str, inputs: dict, *, manifest: Path,
                     manifest_sha256: str, apk_sha256: str, version_code: int) -> dict:
     """Admit retained release-flavor APK bytes with the pinned runtime Harness."""
@@ -898,7 +911,7 @@ def admit_local_apk(workspace: Path, output: Path, rust_sha: str, inputs: dict, 
     pins = inputs["pins"]
     materials = _release_materials(rust_sha, pins, "EMULEBB_APK_BUILD_REF")
     harness_sha = pins["EMULEBB_APK_BUILD_TESTS_REF"]
-    signer = inputs["apkSignerSha256"]
+    signer = _local_apk_signer(inputs)
     scratch = output / "tmp"
     scratch.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=scratch, prefix="local-release-apk-") as temporary:
@@ -917,7 +930,7 @@ def admit_local_apk(workspace: Path, output: Path, rust_sha: str, inputs: dict, 
         raise RuntimeError("Local APK admission requires explicit local-development provenance")
     if (value.get("sourceDirty") is not False or value.get("buildIdentity") != identity
             or type(value.get("versionCode")) is not int or value["versionCode"] != version_code
-            or value.get("runtimeExecution") != "not-run"):
+            or value.get("runtimeExecution") != "not-run" or value.get("signerSha256") != signer):
         raise RuntimeError("Signed APK does not match the selected local release identity")
     if _material_commits(value.get("source")) != materials:
         raise RuntimeError("Signed APK does not match the pinned production sources")

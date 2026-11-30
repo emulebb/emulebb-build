@@ -17,7 +17,8 @@ from .workstreams import _safe_path
 
 
 def qualify_local_apk(layout, *, rust_sha: str, image: str, manifest: Path, manifest_sha256: str,
-                      apk_sha256: str, version_code: int, peer_manifest: Path, peer_manifest_sha256: str) -> Path:
+                      apk_sha256: str, version_code: int, peer_manifest: Path, peer_manifest_sha256: str,
+                      local_apk_signer: str | None = None, local_image: Path | None = None) -> Path:
     """Admit exact local bytes and keep producer and executor revisions separate."""
     if _emulebb_rust_artifact_origin()["origin"] != "local-development":
         raise RuntimeError("Local signed APK runtime cannot execute as a hosted release gate")
@@ -26,7 +27,9 @@ def qualify_local_apk(layout, *, rust_sha: str, image: str, manifest: Path, mani
     executor_sha = _git(builder, "rev-parse", "HEAD").decode().strip()
     _checked_checkout(builder, executor_sha, "Local APK runtime Builder")
     rust = _checked_checkout(layout.emulebb_rust_repo_root, rust_sha, "Local APK Rust source")
-    inputs = _check_inputs(workspace, output, rust_sha)
+    options = {name: value for name, value in {"local_apk_signer": local_apk_signer, "local_image": local_image}.items()
+               if value is not None}
+    inputs = _check_inputs(workspace, output, rust_sha, **options)
     pins = inputs["pins"]
     admission = admit_local_apk(workspace, output, rust_sha, inputs, manifest=manifest, manifest_sha256=manifest_sha256,
                                  apk_sha256=apk_sha256, version_code=version_code)

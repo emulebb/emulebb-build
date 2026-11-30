@@ -425,6 +425,7 @@ def staged_apk(tmp_path, monkeypatch):
         "origin": "local-development", "workflow": None, "runtimeExecution": "not-run",
         "versionCode": 123, "sbom": sbom.name, "sbomSha256": local._file_sha256(sbom),
     }
+    expected_signer = inputs["apkSignerSha256"]
 
     def git(repo, command, *args):
         if command == "show":
@@ -444,7 +445,7 @@ def staged_apk(tmp_path, monkeypatch):
 
         def admit(root, name, *, source_sha, manifest_sha256, expected_cert_sha256):
             assert root == release and name == manifest.name
-            assert source_sha == rust_sha and expected_cert_sha256 == inputs["apkSignerSha256"]
+            assert source_sha == rust_sha and expected_cert_sha256 == expected_signer
             assert manifest_sha256 == local._file_sha256(manifest)
             return json.loads(manifest.read_bytes())
 
@@ -457,12 +458,38 @@ def staged_apk(tmp_path, monkeypatch):
     monkeypatch.setattr(local, "_check_inputs", lambda *args: inputs)
 
     def admit(options, **overrides):
+        nonlocal expected_signer
+        expected_signer = options.get("localApkSignerSha256", inputs["apkSignerSha256"])
         manifest.write_text(json.dumps(payload), encoding="utf-8")
         expected = {"manifest": manifest, "manifest_sha256": local._file_sha256(manifest),
                     "apk_sha256": local._file_sha256(apk), "version_code": 123, **overrides}
         return local.admit_local_apk(tmp_path, output, rust_sha, options, **expected)
 
     return output, rust_sha, (apk, manifest, sbom), payload, admit
+
+
+def test_unpublished_apk_is_bound_to_independent_candidate_signer(tmp_path, staged_apk, monkeypatch):
+    output, sha, _, payload, admit = staged_apk
+    production_inputs = local._check_inputs()
+    production = production_inputs["apkSignerSha256"]
+    local_signer = "c" * 64
+    payload["signerSha256"] = local_signer
+    with pytest.raises(RuntimeError, match="selected local release identity"):
+        admit(production_inputs)
+    calls = []
+
+    def inputs(*args, local_apk_signer):
+        calls.append(local_apk_signer)
+        return {**production_inputs, "localApkSignerSha256": local_apk_signer}
+
+    monkeypatch.setattr(local, "_check_inputs", inputs)
+    receipt = local.check_inputs(tmp_path, output, sha, local_apk_signer=local_signer, apk=admit)
+    local.verify_receipt(tmp_path, output, sha, receipt, None, require_apk=True)
+    assert calls == [local_signer, local_signer]
+    saved = json.loads(receipt.read_bytes())
+    assert saved["publicationEligible"] is False
+    assert saved["stages"]["inputs"]["evidence"]["apkSignerSha256"] == production
+    assert saved["stages"]["android-apk-admission"]["evidence"]["signerSha256"] == local_signer
 
 
 def test_apk_admission_rehashes_data_and_never_satisfies_android_runtime(tmp_path, staged_apk):
