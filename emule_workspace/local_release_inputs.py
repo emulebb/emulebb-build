@@ -144,6 +144,7 @@ def _check_inputs(workspace: Path, rust_sha: str) -> dict:
     rust = repos / "emulebb-rust"
     release_bytes = _git(rust, "show", f"{rust_sha}:.github/workflows/release.yml")
     release = yaml.safe_load(release_bytes)
+    base_release = yaml.safe_load(_git(rust, "show", "refs/remotes/origin/main:.github/workflows/release.yml"))
     nightly_bytes = _git(rust, "show", f"{rust_sha}:.github/workflows/nightly.yml")
     nightly = yaml.safe_load(nightly_bytes)
     env = release["env"]
@@ -162,11 +163,14 @@ def _check_inputs(workspace: Path, rust_sha: str) -> dict:
     toolchain_bytes = _git(rust, "show", f"{rust_sha}:tools/ci-toolchain.json")
     toolchain = json.loads(toolchain_bytes)
     failures = []
-    for check, workflow in ((check_workflow, release), (check_nightly, nightly)):
-        try:
-            check(workflow)
-        except RuntimeError as error:
-            failures.append(str(error))
+    try:
+        check_workflow(release, require_apk_admission="android-apk-admission" in base_release["jobs"])
+    except RuntimeError as error:
+        failures.append(str(error))
+    try:
+        check_nightly(nightly)
+    except RuntimeError as error:
+        failures.append(str(error))
     tooling_sha = pins["EMULEBB_TOOLING_REF"]
     contract = _git(repos / "emulebb-tooling", "show", f"{tooling_sha}:{OPENAPI}")
     contract_sha = hashlib.sha256(contract).hexdigest()

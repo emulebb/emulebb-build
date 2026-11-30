@@ -58,14 +58,24 @@ REQUIRED_DEPENDENCIES = {
 }
 
 
-def check_workflow(workflow: dict) -> None:
+def check_workflow(workflow: dict, *, require_apk_admission: bool = False) -> None:
     """Require each support checkout to consume its intended immutable pin."""
     jobs = workflow.get("jobs", {})
+    checkouts = CHECKOUTS
+    dependencies = REQUIRED_DEPENDENCIES
+    if require_apk_admission or "android-apk-admission" in jobs:
+        checkouts = {**CHECKOUTS, "android-apk-admission": {".ci/emulebb-build-tests": APK_HARNESS}}
+        dependencies = {
+            **REQUIRED_DEPENDENCIES,
+            "android-apk-admission": {"prepare", "android-apk-package"},
+            "android-apk-qualification": REQUIRED_DEPENDENCIES["android-apk-qualification"] | {"android-apk-admission"},
+            "assemble-candidate": REQUIRED_DEPENDENCIES["assemble-candidate"] | {"android-apk-admission"},
+        }
     pin_names = {pin for checkouts in CHECKOUTS.values() for _, pin in checkouts.values()}
     errors = []
     for name, job in jobs.items():
         steps = job.get("steps", ())
-        expected = CHECKOUTS.get(name, {})
+        expected = checkouts.get(name, {})
         found = set()
         for step in steps:
             if not step.get("uses", "").startswith("actions/checkout@"):
@@ -87,7 +97,7 @@ def check_workflow(workflow: dict) -> None:
         if shadowed:
             errors.append(f"{name}: shadows release pins {', '.join(sorted(shadowed))}")
 
-    for name, required in REQUIRED_DEPENDENCIES.items():
+    for name, required in dependencies.items():
         needs = jobs.get(name, {}).get("needs", ())
         missing = required - set([needs] if isinstance(needs, str) else needs)
         if missing:

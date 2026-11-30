@@ -56,3 +56,9 @@ def test_nightly_requires_distribution_uses_and_checkout_to_advance_together():
     workflow["jobs"]["distribution-candidates"]["with"]["builder_ref"] = "b" * 40
     with pytest.raises(RuntimeError, match="Builder checkout must use the same SHA"):
         check_nightly(workflow)
+
+
+def test_existing_apk_admission_cannot_be_removed_from_a_proposed_workflow():
+    workflow = draft_release()
+    with pytest.raises(RuntimeError, match="android-apk-qualification: missing dependencies android-apk-admission"):
+        check_workflow(workflow, require_apk_admission=True)
