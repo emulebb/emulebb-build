@@ -26,7 +26,7 @@ from .git_environment import git_environment
 from .image_security import _material_commits
 from .nightly_replay import REPOSITORIES
 from .release_candidate import _checked_checkout, _read, package_sbom, verify_local_windows_package
-from .release_workflow_contract import check_nightly, check_workflow
+from .release_workflow_contract import check_nightly, check_workflow, has_release_preflight
 from .workstreams import _safe_path
 
 
@@ -209,7 +209,8 @@ def _check_inputs(workspace: Path, output: Path, rust_sha: str) -> dict:
     toolchain = json.loads(toolchain_bytes)
     failures = []
     try:
-        check_workflow(release, require_apk_admission="android-apk-admission" in base_release["jobs"])
+        check_workflow(release, require_apk_admission="android-apk-admission" in base_release["jobs"],
+                       require_release_preflight=has_release_preflight(base_release))
     except RuntimeError as error:
         failures.append(str(error))
     try:

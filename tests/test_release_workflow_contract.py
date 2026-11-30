@@ -1,7 +1,10 @@
+import shlex
+
 import pytest
 
 from emule_workspace.release_workflow_contract import (
-    CHECKOUTS, REQUIRED_DEPENDENCIES, check_nightly, check_workflow,
+    CHECKOUTS, RELEASE_PREFLIGHT_CHECKOUTS, RELEASE_PREFLIGHT_COMMAND, REQUIRED_DEPENDENCIES, check_nightly,
+    check_workflow,
 )
 
 
@@ -62,3 +65,26 @@ def test_existing_apk_admission_cannot_be_removed_from_a_proposed_workflow():
     workflow = draft_release()
     with pytest.raises(RuntimeError, match="android-apk-qualification: missing dependencies android-apk-admission"):
         check_workflow(workflow, require_apk_admission=True)
+
+
+def test_release_preflight_is_unconditional_and_consumes_the_effective_pins():
+    workflow = draft_release()
+    source = workflow["jobs"]["verify-source"] = {"needs": "prepare", "steps": [
+        {"uses": "actions/checkout@fixture", "with": {
+            "repository": f"emulebb/{repo}", "path": path, "ref": "${{ env." + pin + " }}",
+            "persist-credentials": False,
+        }} for path, (repo, pin) in RELEASE_PREFLIGHT_CHECKOUTS.items()
+    ]}
+    command = {
+        "run": " ".join(f'"{arg}"' if arg.startswith("$") else shlex.quote(arg)
+                        for arg in RELEASE_PREFLIGHT_COMMAND),
+        "env": {"EXPECTED_SOURCE_SHA": "${{ needs.prepare.outputs.source_sha }}"},
+    }
+    source["steps"].append(command)
+    check_workflow(workflow, require_release_preflight=True)
+    command["continue-on-error"] = True
+    with pytest.raises(RuntimeError, match="must run the exact release input gate"):
+        check_workflow(workflow, require_release_preflight=True)
+    source["steps"].pop()
+    with pytest.raises(RuntimeError, match="must run the exact release input gate"):
+        check_workflow(workflow, require_release_preflight=True)

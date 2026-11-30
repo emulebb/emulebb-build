@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from itertools import chain
 import re
+import shlex
 
 
 NATIVE_CODE = {
@@ -16,6 +17,16 @@ APK_BUILDER = ("emulebb-build", "EMULEBB_APK_BUILD_REF")
 HARNESS = ("emulebb-build-tests", "EMULEBB_BUILD_TESTS_REF")
 APK_HARNESS = ("emulebb-build-tests", "EMULEBB_APK_BUILD_TESTS_REF")
 TOOLING = ("emulebb-tooling", "EMULEBB_TOOLING_REF")
+RELEASE_PREFLIGHT_SCRIPT = "tools/check_release_preflight.py"
+RELEASE_PREFLIGHT_CHECKOUTS = {".ci/emulebb-build": PRODUCER, ".ci/emulebb-build-tests": HARNESS,
+                               ".ci/emulebb-tooling": TOOLING}
+RELEASE_PREFLIGHT_COMMAND = [
+    "python", "-B", RELEASE_PREFLIGHT_SCRIPT, "--source-sha", "$EXPECTED_SOURCE_SHA",
+    "--builder-repo", ".ci/emulebb-build", "--builder-sha", "$EMULEBB_BUILD_REF",
+    "--harness-repo", ".ci/emulebb-build-tests", "--harness-sha", "$EMULEBB_BUILD_TESTS_REF",
+    "--tooling-repo", ".ci/emulebb-tooling", "--tooling-sha", "$EMULEBB_TOOLING_REF",
+    "--prepared-image", "$EMULEBB_LINUX_PREPARED_IMAGE",
+]
 NATIVE = {**NATIVE_CODE, ".ci/emulebb-build": PRODUCER, ".ci/emulebb-tooling": TOOLING}
 SMOKE = {".ci/emulebb-build-tests": HARNESS, ".ci/emulebb-tooling": TOOLING}
 APK = {**NATIVE, ".ci/emulebb-build": APK_BUILDER}
@@ -58,7 +69,14 @@ REQUIRED_DEPENDENCIES = {
 }
 
 
-def check_workflow(workflow: dict, *, require_apk_admission: bool = False) -> None:
+def has_release_preflight(workflow: dict) -> bool:
+    """Identify workflows that already introduced the shared input gate."""
+    source = workflow.get("jobs", {}).get("verify-source", {})
+    return any(RELEASE_PREFLIGHT_SCRIPT in step.get("run", "") for step in source.get("steps", ()))
+
+
+def check_workflow(workflow: dict, *, require_apk_admission: bool = False,
+                   require_release_preflight: bool = False) -> None:
     """Require each support checkout to consume its intended immutable pin."""
     jobs = workflow.get("jobs", {})
     checkouts = CHECKOUTS
@@ -73,6 +91,15 @@ def check_workflow(workflow: dict, *, require_apk_admission: bool = False) -> No
         }
     pin_names = {pin for checkouts in CHECKOUTS.values() for _, pin in checkouts.values()}
     errors = []
+    if require_release_preflight or has_release_preflight(workflow):
+        checkouts = {**checkouts, "verify-source": RELEASE_PREFLIGHT_CHECKOUTS}
+        dependencies = {**dependencies, "verify-source": {"prepare"}}
+        pin_names.add("EMULEBB_LINUX_PREPARED_IMAGE")
+        source = jobs.get("verify-source", {})
+        commands = [step for step in source.get("steps", ()) if RELEASE_PREFLIGHT_SCRIPT in step.get("run", "")]
+        if (source.get("if") or source.get("continue-on-error") or len(commands) != 1
+                or not _matches_preflight(commands[0])):
+            errors.append("verify-source: must run the exact release input gate before packaging")
     for name, job in jobs.items():
         steps = job.get("steps", ())
         expected = checkouts.get(name, {})
@@ -91,6 +118,9 @@ def check_workflow(workflow: dict, *, require_apk_admission: bool = False) -> No
             repo, pin = expected[path]
             if options["repository"] != f"emulebb/{repo}" or options.get("ref") != "${{ env." + pin + " }}":
                 errors.append(f"{name}: {path} must check out emulebb/{repo} at {pin}")
+            if name == "verify-source" and (step.get("if") or step.get("continue-on-error")
+                                            or options.get("persist-credentials") is not False):
+                errors.append(f"{name}: {path} must be a required checkout without persisted credentials")
         for path in sorted(set(expected) - found):
             errors.append(f"{name}: missing {path} support checkout")
         shadowed = pin_names.intersection(chain(job.get("env", ()), *(step.get("env", ()) for step in steps)))
@@ -118,6 +148,15 @@ def check_workflow(workflow: dict, *, require_apk_admission: bool = False) -> No
         errors.append("release push trigger must be limited to rust-v tags")
     if errors:
         raise RuntimeError("Release workflow contract failed:\n" + "\n".join(errors))
+
+
+def _matches_preflight(step: dict) -> bool:
+    try:
+        command = shlex.split(step["run"])
+    except ValueError:
+        return False
+    return (command == RELEASE_PREFLIGHT_COMMAND and not step.get("if") and not step.get("continue-on-error")
+            and step.get("env", {}).get("EXPECTED_SOURCE_SHA") == "${{ needs.prepare.outputs.source_sha }}")
 
 
 def check_nightly(workflow: dict) -> None:
