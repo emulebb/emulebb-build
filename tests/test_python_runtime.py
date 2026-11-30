@@ -181,6 +181,29 @@ def test_hook_execution_preserves_gits_stdin_and_argument_boundaries(monkeypatch
     assert calls == [(([str(executable), "-B", "script with spaces.py", "push", "origin"],), {})]
 
 
+def test_bootstrap_recomputes_the_environment_after_updating_the_lock(installation, monkeypatch):
+    _, builder, output = installation
+    before = runtime.environment_root(output)
+    monkeypatch.setattr(runtime, "ensure_uv", lambda output: Path("reviewed-uv"))
+    synchronized = []
+
+    def run(command, *, env, **kwargs):
+        if command[1] == "lock":
+            (builder / "uv.lock").write_text("version=2\n")
+        if command[1] == "sync":
+            environment = Path(env["UV_PROJECT_ENVIRONMENT"])
+            environment.mkdir(parents=True)
+            synchronized.append(environment)
+
+    monkeypatch.setattr(runtime.subprocess, "run", run)
+    monkeypatch.setattr(runtime.subprocess, "check_output", lambda *args, **kwargs: json.dumps(
+        {"version": "3.15.2", "implementation": "CPython", "prefix": str(synchronized[0])}))
+    executable = runtime.bootstrap(update_lock=True)
+    after = runtime.environment_root(output)
+    assert synchronized == [after] and after != before
+    assert executable == runtime.environment_python(after)
+
+
 def test_child_python_uses_the_active_interpreter_without_resolving_venv_links(monkeypatch):
     selected = "/owned/venv/bin/python"
     monkeypatch.setattr(process.sys, "executable", selected)
