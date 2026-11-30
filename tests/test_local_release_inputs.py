@@ -149,6 +149,40 @@ def test_release_plan_covers_shared_packaged_inputs(tmp_path, monkeypatch, path,
     assert set(local.plan_release_checks(tmp_path, "a" * 40)["requiredEvidence"]) == {"inputs"} | required
 
 
+def test_linux_receipt_requires_gnu_and_musl_and_rechecks_artifacts(tmp_path, monkeypatch):
+    sha = "a" * 40
+    pins = dict.fromkeys(("EMULEBB_BUILD_REF", "EMULEBB_BUILD_TESTS_REF", "EMULEBB_TOOLING_REF",
+                         "MINIUPNP_REF", "PCPNATPMP_REF"), "b" * 40)
+
+    def git(repo, command, *args):
+        if command == "show":
+            return b'[workspace.package]\nversion = "1.2.3"\n' if args[0].endswith("Cargo.toml") else b"openapi"
+        return b"b" * 40
+
+    def verify(output, archive, smoke, **options):
+        assert options["contract"] == b"openapi"
+        return {"architecture": options["architecture"], "libc": options["libc"], "version": options["version"],
+                "archive": archive.name, "smoke": smoke.name, "archiveSha256": local._file_sha256(archive)}
+
+    monkeypatch.setattr(local, "_git", git)
+    monkeypatch.setattr(local, "_check_inputs", lambda *args: {"pins": pins, "openapiSha256": "c" * 64})
+    monkeypatch.setattr(local, "verify_local_linux_archive", verify)
+    proof = []
+    for libc in ("gnu", "musl"):
+        archive = tmp_path / f"emulebb-rust-v1.2.3-linux-amd64-{libc}.tar.zst"
+        archive.write_bytes(libc.encode())
+        proof.append((archive, tmp_path / f"{libc}-smoke.json"))
+    policy = tmp_path / "policy.md"
+    policy.write_text("policy")
+    with pytest.raises(RuntimeError, match="requires one matching GNU/musl pair"):
+        local.check_inputs(tmp_path, tmp_path, sha, policy=policy, linux=tuple(proof[:1]))
+    receipt = local.check_inputs(tmp_path, tmp_path, sha, policy=policy, linux=tuple(proof))
+    local.verify_receipt(tmp_path, tmp_path, sha, receipt, policy)
+    proof[1][0].write_bytes(b"changed")
+    with pytest.raises(RuntimeError, match="Local Linux release proof bytes changed"):
+        local.verify_receipt(tmp_path, tmp_path, sha, receipt, policy)
+
+
 @pytest.fixture
 def staged_apk(tmp_path, monkeypatch):
     output = tmp_path / "output"
@@ -171,7 +205,9 @@ def staged_apk(tmp_path, monkeypatch):
     payload = {
         "apk": {"path": apk.name, "sha256": local._file_sha256(apk)},
         "buildIdentity": {"sourceRevision": rust_sha, "version": version, "channel": "nightly"},
-        "source": {name: {"commit": sha} for name, sha in local._apk_materials(rust_sha, pins).items()},
+        "source": {name: {"commit": sha} for name, sha in local._release_materials(
+            rust_sha, pins, "EMULEBB_APK_BUILD_REF",
+        ).items()},
         "signerSha256": inputs["apkSignerSha256"], "sourceDirty": False,
         "origin": "local-development", "workflow": None, "runtimeExecution": "not-run",
         "versionCode": 123, "sbom": sbom.name, "sbomSha256": local._file_sha256(sbom),

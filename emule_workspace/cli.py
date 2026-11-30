@@ -2992,13 +2992,16 @@ def assemble_emulebb_rust_release_ci(*, release_version: str, assets_dir: Path,
 @_common_options
 @click.option("--rust-sha", required=True, help="Full proposed Rust commit SHA in the local Git object store.")
 @click.option("--windows-x64", is_flag=True, help="Also build and render-smoke the exact local Windows candidate.")
+@click.option("--linux-proof", multiple=True, type=(click.Path(path_type=Path, exists=True, dir_okay=False),
+              click.Path(path_type=Path, exists=True, dir_okay=False)), metavar="ARCHIVE SMOKE",
+              help="Verify retained local Linux archive and smoke evidence. Supply a GNU/musl pair.")
 @click.option("--apk-manifest", type=click.Path(path_type=Path, exists=True, dir_okay=False),
               help="Admit an existing release-flavor Android APK manifest under managed output.")
 @click.option("--apk-manifest-sha256", help="Independent staged APK manifest SHA-256.")
 @click.option("--apk-sha256", help="Independent staged APK payload SHA-256.")
 @click.option("--apk-version-code", type=click.IntRange(1, 2_100_000_000), help="Independent Android version code.")
 @click.option("--plan-only", is_flag=True, help="List required local PR evidence without running checks.")
-def check_rust_release_inputs(*, rust_sha: str, windows_x64: bool, plan_only: bool,
+def check_rust_release_inputs(*, rust_sha: str, windows_x64: bool, linux_proof: tuple[tuple[Path, Path], ...], plan_only: bool,
                               apk_manifest: Path | None, apk_manifest_sha256: str | None,
                               apk_sha256: str | None, apk_version_code: int | None,
                               workspace_options: WorkspaceOptions, layout) -> None:
@@ -3025,12 +3028,12 @@ def check_rust_release_inputs(*, rust_sha: str, windows_x64: bool, plan_only: bo
         if apk_requested and any(value is None for value in apk_options):
             raise click.UsageError("Use --apk-manifest, --apk-manifest-sha256, --apk-sha256 and --apk-version-code together")
         if plan_only:
-            if windows_x64 or apk_requested:
-                raise click.UsageError("Use --plan-only without requesting a Windows or Android APK check")
+            if windows_x64 or linux_proof or apk_requested:
+                raise click.UsageError("Use --plan-only without requesting package qualification")
             click.echo(json.dumps(plan_release_checks(layout.emule_workspace_root, rust_sha), indent=2))
             return
         path = check_inputs(layout.emule_workspace_root, layout.output_root, rust_sha,
-                            windows=windows_runner if windows_x64 else None,
+                            windows=windows_runner if windows_x64 else None, linux=linux_proof,
                             apk=apk_runner if apk_requested else None,
                             policy=layout.tooling_repo_root / "docs/reference/DELIVERY-POLICY.md")
     except (click.ClickException, OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
