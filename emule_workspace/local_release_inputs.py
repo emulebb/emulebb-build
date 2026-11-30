@@ -47,8 +47,8 @@ def _git(repo: Path, *args: str) -> bytes:
     return result.stdout
 
 
-def _checkout(repo: Path, sha: str, destination: Path) -> None:
-    _git(repo, "clone", "--quiet", "--shared", "--no-checkout", ".", str(destination))
+def _checkout(repo: Path, sha: str, destination: Path, *, portable: bool = False) -> None:
+    _git(repo, "clone", "--quiet", "--no-local" if portable else "--shared", "--no-checkout", ".", str(destination))
     _git(destination, "-c", "core.autocrlf=false", "checkout", "--quiet", "--detach", sha)
 
 
@@ -294,8 +294,8 @@ def _identity(rust: Path, rust_sha: str, policy: Path | None) -> dict:
         "baseSha": _git(rust, "rev-parse", "refs/remotes/origin/main").decode().strip(),
         "deliveryPolicySha256": _file_sha256(policy) if policy is not None else None,
         "checkers": {name: _file_sha256(source_dir / name) for name in (
-            "cli.py", "local_release_inputs.py", "local_release_linux.py", "local_release_native_driver.py", "release_candidate.py",
-            "release_workflow_contract.py",
+            "cli.py", "local_release_inputs.py", "local_release_linux.py", "local_release_linux_driver.py",
+            "local_release_native_driver.py", "release_candidate.py", "release_workflow_contract.py",
         )},
         "python": platform.python_version(),
         "host": {"os": platform.system(), "machine": platform.machine()},
@@ -338,6 +338,7 @@ def plan_release_checks(workspace: Path, rust_sha: str) -> dict:
 def check_inputs(workspace: Path, output: Path, rust_sha: str, *,
                  windows: Callable[[Path, dict], dict] | None = None,
                  linux: tuple[tuple[Path, Path], ...] = (),
+                 linux_build: Callable[[dict], tuple[tuple[Path, Path], ...]] | None = None,
                  apk: Callable[[dict], dict] | None = None, policy: Path | None = None) -> Path:
     """Record every requested check and issue a pass only after all have succeeded."""
     if not re.fullmatch(r"[0-9a-f]{40}", rust_sha):
@@ -349,12 +350,15 @@ def check_inputs(workspace: Path, output: Path, rust_sha: str, *,
     stages = {"inputs": lambda: _check_inputs(workspace, output, rust_sha)}
     if windows is not None:
         stages["windows-x64"] = lambda: windows(report, receipt["stages"]["inputs"]["evidence"])
-    if linux:
-        stages["linux-native"] = lambda: qualify_linux_artifacts(
-            workspace, output, rust_sha, receipt["stages"]["inputs"]["evidence"], linux,
-        )
     if apk is not None:
         stages["android-apk-admission"] = lambda: apk(receipt["stages"]["inputs"]["evidence"])
+    if linux or linux_build is not None:
+        def qualify_linux() -> dict:
+            inputs = receipt["stages"]["inputs"]["evidence"]
+            paths = linux_build(inputs) if linux_build is not None else linux
+            return qualify_linux_artifacts(workspace, output, rust_sha, inputs, paths)
+
+        stages["linux-native"] = qualify_linux
     receipt = {
         "schema": "emulebb.rust-local-release-inputs/2",
         "scope": "-and-".join(stages),
@@ -508,6 +512,41 @@ def _release_materials(rust_sha: str, pins: dict[str, str], builder_pin: str) ->
         "emulebbTooling": pins["EMULEBB_TOOLING_REF"], "emulebbMiniupnp": pins["MINIUPNP_REF"],
         "emulebbLibpcpnatpmp": pins["PCPNATPMP_REF"],
     }
+
+
+def build_local_linux(workspace: Path, output: Path, evidence: dict,
+                      rust_sha: str, workspace_name: str, rust: Path) -> tuple[tuple[Path, Path], ...]:
+    """Build both portable libc variants with the pinned producer and runtime Harness."""
+    if _git(rust, "rev-parse", "HEAD").decode().strip() != rust_sha or _git(rust, "status", "--porcelain"):
+        raise RuntimeError("Select a clean managed Rust checkout at --rust-sha for native qualification")
+    pins = evidence["pins"]
+    sources = {
+        "builder": "EMULEBB_BUILD_REF", "harness": "EMULEBB_BUILD_TESTS_REF", "tooling": "EMULEBB_TOOLING_REF",
+        "miniupnp": "MINIUPNP_REF", "pcpnatpmp": "PCPNATPMP_REF",
+    }
+    environment = {
+        key: value for key, value in git_environment().items()
+        if not key.upper().startswith(("GITHUB_", "GH_", "ACTIONS_", "RUNNER_", "PYTHONPATH", "PYTHONHOME"))
+    }
+    scratch = output / "tmp"
+    scratch.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=scratch, prefix="local-release-linux-") as temporary:
+        root = Path(temporary)
+        for name, pin in sources.items():
+            _checkout(workspace / "repos" / PIN_REPOS[pin], pins[pin], root / name, portable=name in {"harness", "tooling"})
+        contract = root / "tooling" / OPENAPI
+        if _file_sha256(contract) != evidence["openapiSha256"]:
+            raise RuntimeError("Local Linux runtime would mount a different OpenAPI digest")
+        cargo = tomllib.loads((rust / "Cargo.toml").read_text(encoding="utf-8"))
+        version = f"{cargo['workspace']['package']['version']}.nightly.20000101.g{rust_sha}"
+        artifact_paths = root / "linux-artifacts.json"
+        environment.update(EMULEBB_RUST_REPO=str(rust), EMULEBB_TOOLING_REPO=str(root / "tooling"),
+                           MINIUPNP_ROOT=str(root / "miniupnp"), PCPNATPMP_ROOT=str(root / "pcpnatpmp"),
+                           TMP=temporary, TEMP=temporary, TMPDIR=temporary)
+        subprocess.run([sys.executable, "-B", str(Path(__file__).with_name("local_release_linux_driver.py")),
+                        str(root / "builder"), str(root / "harness"), version, workspace_name, str(artifact_paths)],
+                       cwd=root / "builder", env=environment, check=True, timeout=14400)
+        return tuple((Path(archive), Path(smoke)) for archive, smoke in json.loads(artifact_paths.read_bytes()))
 
 
 def admit_local_apk(workspace: Path, output: Path, rust_sha: str, inputs: dict, *, manifest: Path,

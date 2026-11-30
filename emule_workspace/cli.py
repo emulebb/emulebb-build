@@ -2992,6 +2992,7 @@ def assemble_emulebb_rust_release_ci(*, release_version: str, assets_dir: Path,
 @_common_options
 @click.option("--rust-sha", required=True, help="Full proposed Rust commit SHA in the local Git object store.")
 @click.option("--windows-x64", is_flag=True, help="Also build and render-smoke the exact local Windows candidate.")
+@click.option("--linux-native", is_flag=True, help="Build and smoke exact local GNU and musl packages on native Docker.")
 @click.option("--linux-proof", multiple=True, type=(click.Path(path_type=Path, exists=True, dir_okay=False),
               click.Path(path_type=Path, exists=True, dir_okay=False)), metavar="ARCHIVE SMOKE",
               help="Verify retained local Linux archive and smoke evidence. Supply a GNU/musl pair.")
@@ -3001,12 +3002,13 @@ def assemble_emulebb_rust_release_ci(*, release_version: str, assets_dir: Path,
 @click.option("--apk-sha256", help="Independent staged APK payload SHA-256.")
 @click.option("--apk-version-code", type=click.IntRange(1, 2_100_000_000), help="Independent Android version code.")
 @click.option("--plan-only", is_flag=True, help="List required local PR evidence without running checks.")
-def check_rust_release_inputs(*, rust_sha: str, windows_x64: bool, linux_proof: tuple[tuple[Path, Path], ...], plan_only: bool,
+def check_rust_release_inputs(*, rust_sha: str, windows_x64: bool, linux_native: bool,
+                              linux_proof: tuple[tuple[Path, Path], ...], plan_only: bool,
                               apk_manifest: Path | None, apk_manifest_sha256: str | None,
                               apk_sha256: str | None, apk_version_code: int | None,
                               workspace_options: WorkspaceOptions, layout) -> None:
     """Check the exact proposed Rust release inputs without starting a GitHub workflow."""
-    from .local_release_inputs import admit_local_apk, check_inputs, plan_release_checks, qualify_windows
+    from .local_release_inputs import admit_local_apk, build_local_linux, check_inputs, plan_release_checks, qualify_windows
 
     def windows_runner(report: Path, inputs: dict) -> dict:
         rust = layout.emulebb_rust_repo_root
@@ -3022,18 +3024,30 @@ def check_rust_release_inputs(*, rust_sha: str, windows_x64: bool, linux_proof: 
                                manifest=apk_manifest, manifest_sha256=apk_manifest_sha256,
                                apk_sha256=apk_sha256, version_code=apk_version_code)
 
+    def linux_runner(inputs: dict) -> tuple[tuple[Path, Path], ...]:
+        rust = layout.emulebb_rust_repo_root
+        if rust is None:
+            raise click.ClickException("Select a managed Rust workstream for local Linux qualification")
+        return _locked("exact local Linux release candidate", lambda **kwargs: build_local_linux(
+            layout.emule_workspace_root, layout.output_root, inputs,
+            rust_sha, layout.workspace_name, rust,
+        ))(workspace_options=workspace_options, layout=layout)
+
     try:
         apk_options = (apk_manifest, apk_manifest_sha256, apk_sha256, apk_version_code)
         apk_requested = any(value is not None for value in apk_options)
         if apk_requested and any(value is None for value in apk_options):
             raise click.UsageError("Use --apk-manifest, --apk-manifest-sha256, --apk-sha256 and --apk-version-code together")
+        if linux_native and linux_proof:
+            raise click.UsageError("Use either --linux-native or --linux-proof")
         if plan_only:
-            if windows_x64 or linux_proof or apk_requested:
+            if windows_x64 or linux_native or linux_proof or apk_requested:
                 raise click.UsageError("Use --plan-only without requesting package qualification")
             click.echo(json.dumps(plan_release_checks(layout.emule_workspace_root, rust_sha), indent=2))
             return
         path = check_inputs(layout.emule_workspace_root, layout.output_root, rust_sha,
                             windows=windows_runner if windows_x64 else None, linux=linux_proof,
+                            linux_build=linux_runner if linux_native else None,
                             apk=apk_runner if apk_requested else None,
                             policy=layout.tooling_repo_root / "docs/reference/DELIVERY-POLICY.md")
     except (click.ClickException, OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
