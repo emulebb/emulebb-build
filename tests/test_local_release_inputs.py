@@ -8,6 +8,37 @@ from emule_workspace import local_release_inputs as local
 from emule_workspace.android_release_contract import _apk_manifest_schemas, _harness_schema, check_apk_manifest_contract
 
 
+def test_openapi_preflight_preserves_the_proposed_rust_source_layout(tmp_path, monkeypatch):
+    rust_sha, harness_sha = "a" * 40, "b" * 40
+
+    def checkout(repo, revision, destination):
+        if repo.name == "emulebb-build-tests":
+            assert revision == harness_sha
+            script = destination / "scripts/check-rust-openapi-routes.py"
+            script.parent.mkdir(parents=True)
+            script.write_text(
+                "import sys\n"
+                "from pathlib import Path\n"
+                "routes = Path(sys.argv[sys.argv.index('--rust-routes') + 1])\n"
+                "assert routes.parent.name == 'src'\n"
+                "assert routes.with_name('error_code.rs').read_text() == 'enum ErrorCode {}'\n"
+                "print('{\"schemaComponentDrift\": []}')\n",
+                encoding="utf-8",
+            )
+        else:
+            assert repo.name == "emulebb-rust"
+            assert revision == rust_sha
+            code = destination / "crates/emulebb-rest/src/error_code.rs"
+            code.parent.mkdir(parents=True)
+            code.write_text("enum ErrorCode {}", encoding="utf-8")
+
+    monkeypatch.setattr(local, "_checkout", checkout)
+    result = local._check_openapi(tmp_path, tmp_path, rust_sha, harness_sha, b"openapi: 3.1.0")
+
+    assert result["harnessSha"] == harness_sha
+    assert result["checks"] == ["schemaComponentDrift"]
+
+
 @pytest.mark.parametrize(("defect", "message"), [
     (None, None),
     ("wrong approval", "differs from the approved PR head"),
