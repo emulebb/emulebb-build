@@ -1223,12 +1223,12 @@ def invoke_rust_shared_library_io(layout: WorkspaceLayout, *, action: str,
     from .local_checks import _source_snapshot
     from .workstreams import _safe_path, resolve_workstream
 
-    if action not in {"describe", "prepare", "run"}:
-        raise ValueError("Shared-library action must be describe, prepare or run")
+    if action not in {"describe", "prepare", "run", "mixed-transfer"}:
+        raise ValueError("Invalid shared-library campaign action")
     if timeout_seconds <= 0 or poll_seconds <= 0:
         raise ValueError("Shared-library timeouts must be positive")
-    if action == "describe" and allow_non_ssd:
-        raise ValueError("describe does not override fixture storage admission")
+    if action in {"describe", "mixed-transfer"} and allow_non_ssd:
+        raise ValueError(f"{action} does not override fixture storage admission")
     if watcher_replay_from is not None and action != "run":
         raise ValueError("watcher replay requires the run action")
     if layout.emulebb_rust_repo_root is None:

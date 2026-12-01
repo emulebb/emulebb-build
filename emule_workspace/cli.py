@@ -2229,7 +2229,7 @@ def test_public_presence(*, repository: str, workspace_options: WorkspaceOptions
 
 
 @test.command("rust-shared-library-io")
-@click.argument("action", type=click.Choice(["describe", "prepare", "run"]))
+@click.argument("action", type=click.Choice(["describe", "prepare", "run", "mixed-transfer"]))
 @click.option("--allow-non-ssd", is_flag=True, help="Explicitly admit a non-SSD synthetic fixture target.")
 @click.option("--timeout-seconds", type=click.FloatRange(min=0, min_open=True), default=7200.0)
 @click.option("--poll-seconds", type=click.FloatRange(min=0, min_open=True), default=2.0)
@@ -2237,7 +2237,7 @@ def test_public_presence(*, repository: str, workspace_options: WorkspaceOptions
 @_common_options
 def test_rust_shared_library_io(*, action, allow_non_ssd, timeout_seconds, poll_seconds, watcher_replay_from,
                                 workspace_options, layout) -> None:
-    """Describe, prepare or run the existing owned synthetic 100k library campaign."""
+    """Qualify the owned synthetic library or run a focused mixed-transfer campaign."""
     _locked("test rust-shared-library-io", lambda **kwargs: invoke_rust_shared_library_io(
         kwargs["layout"], action=action, allow_non_ssd=allow_non_ssd,
         timeout_seconds=timeout_seconds, poll_seconds=poll_seconds,
