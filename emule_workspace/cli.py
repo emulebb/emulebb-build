@@ -2325,17 +2325,18 @@ def test_rust_webui(*, workspace_options: WorkspaceOptions, layout) -> None:
 
 
 @test.command("rust-native-peer-browse")
+@click.option("--disconnected", is_flag=True, help="Browse one native fixture before starting its download.")
 @click.option("--ed2k-server-exe", required=True, type=click.Path(path_type=Path, dir_okay=False),
               help="Receipt-backed managed server executable under the workspace output root.")
 @click.option("--artifacts-dir", type=click.Path(path_type=Path, file_okay=False),
               help="New directory under the workspace output root. Defaults to the Harness run directory.")
 @_common_options
-def test_rust_native_peer_browse(*, ed2k_server_exe: Path, artifacts_dir: Path | None,
+def test_rust_native_peer_browse(*, ed2k_server_exe: Path, artifacts_dir: Path | None, disconnected: bool,
                                  workspace_options: WorkspaceOptions, layout) -> None:
     """Prove bidirectional peer browsing with stock eMule and current aMule."""
     _locked("test rust-native-peer-browse", lambda **kwargs: invoke_rust_native_peer_browse(
         kwargs["layout"], kwargs["workspace_options"], ed2k_server_exe=ed2k_server_exe,
-        artifacts_dir=artifacts_dir,
+        artifacts_dir=artifacts_dir, disconnected=disconnected,
     ))(workspace_options=workspace_options, layout=layout)
 
 

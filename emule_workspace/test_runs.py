@@ -1019,6 +1019,7 @@ def invoke_rust_native_peer_browse(
     *,
     ed2k_server_exe: Path,
     artifacts_dir: Path | None = None,
+    disconnected: bool = False,
 ) -> None:
     """Run the Harness-owned stock eMule and current aMule native browse scenarios."""
     from .rust_runtime_stage import verify_stage
@@ -1066,9 +1067,15 @@ def invoke_rust_native_peer_browse(
         "--amule-revision", amule_revision,
         "--require-scenario", "rust-downloads-from-stock-emule",
         "--require-scenario", "rust-downloads-from-amule",
-        "--verify-peer-browse", "--native-browse-buckets", "27",
-        "--native-reverse-browse-buckets", "27", "--fixture-size-bytes", "33554432",
+        "--verify-peer-browse",
     ]
+    if disconnected:
+        arguments.append("--verify-disconnected-peer-browse")
+    else:
+        arguments.extend([
+            "--native-browse-buckets", "27", "--native-reverse-browse-buckets", "27",
+            "--fixture-size-bytes", "33554432",
+        ])
     if artifacts_dir is not None:
         arguments.extend(["--artifacts-dir", artifacts_dir])
     run_native(get_python_invocation().command(arguments), label="Rust native peer browse",
