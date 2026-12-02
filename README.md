@@ -89,8 +89,7 @@ configured variant names rather than duplicating hardcoded worktree paths.
 The generated manifest records the selected repository profiles, exposes stock
 eMule through `workspace.repos.emule_stock`, and places selected public repos in
 `workspace.optional_repos`. `workspace.repos.ed2k_server` identifies the managed
-Rust Service/Lab fork used by local deterministic test lanes. There is no
-legacy Go-server topology or compatibility profile.
+Rust Service/Lab fork used by local deterministic test lanes.
 
 ## Supported Commands
 
