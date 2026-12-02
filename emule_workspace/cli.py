@@ -75,6 +75,7 @@ from .test_runs import (
     invoke_rust_native_peer_browse,
     invoke_rust_network_proof,
     invoke_rust_rest_openapi,
+    invoke_rust_windows_vpn,
     invoke_rust_shared_library_io,
     invoke_rust_release_package,
     invoke_rust_unit_tests,
@@ -2265,6 +2266,18 @@ def test_rust_rest_openapi(*, workspace_options: WorkspaceOptions, layout) -> No
     """Gate the selected staged daemon through the persisted REST harness."""
     _locked("test rust-rest-openapi", lambda **kwargs: invoke_rust_rest_openapi(
         kwargs["layout"]))(workspace_options=workspace_options, layout=layout)
+
+
+@test.command("rust-windows-vpn")
+@_common_options
+@click.option("--inputs", type=click.Path(path_type=Path, exists=True, dir_okay=False), required=True)
+@click.option("--transition-timeout", type=click.FloatRange(min=5, max=180), default=90, show_default=True)
+def test_rust_windows_vpn(*, inputs: Path, transition_timeout: float, workspace_options: WorkspaceOptions,
+                         layout) -> None:
+    """Capture the selected Rust runtime during a native hide.me interruption."""
+    _locked("test rust-windows-vpn", lambda **kwargs: invoke_rust_windows_vpn(
+        kwargs["layout"], inputs=inputs, transition_timeout=transition_timeout,
+    ))(workspace_options=workspace_options, layout=layout)
 
 
 @test.command("rust-release-package")

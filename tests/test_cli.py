@@ -1254,7 +1254,8 @@ def test_package_campaign_uses_selected_sources_and_existing_lock(tmp_path, monk
             assert events == ["acquire"]
 
 
-def test_rest_campaign_uses_selected_sources_and_existing_lock(tmp_path, monkeypatch):
+@pytest.mark.parametrize("command", ["rust-rest-openapi", "rust-windows-vpn"])
+def test_rust_campaign_uses_selected_sources_and_existing_lock(tmp_path, monkeypatch, command):
     import os
     from types import SimpleNamespace
     from emule_workspace import workstreams
@@ -1264,6 +1265,15 @@ def test_rest_campaign_uses_selected_sources_and_existing_lock(tmp_path, monkeyp
     selected.emule_workspace_root = root
     monkeypatch.setattr(cli, "_locked", locked)
     monkeypatch.setattr(workstreams, "resolve_workstream", lambda *args, **kwargs: {"id": "alpha"})
+    arguments = ["test", command, "--workstream", "alpha"]
+    expected_options = {}
+    adapter = "invoke_rust_rest_openapi"
+    if command == "rust-windows-vpn":
+        private_inputs = tmp_path / "vpn-inputs.json"
+        private_inputs.write_text("{}", encoding="utf-8")
+        arguments.extend(("--inputs", str(private_inputs), "--transition-timeout", "15"))
+        expected_options = {"inputs": private_inputs, "transition_timeout": 15}
+        adapter = "invoke_rust_windows_vpn"
     before = os.environ.copy()
     for acquired in (True, False):
         events = []
@@ -1271,11 +1281,12 @@ def test_rest_campaign_uses_selected_sources_and_existing_lock(tmp_path, monkeyp
                                release=lambda: events.append("release"), delegation_token="fixture-delegation",
                                active_owner_text=lambda: "fixture owner")
         monkeypatch.setattr(cli, "WorkspaceLock", lambda **kwargs: lock)
-        def campaign(layout):
+        def campaign(layout, **kwargs):
             assert os.environ[cli.WORKSPACE_LOCK_TOKEN_ENV] == "fixture-delegation"
+            assert kwargs == expected_options
             events.append(("campaign", layout))
-        monkeypatch.setattr(cli, "invoke_rust_rest_openapi", campaign)
-        result = CliRunner().invoke(cli.main, ["test", "rust-rest-openapi", "--workstream", "alpha"])
+        monkeypatch.setattr(cli, adapter, campaign)
+        result = CliRunner().invoke(cli.main, arguments)
         if acquired:
             assert result.exit_code == 0, result.output
             assert events == ["acquire", ("campaign", selected), "release"]

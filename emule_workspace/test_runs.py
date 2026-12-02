@@ -1294,6 +1294,32 @@ def invoke_rust_rest_openapi(layout: WorkspaceLayout) -> None:
                cwd=harness, env=_workspace_env(layout))
 
 
+def invoke_rust_windows_vpn(layout: WorkspaceLayout, *, inputs: Path, transition_timeout: float) -> None:
+    """Run the selected native VPN harness under the Builder lock."""
+    from .workstreams import _safe_path, resolve_workstream
+
+    if os.name != "nt":
+        raise RuntimeError("test rust-windows-vpn requires native Windows")
+    workspace = layout.emule_workspace_root.resolve()
+    if layout.emulebb_rust_repo_root is None:
+        raise RuntimeError("test rust-windows-vpn requires a selected Rust workstream")
+    rust = _safe_path(workspace, layout.emulebb_rust_repo_root)
+    registration = resolve_workstream(workspace, layout.output_root, repo=rust)
+    if registration is None:
+        raise RuntimeError("test rust-windows-vpn requires a registered Rust workstream")
+    harness = _safe_path(workspace, layout.tests_repo_root)
+    script = _safe_path(workspace, harness / "scripts/smoke-rust-windows-vpn.py")
+    if not script.is_file():
+        raise RuntimeError("The selected Harness checkout has no native Rust VPN campaign")
+    inputs = inputs.resolve(strict=True)
+    if inputs.is_relative_to(workspace):
+        raise RuntimeError("Keep the VPN wire inputs outside the workspace")
+    arguments = ["-B", script, "--rust-repo", rust, "--inputs", inputs,
+                 "--transition-timeout", str(transition_timeout)]
+    run_native(get_python_invocation().command(arguments), label="Rust Windows VPN wire qualification",
+               cwd=harness, env=_workspace_env(layout))
+
+
 def invoke_rust_release_package(
     layout: WorkspaceLayout, options: WorkspaceOptions, *, release_dir: Path,
     release_version: str, target_os: str, linux_libc: str | None = None, linux_install: str | None = None,
