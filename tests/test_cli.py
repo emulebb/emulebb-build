@@ -1254,7 +1254,7 @@ def test_package_campaign_uses_selected_sources_and_existing_lock(tmp_path, monk
             assert events == ["acquire"]
 
 
-@pytest.mark.parametrize("command", ["rust-rest-openapi", "rust-windows-vpn"])
+@pytest.mark.parametrize("command", ["rust-rest-openapi", "rust-windows-vpn", "rust-nat-lease"])
 def test_rust_campaign_uses_selected_sources_and_existing_lock(tmp_path, monkeypatch, command):
     import os
     from types import SimpleNamespace
@@ -1267,13 +1267,12 @@ def test_rust_campaign_uses_selected_sources_and_existing_lock(tmp_path, monkeyp
     monkeypatch.setattr(workstreams, "resolve_workstream", lambda *args, **kwargs: {"id": "alpha"})
     arguments = ["test", command, "--workstream", "alpha"]
     expected_options = {}
-    adapter = "invoke_rust_rest_openapi"
+    adapter = f"invoke_{command.replace('-', '_')}"
     if command == "rust-windows-vpn":
         private_inputs = tmp_path / "vpn-inputs.json"
         private_inputs.write_text("{}", encoding="utf-8")
         arguments.extend(("--inputs", str(private_inputs), "--transition-timeout", "15"))
         expected_options = {"inputs": private_inputs, "transition_timeout": 15}
-        adapter = "invoke_rust_windows_vpn"
     before = os.environ.copy()
     for acquired in (True, False):
         events = []

@@ -74,6 +74,7 @@ from .test_runs import (
     invoke_fake_kad_trust_soak,
     invoke_rust_native_peer_browse,
     invoke_rust_network_proof,
+    invoke_rust_nat_lease,
     invoke_rust_rest_openapi,
     invoke_rust_windows_vpn,
     invoke_rust_shared_library_io,
@@ -2265,6 +2266,14 @@ def test_rust_linux_quality_diagnostics(*, libc: str, architecture: str,
 def test_rust_rest_openapi(*, workspace_options: WorkspaceOptions, layout) -> None:
     """Gate the selected staged daemon through the persisted REST harness."""
     _locked("test rust-rest-openapi", lambda **kwargs: invoke_rust_rest_openapi(
+        kwargs["layout"]))(workspace_options=workspace_options, layout=layout)
+
+
+@test.command("rust-nat-lease")
+@_common_options
+def test_rust_nat_lease(*, workspace_options: WorkspaceOptions, layout) -> None:
+    """Check translated NAT-PMP leases against the selected staged daemon."""
+    _locked("test rust-nat-lease", lambda **kwargs: invoke_rust_nat_lease(
         kwargs["layout"]))(workspace_options=workspace_options, layout=layout)
 
 

@@ -77,12 +77,14 @@ def test_rest_adapter_propagates_campaign_failure(tmp_path, monkeypatch):
         test_runs.invoke_rust_rest_openapi(layout)
 
 
-def test_windows_vpn_adapter_uses_registered_harness_and_external_inputs(tmp_path, monkeypatch):
+def test_registered_network_adapters_use_selected_harness_and_private_vpn_inputs(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
     layout, _, _ = selected_layout(tmp_path)
     script = layout.tests_repo_root / "scripts/smoke-rust-windows-vpn.py"
     script.touch()
+    nat_script = layout.tests_repo_root / "scripts/smoke-rust-nat-lease.py"
+    nat_script.touch()
     inputs = tmp_path / "private.json"
     inputs.touch()
     in_workspace = layout.emule_workspace_root / "private.json"
@@ -102,6 +104,14 @@ def test_windows_vpn_adapter_uses_registered_harness_and_external_inputs(tmp_pat
         "--inputs", str(inputs), "--transition-timeout", "20",
     ], {
         "label": "Rust Windows VPN wire qualification", "cwd": layout.tests_repo_root,
+        "env": {"X_LOCAL_IP": "192.0.2.10"},
+    })]
+    calls.clear()
+    test_runs.invoke_rust_nat_lease(layout)
+    assert calls == [([
+        "selected-python", "-B", str(nat_script), "--rust-repo", str(layout.emulebb_rust_repo_root),
+    ], {
+        "label": "Rust NAT-PMP lease qualification", "cwd": layout.tests_repo_root,
         "env": {"X_LOCAL_IP": "192.0.2.10"},
     })]
 
