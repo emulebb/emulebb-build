@@ -148,6 +148,10 @@ def _check_openapi(workspace: Path, output: Path, rust_sha: str, harness_sha: st
         directory = Path(temporary)
         harness = directory / "harness"
         _checkout(repos / "emulebb-build-tests", harness_sha, harness)
+        # WHY: the checker resolves adjacent definitions such as error_code.rs
+        # from the router source. Keep the proposed source layout intact.
+        rust = directory / "rust"
+        _checkout(repos / "emulebb-rust", rust_sha, rust)
         contract_path = directory / "openapi.yaml"
         contract_path.write_bytes(contract)
         command = [sys.executable, "-I", "-B", str(harness / "scripts/check-rust-openapi-routes.py"),
@@ -159,15 +163,17 @@ def _check_openapi(workspace: Path, output: Path, rust_sha: str, harness_sha: st
             ("--rust-responses", "crates/emulebb-rest/src/responses.rs"),
             ("--settings-surface", "crates/emulebb-settings/src/surface.rs"),
         ):
-            path = directory / Path(source).name
-            path.write_bytes(_git(repos / "emulebb-rust", "show", f"{rust_sha}:{source}"))
-            command.extend([option, str(path)])
+            command.extend([option, str(rust / source)])
         result = subprocess.run(command, cwd=harness, env=git_environment(),
                                 capture_output=True, timeout=60)
         try:
             report = json.loads(result.stdout)
         except ValueError as error:
-            raise RuntimeError("The selected Harness OpenAPI checker did not emit a drift report") from error
+            detail = result.stderr.decode(errors="replace").strip().splitlines()
+            message = "The selected Harness OpenAPI checker did not emit a drift report"
+            if detail:
+                message += f": {detail[-1]}"
+            raise RuntimeError(message) from error
         if not isinstance(report, dict) or not report or any(not isinstance(items, list) for items in report.values()):
             raise RuntimeError("The selected Harness OpenAPI checker emitted invalid evidence")
         if result.returncode or any(report.values()):

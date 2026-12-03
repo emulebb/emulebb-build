@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import zipfile
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -59,6 +60,87 @@ def test_linux_candidate_versions_and_nas_digest(tmp_path):
     config = yaml.safe_load((candidate / "compose.yaml").read_text())
     assert config["services"]["emulebb-rust"]["image"] == image
     assert config["services"]["emulebb-rust"]["ports"][0] == "127.0.0.1:20017:20017/tcp"
+
+
+@pytest.mark.parametrize(("version", "channel"), [
+    ("0.1.0-beta.3", "candidate"),
+    ("0.1.0-beta.2.nightly.20261130.gaaaaaaaa", "nightly"),
+])
+def test_distribution_uses_only_selected_assembly(tmp_path, monkeypatch, version, channel):
+    from emule_workspace.release_candidate import CANDIDATE_FORMAT_VERSION
+
+    release_dir = tmp_path / "assembled"
+    release_dir.mkdir()
+    stem = f"emulebb-rust-v{version}"
+    source = "a" * 40
+    for arch in ("x64", "arm64"):
+        asset = release_dir / f"{stem}-windows-{arch}.zip"
+        asset.write_bytes(arch.encode("ascii"))
+        asset.with_suffix(".zip.manifest.json").write_text(json.dumps({
+            "asset": asset.name, "platform": arch, "version": version,
+            "sha256": hashlib.sha256(asset.read_bytes()).hexdigest(),
+            "source": {"emulebbRust": {"commit": source}},
+        }), encoding="utf-8")
+    deb = release_dir / f"{stem}-linux-amd64.deb"
+    deb.write_bytes(b"Fedora payload fixture")
+    sbom = release_dir / f"{deb.name}.sbom.spdx.json"
+    sbom.write_text("{}", encoding="utf-8")
+    (release_dir / f"{deb.name}.manifest.json").write_text(json.dumps({
+        "asset": deb.name, "version": version, "sha256": hashlib.sha256(deb.read_bytes()).hexdigest(),
+        "source": {"emulebbRust": {"commit": source}}, "sbom": sbom.name,
+        "sbomSha256": hashlib.sha256(sbom.read_bytes()).hexdigest(),
+    }), encoding="utf-8")
+    selected = release_dir / f"{stem}-candidate-manifest.json"
+    selected.write_text(json.dumps({
+        "formatVersion": CANDIDATE_FORMAT_VERSION, "releaseVersion": version,
+        "channel": channel, "source": {"emulebbRust": source},
+        "artifacts": [
+            {"name": path.name, "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+             "sizeBytes": path.stat().st_size}
+            for path in release_dir.iterdir()
+        ],
+        "images": {"alpine": {"platforms": {"linux/amd64": {}, "linux/arm64": {}},
+                              "ociManifestDigest": "sha256:" + "b" * 64}},
+    }), encoding="utf-8")
+    digest = hashlib.sha256(selected.read_bytes()).hexdigest()
+    monkeypatch.setattr(release, "_assert_emulebb_rust_package_contents", lambda *_: None)
+
+    with pytest.raises(ValueError, match="selected SHA-256"):
+        rust_distribution.prepare_release_distribution(tmp_path, release_dir, "0" * 64, "nas", None)
+    scoop = rust_distribution.prepare_release_distribution(tmp_path, release_dir, digest, "scoop", None)
+    manifest = json.loads((scoop / f"{stem}-scoop.json").read_text())
+    assert manifest["architecture"]["arm64"]["hash"] == hashlib.sha256(b"arm64").hexdigest()
+    receipt = json.loads((scoop / "distribution.json").read_text())
+    assert receipt["candidateSha256"] == digest
+    assert receipt["sourceSha"] == source
+    assert receipt["status"] == "candidate"
+    assert [item["name"] for item in receipt["artifacts"]] == [f"{stem}-scoop.json"]
+
+    nas = rust_distribution.prepare_release_distribution(tmp_path, release_dir, digest, "nas", None)
+    with zipfile.ZipFile(nas / f"{stem}-nas-compose.zip") as bundle:
+        compose = yaml.safe_load(bundle.read("compose.yaml"))
+        assert compose["services"]["emulebb-rust"]["image"].endswith("@sha256:" + "b" * 64)
+        overlay = yaml.safe_load(bundle.read("compose.read-only-share.yaml"))
+        assert overlay["services"]["emulebb-rust"]["volumes"][0].endswith(":/shared:ro")
+
+    def build_fixture(_tree, package, *, version, arch):
+        assert arch == "x86_64"
+        package.write_bytes(version.encode("ascii"))
+        return []
+
+    monkeypatch.setattr(rust_distribution.subprocess, "run", lambda *args, **kwargs: None)
+    monkeypatch.setattr(release, "_validate_emulebb_rust_linux_metadata", lambda *_: None)
+    monkeypatch.setattr(rust_distribution, "build_rpm", build_fixture)
+    fedora = rust_distribution.prepare_release_distribution(tmp_path, release_dir, digest, "fedora", "x86_64")
+    package = f"{stem}-linux-x86_64.rpm"
+    metadata = json.loads((fedora / f"{package}.manifest.json").read_text())
+    assert metadata["derivedFrom"]["asset"] == deb.name
+    assert metadata["sbom"] == f"{package}.sbom.spdx.json"
+    assert (fedora / metadata["sbom"]).read_bytes() == sbom.read_bytes()
+
+    (release_dir / f"{stem}-windows-x64.zip").write_bytes(b"changed")
+    with pytest.raises(ValueError, match="inventory does not match"):
+        rust_distribution.prepare_release_distribution(tmp_path, release_dir, digest, "scoop", None)
 
 
 def test_macos_deployment_target_accepts_legacy_and_current_load_commands():

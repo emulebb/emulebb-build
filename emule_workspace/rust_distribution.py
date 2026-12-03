@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import zipfile
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
@@ -255,11 +256,12 @@ def prepare_fedora_candidate(output: Path, release_dir: Path, version: str, arch
     sbom_path = asset.with_name(source["sbom"])
     if sbom_path.parent != asset.parent or not sbom_path.is_file() or _sha256(sbom_path) != source["sbomSha256"]:
         raise ValueError("Missing or changed GNU payload SBOM.")
-    shutil.copy2(sbom_path, destination / "payload.sbom.spdx.json")
+    sbom_name = f"{package.name}.sbom.spdx.json"
+    shutil.copy2(sbom_path, destination / sbom_name)
     candidate = {**source, "asset": package.name, "sha256": _sha256(package),
                  "derivedFrom": {"asset": asset.name, "sha256": source["sha256"]},
                  "runtimeDependencies": dependencies, "status": "candidate",
-                 "sbom": "payload.sbom.spdx.json"}
+                 "sbom": sbom_name}
     (destination / (package.name + ".manifest.json")).write_text(
         json.dumps(candidate, indent=2) + "\n", encoding="utf-8",
     )
@@ -540,6 +542,116 @@ def prepare_nas_template(output: Path, version: str, image: str) -> Path:
     (folder / "candidate.json").write_text(json.dumps({
         "version": version, "image": image, "status": "candidate", "applianceQualification": "pending",
     }, indent=2) + "\n", encoding="utf-8")
+    return folder
+
+
+def prepare_release_distribution(
+    output: Path, release_dir: Path, candidate_sha256: str, lane: str, architecture: str | None,
+) -> Path:
+    """Stage one optional lane from a verified Nightly or Beta 3 assembly."""
+    from .release_candidate import CANDIDATE_FORMAT_VERSION
+    from .release import _is_release_version
+
+    release_dir = release_dir.resolve(strict=True)
+    manifests = list(release_dir.glob("emulebb-rust-v*-candidate-manifest.json"))
+    if len(manifests) != 1:
+        raise ValueError("Select a release assembly with exactly one candidate manifest.")
+    candidate_bytes = manifests[0].read_bytes()
+    if hashlib.sha256(candidate_bytes).hexdigest() != candidate_sha256:
+        raise ValueError("Candidate manifest differs from the selected SHA-256.")
+    candidate = json.loads(candidate_bytes)
+    version = candidate["releaseVersion"]
+    source = candidate["source"]["emulebbRust"]
+    channel = candidate["channel"]
+    nightly_source = version.rpartition(".g")[2]
+    nightlies = channel == "nightly" and ".nightly." in version and source.startswith(nightly_source)
+    beta3 = channel == "candidate" and re.fullmatch(r"\d+\.\d+\.\d+-beta\.3", version) is not None
+    if (
+        candidate["formatVersion"] != CANDIDATE_FORMAT_VERSION
+        or not (nightlies or beta3)
+        or not _is_release_version(version)
+        or not re.fullmatch(r"[0-9a-f]{40}", source)
+        or manifests[0].name != f"emulebb-rust-v{version}-candidate-manifest.json"
+    ):
+        raise ValueError("Select a source-bound Nightly or an unpublished Beta 3 candidate.")
+
+    stem = f"emulebb-rust-v{version}"
+    inventory = {record["name"]: record for record in candidate["artifacts"]}
+
+    def verified_member(name: str) -> Path:
+        path = release_dir / name
+        record = inventory.get(name)
+        if (
+            Path(name).name != name or path.is_symlink() or not path.is_file() or record is None
+            or record["sizeBytes"] != path.stat().st_size or record["sha256"] != _sha256(path)
+        ):
+            raise ValueError(f"Candidate inventory does not match {name}.")
+        return path
+
+    if lane == "fedora" and architecture in {"x86_64", "aarch64"}:
+        deb_arch = {"x86_64": "amd64", "aarch64": "arm64"}[architecture]
+        suffix = f"linux-{deb_arch}.deb"
+        verified_member(f"{stem}-{suffix}")
+        verified_member(f"{stem}-{suffix}.manifest.json")
+        _, metadata = _verified_asset(release_dir, version, suffix)
+        verified_member(metadata["sbom"])
+        if metadata["source"]["emulebbRust"]["commit"] != source:
+            raise ValueError("Fedora payload belongs to another Rust source revision.")
+        folder = prepare_fedora_candidate(output, release_dir, version, architecture)
+    elif lane == "scoop" and architecture is None:
+        for arch in ARCHITECTURES:
+            verified_member(f"{stem}-windows-{arch}.zip")
+            verified_member(f"{stem}-windows-{arch}.zip.manifest.json")
+        payloads = _windows_payloads(release_dir, version)
+        if any(payload["source"] != source for payload in payloads):
+            raise ValueError("Scoop payload belongs to another Rust source revision.")
+        folder = _candidate_directory(output, version, lane)
+        _scoop(folder / "scoop", version, payloads)
+        (folder / "scoop/emulebb-rust.json").rename(folder / f"{stem}-scoop.json")
+        (folder / "scoop").rmdir()
+    elif lane == "nas" and architecture is None:
+        alpine = candidate["images"]["alpine"]
+        if set(alpine["platforms"]) != {"linux/amd64", "linux/arm64"}:
+            raise ValueError("NAS needs verified Alpine amd64 and arm64 image evidence.")
+        image = f"ghcr.io/emulebb/emulebb-rust@{alpine['ociManifestDigest']}"
+        folder = prepare_nas_template(output, version, image)
+        with zipfile.ZipFile(folder / f"{stem}-nas-compose.zip", "x", zipfile.ZIP_DEFLATED) as bundle:
+            bundle.writestr("compose.yaml", (folder / "compose.yaml").read_bytes())
+            bundle.writestr("compose.read-only-share.yaml", yaml.safe_dump({
+                "services": {"emulebb-rust": {"volumes": [
+                    "${EMULEBB_SHARED_DIR:?set the existing shared library directory}:/shared:ro",
+                ]}},
+            }, sort_keys=False))
+            bundle.writestr("README.md", """# eMuleBB Rust on a NAS
+
+Use Docker with Compose on an amd64 or arm64 Linux host. Set
+`EMULEBB_PUID` and `EMULEBB_PGID` to the non-root owner of your persistent
+configuration and data directories. Set `EMULEBB_CONFIG_DIR` and
+`EMULEBB_DATA_DIR` to those host paths and keep them across restarts.
+
+Run `docker compose up -d` to start the pinned image. The authenticated
+WebUI is published on localhost port 20017. Use an SSH tunnel for
+remote access. TCP 20019 and UDP 20020 serve eD2K and Kad.
+
+To share an existing read-only library, also set `EMULEBB_SHARED_DIR` and
+run `docker compose -f compose.yaml -f compose.read-only-share.yaml up -d`.
+Add `/shared` as a shared root in the WebUI.
+
+Use the same Compose files for `docker compose down`. Back up configuration
+and data before replacing the image. Use a matching binary and profile
+for rollback.
+""")
+        (folder / "compose.yaml").unlink()
+        (folder / "candidate.json").unlink()
+    else:
+        raise ValueError("Select scoop, nas, or fedora with its native architecture.")
+
+    assets = [{"name": path.name, "sha256": _sha256(path), "sizeBytes": path.stat().st_size}
+              for path in sorted(folder.iterdir())]
+    (folder / "distribution.json").write_text(json.dumps({
+        "version": version, "lane": lane, "architecture": architecture, "status": "candidate",
+        "candidateSha256": candidate_sha256, "sourceSha": source, "artifacts": assets,
+    }, indent=2) + "\n", encoding="utf-8", newline="\n")
     return folder
 
 

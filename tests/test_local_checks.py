@@ -1,4 +1,6 @@
 """Verify outgoing change selection and local gate routing."""
+import json
+import os
 from pathlib import Path
 import subprocess
 
@@ -13,7 +15,6 @@ def git(repo, *args):
 
 
 def test_hook_repository_context_does_not_redirect_git_queries_or_fixture_init(tmp_path, monkeypatch):
-    import os
     first, second, fixture = (tmp_path / name for name in ("first", "second", "fixture"))
     for directory, content in ((first, "first"), (second, "second")):
         directory.mkdir()
@@ -780,7 +781,7 @@ def _synthetic_check_runner(tmp_path, monkeypatch, paths, *, windows=True):
     repo = root / "repos/emulebb-build"
     repo.mkdir(parents=True)
     monkeypatch.setattr(local_checks, "_windows_host", lambda: windows)
-    monkeypatch.setattr(local_checks, "local_toolchain", lambda repo: {})
+    monkeypatch.setattr(local_checks, "local_toolchain", lambda *args: {})
     monkeypatch.setattr(local_checks, "changed_paths", lambda *args: paths)
     monkeypatch.setattr(local_checks, "check_whitespace", lambda *args: None)
     monkeypatch.setattr(local_checks, "_workstream_sources", lambda root, output, registration, repo_name:
@@ -812,6 +813,28 @@ def test_local_resume_runs_only_the_unfinished_suffix(tmp_path, monkeypatch):
     receipt, = (output / "reports/local-check" / repo.name).iterdir()
     local_checks.run_checks(**options, resume=receipt)
     assert called == ["first", "second", "second"]
+
+
+def test_hook_binds_tool_pins_before_child_preflight(tmp_path, monkeypatch):
+    from emule_workspace.toolchain import RustValidationTool
+
+    root, output, _, _ = _synthetic_check_runner(tmp_path, monkeypatch, {".github/workflows/ci.yml"})
+    repo = root / "repos/emulebb-rust"
+    repo.mkdir()
+    monkeypatch.setenv("CARGO_TARGET_DIR", str(output / "builds/rust/target"))
+    preflight = ["python", str(root / "rust-delivery-preflight.py"), "--offline"]
+    monkeypatch.setattr(local_checks, "check_plan", lambda *args: [(repo, preflight)])
+    found = {name: RustValidationTool("1.2.3", output / name / name, "1.2.3", "test")
+             for name in ("go", "npm")}
+    monkeypatch.setattr(local_checks, "rust_validation_tools", lambda *args: found)
+    child = []
+    monkeypatch.setattr(local_checks.subprocess, "run", lambda command, **kwargs:
+                        child.append(kwargs["env"]) or subprocess.CompletedProcess(command, 0))
+    local_checks.run_checks(repo=repo, stage="push", remote="origin", updates=None, root=root, output=output)
+    assert child[0]["PATH"].split(os.pathsep)[:2] == [str(output / "go"), str(output / "npm")]
+    assert child[0]["GOTOOLCHAIN"] == "local"
+    sources, = (output / "reports/local-check/emulebb-rust").glob("*/sources.json")
+    assert json.loads(sources.read_text())["toolchainPins"]["go"] == found["go"].report()
 
 
 def test_development_plan_selects_touched_crates_without_platform_matrix(tmp_path):

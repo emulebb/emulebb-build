@@ -6,6 +6,7 @@ import os
 import json
 import shutil
 import subprocess
+import sys
 from collections.abc import Callable
 from dataclasses import replace
 from functools import wraps
@@ -74,7 +75,9 @@ from .test_runs import (
     invoke_fake_kad_trust_soak,
     invoke_rust_native_peer_browse,
     invoke_rust_network_proof,
+    invoke_rust_nat_lease,
     invoke_rust_rest_openapi,
+    invoke_rust_windows_vpn,
     invoke_rust_shared_library_io,
     invoke_rust_release_package,
     invoke_rust_unit_tests,
@@ -474,6 +477,44 @@ def workstream_status_command(*, workstream_id, as_json, workspace_options, layo
         for status in statuses:
             click.echo(f"{status['id']}: {status['verification']}" +
                        (f" ({status['error']})" if "error" in status else ""))
+
+
+@workstream.command("readiness")
+@click.argument("workstream_id")
+@click.option("--queue", multiple=True,
+              help="Add an ordered TASK=MINUTES estimate for local staging, REST, native or resource validation.")
+@click.option("--available-minutes", type=click.IntRange(min=1), default=420, show_default=True,
+              help="Available validation time including teardown.")
+@click.option("--ed2k-server-exe", type=click.Path(path_type=Path, dir_okay=False),
+              help="Receipt-backed server for a native browse task.")
+@click.option("--resource-archive", type=click.Path(path_type=Path, dir_okay=False),
+              help="GNU amd64 persistence qualification archive for resource tasks.")
+@click.option("--json", "as_json", is_flag=True, help="Emit machine-readable readiness evidence.")
+@_common_options
+def workstream_readiness_command(*, workstream_id, queue, available_minutes, ed2k_server_exe, resource_archive, as_json,
+                                 workspace_options, layout) -> None:
+    """Preview selected Rust sources, tools, runtime and an optional local queue."""
+    from .workstream_readiness import parse_queue, readiness
+    try:
+        report = readiness(layout, workspace_options, workstream_id, parse_queue(queue), available_minutes,
+                           server=ed2k_server_exe, archive=resource_archive)
+    except (OSError, RuntimeError, ValueError) as error:
+        raise click.ClickException(str(error)) from error
+    if as_json:
+        _print_workstream(report)
+        return
+    click.echo(f"{workstream_id}: {report['runtime']['state']} runtime, {report['workspaceLock']['state']}")
+    if report["runtime"]["missingFlavors"]:
+        click.echo("  Required staging may include " + ", ".join(report["runtime"]["missingFlavors"]) + ".")
+    for name, tool in report["deliveryTools"].items():
+        click.echo(f"  {name} {tool['expected']}: {tool['detected'] or 'unavailable'}"
+                   + (f" at {tool['path']}" if tool["path"] else ""))
+    for blocker in report["blockers"]:
+        click.echo(f"  {blocker}")
+    for row in report["queue"]:
+        click.echo(f"  {row['task']} ({row['estimatedMinutes']} min): "
+                   + ("ready to plan" if row["ready"] else " / ".join(row["blockers"])))
+        click.echo("  " + json.dumps(row["command"]))
 
 
 @workstream.command("remove")
@@ -2229,7 +2270,7 @@ def test_public_presence(*, repository: str, workspace_options: WorkspaceOptions
 
 
 @test.command("rust-shared-library-io")
-@click.argument("action", type=click.Choice(["describe", "prepare", "run"]))
+@click.argument("action", type=click.Choice(["describe", "prepare", "run", "mixed-transfer"]))
 @click.option("--allow-non-ssd", is_flag=True, help="Explicitly admit a non-SSD synthetic fixture target.")
 @click.option("--timeout-seconds", type=click.FloatRange(min=0, min_open=True), default=7200.0)
 @click.option("--poll-seconds", type=click.FloatRange(min=0, min_open=True), default=2.0)
@@ -2237,7 +2278,7 @@ def test_public_presence(*, repository: str, workspace_options: WorkspaceOptions
 @_common_options
 def test_rust_shared_library_io(*, action, allow_non_ssd, timeout_seconds, poll_seconds, watcher_replay_from,
                                 workspace_options, layout) -> None:
-    """Describe, prepare or run the existing owned synthetic 100k library campaign."""
+    """Qualify the owned synthetic library or run a focused mixed-transfer campaign."""
     _locked("test rust-shared-library-io", lambda **kwargs: invoke_rust_shared_library_io(
         kwargs["layout"], action=action, allow_non_ssd=allow_non_ssd,
         timeout_seconds=timeout_seconds, poll_seconds=poll_seconds,
@@ -2267,6 +2308,26 @@ def test_rust_rest_openapi(*, workspace_options: WorkspaceOptions, layout) -> No
         kwargs["layout"]))(workspace_options=workspace_options, layout=layout)
 
 
+@test.command("rust-nat-lease")
+@_common_options
+def test_rust_nat_lease(*, workspace_options: WorkspaceOptions, layout) -> None:
+    """Check translated NAT-PMP leases against the selected staged daemon."""
+    _locked("test rust-nat-lease", lambda **kwargs: invoke_rust_nat_lease(
+        kwargs["layout"]))(workspace_options=workspace_options, layout=layout)
+
+
+@test.command("rust-windows-vpn")
+@_common_options
+@click.option("--inputs", type=click.Path(path_type=Path, exists=True, dir_okay=False), required=True)
+@click.option("--transition-timeout", type=click.FloatRange(min=5, max=180), default=90, show_default=True)
+def test_rust_windows_vpn(*, inputs: Path, transition_timeout: float, workspace_options: WorkspaceOptions,
+                         layout) -> None:
+    """Capture the selected Rust runtime during a native hide.me interruption."""
+    _locked("test rust-windows-vpn", lambda **kwargs: invoke_rust_windows_vpn(
+        kwargs["layout"], inputs=inputs, transition_timeout=transition_timeout,
+    ))(workspace_options=workspace_options, layout=layout)
+
+
 @test.command("rust-release-package")
 @_common_options
 @click.option("--release-dir", type=click.Path(path_type=Path, exists=True, file_okay=False), required=True)
@@ -2294,13 +2355,14 @@ def test_rust_release_package(*, release_dir, release_version, target_os, linux_
 @test.command("rust-unit")
 @_common_options
 @click.option("--package", default=None, help="Limit to one Rust workspace package.")
+@click.option("--features", multiple=True, help="Enable Cargo features in this test run. Repeat as needed.")
 @click.option("--filter", "test_filter", default=None,
               help="Substring filter for diagnostic runs; omit for full validation.")
 @click.option("--nocapture", is_flag=True, help="Show Rust test output during diagnostics.")
 @click.option("--refresh-workspace-lock", is_flag=True,
               help="Authoring only: resolve workspace lock changes, including new dependencies, before locked tests.")
 def test_rust_unit(*, package: str | None, refresh_workspace_lock: bool,
-                   test_filter: str | None, nocapture: bool,
+                   features: tuple[str, ...], test_filter: str | None, nocapture: bool,
                    workspace_options: WorkspaceOptions, layout) -> None:
     """Run Rust tests through workspace orchestration."""
 
@@ -2308,7 +2370,7 @@ def test_rust_unit(*, package: str | None, refresh_workspace_lock: bool,
         "test rust-unit",
         lambda **kwargs: invoke_rust_unit_tests(
             kwargs["layout"], package=package, refresh_workspace_lock=refresh_workspace_lock,
-            test_filter=test_filter, nocapture=nocapture,
+            features=features, test_filter=test_filter, nocapture=nocapture,
         ),
     )(workspace_options=workspace_options, layout=layout)
 
@@ -2325,17 +2387,21 @@ def test_rust_webui(*, workspace_options: WorkspaceOptions, layout) -> None:
 
 
 @test.command("rust-native-peer-browse")
+@click.option("--disconnected", is_flag=True, help="Browse one native fixture before starting its download.")
+@click.option("--automatic", is_flag=True, help="Prove an automatic browse on a new native peer connection.")
 @click.option("--ed2k-server-exe", required=True, type=click.Path(path_type=Path, dir_okay=False),
               help="Receipt-backed managed server executable under the workspace output root.")
 @click.option("--artifacts-dir", type=click.Path(path_type=Path, file_okay=False),
               help="New directory under the workspace output root. Defaults to the Harness run directory.")
 @_common_options
-def test_rust_native_peer_browse(*, ed2k_server_exe: Path, artifacts_dir: Path | None,
+def test_rust_native_peer_browse(*, ed2k_server_exe: Path, artifacts_dir: Path | None, disconnected: bool, automatic: bool,
                                  workspace_options: WorkspaceOptions, layout) -> None:
     """Prove bidirectional peer browsing with stock eMule and current aMule."""
+    if disconnected and automatic:
+        raise click.UsageError("--disconnected and --automatic select separate scenarios.")
     _locked("test rust-native-peer-browse", lambda **kwargs: invoke_rust_native_peer_browse(
         kwargs["layout"], kwargs["workspace_options"], ed2k_server_exe=ed2k_server_exe,
-        artifacts_dir=artifacts_dir,
+        artifacts_dir=artifacts_dir, disconnected=disconnected, automatic=automatic,
     ))(workspace_options=workspace_options, layout=layout)
 
 
@@ -2618,6 +2684,27 @@ def prepare_rust_nas_template(*, release_version: str, image: str, workspace_opt
     _locked("prepare-rust-nas-template", prepare)(workspace_options=workspace_options, layout=layout)
 
 
+@main.command("prepare-rust-release-distribution")
+@click.option("--release-dir", required=True, type=click.Path(path_type=Path, exists=True, file_okay=False))
+@click.option("--candidate-sha256", required=True, help="Digest of the verified release candidate manifest.")
+@click.option("--lane", required=True, type=click.Choice(["scoop", "fedora", "nas"]))
+@click.option("--architecture", type=click.Choice(["x86_64", "aarch64"]), help="Native Fedora architecture.")
+@_common_options
+def prepare_rust_release_distribution(
+    *, release_dir: Path, candidate_sha256: str, lane: str, architecture: str | None,
+    workspace_options: WorkspaceOptions, layout,
+) -> None:
+    """Prepare an optional distribution from a verified Nightly or Beta 3 assembly."""
+    from .rust_distribution import prepare_release_distribution
+
+    def prepare(**kwargs):
+        print(prepare_release_distribution(
+            kwargs["layout"].output_root, release_dir, candidate_sha256, lane, architecture,
+        ))
+
+    _locked("prepare-rust-release-distribution", prepare)(workspace_options=workspace_options, layout=layout)
+
+
 @main.command("verify-rust-android-reproduction")
 @click.option("--unsigned", required=True, type=click.Path(path_type=Path, exists=True, dir_okay=False))
 @click.option("--upstream", required=True, type=click.Path(path_type=Path, exists=True, dir_okay=False))
@@ -2714,18 +2801,21 @@ def smoke_emulebb_rust_linux(*, archive: Path, libc: str, architecture: str, exp
 @click.option("--release-channel", type=click.Choice(["nightly"]),
               help="Build a source-bound local musl release artifact with --test-scope full.")
 @click.option("--smoke", is_flag=True, help="Run the shared non-root runtime and local-transfer gate.")
+@click.option("--persistence-qualification", is_flag=True,
+              help="Build a local GNU amd64 archive for persistence-policy comparisons.")
 @click.option("--test-scope", type=click.Choice(["portable", "full"]), default="portable", show_default=True,
               help="Full compiles every test; native CPUs execute the workspace, cross CPUs execute portable libraries.")
 def package_emulebb_rust_linux(*, libc: str, architecture: str, webui_dist: Path | None,
                               release_version: str | None, release_channel: str | None, smoke: bool, test_scope: str,
-                              workspace_options: WorkspaceOptions, layout) -> None:
+                              persistence_qualification: bool, workspace_options: WorkspaceOptions, layout) -> None:
     """Build a verified native GNU/musl archive through Linux/WSL Docker."""
     from .linux_containers import build_linux_artifacts
 
     def package(**kwargs: Any) -> None:
         build_linux_artifacts(kwargs["layout"], libc=libc, architecture=architecture,
                               webui_dist=webui_dist, release_version=release_version, smoke=smoke,
-                              test_scope=test_scope, release_channel=release_channel)
+                              test_scope=test_scope, release_channel=release_channel,
+                              persistence_qualification=persistence_qualification)
 
     _locked("package emulebb-rust linux", package)(workspace_options=workspace_options, layout=layout)
 
@@ -2735,19 +2825,28 @@ def package_emulebb_rust_linux(*, libc: str, architecture: str, webui_dist: Path
 @click.option("--libc", type=click.Choice(["gnu", "musl"]), required=True)
 @click.option("--architecture", type=click.Choice(["amd64", "arm64"]), required=True)
 @click.option("--webui-dist", type=click.Path(path_type=Path))
-@click.option("--release-version", required=True)
+@click.option("--release-version")
+@click.option("--persistence-qualification", is_flag=True, help="Build the private GNU/AMD64 resource-test archive.")
 @click.option("--smoke", is_flag=True)
 @click.option("--smoke-report-path", type=click.Path(path_type=Path),
               help="Retain the passed lifecycle receipt at this new path below the output root.")
 @click.option("--test-scope", type=click.Choice(["portable", "full"]), default="portable", show_default=True)
 def package_emulebb_rust_linux_ci(*, libc: str, architecture: str, webui_dist: Path | None,
-                                 release_version: str, smoke: bool, smoke_report_path: Path | None,
-                                 test_scope: str, use_ci_image_mirrors: bool = False) -> None:
+                                 release_version: str | None, smoke: bool, smoke_report_path: Path | None,
+                                 test_scope: str, use_ci_image_mirrors: bool = False,
+                                 persistence_qualification: bool = False) -> None:
     """Use the local Linux container recipe on a minimal native CI checkout."""
     from .linux_containers import build_linux_artifacts, smoke_linux_archive
     from .release import _emulebb_rust_artifact_origin
     if _emulebb_rust_artifact_origin()["origin"] != "github-actions":
         raise click.ClickException("CI Linux packaging requires GitHub Actions; use package-emulebb-rust-linux locally")
+    if persistence_qualification:
+        if (libc, architecture, test_scope) != ("gnu", "amd64", "portable") or any(
+            (release_version, smoke, use_ci_image_mirrors)
+        ):
+            raise click.ClickException("Persistence qualification requires GNU/AMD64 portable qualification inputs")
+    elif release_version is None:
+        raise click.ClickException("--release-version is required for CI release packaging")
     if smoke_report_path is not None and not smoke:
         raise click.ClickException("--smoke-report-path requires --smoke")
     required = [WORKSPACE_OUTPUT_ROOT_ENV, "EMULEBB_RUST_REPO", "EMULEBB_TOOLING_REPO", "MINIUPNP_ROOT", "PCPNATPMP_ROOT"]
@@ -2773,6 +2872,7 @@ def package_emulebb_rust_linux_ci(*, libc: str, architecture: str, webui_dist: P
         archive = _locked("package emulebb-rust linux ci", lambda **kwargs: build_linux_artifacts(
             kwargs["layout"], libc=libc, architecture=architecture, webui_dist=webui_dist,
             release_version=release_version, smoke=False, test_scope=test_scope,
+            **({"persistence_qualification": True} if persistence_qualification else {}),
             **({"use_ci_image_mirrors": True} if use_ci_image_mirrors else {})))(
                 workspace_options=options, layout=layout)
         if smoke:
@@ -2814,14 +2914,42 @@ def linux_containers(*, wsl_distro: str, setup_arm64: bool, resource_budget: boo
 @click.option("--archive", type=click.Path(path_type=Path), required=True)
 @click.option("--library-files", type=click.Choice(["50000", "100000"]), default="100000", show_default=True)
 @click.option("--wsl-distro", default="Ubuntu", show_default=True)
+@click.option("--persistence-policy", type=click.Choice(["adaptive", "fixed", "scaled-bytes", "candidate-eight"]))
+@click.option("--larger-host", is_flag=True, help="Use 4 GiB and eight CPUs for a persistence comparison.")
 def test_rust_library_container(*, archive: Path, library_files: str, wsl_distro: str,
+                               persistence_policy: str | None, larger_host: bool,
                                workspace_options: WorkspaceOptions, layout) -> None:
     """Qualify 50k files/512 MiB or 100k files/1 GiB, each with 100k retained jobs."""
     from .linux_containers import run_library_resource_campaign
 
     _locked("test Rust library container", lambda **kwargs: run_library_resource_campaign(
-        kwargs["layout"], archive=archive, library_files=int(library_files), wsl_distro=wsl_distro))(
+        kwargs["layout"], archive=archive, library_files=int(library_files), wsl_distro=wsl_distro,
+        persistence_policy=persistence_policy, larger_host=larger_host))(
             workspace_options=workspace_options, layout=layout)
+
+
+@test.command("rust-library-container-ci")
+@click.option("--archive", type=click.Path(path_type=Path), required=True)
+@click.option("--library-files", type=click.Choice(["50000", "100000"]), required=True)
+@click.option("--persistence-policy", type=click.Choice(["adaptive", "fixed"]), required=True)
+def test_rust_library_container_ci(*, archive: Path, library_files: str, persistence_policy: str) -> None:
+    """Run a bounded one-CPU comparison using this workflow's private archive."""
+    from .linux_containers import run_library_resource_campaign
+    from .release import _emulebb_rust_artifact_origin
+
+    if _emulebb_rust_artifact_origin()["origin"] != "github-actions" or sys.platform != "linux":
+        raise click.ClickException("Hosted resource qualification requires GitHub Actions on Linux")
+    workspace, output = resolve_required_workspace_roots()
+    checkout_keys = ("EMULEBB_RUST_REPO", "EMULEBB_TOOLING_REPO", "EMULEBB_BUILD_TESTS_REPO")
+    if any(not os.environ.get(key) for key in checkout_keys):
+        raise click.ClickException("Hosted resource qualification requires explicit Rust, Tooling and Harness checkouts")
+    rust, tooling, harness = (Path(os.environ[key]).resolve() for key in checkout_keys)
+    layout = replace(build_ci_layout(output_root=output), emule_workspace_root=workspace,
+                     emulebb_rust_repo_root=rust, tooling_repo_root=tooling, tests_repo_root=harness)
+    options = WorkspaceOptions(workspace_root=workspace, output_root=output, workspace_name="ci")
+    _locked("test Rust library container ci", lambda **kwargs: run_library_resource_campaign(
+        kwargs["layout"], archive=archive, library_files=int(library_files),
+        persistence_policy=persistence_policy, hosted=True))(workspace_options=options, layout=layout)
 
 
 @test.command("rust-library-heap-profile")

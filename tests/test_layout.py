@@ -102,7 +102,6 @@ def test_workspace_manifest_uses_json_contract_shape() -> None:
     assert manifest["workspace"]["repos"]["build"] == "..\\..\\repos\\emulebb-build"
     assert manifest["workspace"]["repos"]["ed2k_server"] == "..\\..\\repos\\ed2k-server"
     assert "ed2k_index_server" not in manifest["workspace"]["repos"]
-    assert "goed2k_server" not in manifest["workspace"]["repos"]
     assert manifest["workspace"]["repos"]["amule"] == "..\\..\\repos\\amule"
     assert manifest["workspace"]["repos"]["emule_stock"] == "..\\..\\repos\\emule-stock"
     assert "amutorrent" not in manifest["workspace"]["repos"]
@@ -148,8 +147,10 @@ def test_repo_role_manifest_describes_workspace_repositories() -> None:
     assert repos["emulebb-rust"]["role"] == "headless-rust-client"
     assert repos["emulebb-rust"]["group"] == "product-family"
     assert "qbittorrentbb" not in repos
-    assert "goed2k-server" not in repos
-    assert repos["ed2k-server"]["role"] == "local-ed2k-test-server"
+    local_ed2k_servers = [
+        name for name, repo in repos.items() if repo["role"] == "local-ed2k-test-server"
+    ]
+    assert local_ed2k_servers == ["ed2k-server"]
     assert repos["ed2k-server"]["group"] == "product-family"
     assert repos["amule"]["role"] == "upstream-parity-reference"
     assert repos["amule"]["group"] == "product-family"
@@ -182,7 +183,6 @@ def test_canonical_topology_excludes_retired_repository_names_and_paths() -> Non
 def test_canonical_topology_materializes_ed2k_server_fork_under_repos() -> None:
     repos = {repo.name: repo for repo in canonical_topology().repos}
 
-    assert "goed2k-server" not in repos
     ed2k_server = repos["ed2k-server"]
     assert ed2k_server.url == "https://github.com/emulebb/ed2k-server.git"
     assert ed2k_server.relative_path == "repos\\ed2k-server"
@@ -192,10 +192,9 @@ def test_canonical_topology_materializes_ed2k_server_fork_under_repos() -> None:
     )
 
 
-@pytest.mark.parametrize("profile", ("historical-analysis", "legacy-go-server"))
-def test_canonical_topology_rejects_retired_profiles(profile: str) -> None:
-    with pytest.raises(ValueError, match=f"Unknown workspace profiles: {profile}"):
-        canonical_topology(profiles=(profile,))
+def test_canonical_topology_rejects_unknown_profiles() -> None:
+    with pytest.raises(ValueError, match="Unknown workspace profiles: unknown-profile"):
+        canonical_topology(profiles=("unknown-profile",))
 
 
 def test_public_presence_profile_is_explicit_and_manifested() -> None:

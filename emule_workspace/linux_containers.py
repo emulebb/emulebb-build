@@ -602,17 +602,21 @@ def collect_linux_quality_diagnostics(layout, *, libc: str, architecture: str) -
 
 def build_linux_artifacts(layout, *, libc: str, architecture: str, webui_dist: Path | None = None,
                           release_version: str | None = None, smoke: bool = False, test_scope: str = "portable",
-                          use_ci_image_mirrors: bool = False, release_channel: str | None = None) -> Path:
+                          use_ci_image_mirrors: bool = False, release_channel: str | None = None,
+                          persistence_qualification: bool = False) -> Path:
     """@brief Build and inventory one GNU/musl package using pinned Docker inputs.
 
     Container paths translate valid operator roots; only generated output is
     writable. ARM64 cross-compiles on x64 and runs selected tests under QEMU;
     native CI can execute the full workspace suite with the same recipe.
     """
+    if persistence_qualification and (smoke or release_version is not None or test_scope != "portable"):
+        raise ValueError("Persistence qualification requires a private development archive build")
     with LinuxDocker() as docker:
         archive = _build_linux_artifacts(layout, docker, libc=libc, architecture=architecture,
                                          webui_dist=webui_dist, release_version=release_version, test_scope=test_scope,
-                                         use_ci_image_mirrors=use_ci_image_mirrors, release_channel=release_channel)
+                                         use_ci_image_mirrors=use_ci_image_mirrors, release_channel=release_channel,
+                                         persistence_qualification=persistence_qualification)
     if smoke:
         smoke_linux_archive(layout, archive=archive, libc=libc, architecture=architecture,
                             use_ci_image_mirrors=use_ci_image_mirrors, expected_channel=release_channel)
@@ -836,6 +840,7 @@ def smoke_linux_archive(layout, *, archive: Path, libc: str, architecture: str, 
 
 
 LIBRARY_CONTAINER_SCHEMA = "emulebb.rust-container-library-io.v1"
+PERSISTENCE_ARCHIVE_SCHEMA = "emulebb.rust-persistence-qualification-package.v1"
 
 
 def _inspect_library_volume(docker, volume: str, labels: dict[str, str]) -> None:
@@ -847,7 +852,8 @@ def _inspect_library_volume(docker, volume: str, labels: dict[str, str]) -> None
         raise RuntimeError("Native volume labels or local filesystem authority differ from the campaign receipt")
 
 
-def _library_inputs(layout, archive: Path):
+def _library_inputs(layout, archive: Path, *, persistence_qualification: bool = False,
+                    hosted: bool = False):
     """Admit the current clean archive and all participating source identities."""
     output = layout.output_root.resolve()
     archive = archive.resolve()
@@ -861,15 +867,25 @@ def _library_inputs(layout, archive: Path):
             raise RuntimeError(f"Library campaign requires clean {name} source")
         revisions[name] = git_output(source, "rev-parse", "HEAD").strip()
     manifest = json.loads(archive.with_name(archive.name + ".manifest.json").read_text(encoding="utf-8"))
+    expected_schema = PERSISTENCE_ARCHIVE_SCHEMA if persistence_qualification else "emulebb.rust.package/2"
+    if manifest.get("schema") != expected_schema:
+        raise RuntimeError("Archive qualification flavor does not match the selected persistence policy")
     version = manifest.get("version")
     with archive.open("rb") as stream:
         archive_sha = hashlib.file_digest(stream, "sha256").hexdigest()
-    if (manifest.get("schema") != "emulebb.rust.package/2" or not isinstance(version, str) or not version
+    if (not isinstance(version, str) or not version
             or archive.name != f"emulebb-rust-v{version}-linux-amd64-gnu.tar.zst"
             or manifest.get("asset") != archive.name or manifest.get("target") != "x86_64-unknown-linux-gnu"
             or manifest.get("sha256") != archive_sha or manifest.get("sourceDirty") is not False
             or manifest.get("source", {}).get("emulebbRust", {}).get("commit") != revisions["rust"]):
         raise RuntimeError("Library campaign requires the exact current clean GNU/AMD64 archive")
+    if hosted:
+        from .release import _assert_emulebb_rust_hosted_artifact
+
+        _assert_emulebb_rust_hosted_artifact(manifest)
+        for name, key in (("builder", "emulebbBuild"), ("tooling", "emulebbTooling")):
+            if manifest.get("source", {}).get(key, {}).get("commit") != revisions[name]:
+                raise RuntimeError(f"Hosted library archive used a different {name} checkout")
     return output, archive, sources, revisions, version, archive_sha
 
 
@@ -886,13 +902,26 @@ def _library_runtime(docker, reports: Path, *, heap_profile: bool = False):
 
 
 def run_library_resource_campaign(layout, *, archive: Path, library_files: int = 100_000,
-                                  wsl_distro: str = "Ubuntu") -> Path:
+                                  wsl_distro: str = "Ubuntu", persistence_policy: str | None = None,
+                                  larger_host: bool = False, hosted: bool = False) -> Path:
     """Run an approved physical-library/history tier in its measured native budget."""
     if library_files not in (50_000, 100_000):
         raise ValueError("library capacity must be 50000 or 100000 files")
+    if persistence_policy not in (None, "adaptive", "fixed", "scaled-bytes", "candidate-eight"):
+        raise ValueError("Unknown persistence qualification policy")
+    if larger_host and (persistence_policy is None or library_files != 100_000):
+        raise ValueError("The larger host comparison requires a policy and the 100000-file fixture")
+    if hosted and (larger_host or persistence_policy not in ("adaptive", "fixed")):
+        raise ValueError("Hosted library qualification requires a one-CPU comparison policy")
     memory_bytes = (512 if library_files == 50_000 else 1024) * 1024 * 1024
+    cpus = 1
+    if larger_host:
+        memory_bytes = 4 * 1024 * 1024 * 1024
+        cpus = 8
     capacity = {"libraryFiles": library_files, "memoryBytes": memory_bytes, "retainedJobs": 100_000}
-    output, archive, sources, revisions, version, archive_sha = _library_inputs(layout, archive)
+    output, archive, sources, revisions, version, archive_sha = _library_inputs(
+        layout, archive, persistence_qualification=persistence_policy is not None,
+        **({"hosted": True} if hosted else {}))
     run_id = uuid4().hex
     reports = output / "reports/linux-containers/library" / run_id
     reports.mkdir(parents=True)
@@ -905,6 +934,9 @@ def run_library_resource_campaign(layout, *, archive: Path, library_files: int =
               "sourceRevisions": revisions, "archiveSha256": archive_sha,
               "volume": {"name": volume, "labels": labels, "retained": False},
               "container": {}, "initializationContainer": {}, "inputCheckContainer": {}, "workloadQualified": False}
+    if persistence_policy is not None:
+        report["persistencePolicy"] = persistence_policy
+        report["cpuBudget"] = cpus
     receipt.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     try:
         harness = _runtime_source_snapshot(layout, reports)
@@ -954,7 +986,7 @@ def run_library_resource_campaign(layout, *, archive: Path, library_files: int =
             mounts.extend(source_mounts)
             command = ["--rm", "--platform", "linux/amd64", "--user", "65534:65534", "--cap-drop", "ALL",
                        "--security-opt", "no-new-privileges", "--network", "none", "--cgroupns", "private",
-                       "--memory", str(memory_bytes), "--memory-swap", str(memory_bytes), "--cpus", "1", *mounts,
+                       "--memory", str(memory_bytes), "--memory-swap", str(memory_bytes), "--cpus", str(cpus), *mounts,
                        "--env", "EMULEBB_WORKSPACE_ROOT=/workspace", "--env", "EMULEBB_WORKSPACE_OUTPUT_ROOT=/output",
                        "--env", RUNTIME_OPENAPI_ENV,
                        "--env", f"TMPDIR={native}/tmp", "--env", "GIT_CONFIG_COUNT=2",
@@ -966,10 +998,18 @@ def run_library_resource_campaign(layout, *, archive: Path, library_files: int =
                        "--source-sha", revisions["rust"], "--version", version,
                        "--native-root", native, "--report-root", report_root,
                        "--library-files", str(library_files)]
+            if persistence_policy is not None:
+                command.extend(("--persistence-policy", persistence_policy))
+            if larger_host:
+                command.append("--larger-host")
+            if hosted:
+                command.append("--hosted-disk-preflight")
             run_owned_container(docker, command, reports / "campaign.log", timeout=4 * 60 * 60,
                                 ownership=report["container"])
             result = json.loads((reports / "container-result.json").read_text(encoding="utf-8"))
             report["campaign"] = result
+            if hosted and result.get("hostedDiskPreflight", {}).get("admitted") is not True:
+                raise RuntimeError("Hosted campaign did not prove disk admission")
             campaign_path = result.get("campaignReport")
             if not isinstance(campaign_path, str) or not campaign_path.startswith(report_root + "/campaign/"):
                 raise RuntimeError("Library campaign report escaped its managed report directory")
@@ -993,6 +1033,13 @@ def run_library_resource_campaign(layout, *, archive: Path, library_files: int =
                     or result.get("qualificationScope", {}).get("containerLimitsEnforced") is not True
                     or report["container"].get("absent") is not True):
                 raise RuntimeError("Library workload, kernel budget or owned container cleanup was not proved")
+            if persistence_policy is not None:
+                selection = result.get("persistencePolicy", {})
+                observed = selection.get("observed", {})
+                if (selection.get("requested") != persistence_policy or selection.get("verified") is not True
+                        or observed.get("policy") != persistence_policy
+                        or not isinstance(selection.get("usage"), dict)):
+                    raise RuntimeError("The receiver did not prove the selected persistence policy and usage")
         for name, source in sources.items():
             if (git_output(source, "rev-parse", "HEAD").strip() != revisions[name]
                     or git_output(source, "status", "--porcelain").strip()):
@@ -1134,7 +1181,8 @@ def _build_linux_artifacts(layout, docker: LinuxDocker, *, libc: str, architectu
                            use_ci_image_mirrors: bool = False,
                            release_channel: str | None = None,
                            quality_diagnostics_only: bool = False,
-                           profile_scratch_proof: tuple[Path, dict] | None = None) -> Path:
+                           profile_scratch_proof: tuple[Path, dict] | None = None,
+                           persistence_qualification: bool = False) -> Path:
     from . import release
     from .workstreams import _safe_path
     if libc not in RUST_IMAGES or architecture not in {"amd64", "arm64"}:
@@ -1152,12 +1200,18 @@ def _build_linux_artifacts(layout, docker: LinuxDocker, *, libc: str, architectu
         raise RuntimeError("Linux packaging requires a valid release version")
     provenance = release._emulebb_rust_package_provenance(layout, rust)
     source_revision = provenance["source"]["emulebbRust"]["commit"]
-    channel = _linux_release_channel(libc=libc, version=version, source=source_revision, requested=release_channel)
+    channel = ("development" if persistence_qualification else
+               _linux_release_channel(libc=libc, version=version, source=source_revision, requested=release_channel))
     with (rust / "rust-toolchain.toml").open("rb") as stream:
         if tomllib.load(stream)["toolchain"]["channel"] != "1.98.1":
             raise RuntimeError("Update the pinned Linux builder images with the Rust toolchain")
     target = f"{'x86_64' if architecture == 'amd64' else 'aarch64'}-unknown-linux-{libc}"
     engine_arch = docker.run("version", "--format", "{{.Server.Arch}}", capture=True).stdout.strip()
+    if persistence_qualification and (
+        (libc, architecture, engine_arch) != ("gnu", "amd64", "amd64")
+        or release_channel is not None or use_ci_image_mirrors
+    ):
+        raise RuntimeError("Persistence qualification requires native GNU AMD64 development packaging")
     if release_channel is not None and (architecture != engine_arch or test_scope != "full"):
         raise RuntimeError("A local musl release requires native Docker and the full workspace test scope")
     if profile_scratch_proof is not None and (libc, architecture, engine_arch) != ("gnu", "amd64", "amd64"):
@@ -1165,6 +1219,10 @@ def _build_linux_artifacts(layout, docker: LinuxDocker, *, libc: str, architectu
     hosted_environment = _hosted_linux_environment(architecture, engine_arch)
     base, build_arch, cross = build_configuration(libc, architecture, engine_arch, use_ci_image_mirrors=use_ci_image_mirrors)
     test_plan = linux_test_plan(test_scope, cross=cross, rust_root=rust)
+    if persistence_qualification:
+        test_plan.append(("persistence-qualification-tests", [
+            "-p", "emulebb-core", "--features", "persistence-qualification", "--lib", "download_admission::tests",
+        ]))
     quality_plan = linux_quality_plan(rust, target, diagnostics_only=quality_diagnostics_only) if test_scope == "full" else []
     user = _builder_user(docker)
     uid, gid = user.split(":")
@@ -1188,7 +1246,9 @@ def _build_linux_artifacts(layout, docker: LinuxDocker, *, libc: str, architectu
                "--build-arg", f"CROSS_TARGET={target if cross else ''}",
                "--build-arg", f"BUILD_UID={uid}", "--build-arg", f"BUILD_GID={gid}",
                "--tag", builder, docker.path(context))
-    if release_channel is None:
+    if persistence_qualification:
+        root = output / "packages/rust-linux-persistence-qualification" / source_revision
+    elif release_channel is None:
         root = output / "packages/rust-linux" / version / f"{libc}-{architecture}"
     else:
         root = output / "packages/rust-linux-release" / f"{libc}-{architecture}" / f"rust-v{version}"
@@ -1264,6 +1324,8 @@ def _build_linux_artifacts(layout, docker: LinuxDocker, *, libc: str, architectu
     command = ["run", *cargo, "build", "--locked", "--release",
                "--target", target, "-p", "emulebb-daemon", "--bin", "emulebb-rust",
                "--bin", "emulebb-profile-init"]
+    if persistence_qualification:
+        command.extend(("--features", "persistence-qualification"))
     log = log_root / "build.log"
     print(f"Building Linux {architecture}/{libc}; log: {log}", flush=True)
     run_owned_container(docker, command[1:], log, timeout=7200)
@@ -1353,9 +1415,11 @@ def _build_linux_artifacts(layout, docker: LinuxDocker, *, libc: str, architectu
                 "files": release._staged_package_file_hashes(stage),
                 "pathMapping": {"source": "/source", "output": "/output", "cargoTarget": target_root}}
     manifest_path = root / f"{archive.name}.manifest.json"
+    if persistence_qualification:
+        manifest["schema"] = PERSISTENCE_ARCHIVE_SCHEMA
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     deb_files = ()
-    if libc == "gnu":
+    if libc == "gnu" and not persistence_qualification:
         deb_files = _package_gnu_deb(layout, docker, root=root, stage=stage, version=version,
                                      architecture=architecture, build_arch=build_arch,
                                      builder=builder, user=user, mounts=mounts, manifest=manifest, log_root=log_root)
