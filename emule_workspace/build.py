@@ -861,9 +861,13 @@ def build_emulebb_rust_webui(session: BuildSession, repo_root: Path, *, runtime_
         raise RuntimeError("build clients --client emulebb-rust requires Node npm on PATH to build the WebUI.")
 
     webui_build_parent = session.layout.output_build_root / "emulebb-rust"
-    source_build_root = webui_build_parent / "webui-source"
+    source_stage = webui_build_parent / "webui-source"
+    source_build_root = source_stage / "webui"
     build_root = webui_build_parent / "webui-dist"
-    remove_tree_if_present(source_build_root)
+    # WHY: The WebUI type checker resolves a shared settings fixture relative
+    # to webui/tests. Preserve the checkout layout inside the owned stage.
+    settings_fixture = Path("crates/emulebb-settings/tests/fixtures/default-settings.json")
+    remove_tree_if_present(source_stage)
     remove_tree_if_present(build_root)
     webui_build_parent.mkdir(parents=True, exist_ok=True)
     shutil.copytree(
@@ -871,6 +875,9 @@ def build_emulebb_rust_webui(session: BuildSession, repo_root: Path, *, runtime_
         source_build_root,
         ignore=shutil.ignore_patterns("node_modules", "dist", "test-results"),
     )
+    staged_fixture = source_stage / settings_fixture
+    staged_fixture.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(repo_root / settings_fixture, staged_fixture)
     log_path = session.log_directory / f"client-emulebb-rust-webui-{session.options.platform.lower()}.log"
     npm_command = str(npm_path)
     commands = (
