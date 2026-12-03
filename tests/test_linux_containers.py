@@ -1188,11 +1188,30 @@ def library_container_inputs(tmp_path, monkeypatch):
     return layout, archive, digest
 
 
-@pytest.mark.parametrize("library_files", [50_000, 100_000])
-@pytest.mark.parametrize("fault", ["none", "kernel", "cleanup", "partial-campaign", "source-drift", "wrong-tier", "wrong-files", "wrong-jobs"])
-def test_library_campaign_requires_full_workload_budget_cleanup_and_frozen_source(library_container_inputs, monkeypatch, fault, library_files):
+@pytest.mark.parametrize(("fault", "library_files", "policy", "larger_host"), [
+    (fault, files, None, False)
+    for files in (50_000, 100_000)
+    for fault in ("none", "kernel", "cleanup", "partial-campaign", "source-drift", "wrong-tier", "wrong-files", "wrong-jobs")
+] + [
+    ("none", 50_000, "fixed", False),
+    ("none", 100_000, "candidate-eight", True),
+    ("wrong-policy", 100_000, "scaled-bytes", True),
+])
+def test_library_campaign_requires_full_workload_budget_cleanup_and_frozen_source(
+    library_container_inputs, monkeypatch, fault, library_files, policy, larger_host,
+):
     layout, archive, digest = library_container_inputs
-    memory_bytes = (512 if library_files == 50_000 else 1024) * 1024 * 1024
+    if policy is not None:
+        with pytest.raises(RuntimeError, match="Archive qualification flavor"):
+            linux_containers._library_inputs(layout, archive, persistence_qualification=True)
+        manifest_path = archive.with_name(archive.name + ".manifest.json")
+        manifest = json.loads(manifest_path.read_text())
+        manifest["schema"] = linux_containers.PERSISTENCE_ARCHIVE_SCHEMA
+        manifest_path.write_text(json.dumps(manifest))
+        with pytest.raises(RuntimeError, match="Archive qualification flavor"):
+            linux_containers._library_inputs(layout, archive)
+    memory_mib = 4096 if larger_host else 512 if library_files == 50_000 else 1024
+    memory_bytes = memory_mib * 1024 * 1024
     capacity = {"libraryFiles": library_files, "memoryBytes": memory_bytes, "retainedJobs": 100_000}
     commands = []
     revisions = 0
@@ -1231,16 +1250,22 @@ def test_library_campaign_requires_full_workload_budget_cleanup_and_frozen_sourc
             "acceptance": {"ok": True}, "qualificationScope": {"fullCampaign": fault != "partial-campaign",
                 "physicalLibrary": True, "initialPayloadHashing": True, "containerLimitsEnforced": True,
                 "downloadHistory": "metadata-only"}}))
-        (host / "container-result.json").write_text(json.dumps({"status": "passed", "capacityTarget": capacity, "sourceSha": "a" * 40,
+        result = {"status": "passed", "capacityTarget": capacity, "sourceSha": "a" * 40,
             "archiveSha256": digest, "acceptance": {"ok": True}, "campaignReport": root + "/campaign/full.json",
-            "qualificationScope": {"containerLimitsEnforced": fault != "kernel"}}))
+            "qualificationScope": {"containerLimitsEnforced": fault != "kernel"}}
+        if policy is not None:
+            result["persistencePolicy"] = {"requested": policy, "verified": True,
+                                           "observed": {"policy": "adaptive" if fault == "wrong-policy" else policy}}
+        (host / "container-result.json").write_text(json.dumps(result))
         return ""
     monkeypatch.setattr(linux_containers, "run_owned_container", owned)
+    options = {"archive": archive, "library_files": library_files,
+               "persistence_policy": policy, "larger_host": larger_host}
     if fault == "none":
-        receipt = linux_containers.run_library_resource_campaign(layout, archive=archive, library_files=library_files)
+        receipt = linux_containers.run_library_resource_campaign(layout, **options)
     else:
-        with pytest.raises(RuntimeError, match="not proved|changed during"):
-            linux_containers.run_library_resource_campaign(layout, archive=archive, library_files=library_files)
+        with pytest.raises(RuntimeError, match="not proved|changed during|did not prove"):
+            linux_containers.run_library_resource_campaign(layout, **options)
         receipt = next((layout.output_root / "reports/linux-containers/library").glob("*/report.json"))
     result = json.loads(receipt.read_text())
     assert result["workloadQualified"] is (fault == "none")
@@ -1253,8 +1278,14 @@ def test_library_campaign_requires_full_workload_budget_cleanup_and_frozen_sourc
         assert "EMULEBB_WORKSPACE_OUTPUT_ROOT=/output" in command
     for option, value in (("--memory", str(memory_bytes)), ("--memory-swap", str(memory_bytes)),
                           ("--library-files", str(library_files)),
-                          ("--cpus", "1"), ("--user", "65534:65534"), ("--network", "none"), ("--cgroupns", "private")):
+                          ("--cpus", "8" if larger_host else "1"), ("--user", "65534:65534"),
+                          ("--network", "none"), ("--cgroupns", "private")):
         assert arguments[arguments.index(option) + 1] == value
+    assert ("--larger-host" in arguments) is larger_host
+    if policy is None:
+        assert "--persistence-policy" not in arguments
+    else:
+        assert arguments[arguments.index("--persistence-policy") + 1] == policy
     assert "--tmpfs" not in arguments
     assert any("type=volume" in value for value in arguments)
     assert sum("readonly" in value for value in arguments) == 3

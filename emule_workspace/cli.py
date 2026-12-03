@@ -2740,18 +2740,21 @@ def smoke_emulebb_rust_linux(*, archive: Path, libc: str, architecture: str, exp
 @click.option("--release-channel", type=click.Choice(["nightly"]),
               help="Build a source-bound local musl release artifact with --test-scope full.")
 @click.option("--smoke", is_flag=True, help="Run the shared non-root runtime and local-transfer gate.")
+@click.option("--persistence-qualification", is_flag=True,
+              help="Build a local GNU amd64 archive for persistence-policy comparisons.")
 @click.option("--test-scope", type=click.Choice(["portable", "full"]), default="portable", show_default=True,
               help="Full compiles every test; native CPUs execute the workspace, cross CPUs execute portable libraries.")
 def package_emulebb_rust_linux(*, libc: str, architecture: str, webui_dist: Path | None,
                               release_version: str | None, release_channel: str | None, smoke: bool, test_scope: str,
-                              workspace_options: WorkspaceOptions, layout) -> None:
+                              persistence_qualification: bool, workspace_options: WorkspaceOptions, layout) -> None:
     """Build a verified native GNU/musl archive through Linux/WSL Docker."""
     from .linux_containers import build_linux_artifacts
 
     def package(**kwargs: Any) -> None:
         build_linux_artifacts(kwargs["layout"], libc=libc, architecture=architecture,
                               webui_dist=webui_dist, release_version=release_version, smoke=smoke,
-                              test_scope=test_scope, release_channel=release_channel)
+                              test_scope=test_scope, release_channel=release_channel,
+                              persistence_qualification=persistence_qualification)
 
     _locked("package emulebb-rust linux", package)(workspace_options=workspace_options, layout=layout)
 
@@ -2840,13 +2843,17 @@ def linux_containers(*, wsl_distro: str, setup_arm64: bool, resource_budget: boo
 @click.option("--archive", type=click.Path(path_type=Path), required=True)
 @click.option("--library-files", type=click.Choice(["50000", "100000"]), default="100000", show_default=True)
 @click.option("--wsl-distro", default="Ubuntu", show_default=True)
+@click.option("--persistence-policy", type=click.Choice(["adaptive", "fixed", "scaled-bytes", "candidate-eight"]))
+@click.option("--larger-host", is_flag=True, help="Use 4 GiB and eight CPUs for a persistence comparison.")
 def test_rust_library_container(*, archive: Path, library_files: str, wsl_distro: str,
+                               persistence_policy: str | None, larger_host: bool,
                                workspace_options: WorkspaceOptions, layout) -> None:
     """Qualify 50k files/512 MiB or 100k files/1 GiB, each with 100k retained jobs."""
     from .linux_containers import run_library_resource_campaign
 
     _locked("test Rust library container", lambda **kwargs: run_library_resource_campaign(
-        kwargs["layout"], archive=archive, library_files=int(library_files), wsl_distro=wsl_distro))(
+        kwargs["layout"], archive=archive, library_files=int(library_files), wsl_distro=wsl_distro,
+        persistence_policy=persistence_policy, larger_host=larger_host))(
             workspace_options=workspace_options, layout=layout)
 
 
