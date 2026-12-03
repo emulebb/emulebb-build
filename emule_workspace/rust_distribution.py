@@ -545,10 +545,10 @@ def prepare_nas_template(output: Path, version: str, image: str) -> Path:
     return folder
 
 
-def prepare_beta3_distribution(
+def prepare_release_distribution(
     output: Path, release_dir: Path, candidate_sha256: str, lane: str, architecture: str | None,
 ) -> Path:
-    """Stage one optional lane from a verified release assembly for later qualification."""
+    """Stage one optional lane from a verified Nightly or Beta 3 assembly."""
     from .release_candidate import CANDIDATE_FORMAT_VERSION
     from .release import _is_release_version
 
@@ -562,15 +562,18 @@ def prepare_beta3_distribution(
     candidate = json.loads(candidate_bytes)
     version = candidate["releaseVersion"]
     source = candidate["source"]["emulebbRust"]
+    channel = candidate["channel"]
+    nightly_source = version.rpartition(".g")[2]
+    nightlies = channel == "nightly" and ".nightly." in version and source.startswith(nightly_source)
+    beta3 = channel == "candidate" and re.fullmatch(r"\d+\.\d+\.\d+-beta\.3", version) is not None
     if (
         candidate["formatVersion"] != CANDIDATE_FORMAT_VERSION
-        or candidate["channel"] != "candidate"
+        or not (nightlies or beta3)
         or not _is_release_version(version)
-        or not re.fullmatch(r"\d+\.\d+\.\d+-beta\.3", version)
         or not re.fullmatch(r"[0-9a-f]{40}", source)
         or manifests[0].name != f"emulebb-rust-v{version}-candidate-manifest.json"
     ):
-        raise ValueError("Select an unpublished Beta 3 candidate.")
+        raise ValueError("Select a source-bound Nightly or an unpublished Beta 3 candidate.")
 
     stem = f"emulebb-rust-v{version}"
     inventory = {record["name"]: record for record in candidate["artifacts"]}
@@ -608,7 +611,7 @@ def prepare_beta3_distribution(
         (folder / "scoop").rmdir()
     elif lane == "nas" and architecture is None:
         alpine = candidate["images"]["alpine"]
-        if set(alpine["platforms"]) != {"amd64", "arm64"}:
+        if set(alpine["platforms"]) != {"linux/amd64", "linux/arm64"}:
             raise ValueError("NAS needs verified Alpine amd64 and arm64 image evidence.")
         image = f"ghcr.io/emulebb/emulebb-rust@{alpine['ociManifestDigest']}"
         folder = prepare_nas_template(output, version, image)

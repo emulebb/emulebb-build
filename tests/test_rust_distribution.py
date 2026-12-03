@@ -62,12 +62,15 @@ def test_linux_candidate_versions_and_nas_digest(tmp_path):
     assert config["services"]["emulebb-rust"]["ports"][0] == "127.0.0.1:20017:20017/tcp"
 
 
-def test_beta3_distribution_uses_only_selected_assembly(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("version", "channel"), [
+    ("0.1.0-beta.3", "candidate"),
+    ("0.1.0-beta.2.nightly.20261130.gaaaaaaaa", "nightly"),
+])
+def test_distribution_uses_only_selected_assembly(tmp_path, monkeypatch, version, channel):
     from emule_workspace.release_candidate import CANDIDATE_FORMAT_VERSION
 
     release_dir = tmp_path / "assembled"
     release_dir.mkdir()
-    version = "0.1.0-beta.3"
     stem = f"emulebb-rust-v{version}"
     source = "a" * 40
     for arch in ("x64", "arm64"):
@@ -90,21 +93,21 @@ def test_beta3_distribution_uses_only_selected_assembly(tmp_path, monkeypatch):
     selected = release_dir / f"{stem}-candidate-manifest.json"
     selected.write_text(json.dumps({
         "formatVersion": CANDIDATE_FORMAT_VERSION, "releaseVersion": version,
-        "channel": "candidate", "source": {"emulebbRust": source},
+        "channel": channel, "source": {"emulebbRust": source},
         "artifacts": [
             {"name": path.name, "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
              "sizeBytes": path.stat().st_size}
             for path in release_dir.iterdir()
         ],
-        "images": {"alpine": {"platforms": {"amd64": {}, "arm64": {}},
+        "images": {"alpine": {"platforms": {"linux/amd64": {}, "linux/arm64": {}},
                               "ociManifestDigest": "sha256:" + "b" * 64}},
     }), encoding="utf-8")
     digest = hashlib.sha256(selected.read_bytes()).hexdigest()
     monkeypatch.setattr(release, "_assert_emulebb_rust_package_contents", lambda *_: None)
 
     with pytest.raises(ValueError, match="selected SHA-256"):
-        rust_distribution.prepare_beta3_distribution(tmp_path, release_dir, "0" * 64, "nas", None)
-    scoop = rust_distribution.prepare_beta3_distribution(tmp_path, release_dir, digest, "scoop", None)
+        rust_distribution.prepare_release_distribution(tmp_path, release_dir, "0" * 64, "nas", None)
+    scoop = rust_distribution.prepare_release_distribution(tmp_path, release_dir, digest, "scoop", None)
     manifest = json.loads((scoop / f"{stem}-scoop.json").read_text())
     assert manifest["architecture"]["arm64"]["hash"] == hashlib.sha256(b"arm64").hexdigest()
     receipt = json.loads((scoop / "distribution.json").read_text())
@@ -113,7 +116,7 @@ def test_beta3_distribution_uses_only_selected_assembly(tmp_path, monkeypatch):
     assert receipt["status"] == "candidate"
     assert [item["name"] for item in receipt["artifacts"]] == [f"{stem}-scoop.json"]
 
-    nas = rust_distribution.prepare_beta3_distribution(tmp_path, release_dir, digest, "nas", None)
+    nas = rust_distribution.prepare_release_distribution(tmp_path, release_dir, digest, "nas", None)
     with zipfile.ZipFile(nas / f"{stem}-nas-compose.zip") as bundle:
         compose = yaml.safe_load(bundle.read("compose.yaml"))
         assert compose["services"]["emulebb-rust"]["image"].endswith("@sha256:" + "b" * 64)
@@ -128,7 +131,7 @@ def test_beta3_distribution_uses_only_selected_assembly(tmp_path, monkeypatch):
     monkeypatch.setattr(rust_distribution.subprocess, "run", lambda *args, **kwargs: None)
     monkeypatch.setattr(release, "_validate_emulebb_rust_linux_metadata", lambda *_: None)
     monkeypatch.setattr(rust_distribution, "build_rpm", build_fixture)
-    fedora = rust_distribution.prepare_beta3_distribution(tmp_path, release_dir, digest, "fedora", "x86_64")
+    fedora = rust_distribution.prepare_release_distribution(tmp_path, release_dir, digest, "fedora", "x86_64")
     package = f"{stem}-linux-x86_64.rpm"
     metadata = json.loads((fedora / f"{package}.manifest.json").read_text())
     assert metadata["derivedFrom"]["asset"] == deb.name
@@ -137,7 +140,7 @@ def test_beta3_distribution_uses_only_selected_assembly(tmp_path, monkeypatch):
 
     (release_dir / f"{stem}-windows-x64.zip").write_bytes(b"changed")
     with pytest.raises(ValueError, match="inventory does not match"):
-        rust_distribution.prepare_beta3_distribution(tmp_path, release_dir, digest, "scoop", None)
+        rust_distribution.prepare_release_distribution(tmp_path, release_dir, digest, "scoop", None)
 
 
 def test_macos_deployment_target_accepts_legacy_and_current_load_commands():
