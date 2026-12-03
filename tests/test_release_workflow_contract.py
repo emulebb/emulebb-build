@@ -62,6 +62,37 @@ def test_nightly_requires_distribution_uses_and_checkout_to_advance_together():
         check_nightly(workflow)
 
 
+def test_candidate_assembly_requires_the_declared_conditional_readers():
+    workflow = draft_release()
+    workflow["env"] = {
+        "EMULEBB_RELEASE_VALIDATOR_REF": "a" * 40,
+        "EMULEBB_APK_BUILD_REF": "b" * 40,
+        "EMULEBB_OPTIONAL_REHEARSAL_BUILDER_REF": "c" * 40,
+    }
+    workflow["on"]["workflow_call"] = {"inputs": {"rehearse_optional_distributions": {"type": "boolean"}}}
+    with pytest.raises(RuntimeError, match="missing emulebb-apk-build support checkout"):
+        check_workflow(workflow)
+
+    steps = workflow["jobs"]["assemble-candidate"]["steps"]
+    for path, pin, condition in (
+        ("emulebb-apk-build", "EMULEBB_APK_BUILD_REF", "inputs.channel == 'nightly'"),
+        ("optional-release-reader", "EMULEBB_OPTIONAL_REHEARSAL_BUILDER_REF",
+         "inputs.rehearse_optional_distributions"),
+    ):
+        steps.append({"uses": "actions/checkout@fixture", "if": "${{ " + condition + " }}", "with": {
+            "repository": "emulebb/emulebb-build", "path": path, "ref": "${{ env." + pin + " }}",
+            "persist-credentials": False,
+        }})
+    check_workflow(workflow)
+
+    steps[-2]["with"]["ref"] = "${{ env.EMULEBB_RELEASE_VALIDATOR_REF }}"
+    steps[-1].pop("if")
+    with pytest.raises(RuntimeError) as error:
+        check_workflow(workflow)
+    assert "emulebb-apk-build must check out emulebb/emulebb-build at EMULEBB_APK_BUILD_REF" in str(error.value)
+    assert "optional-release-reader must use its declared condition" in str(error.value)
+
+
 def test_existing_apk_admission_cannot_be_removed_from_a_proposed_workflow():
     workflow = draft_release()
     with pytest.raises(RuntimeError, match="android-apk-qualification: missing dependencies android-apk-admission"):
