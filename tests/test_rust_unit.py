@@ -61,7 +61,8 @@ def test_rust_unit_prunes_runnable_cargo_artifacts_even_after_failure(
     monkeypatch.setattr(test_runs, "ensure_rust_source_cache", lambda selected, **kwargs: guarded.append((selected, kwargs)))
     monkeypatch.setattr(test_runs, "_workspace_env", lambda _layout: protected)
 
-    options = {"test_filter": "tests::download_endgame", "nocapture": True} if diagnostic else {}
+    options = {"features": ("packet-diagnostics", "persistence-qualification"),
+               "test_filter": "tests::download_endgame", "nocapture": True} if diagnostic else {}
     if fail:
         with pytest.raises(RuntimeError, match="test failure"):
             test_runs.invoke_rust_unit_tests(layout, package="emulebb-core", **options)
@@ -70,7 +71,8 @@ def test_rust_unit_prunes_runnable_cargo_artifacts_even_after_failure(
 
     expected = ["cargo", "test", "--locked", "-p", "emulebb-core"]
     if diagnostic:
-        expected.extend(["--", "--nocapture", "--", "tests::download_endgame"])
+        expected.extend(["--features=packet-diagnostics,persistence-qualification",
+                         "--", "--nocapture", "--", "tests::download_endgame"])
     assert calls == [expected]
     assert guarded == [(layout, {"prefetch": True})]
     assert not executable.exists()

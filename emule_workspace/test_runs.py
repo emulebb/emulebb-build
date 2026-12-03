@@ -1404,7 +1404,7 @@ def invoke_rust_release_package(
 
 def invoke_rust_unit_tests(
     layout: WorkspaceLayout, *, package: str | None = None, refresh_workspace_lock: bool = False,
-    test_filter: str | None = None, nocapture: bool = False,
+    features: tuple[str, ...] = (), test_filter: str | None = None, nocapture: bool = False,
 ) -> None:
     """Run Rust tests with per-run scratch, preserving it only for diagnosis."""
     from uuid import uuid4
@@ -1416,6 +1416,8 @@ def invoke_rust_unit_tests(
         args.extend(["-p", package])
     else:
         args.append("--workspace")
+    if features:
+        args.append("--features=" + ",".join(features))
     if test_filter is not None or nocapture:
         args.append("--")
         if nocapture:
