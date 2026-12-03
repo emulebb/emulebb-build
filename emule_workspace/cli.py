@@ -2684,6 +2684,27 @@ def prepare_rust_nas_template(*, release_version: str, image: str, workspace_opt
     _locked("prepare-rust-nas-template", prepare)(workspace_options=workspace_options, layout=layout)
 
 
+@main.command("prepare-rust-beta3-distribution")
+@click.option("--release-dir", required=True, type=click.Path(path_type=Path, exists=True, file_okay=False))
+@click.option("--candidate-sha256", required=True, help="Digest of the verified release candidate manifest.")
+@click.option("--lane", required=True, type=click.Choice(["scoop", "fedora", "nas"]))
+@click.option("--architecture", type=click.Choice(["x86_64", "aarch64"]), help="Native Fedora architecture.")
+@_common_options
+def prepare_rust_beta3_distribution(
+    *, release_dir: Path, candidate_sha256: str, lane: str, architecture: str | None,
+    workspace_options: WorkspaceOptions, layout,
+) -> None:
+    """Prepare an optional distribution from an exact unpublished Beta 3 assembly."""
+    from .rust_distribution import prepare_beta3_distribution
+
+    def prepare(**kwargs):
+        print(prepare_beta3_distribution(
+            kwargs["layout"].output_root, release_dir, candidate_sha256, lane, architecture,
+        ))
+
+    _locked("prepare-rust-beta3-distribution", prepare)(workspace_options=workspace_options, layout=layout)
+
+
 @main.command("verify-rust-android-reproduction")
 @click.option("--unsigned", required=True, type=click.Path(path_type=Path, exists=True, dir_okay=False))
 @click.option("--upstream", required=True, type=click.Path(path_type=Path, exists=True, dir_okay=False))
