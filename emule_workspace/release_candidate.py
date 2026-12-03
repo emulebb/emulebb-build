@@ -6,6 +6,8 @@ from dataclasses import dataclass, replace
 import json
 from pathlib import Path
 import re
+import shutil
+from tempfile import NamedTemporaryFile
 
 from .image_security import TRIVY_IMAGE, _material_commits, _verify_spdx_architecture
 from .linux_containers import validate_elf_audit
@@ -29,6 +31,12 @@ PROOF_SUFFIXES = (
     "-scanner.txt", ".sbom.spdx.json", ".vulnerabilities.txt",
 )
 ArchiveIdentity = Callable[[Path], tuple[str, dict[str, dict[str, str]]]]
+OPTIONAL_DISTRIBUTION_CHECKS = {
+    "fedora": ("dnf-install", "authenticated-webui", "verified-transfer", "clean-shutdown", "remove-preserves-profile"),
+    "nas": ("compose-start", "authenticated-webui", "non-root", "read-only-share", "verified-transfer", "persistent-restart"),
+    "scoop": ("install", "external-profile", "daemon-start", "update", "rollback", "remove-preserves-profile"),
+}
+OPTIONAL_DISTRIBUTION_SCHEMA = "emulebb.rust.optional-distribution/1"
 
 
 def _object(value: object, label: str) -> dict:
@@ -413,6 +421,173 @@ def _sums(root: Path, name: str, members: set[str]) -> None:
         raise RuntimeError(f"Checksum inventory does not match its exact public files: {name}")
 
 
+def _distribution_files(context: CandidateContext, lane: str) -> tuple[str, dict[str, tuple[str, str]], set[str]]:
+    """Return the fixed receipt, source-input and public payload names for one lane."""
+    stem = context.stem
+    receipt = f"{stem}-distribution-{lane}.json"
+    if lane == "fedora":
+        inputs = {
+            arch: (f"{stem}-linux-{deb_arch}.deb", f"{stem}-linux-{arch}.rpm")
+            for arch, deb_arch in (("x86_64", "amd64"), ("aarch64", "arm64"))
+        }
+        sidecars = {asset + suffix for _, asset in inputs.values()
+                    for suffix in (".manifest.json", ".sbom.spdx.json")}
+        sidecars.update(f"{stem}-distribution-fedora-{arch}-smoke.json" for arch in inputs)
+    elif lane == "nas":
+        inputs = {arch: (f"{image_prefix(context.version, 'alpine')}-multiarch.oci.digest",
+                         f"{stem}-nas-compose.zip") for arch in ("amd64", "arm64")}
+        sidecars = set()
+    else:
+        inputs = {arch: (f"{stem}-windows-{arch}.zip", f"{stem}-scoop.json")
+                  for arch in ("x64", "arm64")}
+        sidecars = set()
+    return receipt, inputs, {asset for _, asset in inputs.values()} | sidecars
+
+
+def _regular_artifact(root: Path, name: str) -> Path:
+    path = root / name
+    if path.is_symlink() or not path.is_file():
+        raise RuntimeError(f"Optional distribution requires a regular file named {name}")
+    return path
+
+
+def _distribution_evidence(root: Path, core: Path, context: CandidateContext, lane: str) -> tuple[dict, set[str]]:
+    receipt, inputs, files = _distribution_files(context, lane)
+    data = _read(_regular_artifact(root, receipt))
+    _hosted(data, context, f"{lane} distribution")
+    _fields(data, {
+        "schema": OPTIONAL_DISTRIBUTION_SCHEMA, "lane": lane, "version": context.version,
+        "sourceSha": context.source["emulebbRust"], "harnessSha": context.source["emulebbBuildTests"],
+    }, f"{lane} distribution")
+    checks = _object(data.get("platforms"), f"{lane} platform proofs")
+    if set(checks) != set(inputs):
+        raise RuntimeError(f"{lane} distribution requires proof for both architectures")
+    for arch, (input_name, output_name) in inputs.items():
+        input_path = _regular_artifact(core, input_name)
+        input_digest = input_path.read_text(encoding="ascii").strip() if lane == "nas" else _sha256(input_path)
+        _fields(_object(checks[arch], f"{lane}/{arch} proof"), {
+            "status": "passed", "inputDigest": input_digest,
+            "assetSha256": _sha256(_regular_artifact(root, output_name)),
+            "checks": list(OPTIONAL_DISTRIBUTION_CHECKS[lane]), "runtimeExecution": "native",
+        }, f"{lane}/{arch} proof")
+        if lane == "fedora":
+            _verify_fedora_distribution(root, core, context, arch, input_name, output_name)
+    expected = [_record(_regular_artifact(root, name)) for name in sorted(files)]
+    _same(data.get("artifacts"), expected, f"{lane} distribution artifact inventory")
+    return {"receipt": receipt, "artifacts": expected}, files | {receipt}
+
+
+def _verify_fedora_distribution(root: Path, core: Path, context: CandidateContext,
+                                arch: str, deb: str, rpm: str) -> None:
+    manifest = _read(_regular_artifact(root, rpm + ".manifest.json"))
+    source_manifest = _read(_regular_artifact(core, deb + ".manifest.json"))
+    _fields(manifest, {
+        "schema": "emulebb.rust.package/2", "version": context.version, "asset": rpm,
+        "sha256": _sha256(_regular_artifact(root, rpm)), "sourceDirty": False,
+        "sbom": rpm + ".sbom.spdx.json", "sbomSha256": _sha256(_regular_artifact(root, rpm + ".sbom.spdx.json")),
+    }, rpm)
+    _same(manifest.get("derivedFrom"), {"asset": deb, "sha256": _sha256(_regular_artifact(core, deb))}, rpm)
+    _same(_material_commits(manifest.get("source")), context.materials, rpm)
+    _same(manifest["sbomSha256"], source_manifest.get("sbomSha256"), f"{rpm} upstream SBOM")
+    dependencies = manifest.get("runtimeDependencies")
+    if not isinstance(dependencies, list) or not dependencies or any(not isinstance(item, str) for item in dependencies):
+        raise RuntimeError(f"{rpm} is missing generated RPM dependencies")
+    name = f"{context.stem}-distribution-fedora-{arch}-smoke.json"
+    report = _read(_regular_artifact(root, name))
+    _hosted(report, context, name)
+    arch_name = "x64" if arch == "x86_64" else "arm64"
+    result, = _smoke_results(report, name, f"linux-{arch_name}", (rpm,), context.source)
+    _validate_smoke_result(root, result, name, f"linux-{arch_name}", context.version,
+                           context.source["emulebbRust"], manifest)
+    _fields(result, {"packageManager": "dnf", "appChannel": context.channel}, name)
+    _positive(result.get("uninstallPreservedProfiles"), f"{name} preserved profiles")
+
+
+def write_fedora_distribution_receipt(root: Path, core: Path, context: CandidateContext) -> Path:
+    """Bind two native, exact-source DNF lifecycle reports to a candidate lane."""
+    context.checked()
+    name, inputs, files = _distribution_files(context, "fedora")
+    platforms = {}
+    for arch, (deb, rpm) in inputs.items():
+        _verify_fedora_distribution(root, core, context, arch, deb, rpm)
+        platforms[arch] = {"status": "passed", "runtimeExecution": "native",
+                           "inputDigest": _sha256(core / deb), "assetSha256": _sha256(root / rpm),
+                           "checks": list(OPTIONAL_DISTRIBUTION_CHECKS["fedora"])}
+    _inventory(root, files)
+    receipt = root / name
+    with receipt.open("x", encoding="utf-8", newline="\n") as stream:
+        json.dump({
+            "schema": OPTIONAL_DISTRIBUTION_SCHEMA, "lane": "fedora", "version": context.version,
+            "sourceSha": context.source["emulebbRust"], "harnessSha": context.source["emulebbBuildTests"],
+            "origin": "github-actions", "workflow": context.workflow, "platforms": platforms,
+            "artifacts": _records(root, files),
+        }, stream, indent=2, sort_keys=True)
+        stream.write("\n")
+    return receipt
+
+
+def _included_distributions(root: Path, context: CandidateContext) -> tuple[dict, set[str]]:
+    distributions, names = {}, set()
+    for lane in OPTIONAL_DISTRIBUTION_CHECKS:
+        receipt, _, _ = _distribution_files(context, lane)
+        if (root / receipt).exists():
+            distributions[lane], lane_names = _distribution_evidence(root, root, context, lane)
+            names.update(lane_names)
+    return distributions, names
+
+
+def admit_optional_distributions(release_dir: Path, proof_dir: Path, context: CandidateContext) -> dict[str, str]:
+    """Add passing lane artifacts to staging without weakening the core inventory."""
+    context.checked()
+    core_names = public_names(context)
+    _inventory(release_dir, core_names)
+    _sums(release_dir, "SHA256SUMS", core_names - {"SHA256SUMS"})
+    admitted, result = set(), {}
+    temporary_sums = None
+    try:
+        for lane in OPTIONAL_DISTRIBUTION_CHECKS:
+            incoming = proof_dir / lane
+            if not incoming.exists():
+                result[lane] = "no qualified artifacts"
+                continue
+            try:
+                if incoming.is_symlink() or not incoming.is_dir():
+                    raise RuntimeError("Optional distribution requires a real staging directory")
+                receipt, _, _ = _distribution_files(context, lane)
+                if lane == "fedora" and not (incoming / receipt).exists():
+                    write_fedora_distribution_receipt(incoming, release_dir, context)
+                _, names = _distribution_evidence(incoming, release_dir, context, lane)
+                _inventory(incoming, names)
+            except (RuntimeError, OSError, UnicodeError) as error:
+                result[lane] = str(error)
+                continue
+            if names & (core_names | admitted):
+                raise RuntimeError("Optional distribution artifact name collides with release inventory")
+            for name in sorted(names):
+                with (release_dir / name).open("xb") as destination:
+                    admitted.add(name)
+                    with (incoming / name).open("rb") as source:
+                        shutil.copyfileobj(source, destination)
+            result[lane] = "admitted"
+        if admitted:
+            verified, names = _included_distributions(release_dir, context)
+            if names != admitted or set(verified) != {lane for lane, status in result.items() if status == "admitted"}:
+                raise RuntimeError("Staged optional distribution evidence changed during admission")
+            members = tuple(release_dir / name for name in sorted((core_names | admitted) - {"SHA256SUMS"}))
+            with NamedTemporaryFile("w", encoding="ascii", newline="\n", dir=release_dir, delete=False) as staged:
+                temporary_sums = Path(staged.name)
+                staged.write(_sha256sums_text(release_dir, members))
+            temporary_sums.replace(release_dir / "SHA256SUMS")
+    except BaseException:
+        for name in admitted:
+            (release_dir / name).unlink(missing_ok=True)
+        raise
+    finally:
+        if temporary_sums is not None:
+            temporary_sums.unlink(missing_ok=True)
+    return result
+
+
 def _validate_package(root: Path, asset: str, platform: str, version: str,
                       materials: dict[str, str], metadata: dict) -> None:
     sbom = package_sbom(asset)
@@ -721,7 +896,8 @@ def candidate_manifest(*, release_dir: Path, archives_dir: Path, context: Candid
     """Validate all public evidence and actual OCI bytes against caller identities."""
     context.checked()
     _checked_reader(context)
-    names = public_names(context)
+    optional, optional_names = _included_distributions(release_dir, context)
+    names = public_names(context) | optional_names
     manifest = candidate_path(release_dir, context)
     _inventory(release_dir, names | ({manifest.name} if existing_manifest else set()))
     packages = _packages(release_dir, context)
@@ -734,6 +910,8 @@ def candidate_manifest(*, release_dir: Path, archives_dir: Path, context: Candid
             "packageSmoke": smoke, "images": images, "artifacts": _records(release_dir, names)}
     if context.channel == "nightly":
         result["androidNativePackages"] = _android_packages(release_dir, context)
+    if optional:
+        result["optionalDistributions"] = optional
     result.update(_authority_record(context))
     if context.apk_sources is not None:
         from .android_apk_candidate import verify_apk
@@ -769,8 +947,10 @@ def verify_candidate(*, release_dir: Path, archives_dir: Path, context: Candidat
                      archive_identity: ArchiveIdentity) -> dict:
     """Recheck bytes against the original assembly attempt, including partial reruns."""
     context.checked()
-    _inventory(release_dir, public_names(context) | {candidate_path(release_dir, context).name})
-    saved = _read(candidate_path(release_dir, context))
+    path = candidate_path(release_dir, context)
+    if release_dir.is_symlink() or path.is_symlink() or not path.is_file():
+        raise RuntimeError("Candidate inventory must contain exactly the allowed flat public files")
+    saved = _read(path)
     original = _original_context(saved, context)
     expected = candidate_manifest(release_dir=release_dir, archives_dir=archives_dir, context=original,
                                   archive_identity=archive_identity, existing_manifest=True)
@@ -789,12 +969,13 @@ def verify_public_candidate(*, release_dir: Path, context: CandidateContext,
         raise RuntimeError("Public verification requires the image publisher's candidate SHA-256")
     context.checked()
     path = candidate_path(release_dir, context)
-    _inventory(release_dir, public_names(context) | {path.name})
     if path.is_symlink() or not path.is_file() or _sha256(path) != verified_candidate_sha256:
         raise RuntimeError("Public candidate differs from the image publisher's verified candidate")
     saved = _read(path)
     original = _original_context(saved, context)
-    names = public_names(original)
+    optional, optional_names = _included_distributions(release_dir, original)
+    _same(saved.get("optionalDistributions", {}), optional, "Public optional distributions")
+    names = public_names(original) | optional_names
     _inventory(release_dir, names | {path.name})
     _same(saved.get("artifacts"), _records(release_dir, names), "Public candidate artifact bytes")
     _sums(release_dir, "SHA256SUMS", names - {"SHA256SUMS"})

@@ -12,6 +12,16 @@ from emule_workspace.config import BuildClientsOptions, WorkspaceOptions
 from emule_workspace.layout import TestTargets as LayoutTestTargets, WorkspaceLayout
 
 
+def write_webui_sources(repo_root: Path) -> Path:
+    webui = repo_root / "webui"
+    webui.mkdir(parents=True)
+    (webui / "package.json").write_text("{}", encoding="utf-8")
+    fixture = repo_root / "crates/emulebb-settings/tests/fixtures/default-settings.json"
+    fixture.parent.mkdir(parents=True)
+    fixture.write_text('{"version": 1}', encoding="utf-8")
+    return fixture
+
+
 def test_resolve_msys2_root_honors_explicit_override(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     root = tmp_path / "msys64"
     bash = root / "usr" / "bin" / "bash.exe"
@@ -211,9 +221,7 @@ def test_build_emulebb_rust_client_runs_cargo_and_stages_runtime(
     layout = make_layout(tmp_path, monkeypatch)
     repo_root = layout.emulebb_rust_repo_root
     assert repo_root is not None
-    repo_root.mkdir(parents=True)
-    (repo_root / "webui").mkdir()
-    (repo_root / "webui" / "package.json").write_text("{}", encoding="utf-8")
+    settings_fixture = write_webui_sources(repo_root)
     cargo = tmp_path / "cargo.exe"
     cargo.write_bytes(b"")
     npm = tmp_path / "npm.cmd"
@@ -228,6 +236,11 @@ def test_build_emulebb_rust_client_runs_cargo_and_stages_runtime(
             (built / "emulebb-rust.exe").write_bytes(b"exe")
             (built / "emulebb_rust.pdb").write_bytes(b"pdb")
         else:
+            staged_fixture = (
+                Path(cwd) / "tests/fixtures"
+                / "../../../crates/emulebb-settings/tests/fixtures/default-settings.json"
+            )
+            assert staged_fixture.resolve().read_bytes() == settings_fixture.read_bytes()
             webui_dist = layout.output_build_root / "emulebb-rust" / "webui-dist"
             webui_dist.mkdir(parents=True, exist_ok=True)
             (webui_dist / "index.html").write_text("<div>webui</div>", encoding="utf-8")
@@ -261,7 +274,7 @@ def test_build_emulebb_rust_client_runs_cargo_and_stages_runtime(
     ]
     assert env["EMULEBB_WORKSPACE_OUTPUT_ROOT"] == str(layout.output_root)
     assert env["CARGO_TARGET_DIR"] == str(layout.output_rust_target_root)
-    expected_webui_source = layout.output_build_root / "emulebb-rust" / "webui-source"
+    expected_webui_source = layout.output_build_root / "emulebb-rust" / "webui-source" / "webui"
     assert webui_cwd == expected_webui_source
     assert webui_build_cwd == expected_webui_source
     assert npm_ci_command == [str(npm), "ci", "--ignore-scripts"]
@@ -370,9 +383,7 @@ def test_build_emulebb_rust_client_can_enable_packet_diagnostics(
     layout = make_layout(tmp_path, monkeypatch)
     repo_root = layout.emulebb_rust_repo_root
     assert repo_root is not None
-    repo_root.mkdir(parents=True)
-    (repo_root / "webui").mkdir()
-    (repo_root / "webui" / "package.json").write_text("{}", encoding="utf-8")
+    write_webui_sources(repo_root)
     cargo = tmp_path / "cargo.exe"
     cargo.write_bytes(b"")
     npm = tmp_path / "npm.cmd"
@@ -452,9 +463,7 @@ def test_build_emulebb_rust_linux_client_uses_native_wsl_cargo(
     layout = make_layout(tmp_path, monkeypatch)
     repo_root = layout.emulebb_rust_repo_root
     assert repo_root is not None
-    repo_root.mkdir(parents=True)
-    (repo_root / "webui").mkdir()
-    (repo_root / "webui" / "package.json").write_text("{}", encoding="utf-8")
+    write_webui_sources(repo_root)
     npm = tmp_path / "npm.cmd"
     npm.write_bytes(b"")
     commands: list[list[str]] = []

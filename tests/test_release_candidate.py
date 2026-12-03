@@ -271,6 +271,77 @@ def args(evidence):
     return {name: evidence[name] for name in ("release_dir", "archives_dir", "context", "archive_identity")}
 
 
+@pytest.mark.parametrize("failure", ["missing architecture", "wrong staged image"])
+def test_optional_distributions_publish_only_independently_qualified_lanes(evidence, tmp_path, failure):
+    options = args(evidence)
+    context = options["context"]
+    release_dir = options["release_dir"]
+    staging = tmp_path / "optional"
+    for lane in candidate.OPTIONAL_DISTRIBUTION_CHECKS:
+        folder = staging / lane
+        folder.mkdir(parents=True)
+        receipt, inputs, assets = candidate._distribution_files(context, lane)
+        for name in assets:
+            (folder / name).write_text(f"Synthetic extra: {name}", encoding="ascii")
+        proofs = {}
+        for arch, (input_name, output_name) in inputs.items():
+            source = release_dir / input_name
+            proofs[arch] = {
+                "status": "passed", "runtimeExecution": "native",
+                "inputDigest": source.read_text(encoding="ascii").strip() if lane == "nas" else _sha256(source),
+                "assetSha256": _sha256(folder / output_name),
+                "checks": list(candidate.OPTIONAL_DISTRIBUTION_CHECKS[lane]),
+            }
+            if lane == "fedora":
+                upstream = evidence["read"](input_name + ".manifest.json")
+                sbom = folder / (output_name + ".sbom.spdx.json")
+                sbom.write_bytes((release_dir / upstream["sbom"]).read_bytes())
+                metadata_path = folder / (output_name + ".manifest.json")
+                metadata = {
+                    **upstream, "asset": output_name, "sha256": _sha256(folder / output_name),
+                    "derivedFrom": {"asset": input_name, "sha256": _sha256(source)},
+                    "runtimeDependencies": ["ca-certificates"], "sbom": sbom.name,
+                }
+                metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+                arch_name = "x64" if arch == "x86_64" else "arm64"
+                smoke = evidence["read"](f"{STEM}-package-smoke-linux-{arch_name}.json")
+                smoke["results"] = [{
+                    **smoke["results"][0], "asset": output_name, "assetSha256": metadata["sha256"],
+                    "packageManifestSha256": _sha256(metadata_path), "packageManager": "dnf",
+                    "uninstallPreservedProfiles": 1, "appChannel": context.channel,
+                }]
+                (folder / f"{STEM}-distribution-fedora-{arch}-smoke.json").write_text(
+                    json.dumps(smoke), encoding="utf-8",
+                )
+        if lane == "fedora":
+            continue
+        if lane == "nas" and failure == "missing architecture":
+            del proofs["arm64"]
+        if lane == "nas" and failure == "wrong staged image":
+            proofs["arm64"]["inputDigest"] = "sha256:" + "f" * 64
+        (folder / receipt).write_text(json.dumps({
+            "schema": candidate.OPTIONAL_DISTRIBUTION_SCHEMA,
+            "lane": lane, "version": context.version,
+            "origin": "github-actions", "workflow": context.workflow,
+            "sourceSha": context.source["emulebbRust"], "harnessSha": context.source["emulebbBuildTests"],
+            "platforms": proofs, "artifacts": candidate._records(folder, assets),
+        }), encoding="utf-8")
+
+    selection = candidate.admit_optional_distributions(release_dir, staging, context)
+    assert selection["fedora"] == selection["scoop"] == "admitted"
+    assert "proof" in selection["nas"]
+    path = candidate.write_candidate(**options)
+    saved = candidate.verify_candidate(**options)
+    assert set(saved["optionalDistributions"]) == {"fedora", "scoop"}
+    assert f"{STEM}-nas-compose.zip" not in {record["name"] for record in saved["artifacts"]}
+    candidate.verify_public_candidate(release_dir=release_dir, context=context, verified_candidate_sha256=_sha256(path))
+    assert f"  {STEM}-scoop.json\n" in (release_dir / "SHA256SUMS").read_text()
+
+    (release_dir / f"{STEM}-scoop.json").write_text("changed after admission", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="scoop/x64 proof"):
+        candidate.verify_public_candidate(release_dir=release_dir, context=context, verified_candidate_sha256=_sha256(path))
+
+
 def test_complete_candidate_covers_all_native_and_musl_cpus_and_both_images(evidence):
     path = candidate.write_candidate(**args(evidence))
     saved = candidate.verify_candidate(**args(evidence))

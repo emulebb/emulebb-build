@@ -1019,6 +1019,8 @@ def invoke_rust_native_peer_browse(
     *,
     ed2k_server_exe: Path,
     artifacts_dir: Path | None = None,
+    disconnected: bool = False,
+    automatic: bool = False,
 ) -> None:
     """Run the Harness-owned stock eMule and current aMule native browse scenarios."""
     from .rust_runtime_stage import verify_stage
@@ -1066,9 +1068,17 @@ def invoke_rust_native_peer_browse(
         "--amule-revision", amule_revision,
         "--require-scenario", "rust-downloads-from-stock-emule",
         "--require-scenario", "rust-downloads-from-amule",
-        "--verify-peer-browse", "--native-browse-buckets", "27",
-        "--native-reverse-browse-buckets", "27", "--fixture-size-bytes", "33554432",
+        "--verify-peer-browse",
     ]
+    if disconnected:
+        arguments.append("--verify-disconnected-peer-browse")
+    elif automatic:
+        arguments.extend(["--verify-automatic-peer-browse", "--fixture-size-bytes", "33554432"])
+    else:
+        arguments.extend([
+            "--native-browse-buckets", "27", "--native-reverse-browse-buckets", "27",
+            "--fixture-size-bytes", "33554432",
+        ])
     if artifacts_dir is not None:
         arguments.extend(["--artifacts-dir", artifacts_dir])
     run_native(get_python_invocation().command(arguments), label="Rust native peer browse",
@@ -1213,12 +1223,12 @@ def invoke_rust_shared_library_io(layout: WorkspaceLayout, *, action: str,
     from .local_checks import _source_snapshot
     from .workstreams import _safe_path, resolve_workstream
 
-    if action not in {"describe", "prepare", "run"}:
-        raise ValueError("Shared-library action must be describe, prepare or run")
+    if action not in {"describe", "prepare", "run", "mixed-transfer"}:
+        raise ValueError("Invalid shared-library campaign action")
     if timeout_seconds <= 0 or poll_seconds <= 0:
         raise ValueError("Shared-library timeouts must be positive")
-    if action == "describe" and allow_non_ssd:
-        raise ValueError("describe does not override fixture storage admission")
+    if action in {"describe", "mixed-transfer"} and allow_non_ssd:
+        raise ValueError(f"{action} does not override fixture storage admission")
     if watcher_replay_from is not None and action != "run":
         raise ValueError("watcher replay requires the run action")
     if layout.emulebb_rust_repo_root is None:
@@ -1281,6 +1291,44 @@ def invoke_rust_rest_openapi(layout: WorkspaceLayout) -> None:
     if registration is not None:
         arguments.append("--registered-stage")
     run_native(get_python_invocation().command(arguments), label="Rust REST/OpenAPI conformance",
+               cwd=harness, env=_workspace_env(layout))
+
+
+def invoke_rust_windows_vpn(layout: WorkspaceLayout, *, inputs: Path, transition_timeout: float) -> None:
+    """Run the selected native VPN harness under the Builder lock."""
+    if os.name != "nt":
+        raise RuntimeError("test rust-windows-vpn requires native Windows")
+    inputs = inputs.resolve(strict=True)
+    if inputs.is_relative_to(layout.emule_workspace_root.resolve()):
+        raise RuntimeError("Keep the VPN wire inputs outside the workspace")
+    _invoke_registered_rust_network(
+        layout, "smoke-rust-windows-vpn.py", "Rust Windows VPN wire qualification",
+        "--inputs", inputs, "--transition-timeout", str(transition_timeout),
+    )
+
+
+def invoke_rust_nat_lease(layout: WorkspaceLayout) -> None:
+    """Run the isolated translated lease campaign on the selected staged daemon."""
+    _invoke_registered_rust_network(layout, "smoke-rust-nat-lease.py", "Rust NAT-PMP lease qualification")
+
+
+def _invoke_registered_rust_network(layout: WorkspaceLayout, script_name: str, label: str,
+                                    *options: str | Path) -> None:
+    from .workstreams import _safe_path, resolve_workstream
+
+    workspace = layout.emule_workspace_root.resolve()
+    if layout.emulebb_rust_repo_root is None:
+        raise RuntimeError("Select a Rust workstream for this network campaign")
+    rust = _safe_path(workspace, layout.emulebb_rust_repo_root)
+    registration = resolve_workstream(workspace, layout.output_root, repo=rust)
+    if registration is None:
+        raise RuntimeError("This network campaign requires a registered Rust workstream")
+    harness = _safe_path(workspace, layout.tests_repo_root)
+    script = _safe_path(workspace, harness / "scripts" / script_name)
+    if not script.is_file():
+        raise RuntimeError(f"The selected Harness checkout is missing {script_name}")
+    arguments = ["-B", script, "--rust-repo", rust, *options]
+    run_native(get_python_invocation().command(arguments), label=label,
                cwd=harness, env=_workspace_env(layout))
 
 
@@ -1356,7 +1404,7 @@ def invoke_rust_release_package(
 
 def invoke_rust_unit_tests(
     layout: WorkspaceLayout, *, package: str | None = None, refresh_workspace_lock: bool = False,
-    test_filter: str | None = None, nocapture: bool = False,
+    features: tuple[str, ...] = (), test_filter: str | None = None, nocapture: bool = False,
 ) -> None:
     """Run Rust tests with per-run scratch, preserving it only for diagnosis."""
     from uuid import uuid4
@@ -1368,6 +1416,8 @@ def invoke_rust_unit_tests(
         args.extend(["-p", package])
     else:
         args.append("--workspace")
+    if features:
+        args.append("--features=" + ",".join(features))
     if test_filter is not None or nocapture:
         args.append("--")
         if nocapture:
