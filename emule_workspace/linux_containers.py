@@ -611,7 +611,7 @@ def build_linux_artifacts(layout, *, libc: str, architecture: str, webui_dist: P
     native CI can execute the full workspace suite with the same recipe.
     """
     if persistence_qualification and (smoke or release_version is not None or test_scope != "portable"):
-        raise ValueError("Persistence qualification requires the local development archive build")
+        raise ValueError("Persistence qualification requires a private development archive build")
     with LinuxDocker() as docker:
         archive = _build_linux_artifacts(layout, docker, libc=libc, architecture=architecture,
                                          webui_dist=webui_dist, release_version=release_version, test_scope=test_scope,
@@ -852,7 +852,8 @@ def _inspect_library_volume(docker, volume: str, labels: dict[str, str]) -> None
         raise RuntimeError("Native volume labels or local filesystem authority differ from the campaign receipt")
 
 
-def _library_inputs(layout, archive: Path, *, persistence_qualification: bool = False):
+def _library_inputs(layout, archive: Path, *, persistence_qualification: bool = False,
+                    hosted: bool = False):
     """Admit the current clean archive and all participating source identities."""
     output = layout.output_root.resolve()
     archive = archive.resolve()
@@ -878,6 +879,13 @@ def _library_inputs(layout, archive: Path, *, persistence_qualification: bool = 
             or manifest.get("sha256") != archive_sha or manifest.get("sourceDirty") is not False
             or manifest.get("source", {}).get("emulebbRust", {}).get("commit") != revisions["rust"]):
         raise RuntimeError("Library campaign requires the exact current clean GNU/AMD64 archive")
+    if hosted:
+        from .release import _assert_emulebb_rust_hosted_artifact
+
+        _assert_emulebb_rust_hosted_artifact(manifest)
+        for name, key in (("builder", "emulebbBuild"), ("tooling", "emulebbTooling")):
+            if manifest.get("source", {}).get(key, {}).get("commit") != revisions[name]:
+                raise RuntimeError(f"Hosted library archive used a different {name} checkout")
     return output, archive, sources, revisions, version, archive_sha
 
 
@@ -895,7 +903,7 @@ def _library_runtime(docker, reports: Path, *, heap_profile: bool = False):
 
 def run_library_resource_campaign(layout, *, archive: Path, library_files: int = 100_000,
                                   wsl_distro: str = "Ubuntu", persistence_policy: str | None = None,
-                                  larger_host: bool = False) -> Path:
+                                  larger_host: bool = False, hosted: bool = False) -> Path:
     """Run an approved physical-library/history tier in its measured native budget."""
     if library_files not in (50_000, 100_000):
         raise ValueError("library capacity must be 50000 or 100000 files")
@@ -903,6 +911,8 @@ def run_library_resource_campaign(layout, *, archive: Path, library_files: int =
         raise ValueError("Unknown persistence qualification policy")
     if larger_host and (persistence_policy is None or library_files != 100_000):
         raise ValueError("The larger host comparison requires a policy and the 100000-file fixture")
+    if hosted and (larger_host or persistence_policy not in ("adaptive", "fixed")):
+        raise ValueError("Hosted library qualification requires a one-CPU comparison policy")
     memory_bytes = (512 if library_files == 50_000 else 1024) * 1024 * 1024
     cpus = 1
     if larger_host:
@@ -910,7 +920,8 @@ def run_library_resource_campaign(layout, *, archive: Path, library_files: int =
         cpus = 8
     capacity = {"libraryFiles": library_files, "memoryBytes": memory_bytes, "retainedJobs": 100_000}
     output, archive, sources, revisions, version, archive_sha = _library_inputs(
-        layout, archive, persistence_qualification=persistence_policy is not None)
+        layout, archive, persistence_qualification=persistence_policy is not None,
+        **({"hosted": True} if hosted else {}))
     run_id = uuid4().hex
     reports = output / "reports/linux-containers/library" / run_id
     reports.mkdir(parents=True)
@@ -991,10 +1002,14 @@ def run_library_resource_campaign(layout, *, archive: Path, library_files: int =
                 command.extend(("--persistence-policy", persistence_policy))
             if larger_host:
                 command.append("--larger-host")
+            if hosted:
+                command.append("--hosted-disk-preflight")
             run_owned_container(docker, command, reports / "campaign.log", timeout=4 * 60 * 60,
                                 ownership=report["container"])
             result = json.loads((reports / "container-result.json").read_text(encoding="utf-8"))
             report["campaign"] = result
+            if hosted and result.get("hostedDiskPreflight", {}).get("admitted") is not True:
+                raise RuntimeError("Hosted campaign did not prove disk admission")
             campaign_path = result.get("campaignReport")
             if not isinstance(campaign_path, str) or not campaign_path.startswith(report_root + "/campaign/"):
                 raise RuntimeError("Library campaign report escaped its managed report directory")
@@ -1185,7 +1200,8 @@ def _build_linux_artifacts(layout, docker: LinuxDocker, *, libc: str, architectu
         raise RuntimeError("Linux packaging requires a valid release version")
     provenance = release._emulebb_rust_package_provenance(layout, rust)
     source_revision = provenance["source"]["emulebbRust"]["commit"]
-    channel = _linux_release_channel(libc=libc, version=version, source=source_revision, requested=release_channel)
+    channel = ("development" if persistence_qualification else
+               _linux_release_channel(libc=libc, version=version, source=source_revision, requested=release_channel))
     with (rust / "rust-toolchain.toml").open("rb") as stream:
         if tomllib.load(stream)["toolchain"]["channel"] != "1.98.1":
             raise RuntimeError("Update the pinned Linux builder images with the Rust toolchain")
@@ -1193,9 +1209,9 @@ def _build_linux_artifacts(layout, docker: LinuxDocker, *, libc: str, architectu
     engine_arch = docker.run("version", "--format", "{{.Server.Arch}}", capture=True).stdout.strip()
     if persistence_qualification and (
         (libc, architecture, engine_arch) != ("gnu", "amd64", "amd64")
-        or release_channel is not None or channel != "development" or use_ci_image_mirrors
+        or release_channel is not None or use_ci_image_mirrors
     ):
-        raise RuntimeError("Persistence qualification requires local native GNU amd64 development packaging")
+        raise RuntimeError("Persistence qualification requires native GNU AMD64 development packaging")
     if release_channel is not None and (architecture != engine_arch or test_scope != "full"):
         raise RuntimeError("A local musl release requires native Docker and the full workspace test scope")
     if profile_scratch_proof is not None and (libc, architecture, engine_arch) != ("gnu", "amd64", "amd64"):

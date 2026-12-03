@@ -2,11 +2,112 @@
 
 from __future__ import annotations
 
+import json
 import os
+import re
+import shutil
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
 from .process import find_tool, run_captured
+
+
+@dataclass(frozen=True)
+class RustValidationTool:
+    """One reviewed tool pin and the executable that satisfies it."""
+
+    expected: str
+    path: Path | None
+    detected: str | None
+    origin: str | None
+
+    @property
+    def ready(self) -> bool:
+        return self.path is not None and self.detected == self.expected
+
+    def report(self) -> dict[str, object]:
+        return {"expected": self.expected, "detected": self.detected, "path": str(self.path) if self.path else None,
+                "origin": self.origin, "ready": self.ready}
+
+
+def _probe_tool(path: Path, arguments: tuple[str, ...], repo: Path, environment: dict[str, str]) -> str:
+    try:
+        return subprocess.check_output(
+            [str(path), *arguments], cwd=repo, env=environment, text=True, errors="replace",
+            stderr=subprocess.DEVNULL, timeout=10,
+        ).strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def _go_validation_tool(repo: Path, expected: str, environment: dict[str, str]) -> RustValidationTool:
+    command = "go.exe" if os.name == "nt" else "go"
+    found = shutil.which(command, path=environment.get("PATH", ""))
+    if not found:
+        return RustValidationTool(expected, None, None, None)
+    path = Path(found).absolute()
+    local = {**environment, "GOTOOLCHAIN": "local", "GOPROXY": "off"}
+
+    def version(executable: Path) -> str | None:
+        match = re.match(r"go version go(\S+)", _probe_tool(executable, ("version",), repo, local))
+        return match[1] if match else None
+
+    detected = version(path)
+    if detected == expected:
+        return RustValidationTool(expected, path, detected, "path")
+    # WHY: the launcher may already have this toolchain in its offline cache.
+    # Select the cached binary itself before hooks switch to their own GOPATH.
+    cached = Path(_probe_tool(path, ("env", "GOROOT"), repo,
+                              {**local, "GOTOOLCHAIN": f"go{expected}"}))
+    if cached.is_absolute():
+        executable = cached / "bin" / command
+        if executable.is_file() and version(executable) == expected:
+            return RustValidationTool(expected, executable, expected, "cached-go-toolchain")
+    return RustValidationTool(expected, path, detected, "path")
+
+
+def _npm_validation_tool(repo: Path, output: Path, expected: str,
+                         environment: dict[str, str]) -> RustValidationTool:
+    command = "npm.cmd" if os.name == "nt" else "npm"
+    probe_environment = {**environment, "NPM_CONFIG_OFFLINE": "true", "NPM_CONFIG_UPDATE_NOTIFIER": "false"}
+    found = shutil.which(command, path=environment.get("PATH", ""))
+    path = Path(found).absolute() if found else None
+    detected = _probe_tool(path, ("--version",), repo, probe_environment) if path else None
+    if detected == expected:
+        return RustValidationTool(expected, path, detected, "path")
+    managed = output / "tools" / "npm" / expected
+    if os.name != "nt":
+        managed /= "bin"
+    candidate = managed / command
+    if candidate.is_file() and _probe_tool(candidate, ("--version",), repo, probe_environment) == expected:
+        return RustValidationTool(expected, candidate, expected, "managed-npm")
+    return RustValidationTool(expected, path, detected or None, "path" if path else None)
+
+
+def rust_validation_tools(repo: Path, output: Path, environment: dict[str, str]) -> dict[str, RustValidationTool]:
+    """Resolve pinned Go and npm without installing tools or changing the operator environment."""
+    manifest = json.loads((repo / "tools" / "ci-toolchain.json").read_text(encoding="utf-8"))
+    if not isinstance(manifest, dict):
+        raise RuntimeError("tools/ci-toolchain.json must contain version pins")
+    for tool in ("go", "npm"):
+        if not isinstance(manifest.get(tool), str) or not re.fullmatch(r"\d+\.\d+\.\d+", manifest[tool]):
+            raise RuntimeError(f"Invalid {tool} version in tools/ci-toolchain.json")
+    return {"go": _go_validation_tool(repo, manifest["go"], environment),
+            "npm": _npm_validation_tool(repo, output, manifest["npm"], environment)}
+
+
+def bind_rust_validation_tools(tools: dict[str, RustValidationTool], environment: dict[str, str]) -> None:
+    """Bind a copied child environment to the validated executables."""
+    problems = [f"{name} {tool.expected} required, found {tool.detected or 'unavailable'}"
+                + (f" at {tool.path}" if tool.path else "")
+                for name, tool in tools.items() if not tool.ready]
+    if problems:
+        raise RuntimeError("Rust validation tool pins are unavailable. " + "; ".join(problems)
+                           + ". Select the pinned installations and retry.")
+    directories = dict.fromkeys(str(tool.path.parent) for tool in tools.values() if tool.path)
+    environment["PATH"] = os.pathsep.join((*directories, environment.get("PATH", "")))
+    environment["GOTOOLCHAIN"] = "local"
 
 
 @dataclass(frozen=True)

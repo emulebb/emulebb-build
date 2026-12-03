@@ -432,10 +432,11 @@ def ci_linux_producer(tmp_path, monkeypatch, hosted_context):
     monkeypatch.setattr(linux_containers, "build_linux_artifacts", build)
     monkeypatch.setattr(linux_containers, "smoke_linux_archive", smoke)
 
-    def invoke(*extra):
+    def invoke(*extra, qualification=False):
+        inputs = (["--libc", "gnu", "--persistence-qualification"] if qualification else
+                  ["--libc", "musl", "--release-version", "0.1.0-beta.2"])
         return CliRunner().invoke(main, [
-            "package-emulebb-rust-linux-ci", "--libc", "musl", "--architecture", "amd64",
-            "--release-version", "0.1.0-beta.2", *map(str, extra),
+            "package-emulebb-rust-linux-ci", "--architecture", "amd64", *inputs, *map(str, extra),
         ])
 
     return SimpleNamespace(output=output, archive=archive, receipt=receipt,
@@ -452,6 +453,20 @@ def test_ci_linux_retains_exact_receipt_from_shared_native_smoke(ci_linux_produc
     assert producer.builds[0][1]["test_scope"] == "full"
     assert producer.builds[0][1]["smoke"] is False
     assert producer.smokes[0][1] == {"archive": producer.archive, "libc": "musl", "architecture": "amd64"}
+
+
+def test_ci_linux_persistence_qualification_uses_the_private_recipe(ci_linux_producer):
+    producer = ci_linux_producer
+    result = producer.invoke(qualification=True)
+    assert result.exit_code == 0, result.output
+    assert producer.builds[0][1] == {
+        "libc": "gnu", "architecture": "amd64", "webui_dist": None, "release_version": None,
+        "smoke": False, "test_scope": "portable", "persistence_qualification": True,
+    }
+    assert producer.smokes == []
+    rejected = producer.invoke("--smoke", qualification=True)
+    assert rejected.exit_code != 0 and "requires GNU/AMD64 portable qualification inputs" in rejected.output
+    assert len(producer.builds) == 1
 
 
 def test_ci_linux_report_option_requires_runtime_smoke(ci_linux_producer):
@@ -1186,6 +1201,28 @@ def library_container_inputs(tmp_path, monkeypatch):
     monkeypatch.setattr(linux_containers, "_runtime_source_snapshot", lambda selected, reports, **kwargs:
                         kwargs.get("source", selected.tests_repo_root))
     return layout, archive, digest
+
+
+def test_hosted_library_requires_its_workflow_and_companion_pins(library_container_inputs, hosted_context):
+    from emule_workspace import release
+
+    layout, archive, digest = library_container_inputs
+    path = archive.with_name(archive.name + ".manifest.json")
+    manifest = json.loads(path.read_text())
+    manifest.update(schema=linux_containers.PERSISTENCE_ARCHIVE_SCHEMA,
+                    **release._emulebb_rust_artifact_origin())
+    manifest["source"].update(emulebbBuild={"commit": "a" * 40}, emulebbTooling={"commit": "a" * 40})
+    path.write_text(json.dumps(manifest))
+    assert linux_containers._library_inputs(layout, archive, persistence_qualification=True, hosted=True)[-1] == digest
+
+    manifest["source"]["emulebbBuild"]["commit"] = "b" * 40
+    path.write_text(json.dumps(manifest))
+    with pytest.raises(RuntimeError, match="different builder checkout"):
+        linux_containers._library_inputs(layout, archive, persistence_qualification=True, hosted=True)
+    manifest["workflow"]["runId"] = str(int(manifest["workflow"]["runId"]) + 1)
+    path.write_text(json.dumps(manifest))
+    with pytest.raises(RuntimeError, match="this GitHub run and workflow"):
+        linux_containers._library_inputs(layout, archive, persistence_qualification=True, hosted=True)
 
 
 @pytest.mark.parametrize(("fault", "library_files", "policy", "larger_host"), [

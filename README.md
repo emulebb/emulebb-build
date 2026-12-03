@@ -141,6 +141,14 @@ product checks do not acquire an optional repository dependency.
 
 `test public-presence --repo emulebb-pages|emulebb-org-profile` also accepts
 `--workstream`. Reports and unique staging live under the inherited OUTPUT.
+
+`workstream readiness <id> --json` reports the selected sources, dirty
+companions, pinned delivery tools, registered Rust runtime, and recorded lock
+owner. Preview overnight command order and time with repeated queue entries
+such as `--queue stage-diagnostics=15 --queue stage-amule=45 --queue native-browse=20`.
+Supply `--ed2k-server-exe` for native browse. For resource comparisons, use
+entries such as `--queue resource-512m-fixed=90` with `--resource-archive`.
+The estimates include teardown and the preview starts no jobs.
 Pages requires a renderer advertising the safe external-staging protocol; an old
 renderer blocks the check instead of writing into a source `.local` directory.
 

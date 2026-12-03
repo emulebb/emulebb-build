@@ -62,11 +62,12 @@ def stage_root(layout, target: str | None = None) -> Path | None:
                       / registration["id"] / "emulebb-rust" / target)
 
 
-def _context(layout, target: str | None) -> dict:
+def _context(layout, target: str | None, *, require_lock: bool = True) -> dict:
     workspace, output = resolve_required_workspace_roots()
     if workspace != layout.emule_workspace_root.resolve() or output != layout.output_root.resolve():
         raise RuntimeError("Runtime stage roots must match the inherited workspace and OUTPUT")
-    _require_lock(layout)
+    if require_lock:
+        _require_lock(layout)
     target = _target(target)
     root = stage_root(layout, target)
     if root is None:
@@ -306,6 +307,36 @@ def verify_stage(layout, *, target: str | None = None, diagnostics: bool = False
         raise RuntimeError("Runtime stage is missing the selected executable flavor")
     return {**data, "receipt": str(root / RECEIPT), "binDir": str(root / "bin"),
             "executable": str(root / "bin" / name)}
+
+
+def inspect_stage(layout, *, target: str | None = None) -> dict:
+    """Preview existing stage flavors without owning the lock or selecting a runtime for launch."""
+    target = _target(target)
+    root = stage_root(layout, target)
+    if root is None:
+        raise RuntimeError("Runtime readiness requires a registered Rust checkout")
+    receipt = _safe_path(root, root / RECEIPT)
+    report = {"target": target, "receipt": str(receipt), "files": {}}
+    if not receipt.is_file():
+        return {**report, "state": "missing"}
+    try:
+        if receipt.stat().st_size > 1024 * 1024:
+            raise RuntimeError("Runtime receipt exceeds its size limit")
+        data = json.loads(receipt.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or not isinstance(data.get("source"), dict):
+            raise RuntimeError("Runtime receipt has no source identity")
+        context = _context(layout, target, require_lock=False)
+        if data["source"] != context["source"]:
+            return {**report, "state": "stale", "stagedRevision": data["source"].get("revision"),
+                    "selectedRevision": context["source"]["revision"]}
+        data = _ready(root, context)
+    except (OSError, RuntimeError, ValueError) as error:
+        return {**report, "state": "invalid", "error": str(error)}
+    suffix = ".exe" if "windows" in target else ""
+    executables = {name: next((item for item in data["files"] if item["path"] == f"bin/{binary}{suffix}"), None)
+                   for name, binary in zip(("regular", "diagnostics"), BINARIES)}
+    return {**report, "state": "verified", "stagedRevision": context["source"]["revision"],
+            "files": executables}
 
 
 def discard_stage(layout, description: dict) -> None:

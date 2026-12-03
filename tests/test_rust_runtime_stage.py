@@ -81,6 +81,26 @@ def test_complete_registered_bundle_preserves_operator_executables_and_webui(sel
     assert not Path(description["pendingRoot"]).exists()
 
 
+def test_readiness_checks_bytes_and_flavors_without_a_lock(selected, monkeypatch):
+    assert stage.inspect_stage(selected, target=TARGET)["state"] == "missing"
+    description = stage.prepare_stage(selected, target=TARGET, flavor="regular")
+    bundle(description, flavor="regular")
+    stage.publish_stage(selected, description)
+
+    def refuse_lock(layout):
+        pytest.fail("A readiness preview must not require the launch lock")
+
+    monkeypatch.setattr(stage, "_require_lock", refuse_lock)
+    preview = stage.inspect_stage(selected, target=TARGET)
+    assert preview["state"] == "verified"
+    assert preview["files"]["regular"]["sha256"]
+    assert preview["files"]["diagnostics"] is None
+    (Path(description["stageRoot"]) / "bin/emulebb-rust.exe").write_bytes(b"wrong")
+    assert stage.inspect_stage(selected, target=TARGET)["state"] == "invalid"
+    (selected.emulebb_rust_repo_root / "material.txt").write_bytes(b"new source")
+    assert stage.inspect_stage(selected, target=TARGET)["state"] == "stale"
+
+
 def test_linux_regular_bundle_requires_and_attests_the_private_initializer(selected):
     target = "x86_64-unknown-linux-gnu"
     description = stage.prepare_stage(selected, target=target, flavor="regular")

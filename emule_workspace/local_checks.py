@@ -17,6 +17,7 @@ from uuid import uuid4
 from time import perf_counter
 from .git_environment import git_environment
 from .locks import WORKSPACE_LOCK_TOKEN_ENV
+from .toolchain import bind_rust_validation_tools, rust_validation_tools
 
 
 def git(repo: Path, *args: str) -> str:
@@ -25,7 +26,7 @@ def git(repo: Path, *args: str) -> str:
                                    env=git_environment()).rstrip("\r\n")
 
 
-def local_toolchain(repo: Path) -> dict[str, str | None]:
+def local_toolchain(repo: Path, environment: dict[str, str] | None = None) -> dict[str, str | None]:
     """Record resolved tool versions for resume without invoking build steps."""
     versions = {}
     npm = "npm.cmd" if os.name == "nt" else "npm"
@@ -33,7 +34,8 @@ def local_toolchain(repo: Path) -> dict[str, str | None]:
                     (npm, "--version"), ("node", "--version"), ("wsl", "--version")):
         try:
             versions[command[0]] = subprocess.check_output(
-                command, cwd=repo, env=git_environment(), stderr=subprocess.DEVNULL, timeout=10,
+                command, cwd=repo, env=environment if environment is not None else git_environment(),
+                stderr=subprocess.DEVNULL, timeout=10,
             ).decode("utf-8", errors="replace").replace("\x00", "").strip()
         except (OSError, subprocess.SubprocessError):
             versions[command[0]] = None
@@ -296,7 +298,8 @@ def check_plan(repo: Path, paths: set[str], stage: str, root: Path, output: Path
                             {"emulebb-build": "emulebb-build", "emulebb-tooling": "tooling"}.get(repo.name, "generic")]))
     workflow_changed = any(p.startswith(".github/workflows/") for p in paths)
     preflight = tooling / "scripts" / "rust-delivery-preflight.py"
-    if repo.name == "emulebb-rust" and (workflow_changed or stage == "full") and preflight.is_file():
+    if repo.name == "emulebb-rust" and (workflow_changed or stage == "full" or
+                                       "tools/ci-toolchain.json" in paths) and preflight.is_file():
         commands.append((repo, [py, str(preflight), "--repo", str(repo), "--offline"]))
     if workflow_changed and repo.name != "emulebb-rust":
         commands.append((repo, ["go", "run", "github.com/rhysd/actionlint/cmd/actionlint@914e7df21a07ef503a81201c76d2b11c789d3fca"]))
@@ -473,6 +476,11 @@ def _workstream_sources(root: Path, output: Path, registration: dict | None,
     return sources
 
 
+def _has_rust_delivery_preflight(plan: list[tuple[Path, list[str]]]) -> bool:
+    return any(len(command) > 1 and Path(command[1]).name == "rust-delivery-preflight.py"
+               for _, command in plan)
+
+
 def run_checks(*, repo: Path, stage: str, remote: str, updates: str | None, root: Path, output: Path,
                workstream: str | None = None, plan_only: bool = False, cargo_jobs: int | None = None,
                resume: Path | None = None) -> None:
@@ -504,11 +512,14 @@ def run_checks(*, repo: Path, stage: str, remote: str, updates: str | None, root
     if plan_only:
         commands = check_plan(repo, paths, stage, root, output, source_paths,
                               registration["id"] if registration else None)
+        tools = (rust_validation_tools(repo, output, git_environment())
+                 if paths and _has_rust_delivery_preflight(commands) else {})
         print(json.dumps({
             "stage": stage, "head": checked_head,
             "base": outgoing_ranges(repo, remote, updates)[0][0] if stage == "dev" else None,
             "sources": _source_snapshot(source_paths, clean=False), "paths": sorted(paths),
             "cargoJobs": cargo_jobs,
+            "toolchainPins": {name: tool.report() for name, tool in tools.items()},
             "plan": [{"cwd": str(cwd), "command": command} for cwd, command in commands] if paths else [],
         }, indent=2))
         return
@@ -528,20 +539,9 @@ def run_checks(*, repo: Path, stage: str, remote: str, updates: str | None, root
     target = Path(os.environ.get("CARGO_TARGET_DIR", "")).resolve()
     if repo.name == "emulebb-rust" and target != output / "builds" / "rust" / "target":
         raise RuntimeError("CARGO_TARGET_DIR must equal EMULEBB_WORKSPACE_OUTPUT_ROOT/builds/rust/target")
-    child_env = git_environment()
-    if cargo_jobs is not None:
-        child_env["CARGO_BUILD_JOBS"] = str(cargo_jobs)
     run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid4().hex[:8]
     scratch = output / "tmp" / "local-check" / run_id
-    scratch.mkdir(parents=True)
     paths_file = scratch / f"{repo.name}-{stage}-paths.json"
-    paths_file.write_text(json.dumps(sorted(paths)), encoding="utf-8")
-    child_env.update(TEMP=str(scratch), TMP=str(scratch), TMPDIR=str(scratch),
-                     PYTHONPYCACHEPREFIX=str(output / "cache" / "pycache"),
-                     GOPATH=str(output / "cache" / "go"), GOCACHE=str(output / "cache" / "go-build"))
-    reports = output / "reports" / "local-check" / repo.name / run_id
-    reports.mkdir(parents=True)
-    results = []
     plan = check_plan(repo, paths, stage, root, output, source_paths,
                       registration["id"] if registration else None, paths_file)
     owns_wsl = stage == "full" and _windows_host() and wsl_validation_requirements(plan) is not None
@@ -552,12 +552,29 @@ def run_checks(*, repo: Path, stage: str, remote: str, updates: str | None, root
     if resume is not None and any(source["dirty"] for source in snapshot.values()):
         raise RuntimeError("Resume requires clean, immutable companion sources")
     identity_environment = git_environment()
+    tools = (rust_validation_tools(repo, output, identity_environment)
+             if _has_rust_delivery_preflight(plan) else {})
+    if tools:
+        bind_rust_validation_tools(tools, identity_environment)
+    toolchain_pins = {name: tool.report() for name, tool in tools.items()}
+    child_env = identity_environment.copy()
+    if cargo_jobs is not None:
+        child_env["CARGO_BUILD_JOBS"] = str(cargo_jobs)
+    scratch.mkdir(parents=True)
+    paths_file.write_text(json.dumps(sorted(paths)), encoding="utf-8")
+    child_env.update(TEMP=str(scratch), TMP=str(scratch), TMPDIR=str(scratch),
+                     PYTHONPYCACHEPREFIX=str(output / "cache" / "pycache"),
+                     GOPATH=str(output / "cache" / "go"), GOCACHE=str(output / "cache" / "go-build"))
+    reports = output / "reports" / "local-check" / repo.name / run_id
+    reports.mkdir(parents=True)
+    results = []
     identity_environment.pop(WORKSPACE_LOCK_TOKEN_ENV, None)
     identity = {
         "stage": stage, "head": checked_head, "sources": snapshot, "paths": sorted(paths),
         "platform": platform.platform(), "python": sys.version,
         "environmentSha256": hashlib.sha256(json.dumps(identity_environment, sort_keys=True).encode()).hexdigest(),
-        "toolchain": local_toolchain(repo) if stage in {"dev", "full"} else {},
+        "toolchain": local_toolchain(repo, identity_environment) if stage in {"dev", "full"} else {},
+        "toolchainPins": toolchain_pins,
         "cargoJobs": child_env.get("CARGO_BUILD_JOBS"),
         "plan": [[str(cwd), [arg.replace(str(scratch), "<scratch>") for arg in command]] for cwd, command in plan],
     }
@@ -576,6 +593,7 @@ def run_checks(*, repo: Path, stage: str, remote: str, updates: str | None, root
     (reports / "sources.json").write_text(json.dumps({"stage": stage, "head": checked_head,
                                                       "workstream": registration["id"] if registration else None,
                                                       "sources": snapshot,
+                                                      "toolchainPins": toolchain_pins,
                                                       "plan": [{"cwd": str(cwd), "command": command} for cwd, command in plan]},
                                                      indent=2) + "\n", encoding="utf-8")
     if stage == "full" and registration and any(
