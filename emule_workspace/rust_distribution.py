@@ -256,11 +256,12 @@ def prepare_fedora_candidate(output: Path, release_dir: Path, version: str, arch
     sbom_path = asset.with_name(source["sbom"])
     if sbom_path.parent != asset.parent or not sbom_path.is_file() or _sha256(sbom_path) != source["sbomSha256"]:
         raise ValueError("Missing or changed GNU payload SBOM.")
-    shutil.copy2(sbom_path, destination / "payload.sbom.spdx.json")
+    sbom_name = f"{package.name}.sbom.spdx.json"
+    shutil.copy2(sbom_path, destination / sbom_name)
     candidate = {**source, "asset": package.name, "sha256": _sha256(package),
                  "derivedFrom": {"asset": asset.name, "sha256": source["sha256"]},
                  "runtimeDependencies": dependencies, "status": "candidate",
-                 "sbom": "payload.sbom.spdx.json"}
+                 "sbom": sbom_name}
     (destination / (package.name + ".manifest.json")).write_text(
         json.dumps(candidate, indent=2) + "\n", encoding="utf-8",
     )

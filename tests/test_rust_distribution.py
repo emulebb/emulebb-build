@@ -78,6 +78,15 @@ def test_beta3_distribution_uses_only_selected_assembly(tmp_path, monkeypatch):
             "sha256": hashlib.sha256(asset.read_bytes()).hexdigest(),
             "source": {"emulebbRust": {"commit": source}},
         }), encoding="utf-8")
+    deb = release_dir / f"{stem}-linux-amd64.deb"
+    deb.write_bytes(b"Fedora payload fixture")
+    sbom = release_dir / f"{deb.name}.sbom.spdx.json"
+    sbom.write_text("{}", encoding="utf-8")
+    (release_dir / f"{deb.name}.manifest.json").write_text(json.dumps({
+        "asset": deb.name, "version": version, "sha256": hashlib.sha256(deb.read_bytes()).hexdigest(),
+        "source": {"emulebbRust": {"commit": source}}, "sbom": sbom.name,
+        "sbomSha256": hashlib.sha256(sbom.read_bytes()).hexdigest(),
+    }), encoding="utf-8")
     selected = release_dir / f"{stem}-candidate-manifest.json"
     selected.write_text(json.dumps({
         "formatVersion": CANDIDATE_FORMAT_VERSION, "releaseVersion": version,
@@ -110,6 +119,21 @@ def test_beta3_distribution_uses_only_selected_assembly(tmp_path, monkeypatch):
         assert compose["services"]["emulebb-rust"]["image"].endswith("@sha256:" + "b" * 64)
         overlay = yaml.safe_load(bundle.read("compose.read-only-share.yaml"))
         assert overlay["services"]["emulebb-rust"]["volumes"][0].endswith(":/shared:ro")
+
+    def build_fixture(_tree, package, *, version, arch):
+        assert arch == "x86_64"
+        package.write_bytes(version.encode("ascii"))
+        return []
+
+    monkeypatch.setattr(rust_distribution.subprocess, "run", lambda *args, **kwargs: None)
+    monkeypatch.setattr(release, "_validate_emulebb_rust_linux_metadata", lambda *_: None)
+    monkeypatch.setattr(rust_distribution, "build_rpm", build_fixture)
+    fedora = rust_distribution.prepare_beta3_distribution(tmp_path, release_dir, digest, "fedora", "x86_64")
+    package = f"{stem}-linux-x86_64.rpm"
+    metadata = json.loads((fedora / f"{package}.manifest.json").read_text())
+    assert metadata["derivedFrom"]["asset"] == deb.name
+    assert metadata["sbom"] == f"{package}.sbom.spdx.json"
+    assert (fedora / metadata["sbom"]).read_bytes() == sbom.read_bytes()
 
     (release_dir / f"{stem}-windows-x64.zip").write_bytes(b"changed")
     with pytest.raises(ValueError, match="inventory does not match"):
