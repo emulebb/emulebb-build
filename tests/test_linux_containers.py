@@ -1196,6 +1196,7 @@ def library_container_inputs(tmp_path, monkeypatch):
     ("none", 50_000, "fixed", False),
     ("none", 100_000, "candidate-eight", True),
     ("wrong-policy", 100_000, "scaled-bytes", True),
+    ("missing-usage", 100_000, "adaptive", True),
 ])
 def test_library_campaign_requires_full_workload_budget_cleanup_and_frozen_source(
     library_container_inputs, monkeypatch, fault, library_files, policy, larger_host,
@@ -1256,6 +1257,8 @@ def test_library_campaign_requires_full_workload_budget_cleanup_and_frozen_sourc
         if policy is not None:
             result["persistencePolicy"] = {"requested": policy, "verified": True,
                                            "observed": {"policy": "adaptive" if fault == "wrong-policy" else policy}}
+            if fault != "missing-usage":
+                result["persistencePolicy"]["usage"] = {"peakChargedBytes": 1024, "peakOccupiedWorkers": 1}
         (host / "container-result.json").write_text(json.dumps(result))
         return ""
     monkeypatch.setattr(linux_containers, "run_owned_container", owned)

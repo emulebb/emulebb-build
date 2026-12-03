@@ -1022,8 +1022,9 @@ def run_library_resource_campaign(layout, *, archive: Path, library_files: int =
                 selection = result.get("persistencePolicy", {})
                 observed = selection.get("observed", {})
                 if (selection.get("requested") != persistence_policy or selection.get("verified") is not True
-                        or observed.get("policy") != persistence_policy):
-                    raise RuntimeError("The receiver did not prove the selected persistence qualification policy")
+                        or observed.get("policy") != persistence_policy
+                        or not isinstance(selection.get("usage"), dict)):
+                    raise RuntimeError("The receiver did not prove the selected persistence policy and usage")
         for name, source in sources.items():
             if (git_output(source, "rev-parse", "HEAD").strip() != revisions[name]
                     or git_output(source, "status", "--porcelain").strip()):
