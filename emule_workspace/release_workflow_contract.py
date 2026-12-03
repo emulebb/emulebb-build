@@ -17,6 +17,11 @@ APK_BUILDER = ("emulebb-build", "EMULEBB_APK_BUILD_REF")
 HARNESS = ("emulebb-build-tests", "EMULEBB_BUILD_TESTS_REF")
 APK_HARNESS = ("emulebb-build-tests", "EMULEBB_APK_BUILD_TESTS_REF")
 TOOLING = ("emulebb-tooling", "EMULEBB_TOOLING_REF")
+OPTIONAL_READER = ("emulebb-build", "EMULEBB_OPTIONAL_REHEARSAL_BUILDER_REF")
+ASSEMBLY_CONDITIONS = {
+    "emulebb-apk-build": "${{ inputs.channel == 'nightly' }}",
+    "optional-release-reader": "${{ inputs.rehearse_optional_distributions }}",
+}
 RELEASE_PREFLIGHT_SCRIPT = "tools/check_release_preflight.py"
 RELEASE_PREFLIGHT_CHECKOUTS = {".ci/emulebb-build": PRODUCER, ".ci/emulebb-build-tests": HARNESS,
                                ".ci/emulebb-tooling": TOOLING}
@@ -105,8 +110,28 @@ def check_workflow(workflow: dict, *, require_apk_admission: bool = False,
             "android-apk-qualification": REQUIRED_DEPENDENCIES["android-apk-qualification"] | {"android-apk-admission"},
             "assemble-candidate": REQUIRED_DEPENDENCIES["assemble-candidate"] | {"android-apk-admission"},
         }
-    pin_names = {pin for checkouts in CHECKOUTS.values() for _, pin in checkouts.values()}
     errors = []
+    events = workflow.get("on", workflow.get(True, {}))
+    authorities = workflow.get("env", {})
+    assembly = dict(CHECKOUTS["assemble-candidate"])
+    assembly_steps = jobs.get("assemble-candidate", {}).get("steps", ())
+    # WHY: older releases assembled APK evidence from the same Builder used
+    # for validation. A split validator needs the APK producer checkout.
+    apk_build_ref = authorities.get(APK_BUILDER[1])
+    if ((apk_build_ref is not None and apk_build_ref != authorities.get(VALIDATOR[1]))
+            or any(step.get("with", {}).get("path") == "emulebb-apk-build" for step in assembly_steps)):
+        assembly["emulebb-apk-build"] = APK_BUILDER
+    if any("rehearse_optional_distributions" in ((events.get(event) or {}).get("inputs") or {})
+           for event in ("workflow_dispatch", "workflow_call")):
+        assembly["optional-release-reader"] = OPTIONAL_READER
+    checkouts = {**checkouts, "assemble-candidate": assembly}
+    pin_names = {pin for roles in checkouts.values() for _, pin in roles.values()}
+    for path in ASSEMBLY_CONDITIONS:
+        if path not in assembly:
+            continue
+        pin = assembly[path][1]
+        if not re.fullmatch(r"[0-9a-f]{40}", str(authorities.get(pin, ""))):
+            errors.append(f"assemble-candidate: {path} requires immutable {pin}")
     apk_preflight = require_apk_schema_preflight or has_apk_schema_preflight(workflow)
     if apk_preflight or require_release_preflight or has_release_preflight(workflow):
         expected_checkouts = dict(RELEASE_PREFLIGHT_CHECKOUTS)
@@ -143,6 +168,10 @@ def check_workflow(workflow: dict, *, require_apk_admission: bool = False,
             if name == "verify-source" and (step.get("if") or step.get("continue-on-error")
                                             or options.get("persist-credentials") is not False):
                 errors.append(f"{name}: {path} must be a required checkout without persisted credentials")
+            if name == "assemble-candidate" and path in ASSEMBLY_CONDITIONS and (
+                    step.get("if") != ASSEMBLY_CONDITIONS[path] or step.get("continue-on-error")
+                    or options.get("persist-credentials") is not False):
+                errors.append(f"{name}: {path} must use its declared condition without persisted credentials")
         for path in sorted(set(expected) - found):
             errors.append(f"{name}: missing {path} support checkout")
         shadowed = pin_names.intersection(chain(job.get("env", ()), *(step.get("env", ()) for step in steps)))
@@ -165,7 +194,6 @@ def check_workflow(workflow: dict, *, require_apk_admission: bool = False,
         actual = jobs.get(name, {}).get("if", "").removeprefix("${{").removesuffix("}}").strip()
         if " ".join(actual.split()) != condition:
             errors.append(f"{name}: publication condition differs from the reviewed release condition")
-    events = workflow.get("on", workflow.get(True, {}))
     if events.get("push") != {"tags": ["rust-v*"]}:
         errors.append("release push trigger must be limited to rust-v tags")
     if errors:
