@@ -1,0 +1,141 @@
+"""NAS publication requires the original Compose bundle and both exact native proofs."""
+
+from argparse import Namespace
+import hashlib
+import json
+from zipfile import ZipFile
+
+import pytest
+
+from emule_workspace import nas_distribution as nas
+from emule_workspace.release import _sha256
+from emule_workspace.release_candidate import CANDIDATE_FORMAT_VERSION, SOURCE_NAMES, _distribution_evidence, _records
+
+
+def save(path, value):
+    path.write_text(json.dumps(value), encoding="utf-8")
+
+
+@pytest.fixture
+def nas_inputs(tmp_path, monkeypatch):
+    version = "0.1.0-beta.3.nightly.20261204.g1111111"
+    source = dict.fromkeys(SOURCE_NAMES, "1" * 40)
+    workflow = {"repository": "emulebb/emulebb-rust", "runId": "100", "runAttempt": "2", "workflowSha": "2" * 40}
+    for name, value in {
+        "GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY": workflow["repository"], "GITHUB_RUN_ID": "100",
+        "GITHUB_RUN_ATTEMPT": "2", "GITHUB_WORKFLOW_SHA": workflow["workflowSha"],
+    }.items():
+        monkeypatch.setenv(name, value)
+    origin = {"origin": "github-actions", "workflow": workflow}
+    context = nas.CandidateContext(version, "nightly", source, workflow)
+    core = tmp_path / "original"
+    core.mkdir()
+    digest_file, metadata_file, security_file = nas._oci_members(version)
+    index = "sha256:" + "3" * 64
+    archive_hash = "4" * 64
+    platforms = {
+        "linux/amd64": {"manifestDigest": "sha256:" + "5" * 64, "configDigest": "sha256:" + "6" * 64},
+        "linux/arm64": {"manifestDigest": "sha256:" + "7" * 64, "configDigest": "sha256:" + "8" * 64},
+    }
+    common = {"archive": metadata_file.removesuffix(".manifest.json"), "archiveSha256": archive_hash,
+              "ociManifestDigest": index, "variant": "alpine", "version": version, "sourceSha": source["emulebbRust"]}
+    (core / digest_file).write_text(index + "\n", encoding="ascii")
+    save(core / metadata_file, {"schema": "emulebb.rust.image/2", "sourceDirty": False, **common, **origin})
+    save(core / security_file, {"schema": "emulebb.rust.image-security-set/1", "status": "passed", **common, **origin,
+                               "nativeEvidence": [{"platform": platform, **value} for platform, value in platforms.items()]})
+    base = core / f"{context.stem}-candidate-manifest.json"
+    save(base, {"formatVersion": CANDIDATE_FORMAT_VERSION, "releaseVersion": version, "channel": "nightly",
+                "platformProfile": "full", "source": source, "workflow": workflow,
+                "images": {"alpine": {key: common[key] for key in ("archive", "archiveSha256", "ociManifestDigest")}
+                           | {"platforms": platforms}},
+                "artifacts": _records(core, {digest_file, metadata_file, security_file})})
+    args = Namespace(version=version, source=source["emulebbRust"], harness_sha=source["emulebbBuildTests"],
+                     base_digest=_sha256(base))
+    inputs = tmp_path / "nas-inputs"
+    nas.stage(core, inputs, args)
+    bundle = inputs / f"{context.stem}-nas-compose.zip"
+    image = f"{nas.PUBLIC_REPOSITORY}@{index}"
+    with ZipFile(bundle) as zipped:
+        templates = {name: hashlib.sha256(zipped.read(name)).hexdigest() for name in nas.TEMPLATES}
+    reports = tmp_path / "nas-proofs"
+    for arch in nas.ARCHITECTURES:
+        directory = reports / f"emulebb-rust-nas-native-{arch}"
+        directory.mkdir(parents=True)
+        platform = f"linux/{arch}"
+        release = {
+            "authenticatedStatus": 200, "unauthenticatedStatus": 401, "webui": True, "appVersion": version,
+            "appBuild": "release", "appSourceRevision": args.source, "appPlatform": "x64" if arch == "amd64" else "arm64",
+            "tcpEd2kHelloAnswer": True, "udpKadPong": True,
+        }
+        save(directory / f"{context.stem}-distribution-nas-{arch}-smoke.json", {
+            "schema": "emulebb.rust.nas-compose-smoke/1", "status": "passed", "releaseVersion": version, **origin,
+            "sourceSha": args.source, "harnessSha": args.harness_sha, "baseCandidateManifestSha256": args.base_digest,
+            "bundleSha256": _sha256(bundle), "archiveSha256": archive_hash, "ociManifestDigest": index, "image": image,
+            "imageManifestDigest": platforms[platform]["manifestDigest"], "imageConfigDigest": platforms[platform]["configDigest"],
+            "platform": platform, "runtimeExecution": "native", "registryOverride": "loopback-image-only",
+            "runtimeImage": f"127.0.0.1:54321/{nas.MIRROR_REPOSITORY}@{index}", "registryCleanup": "passed",
+            "composeSha256": templates, "readOnlyShare": "passed", "persistentProfileAndData": True,
+            "gracefulShutdown": True, "cleanup": "passed", "mountOwnership": {"PUID": "1234", "PGID": "1235"},
+            "transferResume": {"checkpointAfterRestart": True, "checkpointAfterReplacement": True,
+                               "exactDeliveryVerified": True, "verifiedPartialBytes": 1, "sizeBytes": 2,
+                               "sha256": "9" * 64},
+            "started": {**release, "containerId": "0" * 64, "startedAt": "started"},
+            "restarted": {**release, "containerId": "0" * 64, "startedAt": "restarted"},
+            "replaced": {**release, "containerId": "1" * 64, "startedAt": "replaced"},
+        })
+    return args, context, inputs, reports
+
+
+@pytest.mark.parametrize("fault", [None, "missing-arm64", "foreign-run", "public-registry", "wrong-image",
+                                    "no-transfer", "different-base", "edited-template"])
+def test_nas_seals_only_the_exact_bundle_and_both_native_proofs(nas_inputs, tmp_path, fault):
+    args, context, inputs, reports = nas_inputs
+    bundle = inputs / f"{context.stem}-nas-compose.zip"
+    arm = reports / "emulebb-rust-nas-native-arm64" / f"{context.stem}-distribution-nas-arm64-smoke.json"
+    proof = json.loads(arm.read_text(encoding="utf-8"))
+    if fault == "foreign-run":
+        proof["workflow"]["runId"] = "99"
+    elif fault == "public-registry":
+        proof["runtimeImage"] = proof["image"]
+    elif fault == "wrong-image":
+        proof["imageManifestDigest"] = "sha256:" + "0" * 64
+    elif fault == "no-transfer":
+        del proof["transferResume"]["exactDeliveryVerified"]
+    elif fault == "different-base":
+        args.base_digest = "0" * 64
+    elif fault == "edited-template":
+        with ZipFile(bundle) as before:
+            documents = {name: before.read(name) for name in before.namelist()}
+        documents["compose.yaml"] += b"unexpected: true\n"
+        with ZipFile(bundle, "w") as changed:
+            for name, data in documents.items():
+                changed.writestr(name, data)
+    save(arm, proof)
+    if fault == "missing-arm64":
+        arm.unlink()
+    output = tmp_path / nas.NAMESPACE
+    if fault:
+        with pytest.raises(RuntimeError):
+            nas.seal(inputs, reports, output, args)
+        return
+    nas.seal(inputs, reports, output, args)
+    names = {path.name for path in output.iterdir()}
+    assert names == {bundle.name, f"{context.stem}-distribution-nas.json",
+                     *(f"{context.stem}-distribution-nas-{arch}-smoke.json" for arch in nas.ARCHITECTURES)}
+    assert (output / bundle.name).read_bytes() == bundle.read_bytes()
+    nas.verify_nas_distribution(output, inputs / "core", context, base_manifest_sha256=args.base_digest)
+    _, included = _distribution_evidence(output, inputs / "core", context, "nas",
+                                         base_manifest_sha256=args.base_digest)
+    assert included == names
+
+
+def test_nas_native_rejects_substituted_archive_before_starting_registry(nas_inputs, tmp_path, monkeypatch):
+    args, _, inputs, _ = nas_inputs
+    archives = tmp_path / "archives"
+    archives.mkdir()
+    _, name, _ = nas._oci_members(args.version)
+    (archives / name.removesuffix(".manifest.json")).write_bytes(b"foreign OCI archive")
+    monkeypatch.setattr(nas, "_checked_checkout", lambda root, *args, **kwargs: root)
+    monkeypatch.setattr(nas, "_registry", lambda: pytest.fail("Unchecked archive reached the registry"))
+    with pytest.raises(RuntimeError, match="archive differs"):
+        nas.native(inputs, archives, tmp_path, "arm64", tmp_path / "report.json", args)

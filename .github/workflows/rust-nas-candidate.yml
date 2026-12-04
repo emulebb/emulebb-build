@@ -1,0 +1,228 @@
+name: Qualify Nightly NAS Compose
+
+on:
+  workflow_call:
+    inputs:
+      builder_ref:
+        description: Immutable emulebb-build checkout for the NAS packaging code
+        required: true
+        type: string
+      harness_ref:
+        description: Immutable emulebb-build-tests checkout admitted by the base
+        required: true
+        type: string
+      release_version:
+        description: Exact same-run Nightly version
+        required: true
+        type: string
+      base_candidate_artifact_id:
+        description: Artifact ID of the verified same-run base candidate
+        required: true
+        type: string
+      base_candidate_manifest_sha256:
+        description: Verified base candidate manifest SHA-256
+        required: true
+        type: string
+      base_candidate_source_sha:
+        description: Exact Rust source of the base candidate
+        required: true
+        type: string
+
+permissions:
+  actions: read
+  contents: read
+
+env:
+  RELEASE_VERSION: ${{ inputs.release_version }}
+  BASE_SOURCE: ${{ inputs.base_candidate_source_sha }}
+  BASE_MANIFEST_SHA: ${{ inputs.base_candidate_manifest_sha256 }}
+  HARNESS_REF: ${{ inputs.harness_ref }}
+
+jobs:
+  stage:
+    name: Stage exact NAS Compose inputs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    continue-on-error: true
+    outputs:
+      input_id: ${{ steps.retain.outputs.artifact-id }}
+      archive_id: ${{ steps.artifacts.outputs.archive_id }}
+    steps:
+      - name: Resolve the exact same-run base candidate and Alpine archive
+        id: artifacts
+        env:
+          BASE_ID: ${{ inputs.base_candidate_artifact_id }}
+          BUILDER_REF: ${{ inputs.builder_ref }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$GITHUB_REPOSITORY" = emulebb/emulebb-rust
+          [[ "$BASE_ID" =~ ^[1-9][0-9]*$ && "$BUILDER_REF" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$BASE_SOURCE" =~ ^[0-9a-f]{40}$ && "$HARNESS_REF" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$BASE_MANIFEST_SHA" =~ ^[0-9a-f]{64}$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$BASE_ID" | jq -e \
+            --arg id "$BASE_ID" --arg run "$GITHUB_RUN_ID" '
+            .id == ($id | tonumber) and .name == "emulebb-rust-base-candidate"
+            and .expired == false and .workflow_run.id == ($run | tonumber)' >/dev/null
+          archive_id=$(gh api --paginate --slurp \
+            "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?name=emulebb-rust-image-archive-alpine" |
+            jq -er '
+              [.[].artifacts[] | select(.name == "emulebb-rust-image-archive-alpine" and .expired == false)]
+              | if length == 1 then .[0].id else error("Expected one same-run Alpine archive") end')
+          [[ "$archive_id" =~ ^[1-9][0-9]*$ ]]
+          printf 'archive_id=%s\n' "$archive_id" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: emulebb/emulebb-build
+          ref: ${{ inputs.builder_ref }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.15.2"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ inputs.base_candidate_artifact_id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/nas-base
+      - name: Verify the Alpine image identity and prepare the original public bundle
+        run: |
+          python -m pip install PyYAML==6.0.4 pydantic==2.14.3 click==8.4.1
+          python -B -m emule_workspace.nas_distribution stage \
+            --inputs "$RUNNER_TEMP/nas-base" --output "$RUNNER_TEMP/nas-inputs"
+      - id: retain
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: emulebb-rust-nas-inputs
+          path: ${{ runner.temp }}/nas-inputs/
+          overwrite: true
+          if-no-files-found: error
+      - name: Summarize omitted NAS inputs
+        if: ${{ failure() }}
+        run: printf 'NAS Compose was omitted because the same-run base or Alpine image inputs could not be staged. See the failed step for details.\n' >> "$GITHUB_STEP_SUMMARY"
+
+  native:
+    name: NAS Compose lifecycle on ${{ matrix.arch }}
+    needs: stage
+    if: ${{ needs.stage.outputs.input_id != '' && needs.stage.outputs.archive_id != '' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    continue-on-error: true
+    env:
+      NAS_ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: emulebb/emulebb-build
+          ref: ${{ inputs.builder_ref }}
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: emulebb/emulebb-build-tests
+          ref: ${{ inputs.harness_ref }}
+          path: nas-harness
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.15.2"
+      - name: Use the reviewed platform-aware Docker image store
+        uses: docker/setup-docker-action@3f1ab1ab0e29231562e4db4ca600c1a49653bac6
+        with:
+          version: v29.6.1
+          daemon-config: '{"features":{"containerd-snapshotter":true}}'
+      - name: Install the pinned registry client
+        uses: regclient/actions/regctl-installer@dd58ad94f76adb73d8ac1bf75ed25f01545d5b32
+        with:
+          release: v0.11.6
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.stage.outputs.input_id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/nas-inputs
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.stage.outputs.archive_id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/nas-archive
+      - name: Mirror the exact archive and exercise the original Compose configuration
+        run: |
+          python -m pip install PyYAML==6.0.4 pydantic==2.14.3 click==8.4.1
+          mkdir "$RUNNER_TEMP/nas-report"
+          python -B -m emule_workspace.nas_distribution native \
+            --inputs "$RUNNER_TEMP/nas-inputs" --archives "$RUNNER_TEMP/nas-archive" \
+            --harness nas-harness --arch "$NAS_ARCH" \
+            --output "$RUNNER_TEMP/nas-report/emulebb-rust-v$RELEASE_VERSION-distribution-nas-$NAS_ARCH-smoke.json"
+      - name: Retain successful native qualification
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: emulebb-rust-nas-native-${{ matrix.arch }}
+          path: ${{ runner.temp }}/nas-report/
+          overwrite: true
+          if-no-files-found: error
+      - name: Retain native failure diagnostics
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: emulebb-rust-nas-diagnostics-${{ matrix.arch }}
+          path: ${{ runner.temp }}/nas-report/
+          overwrite: true
+          if-no-files-found: ignore
+      - name: Summarize native NAS qualification failure
+        if: ${{ failure() }}
+        run: printf 'NAS Compose did not qualify on %s. See the failed step and any native diagnostics.\n' "$NAS_ARCH" >> "$GITHUB_STEP_SUMMARY"
+
+  collect:
+    name: Seal both native NAS Compose receipts
+    needs: [stage, native]
+    if: ${{ !cancelled() && needs.stage.outputs.input_id != '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: emulebb/emulebb-build
+          ref: ${{ inputs.builder_ref }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.15.2"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.stage.outputs.input_id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/nas-inputs
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: emulebb-rust-nas-native-*
+          merge-multiple: false
+          path: ${{ runner.temp }}/nas-proofs
+      - name: Verify and stage the optional public NAS distribution
+        run: |
+          python -m pip install PyYAML==6.0.4 pydantic==2.14.3 click==8.4.1
+          python -B -m emule_workspace.nas_distribution seal \
+            --inputs "$RUNNER_TEMP/nas-inputs" --reports "$RUNNER_TEMP/nas-proofs" \
+            --output "$RUNNER_TEMP/nas-qualified"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        id: qualified
+        with:
+          name: emulebb-rust-qualified-distro-nas
+          path: ${{ runner.temp }}/nas-qualified/
+          overwrite: true
+          if-no-files-found: error
+      - name: Summarize the optional NAS bundle
+        if: ${{ !cancelled() }}
+        env:
+          QUALIFIED: ${{ steps.qualified.outcome == 'success' }}
+        run: |
+          if [[ "$QUALIFIED" == true ]]; then
+            printf 'NAS Compose qualified on both native Linux CPUs using the same Alpine OCI index and exact public bundle.\n'
+          else
+            printf 'NAS Compose was omitted. Both exact native lifecycle receipts must pass final verification. See the failed step for details.\n'
+          fi >> "$GITHUB_STEP_SUMMARY"
