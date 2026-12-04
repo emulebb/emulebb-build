@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -732,19 +733,21 @@ def package_rust_android(*, abi: str, release_version: str, channel: str, expect
 @click.option("--expected-cert-sha256", required=True)
 @click.option("--version-code", required=True, type=click.IntRange(1, 2_100_000_000))
 @click.option("--github-output", type=click.Path(path_type=Path, dir_okay=False))
+@click.option("--universal-api28", is_flag=True, help="Build the signed Android 9+ candidate with three native ABIs.")
 def package_rust_android_apk_ci(*, release_version: str, channel: str,
                                expected_source_sha: str, expected_cert_sha256: str, version_code: int,
-                               github_output: Path | None) -> None:
+                               github_output: Path | None, universal_api28: bool) -> None:
     """Build and sign the source-bound universal Android application."""
     from .android_apk import package_apk, write_github_outputs
     options, layout = _android_ci_layout()
     def package(**kwargs):
         artifact = package_apk(kwargs["layout"], release_version=release_version, channel=channel,
               expected_source_sha=expected_source_sha, expected_cert_sha256=expected_cert_sha256,
-              version_code=version_code)
+              version_code=version_code, universal_api28=universal_api28)
         if github_output is not None:
-            write_github_outputs(artifact, github_output, version=release_version,
-                                 source_sha=expected_source_sha, signer_sha256=expected_cert_sha256, version_code=version_code)
+            write_github_outputs(artifact, github_output, version=release_version, source_sha=expected_source_sha,
+                                 signer_sha256=expected_cert_sha256, version_code=version_code,
+                                 universal_api28=universal_api28)
         print(artifact)
     _locked("package-rust-android-apk-ci", package)(workspace_options=options, layout=layout)
 
@@ -752,8 +755,9 @@ def package_rust_android_apk_ci(*, release_version: str, channel: str,
 @main.command("package-rust-android-debug-apk-ci")
 @click.option("--source-sha", required=True)
 @click.option("--github-output", required=True, type=click.Path(path_type=Path, dir_okay=False))
-def package_rust_android_debug_apk_ci(*, source_sha: str, github_output: Path) -> None:
-    """Build one hosted x86_64 debug APK and export its smoke-test inputs."""
+@click.option("--tv-development", is_flag=True, help="Build an isolated API 28 x86_64 development APK.")
+def package_rust_android_debug_apk_ci(*, source_sha: str, github_output: Path, tv_development: bool) -> None:
+    """Build the requested hosted debug APK and export its smoke-test inputs."""
     from datetime import datetime, timezone
     from .android_apk import package_apk
     from .python_runtime import sha256
@@ -767,7 +771,8 @@ def package_rust_android_debug_apk_ci(*, source_sha: str, github_output: Path) -
         version = _emulebb_rust_workspace_version(selected.emulebb_rust_repo_root)
         apk = package_apk(selected, release_version=f"{version}.nightly.{day}.g{source_sha[:8]}",
                           channel="nightly", expected_source_sha=source_sha,
-                          version_code=int(day), debug=True, debug_abi="x86_64")
+                          version_code=int(day), debug=True, debug_abi=None if tv_development else "x86_64",
+                          tv_development=tv_development)
         manifest = apk.with_name(apk.name + ".manifest.json")
         data = json.loads(manifest.read_text(encoding="utf-8"))
         with github_output.open("a", encoding="utf-8", newline="\n") as stream:
@@ -817,6 +822,7 @@ def _apk_evidence_options(function):
         ("--release-version", {}), ("--apk-build-ref", {}), ("--apk-harness-ref", {}),
     ):
         function = click.option(name, required=True, **options)(function)
+    function = click.option("--universal-api28", is_flag=True)(function)
     return click.option("--github-output", type=click.Path(path_type=Path, dir_okay=False))(function)
 
 
@@ -824,7 +830,8 @@ def _apk_evidence_arguments(values):
     return {"payload": values["apk_payload"], "manifest_name": values["apk_manifest_name"],
         "manifest_sha256": values["apk_manifest_sha256"], "source_sha": values["apk_source_sha"],
         "signer_sha256": values["expected_cert_sha256"], "version_code": values["apk_version_code"],
-        "version": values["release_version"], "build_ref": values["apk_build_ref"], "harness_ref": values["apk_harness_ref"]}
+        "version": values["release_version"], "build_ref": values["apk_build_ref"], "harness_ref": values["apk_harness_ref"],
+        "universal_api28": values["universal_api28"]}
 
 
 def _apk_evidence_layout():
@@ -846,9 +853,9 @@ def _apk_evidence_output(path, destination, name):
 
 
 @main.command("qualify-rust-android-apk-ci")
-@click.option("--image", required=True, type=click.Choice(APK_IMAGES))
-@click.option("--peer-artifacts", required=True, type=click.Path(path_type=Path, exists=True, file_okay=False))
-@click.option("--peer-build-ref", required=True)
+@click.option("--image", required=True, type=click.Choice(("apk28", "apk29", "apk30", *APK_IMAGES)))
+@click.option("--peer-artifacts", type=click.Path(path_type=Path, exists=True, file_okay=False))
+@click.option("--peer-build-ref")
 @click.option("--soak-seconds", default=0, show_default=True, type=click.IntRange(0, 7 * 86400))
 @_apk_evidence_options
 def qualify_rust_android_apk_ci(**values) -> None:
@@ -1133,7 +1140,9 @@ def provision_rust_android_signing(*, workspace_options, layout) -> None:
 @click.option("--expected-cert-sha256", help="Trusted public release certificate SHA-256; required for production.")
 @click.option("--version-code", required=True, type=click.IntRange(1, 2_100_000_000))
 @click.option("--debug", is_flag=True, help="Explicit local test APK; never publication evidence.")
-@click.option("--debug-abi", type=click.Choice(["arm64-v8a", "x86_64"]), help="Build one ABI for a debug APK.")
+@click.option("--debug-abi", type=click.Choice(["arm64-v8a", "x86_64", "armeabi-v7a"]), help="Build one ABI for a debug APK.")
+@click.option("--tv-development", is_flag=True, help="Debug only: use API 28 and enable the ARMv7 JNI slice.")
+@click.option("--universal-api28", is_flag=True, help="Production only: use API 28 and all three JNI slices.")
 @click.option("--cargo-jobs", type=click.IntRange(min=1), help="Limit Cargo jobs for this APK build.")
 @click.option("--retained-signing", is_flag=True, help="Explicitly use the verified operator-owned retained release identity.")
 @click.option("--author-gradle-verification", is_flag=True, help="Debug only: retain resolved dependency checksums for source review.")
@@ -1144,7 +1153,8 @@ def provision_rust_android_signing(*, workspace_options, layout) -> None:
 def package_rust_android_apk(*, release_version: str, expected_source_sha: str,
                             expected_cert_sha256: str | None, version_code: int, debug: bool, retained_signing: bool,
                             author_gradle_verification: bool, kotlin_only: bool, lint_only: bool,
-                            debug_abi: str | None, cargo_jobs: int | None, reproducibility_input: bool,
+                            debug_abi: str | None, tv_development: bool, universal_api28: bool,
+                            cargo_jobs: int | None, reproducibility_input: bool,
                             workspace_options, layout) -> None:
     """Build the universal APK through the selected registered source set."""
     from .android_apk import package_apk
@@ -1153,7 +1163,8 @@ def package_rust_android_apk(*, release_version: str, expected_source_sha: str,
               expected_source_sha=expected_source_sha, version_code=version_code, debug=debug,
               retained_signing=retained_signing, author_gradle_verification=author_gradle_verification,
               kotlin_only=kotlin_only, lint_only=lint_only, expected_cert_sha256=expected_cert_sha256,
-              debug_abi=debug_abi, cargo_jobs=cargo_jobs, reproducibility_input=reproducibility_input))
+              debug_abi=debug_abi, tv_development=tv_development, universal_api28=universal_api28,
+              cargo_jobs=cargo_jobs, reproducibility_input=reproducibility_input))
     _locked("package-rust-android-apk", package)(workspace_options=workspace_options, layout=layout)
 
 
@@ -1165,15 +1176,20 @@ def package_rust_android_apk(*, release_version: str, expected_source_sha: str,
 @click.option("--manifest-sha256", required=True)
 @click.option("--source-sha", required=True)
 @click.option("--certificate-sha256", required=True)
-@click.option("--abi", required=True, type=click.Choice(["arm64-v8a", "x86_64"]))
+@click.option("--abi", required=True, type=click.Choice(["arm64-v8a", "x86_64", "armeabi-v7a"]))
+@click.option("--min-sdk", type=click.Choice([28, 31]), default=31)
+@click.option("--universal-tv", is_flag=True)
 @click.option("--report", required=True, type=click.Path(path_type=Path, dir_okay=False))
 @_common_options
-def smoke_rust_android_debug_apk(*, workspace_options, layout, **inputs) -> None:
+def smoke_rust_android_debug_apk(*, workspace_options, layout, min_sdk: int, universal_tv: bool, **inputs) -> None:
     """Smoke one exact debug APK on an already booted, empty emulator."""
     from .android_debug_smoke import run_smoke
 
     def smoke(**kwargs):
-        run_smoke(kwargs["layout"].tests_repo_root, **inputs)
+        if universal_tv and min_sdk != 28:
+            raise click.ClickException("Select --min-sdk 28 for universal TV development smoke")
+        sdk_selection = {"min_sdk": min_sdk, "universal_tv": universal_tv} if min_sdk == 28 else {}
+        run_smoke(kwargs["layout"].tests_repo_root, **inputs, **sdk_selection)
 
     _locked("smoke-rust-android-debug-apk", smoke)(workspace_options=workspace_options, layout=layout)
 
@@ -1181,8 +1197,11 @@ def smoke_rust_android_debug_apk(*, workspace_options, layout, **inputs) -> None
 @main.command("test-rust-android-debug-apk")
 @click.option("--manifest", required=True, type=click.Path(path_type=Path, exists=True, dir_okay=False))
 @click.option("--sdk-root", type=click.Path(path_type=Path, exists=True, file_okay=False))
+@click.option("--image", type=click.Choice(["min", "apk37"]), default="apk37")
+@click.option("--universal-tv", is_flag=True)
 @_common_options
-def test_rust_android_debug_apk(*, workspace_options, layout, manifest: Path, sdk_root: Path | None) -> None:
+def test_rust_android_debug_apk(*, workspace_options, layout, manifest: Path, sdk_root: Path | None,
+                               image: str, universal_tv: bool) -> None:
     """Boot the local x86_64 Windows emulator and test a retained debug APK."""
     from uuid import uuid4
     from .android_debug_smoke import boot_and_smoke
@@ -1194,7 +1213,8 @@ def test_rust_android_debug_apk(*, workspace_options, layout, manifest: Path, sd
         user_home = sdk / "user"
         report = output / "reports/android-debug-apk-smoke" / uuid4().hex / "smoke.json"
         print(boot_and_smoke(selected.tests_repo_root, output=output, sdk=sdk, user_home=user_home,
-                             avd_home=user_home / "avd", manifest=manifest.absolute(), report=report))
+                             avd_home=user_home / "avd", manifest=manifest.absolute(), report=report,
+                             image=image, universal_tv=universal_tv))
 
     _locked("test-rust-android-debug-apk", smoke)(workspace_options=workspace_options, layout=layout)
 
@@ -1204,8 +1224,10 @@ def test_rust_android_debug_apk(*, workspace_options, layout, manifest: Path, sd
 @click.option("--manifest-sha256", required=True)
 @click.option("--source-sha", required=True)
 @click.option("--certificate-sha256", required=True)
-def test_rust_android_debug_apk_ci(**inputs) -> None:
-    """Smoke the exact same-run retained APK on a fresh hosted Linux emulator."""
+@click.option("--image", type=click.Choice(["min", "apk29", "apk30", "tv36", "apk37"]), default="apk37")
+@click.option("--replay-provenance", type=click.Path(path_type=Path, exists=True, dir_okay=False))
+def test_rust_android_debug_apk_ci(*, image: str, replay_provenance: Path | None, **inputs) -> None:
+    """Smoke the exact retained debug APK on a fresh hosted Linux emulator."""
     from .android_debug_smoke import boot_and_smoke, prepare_hosted_emulator
     from .release import _emulebb_rust_artifact_origin, _assert_emulebb_rust_hosted_artifact
     from .python_runtime import sha256
@@ -1220,17 +1242,45 @@ def test_rust_android_debug_apk_ci(**inputs) -> None:
     if (manifest.is_symlink() or manifest.stat().st_size > 65536
             or not manifest.resolve().is_relative_to(output) or sha256(manifest) != inputs["manifest_sha256"]):
         raise click.ClickException("Retained debug APK manifest identity differs")
-    _assert_emulebb_rust_hosted_artifact(json.loads(manifest.read_text(encoding="utf-8")))
+    package = json.loads(manifest.read_text(encoding="utf-8"))
+    if replay_provenance is None:
+        _assert_emulebb_rust_hosted_artifact(package)
+    else:
+        _assert_debug_apk_replay_provenance(replay_provenance, output, package, image, inputs)
     options = WorkspaceOptions(workspace_root=workspace, output_root=output, workspace_name="ci")
     layout = replace(build_ci_layout(output_root=output), emule_workspace_root=workspace, tests_repo_root=harness)
 
     def smoke(**kwargs):
-        sdk, user_home, avd_home = prepare_hosted_emulator(kwargs["layout"].output_root)
+        sdk, user_home, avd_home = prepare_hosted_emulator(kwargs["layout"].output_root, image=image)
         report = output / "reports/android-debug-apk-smoke/smoke.json"
         print(boot_and_smoke(harness, output=output, sdk=sdk, user_home=user_home,
-                             avd_home=avd_home, report=report, **inputs))
+                             avd_home=avd_home, report=report, image=image, universal_tv=image != "apk37", **inputs))
 
     _locked("test-rust-android-debug-apk-ci", smoke)(workspace_options=options, layout=layout)
+
+
+def _assert_debug_apk_replay_provenance(receipt: Path, output: Path, package: dict, image: str, inputs: dict) -> None:
+    """Bind this debug-only launch to the original workflow admitted by the replay job."""
+    if (receipt.is_symlink() or receipt.stat().st_size > 8192
+            or not receipt.resolve().is_relative_to(output)):
+        raise click.ClickException("Debug APK replay provenance must be a bounded output file")
+    proof = json.loads(receipt.read_text(encoding="utf-8"))
+    if (not isinstance(proof, dict) or proof.get("kind") != "debug-apk-replay"
+            or proof.get("publishable") is not False or image not in {"min", "apk29", "tv36"}
+            or proof.get("guestImage") != image or proof.get("manifestSha256") != inputs["manifest_sha256"]
+            or proof.get("sourceSha") != inputs["source_sha"] or proof.get("signerSha256") != inputs["certificate_sha256"]
+            or package.get("debug") is not True or package.get("origin") != "github-actions"
+            or os.environ.get("GITHUB_REPOSITORY") != "emulebb/emulebb-build"):
+        raise click.ClickException("Debug APK replay provenance does not match the selected smoke")
+    for field in ("producerRun", "producerAttempt", "artifactId"):
+        if re.fullmatch(r"[1-9][0-9]{0,14}", str(proof.get(field, ""))) is None:
+            raise click.ClickException("Debug APK replay requires exact producer and artifact identifiers")
+    if (proof["producerRun"] == os.environ.get("GITHUB_RUN_ID")
+            or re.fullmatch(r"[0-9a-f]{40}", str(proof.get("workflowSha", ""))) is None
+            or re.fullmatch(r"sha256:[0-9a-f]{64}", str(proof.get("artifactDigest", ""))) is None
+            or package.get("workflow") != {"repository": "emulebb/emulebb-build", "runId": proof["producerRun"],
+                                          "runAttempt": proof["producerAttempt"], "workflowSha": proof["workflowSha"]}):
+        raise click.ClickException("Debug APK replay does not match the original package workflow")
 
 
 def _android_ci_layout():

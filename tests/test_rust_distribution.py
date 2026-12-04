@@ -151,6 +151,52 @@ def test_macos_deployment_target_accepts_legacy_and_current_load_commands():
     assert rust_distribution._macos_version_tuple("12") == rust_distribution._macos_version_tuple("12.0.0")
 
 
+@pytest.mark.parametrize(("lane", "machine", "cpu", "suffix"), [
+    ("arch", "x86_64", "amd64", "arch.pkg.tar.zst"),
+    ("alpine", "x86_64", "amd64", "alpine.apk"),
+    ("alpine", "aarch64", "arm64", "alpine.apk"),
+])
+def test_musl_recipe_candidate_preserves_installed_file_identity(tmp_path, lane, machine, cpu, suffix):
+    stem = f"emulebb-rust-v{VERSION}-linux-{cpu}-musl"
+    archive = tmp_path / f"{stem}.tar.zst"
+    archive.write_bytes(b"archive")
+    sbom = tmp_path / f"{stem}.sbom.spdx.json"
+    sbom.write_bytes(b"sbom")
+    files = dict.fromkeys(("emulebb-rust", "emulebb-rust-settings.toml", "LICENSE", "licenses/Library",
+                          "webui/index.html", "webui/assets/index.js", "README.txt"), "a" * 64)
+    upstream = archive.with_name(archive.name + ".manifest.json")
+    upstream.write_text(json.dumps({
+        "schema": "emulebb.rust.package/2", "asset": archive.name, "version": VERSION, "sourceDirty": False,
+        "source": {"emulebbRust": {"commit": "a" * 40}}, "libc": "musl", "target": f"{machine}-unknown-linux-musl",
+        "sha256": hashlib.sha256(b"archive").hexdigest(), "workflow": {"runId": "123"},
+        "sbom": sbom.name, "sbomSha256": hashlib.sha256(b"sbom").hexdigest(),
+        "files": {f"emulebb-rust/{name}": digest for name, digest in files.items()},
+    }), encoding="utf-8")
+    folder = rust_distribution.prepare_musl_recipes(tmp_path, tmp_path, VERSION, machine)
+    recipe = folder / ("PKGBUILD" if lane == "arch" else "APKBUILD")
+    assert "exec /usr/lib/emulebb-rust/emulebb-rust \"$@\"" in recipe.read_text(encoding="utf-8")
+    makefile = (folder / "openwrt/emulebb-rust/Makefile").read_text(encoding="utf-8")
+    target = "x86_64" if machine == "x86_64" else "armsr_armv8"
+    assert f"DEPENDS:=@TARGET_{target} +ca-bundle" in makefile
+    assert f"PKG_SOURCE:={archive.name}" in makefile
+    assert f"PKG_HASH:={hashlib.sha256(archive.read_bytes()).hexdigest()}" in makefile
+    assert 'exec /usr/lib/emulebb-rust/emulebb-rust "$$$$@"' in makefile
+    assert "chmod 0755 $(1)/usr/bin/emulebb-rust" in makefile
+    candidate = folder / f"emulebb-rust-v{VERSION}-linux-{machine}-{suffix}"
+    candidate.write_bytes(b"native-package")
+    manifest_path = rust_distribution.record_musl_recipe_package(candidate, tmp_path, VERSION, machine, lane)
+    result = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert result["sha256"] == hashlib.sha256(b"native-package").hexdigest()
+    assert result["derivedFrom"]["manifestSha256"] == hashlib.sha256(upstream.read_bytes()).hexdigest()
+    assert result["files"]["usr/lib/emulebb-rust/webui/assets/index.js"] == "a" * 64
+    assert result["files"]["usr/share/licenses/emulebb-rust/Library"] == "a" * 64
+    assert "usr/lib/emulebb-rust/README.txt" not in result["files"]
+    assert (folder / sbom.name).read_bytes() == b"sbom"
+    sbom.write_bytes(b"unrelated")
+    with pytest.raises(ValueError, match="changed static musl payload SBOM"):
+        rust_distribution.record_musl_recipe_package(candidate, tmp_path, VERSION, machine, lane)
+
+
 def test_apk_reproduction_requires_exact_signed_bytes(tmp_path, monkeypatch):
     unsigned = tmp_path / "unsigned.apk"
     upstream = tmp_path / "signed.apk"

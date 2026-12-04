@@ -11,8 +11,10 @@ ROLES = frozenset({"command-line-tools", "ndk", "build-tools", "platform", "plat
 EMULATOR_CONFIG = CONFIG.with_name("emulator-inputs.json")
 EMULATOR_ROLES = frozenset({"emulator", "system-image-min", "system-image-current",
                            "system-image-apk31", "system-image-apk32", "system-image-apk33",
-                           "system-image-apk34", "system-image-apk35", "system-image-apk36"})
+                           "system-image-apk34", "system-image-apk35", "system-image-apk36",
+                           "system-image-apk29", "system-image-apk30", "system-image-tv36"})
 APK_IMAGES = ("apk31", "apk32", "apk33", "apk34", "apk35", "apk36", "apk37")
+ADDITIONAL_DEVELOPMENT_IMAGES = ("apk28", "apk29", "apk30", "tv36")
 
 
 def tool_inputs(config: Path = CONFIG) -> dict:
@@ -27,8 +29,9 @@ def emulator_inputs(config: Path = EMULATOR_CONFIG) -> dict:
 
 def emulator_subset(inputs: dict, images: tuple[str, ...]) -> dict:
     """Select emulator/ADB and requested guests without compiler-only inputs."""
-    canonical = ["current" if image == "apk37" else image for image in images]
-    if len(set(canonical)) != len(canonical) or any(image not in {"min", "current", *APK_IMAGES} for image in images):
+    aliases = {"apk28": "min", "apk37": "current"}
+    canonical = [aliases.get(image, image) for image in images]
+    if len(set(canonical)) != len(canonical) or any(image not in {"min", "current", *APK_IMAGES, *ADDITIONAL_DEVELOPMENT_IMAGES} for image in images):
         raise ValueError("Select unique supported native or APK Android images")
     assets = {"emulator": inputs["assets"]["emulator"]}
     for image, source in zip(images, canonical):
@@ -67,7 +70,8 @@ def _read_inputs(config: Path, schema: str, roles: frozenset[str]) -> dict:
         if role == "android-cli":
             expected_host, prefix = "dl.google.com", "/android/cli/" + item["version"] + "/linux_x86_64/"
         elif role.startswith("system-image-"):
-            prefix += "sys-img/" + ("android/" if role == "system-image-min" else "google_apis/")
+            image_directory = {"system-image-min": "android", "system-image-tv36": "android-tv"}.get(role, "google_apis")
+            prefix += f"sys-img/{image_directory}/"
         filename = url.path.rsplit("/", 1)[-1]
         if (url.scheme != "https" or url.netloc != expected_host or not url.path.startswith(prefix)
                 or url.query or url.fragment
@@ -82,6 +86,8 @@ def _read_inputs(config: Path, schema: str, roles: frozenset[str]) -> dict:
                 raise RuntimeError("Android system images require an API and exact revision")
             if role.startswith("system-image-apk") and version["api"] != role.removeprefix("system-image-apk"):
                 raise RuntimeError("Android APK image role must match its exact API")
+            if role == "system-image-tv36" and version["api"] != "36":
+                raise RuntimeError("Android TV image role must match its exact API")
             variant = "ps16k-" if role == "system-image-current" else ""
             expected = f"x86_64-{variant}{version['api']}_r{int(version['revision']):02}.zip"
             if filename != expected:

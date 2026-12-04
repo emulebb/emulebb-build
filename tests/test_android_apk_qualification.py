@@ -49,7 +49,7 @@ def test_aggregation_requires_all_seven_actual_source_bound_api_receipts(apk_evi
         release_dir=root, source_sha=context.source["emulebbRust"], signer_sha256=context.apk_signer_sha256,
         version_code=2, version=context.version, build_ref=context.apk_sources.build_sha, harness_ref=context.apk_sources.harness_sha)
     if missing:
-        with pytest.raises(RuntimeError, match="exactly seven"):
+        with pytest.raises(RuntimeError, match="one owned guest receipt file per selected Android API"):
             qualification.assemble(SimpleNamespace(output_root=root.parent), **parameters)
         assert not path.exists()
     else:

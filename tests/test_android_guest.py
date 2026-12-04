@@ -42,7 +42,7 @@ def test_apk_guest_mounts_only_the_pinned_openapi_contract(tmp_path, monkeypatch
     contract = tooling / "docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml"
     layout = SimpleNamespace(output_root=output, tests_repo_root=harness, tooling_repo_root=tooling,
                              emulebb_rust_repo_root=workspace / "repos/emulebb-rust")
-    payload = {"context": SimpleNamespace(apk_signer_sha256="a" * 64),
+    payload = {"context": SimpleNamespace(apk_signer_sha256="a" * 64, apk_universal_api28=False),
                "metadata": {"apk": {"sha256": "b" * 64}, "signerSha256": "a" * 64,
                             "versionCode": 1, "buildIdentity": {"sourceRevision": "c" * 40}},
                "payload": output / "apk-input", "peer": output / "peer-input",

@@ -361,8 +361,11 @@ def prepare_universal_macos(output: Path, release_dir: Path, version: str) -> Pa
     return destination
 
 
+_MUSL_RECIPE_LAUNCHER = '#!/bin/sh\nexec /usr/lib/emulebb-rust/emulebb-rust "$@"\n'
+
+
 def prepare_musl_recipes(output: Path, release_dir: Path, version: str, arch: str) -> Path:
-    """Stage Arch and Alpine recipes for a checksum-bound static Linux payload."""
+    """Stage Arch, Alpine and OpenWrt recipes for a checksum-bound static Linux payload."""
     from .release import _is_release_version
 
     if not _is_release_version(version):
@@ -387,7 +390,7 @@ sha256sums=('{digest}')
   install -Dm644 "$srcdir/emulebb-rust/LICENSE" "$pkgdir/usr/share/licenses/emulebb-rust/LICENSE"
   cp -R "$srcdir/emulebb-rust/licenses/." "$pkgdir/usr/share/licenses/emulebb-rust"
   install -d "$pkgdir/usr/bin"
-  printf '%s\\n' '#!/bin/sh' 'exec /usr/lib/emulebb-rust/emulebb-rust "$@"' > "$pkgdir/usr/bin/emulebb-rust"
+  printf '%s\\n' """ + " ".join(f"'{line}'" for line in _MUSL_RECIPE_LAUNCHER.splitlines()) + """ > "$pkgdir/usr/bin/emulebb-rust"
   chmod 0755 "$pkgdir/usr/bin/emulebb-rust"
 }
 """
@@ -429,10 +432,10 @@ source="{archive}"
 sha512sums="{_sha512(asset)}  {asset.name}"
 """ + package
     (folder / "APKBUILD").write_text(alpine_recipe, encoding="utf-8", newline="\n")
-    if arch == "x86_64":
-        package_dir = folder / "openwrt" / "emulebb-rust"
-        package_dir.mkdir(parents=True)
-        (package_dir / "Makefile").write_text(f"""include $(TOPDIR)/rules.mk
+    openwrt_target = {"x86_64": "x86_64", "aarch64": "armsr_armv8"}[arch]
+    package_dir = folder / "openwrt" / "emulebb-rust"
+    package_dir.mkdir(parents=True)
+    (package_dir / "Makefile").write_text(f"""include $(TOPDIR)/rules.mk
 
 PKG_NAME:=emulebb-rust
 PKG_VERSION:={apk_version}
@@ -452,7 +455,7 @@ define Package/emulebb-rust
   CATEGORY:=Network
   TITLE:=Headless eD2K and Kad client
   URL:=https://emulebb.github.io/
-  DEPENDS:=@TARGET_x86_64 +ca-bundle
+  DEPENDS:=@TARGET_{openwrt_target} +ca-bundle
 endef
 
 define Build/Configure
@@ -462,8 +465,10 @@ define Build/Compile
 endef
 
 define Package/emulebb-rust/install
-	$(INSTALL_DIR) $(1)/usr/lib/emulebb-rust $(1)/usr/share/licenses/emulebb-rust
+	$(INSTALL_DIR) $(1)/usr/bin $(1)/usr/lib/emulebb-rust $(1)/usr/share/licenses/emulebb-rust
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/emulebb-rust $(1)/usr/lib/emulebb-rust/
+	printf '%s\\n' '#!/bin/sh' 'exec /usr/lib/emulebb-rust/emulebb-rust "$$$$@"' > $(1)/usr/bin/emulebb-rust
+	chmod 0755 $(1)/usr/bin/emulebb-rust
 	$(INSTALL_DATA) $(PKG_BUILD_DIR)/emulebb-rust-settings.toml $(1)/usr/lib/emulebb-rust/
 	$(CP) $(PKG_BUILD_DIR)/webui $(1)/usr/lib/emulebb-rust/
 	$(INSTALL_DATA) $(PKG_BUILD_DIR)/LICENSE $(1)/usr/share/licenses/emulebb-rust/
@@ -477,6 +482,53 @@ $(eval $(call BuildPackage,emulebb-rust))
         "source": manifest["source"], "inputAsset": asset.name, "inputSha256": digest,
     }, indent=2) + "\n", encoding="utf-8")
     return folder
+
+
+def record_musl_recipe_package(package: Path, release_dir: Path, version: str, arch: str, lane: str) -> Path:
+    """Record a native candidate and the source hashes required after installation."""
+    suffix = {"arch": "arch.pkg.tar.zst", "alpine": "alpine.apk"}[lane]
+    if package.name != f"emulebb-rust-v{version}-linux-{arch}-{suffix}" or not package.is_file():
+        raise ValueError("Missing native package for the selected recipe, version, and architecture.")
+    asset_arch = {"x86_64": "amd64", "aarch64": "arm64"}[arch]
+    asset, source = _verified_asset(release_dir, version, f"linux-{asset_arch}-musl.tar.zst")
+    if (source.get("schema") != "emulebb.rust.package/2" or source.get("sourceDirty") is not False
+            or source.get("libc") != "musl" or source.get("target") != f"{arch}-unknown-linux-musl"):
+        raise ValueError("Native recipe must derive from a clean, matching musl payload.")
+    sbom = source.get("sbom")
+    if (sbom != f"{asset.name.removesuffix('.tar.zst')}.sbom.spdx.json"
+            or not (release_dir / sbom).is_file() or _sha256(release_dir / sbom) != source.get("sbomSha256")):
+        raise ValueError("Missing or changed static musl payload SBOM.")
+
+    files = {"usr/bin/emulebb-rust": hashlib.sha256(_MUSL_RECIPE_LAUNCHER.encode()).hexdigest()}
+    for member, digest in source["files"].items():
+        if not member.startswith("emulebb-rust/"):
+            raise ValueError("Unexpected path in static musl payload manifest.")
+        relative = member.removeprefix("emulebb-rust/")
+        if relative in ("emulebb-rust", "emulebb-rust-settings.toml") or relative.startswith("webui/"):
+            installed = f"usr/lib/emulebb-rust/{relative}"
+        elif relative == "LICENSE" or relative.startswith("licenses/"):
+            installed = f"usr/share/licenses/emulebb-rust/{relative.removeprefix('licenses/')}"
+        else:
+            continue
+        if (any(part in {"", ".", ".."} for part in installed.split("/")) or "\\" in installed
+                or installed in files or re.fullmatch(r"[0-9a-f]{64}", digest) is None):
+            raise ValueError("Invalid file inventory in static musl payload manifest.")
+        files[installed] = digest
+    required = {"usr/lib/emulebb-rust/emulebb-rust", "usr/lib/emulebb-rust/emulebb-rust-settings.toml",
+                "usr/lib/emulebb-rust/webui/index.html", "usr/share/licenses/emulebb-rust/LICENSE"}
+    if not required.issubset(files) or not any(name.startswith("usr/lib/emulebb-rust/webui/assets/") for name in files):
+        raise ValueError("Static musl payload has an incomplete daemon, license, or WebUI inventory.")
+
+    source_manifest = asset.with_name(asset.name + ".manifest.json")
+    shutil.copy2(source_manifest, package.parent / source_manifest.name)
+    shutil.copy2(release_dir / sbom, package.parent / sbom)
+    candidate = {**source, "asset": package.name, "sha256": _sha256(package), "status": "candidate",
+                 "format": lane, "files": files, "runtimeDependencies": ["ca-certificates"],
+                 "derivedFrom": {"asset": asset.name, "sha256": source["sha256"],
+                                 "manifestSha256": _sha256(source_manifest)}}
+    destination = package.with_name(package.name + ".manifest.json")
+    destination.write_text(json.dumps(candidate, indent=2) + "\n", encoding="utf-8")
+    return destination
 
 
 def _sha512(path: Path) -> str:
@@ -539,6 +591,10 @@ def prepare_nas_template(output: Path, version: str, image: str) -> Path:
                     "${EMULEBB_DATA_DIR:?set the persistent transfer directory}:/data"],
     }}}
     (folder / "compose.yaml").write_text(yaml.safe_dump(compose, sort_keys=False), encoding="utf-8")
+    share = {"services": {"emulebb-rust": {"volumes": [
+        "${EMULEBB_SHARED_DIR:?set the existing shared library directory}:/shared:ro",
+    ]}}}
+    (folder / "compose.read-only-share.yaml").write_text(yaml.safe_dump(share, sort_keys=False), encoding="utf-8")
     (folder / "candidate.json").write_text(json.dumps({
         "version": version, "image": image, "status": "candidate", "applianceQualification": "pending",
     }, indent=2) + "\n", encoding="utf-8")
@@ -617,11 +673,7 @@ def prepare_release_distribution(
         folder = prepare_nas_template(output, version, image)
         with zipfile.ZipFile(folder / f"{stem}-nas-compose.zip", "x", zipfile.ZIP_DEFLATED) as bundle:
             bundle.writestr("compose.yaml", (folder / "compose.yaml").read_bytes())
-            bundle.writestr("compose.read-only-share.yaml", yaml.safe_dump({
-                "services": {"emulebb-rust": {"volumes": [
-                    "${EMULEBB_SHARED_DIR:?set the existing shared library directory}:/shared:ro",
-                ]}},
-            }, sort_keys=False))
+            bundle.writestr("compose.read-only-share.yaml", (folder / "compose.read-only-share.yaml").read_bytes())
             bundle.writestr("README.md", """# eMuleBB Rust on a NAS
 
 Use Docker with Compose on an amd64 or arm64 Linux host. Set
@@ -642,6 +694,7 @@ and data before replacing the image. Use a matching binary and profile
 for rollback.
 """)
         (folder / "compose.yaml").unlink()
+        (folder / "compose.read-only-share.yaml").unlink()
         (folder / "candidate.json").unlink()
     else:
         raise ValueError("Select scoop, nas, or fedora with its native architecture.")

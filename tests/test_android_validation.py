@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import struct
 import json
+from io import BytesIO
 from types import SimpleNamespace
 
 import pytest
@@ -52,6 +53,25 @@ def test_jni_library_must_not_have_a_program_interpreter(tmp_path):
         android.audit_android_elf(elf(tmp_path), "arm64-v8a", shared_library=True)
 
 
+def test_armv7_elf32_checks_cpu_layout_and_loader():
+    content = bytearray(4096)
+    content[:7] = b"\x7fELF\x01\x01\x01"
+    struct.pack_into("<HH", content, 16, 3, 40)
+    struct.pack_into("<I", content, 28, 52)
+    struct.pack_into("<HH", content, 42, 32, 1)
+    struct.pack_into("<IIIIIIII", content, 52, 1, 0, 0, 0, 4096, 4096, 5, 4096)
+    result = android.audit_android_elf_stream(BytesIO(content), len(content), "armeabi-v7a", shared_library=True)
+    assert result == {"abi": "armeabi-v7a", "elfMachine": 40, "pageSize": 4096,
+                      "loadAlignments": [4096], "sharedLibrary": True}
+    with pytest.raises(RuntimeError, match="Bionic"):
+        android.audit_android_elf_stream(BytesIO(content), len(content), "armeabi-v7a")
+    with pytest.raises(RuntimeError, match="ELF class"):
+        android.audit_android_elf_stream(BytesIO(content), len(content), "arm64-v8a", shared_library=True)
+    struct.pack_into("<I", content, 28, len(content))
+    with pytest.raises(RuntimeError, match="out of bounds"):
+        android.audit_android_elf_stream(BytesIO(content), len(content), "armeabi-v7a", shared_library=True)
+
+
 @pytest.mark.parametrize("mutate", [
     lambda data: data.__setitem__(4, 1),
     lambda data: struct.pack_into("<Q", data, 32, 1 << 30),
@@ -83,7 +103,16 @@ def test_rust_and_native_compilers_share_api_floor_without_parent_environment_ch
 
 def test_unsupported_android_abi_is_rejected():
     with pytest.raises(ValueError):
-        android.compiler_environment("armeabi-v7a")
+        android.compiler_environment("x86")
+
+
+def test_armv7_rust_target_uses_the_distinct_ndk_driver():
+    values = android.compiler_environment("armeabi-v7a")
+    compiler = values["CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER"]
+    assert compiler.endswith("/armv7a-linux-androideabi28-clang")
+    assert values["CC_armv7_linux_androideabi"] == compiler
+    assert values["CXX_armv7_linux_androideabi"] == compiler + "++"
+    assert values["RUSTFLAGS"] == "-C link-arg=-Wl,-z,max-page-size=4096"
 
 
 def test_checks_remain_locked_offline_and_include_canonical_target_lints(tmp_path, monkeypatch):

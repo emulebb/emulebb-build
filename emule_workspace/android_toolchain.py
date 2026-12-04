@@ -830,9 +830,15 @@ def probe_emulator_guest(layout, *, image: str, wsl_distro: str = "Ubuntu", tls_
     from .linux_containers import LinuxDocker, _builder_user, run_owned_container
     from .release import _emulebb_rust_artifact_origin
 
-    apk_role = image in APK_IMAGES
+    from .android_apk_candidate import OLDER_APIS
+
+    hosted_context = apk_payload.get("context") if apk_payload is not None else None
+    universal_api28 = hosted_context is not None and hosted_context.apk_universal_api28
+    older_basic = universal_api28 and image in {f"apk{api}" for api in OLDER_APIS}
+    apk_role = image in APK_IMAGES or older_basic
     has_apk = apk_payload is not None or local_apk_payload is not None
-    if (image not in {"min", "current", *APK_IMAGES}
+    apk_scope = "apk-basic" if older_basic else "apk-lifecycle"
+    if (image not in {"min", "current", *APK_IMAGES} and not older_basic
             or tls_startup and (has_apk or apk_role) or has_apk and not apk_role
             or apk_payload is not None and local_apk_payload is not None):
         raise ValueError("Select one native or APK guest qualification mode")
@@ -853,7 +859,7 @@ def probe_emulator_guest(layout, *, image: str, wsl_distro: str = "Ubuntu", tls_
             or not (harness / "scripts/probe-android-emulator.py").is_file()):
         raise RuntimeError("Android guest boot requires the shared harness below the workspace root")
     openapi_contract = None
-    if has_apk:
+    if has_apk and not older_basic:
         rust_root = layout.emulebb_rust_repo_root
         if local_apk_payload is None:
             tooling = layout.tooling_repo_root.resolve()
@@ -918,7 +924,7 @@ def probe_emulator_guest(layout, *, image: str, wsl_distro: str = "Ubuntu", tls_
         payload_identity = exported["sha256"]
         if _guest_sources(layout) != source:
             raise RuntimeError("Android TLS guest sources changed during compilation")
-    tool_report = (prepare_apk_emulator_toolchain(layout, image=image, wsl_distro=wsl_distro) if apk_role
+    tool_report = (prepare_apk_emulator_toolchain(layout, image=image, wsl_distro=wsl_distro) if apk_role and not older_basic
                    else prepare_emulator_toolchain(layout, images=(image,), wsl_distro=wsl_distro))
     tools = json.loads(tool_report.read_text(encoding="utf-8"))
     image_id = tools.get("image", {}).get("id", "")
@@ -950,14 +956,15 @@ def probe_emulator_guest(layout, *, image: str, wsl_distro: str = "Ubuntu", tls_
         else:
             from .android_apk_candidate import apk_contract
             contract = apk_contract(apk_payload["context"])
-        apk_case_names = frozenset(contract["required_apk_cases"](api))
+        case_options = {"universal_api28": True} if universal_api28 else {}
+        apk_case_names = frozenset(contract["required_apk_cases"](api, **case_options))
         apk_failure_stages = contract.get("APK_LIFECYCLE_STAGES", frozenset())
         apk_failure_codes = contract.get("APK_LIFECYCLE_FAILURE_CODES", frozenset())
         apk_navigation_controls = contract.get("APK_NAVIGATION_CONTROLS", frozenset())
         apk_post_failure_error_categories = contract.get("APK_POST_FAILURE_ERROR_CATEGORIES", frozenset())
         metadata = apk_inputs["metadata"]
         signer_sha256 = metadata["signerSha256"] if local_apk_payload is not None else apk_payload["context"].apk_signer_sha256
-        value.update(scope="apk-lifecycle", applicationQualification="apk-lifecycle", apkSha256=metadata["apk"]["sha256"],
+        value.update(scope=apk_scope, applicationQualification=apk_scope, apkSha256=metadata["apk"]["sha256"],
             apkManifestSha256=apk_inputs["manifestSha256"], signerSha256=metadata["signerSha256"],
             versionCode=metadata["versionCode"], buildIdentity=metadata["buildIdentity"])
         if apk_payload is not None and "diagnosticReplay" in apk_payload:
@@ -983,12 +990,13 @@ def probe_emulator_guest(layout, *, image: str, wsl_distro: str = "Ubuntu", tls_
                 "--mount", f"type=bind,source={docker.path(harness)},target=/harness,readonly",
                 *(["--mount", f"type=bind,source={docker.path(payload_manifest.parent)},target=/tls-payload,readonly"]
                   if tls_startup else []),
-                *(["--mount", f"type=bind,source={docker.path(apk_inputs['payload'])},target=/apk-payload,readonly",
-                   "--mount", f"type=bind,source={docker.path(apk_inputs['peer'])},target=/apk-peer-payload,readonly",
+                *(["--mount", f"type=bind,source={docker.path(apk_inputs['payload'])},target=/apk-payload,readonly"]
+                  if has_apk else []),
+                *(["--mount", f"type=bind,source={docker.path(apk_inputs['peer'])},target=/apk-peer-payload,readonly",
                    "--mount", f"type=bind,source={docker.path(rust_root)},target=/rust-source,readonly",
                    "--env", "EMULEBB_RUST_REPO=/rust-source",
                    "--mount", f"type=bind,source={docker.path(openapi_contract)},target=/rest-api-openapi.yaml,readonly",
-                   "--env", "EMULEBB_REST_OPENAPI_CONTRACT_PATH=/rest-api-openapi.yaml"] if has_apk else []),
+                   "--env", "EMULEBB_REST_OPENAPI_CONTRACT_PATH=/rest-api-openapi.yaml"] if has_apk and not older_basic else []),
                 image_id, "python3", "-B", "/harness/scripts/probe-android-emulator.py",
                 "--sdk-root", "/opt/android-emulator", "--image-dir", "/opt/android-emulator/" + image_path,
                 "--api", str(api), "--page-size", str(page_size), "--output-root", "/output",
@@ -997,16 +1005,17 @@ def probe_emulator_guest(layout, *, image: str, wsl_distro: str = "Ubuntu", tls_
                    "--tls-manifest-sha256", payload_identity] if tls_startup else []),
                 *(["--apk-source-sha", metadata["buildIdentity"]["sourceRevision"],
                    "--apk-manifest-sha256", apk_inputs["manifestSha256"], "--apk-manifest-name", apk_inputs["manifestName"],
-                   "--expected-cert-sha256", signer_sha256,
-                   "--apk-peer-manifest-sha256", apk_inputs["peerManifestSha256"], "--apk-rust-source", "/rust-source",
-                   "--apk-soak-seconds", str(apk_inputs["soakSeconds"])] if has_apk else [])],
+                   "--expected-cert-sha256", signer_sha256] if has_apk else []),
+                *(["--universal-api28"] if universal_api28 else []),
+                *(["--apk-peer-manifest-sha256", apk_inputs["peerManifestSha256"], "--apk-rust-source", "/rust-source",
+                   "--apk-soak-seconds", str(apk_inputs["soakSeconds"])] if has_apk and not older_basic else [])],
                 directory / "container.log", timeout=(1800 + apk_inputs["soakSeconds"]) if has_apk else 900 if tls_startup else 480)
         guest = json.loads((directory / "guest/report.json").read_text(encoding="utf-8"))
         expected = {"sdk": api, "codename": "REL", "machine": "x86_64", "pageSize": page_size, "emulator": True}
         facts = guest.get("guest")
         if (guest.get("schema") != "emulebb.android.emulator-boot/1" or guest.get("status") != "passed"
-                or guest.get("scope") != ("apk-lifecycle" if has_apk else "guest-boot")
-                or guest.get("applicationQualification") != ("apk-lifecycle" if has_apk else "not-run")
+                or guest.get("scope") != (apk_scope if has_apk else "guest-boot")
+                or guest.get("applicationQualification") != (apk_scope if has_apk else "not-run")
                 or guest.get("kvm") is not True or not isinstance(facts, dict)
                 or any(facts.get(key) != item for key, item in expected.items())
                 or not isinstance(facts.get("supported64BitAbis"), list)

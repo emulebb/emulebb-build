@@ -12,6 +12,6 @@ ENV JAVA_HOME=/opt/android-tools/jdk \
     ANDROID_SDK_ROOT=/opt/android-tools/sdk \
     ANDROID_NDK_HOME=/opt/android-tools/sdk/ndk/30.0.16248370
 ENV PATH=/opt/android-tools/bin:/opt/android-tools/jdk/bin:/opt/android-tools/gradle/bin:/opt/android-tools/sdk/platform-tools:/opt/android-tools/sdk/cmdline-tools/23.0/bin:${PATH}
-RUN rustup target add --toolchain 1.98.1 aarch64-linux-android x86_64-linux-android \
+RUN rustup target add --toolchain 1.98.1 aarch64-linux-android armv7-linux-androideabi x86_64-linux-android \
     && rustup component add --toolchain 1.98.1 clippy
 COPY emule_workspace/android_probe.py /opt/emulebb/emule_workspace/android_probe.py
