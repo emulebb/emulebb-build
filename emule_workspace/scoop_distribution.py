@@ -42,7 +42,7 @@ def _write_json(path, value):
     path.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
-def _inputs(core, context, digest):
+def _base_inputs(core, context, digest):
     _, base = _base_distribution_context(
         core, context.version, context.source["emulebbRust"], digest, context.workflow,
     )
@@ -54,6 +54,10 @@ def _inputs(core, context, digest):
         for name in (asset, asset + ".manifest.json"):
             selected = [row for row in records if row.get("name") == name]
             _same(selected, [_record(_regular_artifact(core, name))], f"Scoop input {name}")
+    return _windows_inputs(core, context)
+
+
+def _windows_inputs(core, context):
     try:
         payloads = _windows_payloads(core, context.version)
     except (KeyError, ValueError) as error:
@@ -115,7 +119,9 @@ def verify_scoop_distribution(root, core, context, *, base_manifest_sha256=None)
     """Raise RuntimeError unless the public manifest and both same-run native proofs agree."""
     if not isinstance(base_manifest_sha256, str) or not HASH.fullmatch(base_manifest_sha256):
         raise RuntimeError("Scoop requires the trusted original base candidate manifest digest")
-    payloads = _inputs(core, context, base_manifest_sha256)
+    # Admission binds the base digest before sealing. The final candidate
+    # reuses the manifest filename, so replay verifies the retained ZIPs.
+    payloads = _windows_inputs(core, context)
     public = _regular_artifact(root, f"{context.stem}-scoop.json")
     with tempfile.TemporaryDirectory() as scratch:
         expected = Path(scratch) / public.name
@@ -332,7 +338,7 @@ def main():
         raise RuntimeError("Scoop qualification requires a same-run GitHub Actions base")
     context, _ = _base_distribution_context(args.base, args.version, args.source, args.digest, origin["workflow"])
     _same(args.harness_ref, context.source["emulebbBuildTests"], "Scoop Harness pin")
-    payloads = _inputs(args.base, context, args.digest)
+    payloads = _base_inputs(args.base, context, args.digest)
     args.output.mkdir(parents=True)
     action = _native_smoke if args.command == "smoke" else _seal
     action(args, args.base, args.output, context, payloads)
