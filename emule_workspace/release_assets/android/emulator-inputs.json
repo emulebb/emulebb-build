@@ -15,6 +15,27 @@
       "kind": "zip",
       "packageRevision": "4"
     },
+    "system-image-apk29": {
+      "version": "29-r13",
+      "url": "https://dl.google.com/android/repository/sys-img/google_apis/x86_64-29_r13.zip",
+      "sha256": "eaf28fa8c267b97a874ffbb8156a1038cc66c1a95167f9b6954a62da2c3091ee",
+      "kind": "zip",
+      "packageRevision": "13"
+    },
+    "system-image-apk30": {
+      "version": "30-r16",
+      "url": "https://dl.google.com/android/repository/sys-img/google_apis/x86_64-30_r16.zip",
+      "sha256": "daae27654be74ae83a484daea4db2c0c77b4f4ad661a645bd5f36d96ce03e4d5",
+      "kind": "zip",
+      "packageRevision": "16"
+    },
+    "system-image-tv36": {
+      "version": "36-r4",
+      "url": "https://dl.google.com/android/repository/sys-img/android-tv/x86_64-36_r04.zip",
+      "sha256": "4572051a587a35ceb5c72f8bc6b008ef80141a7b4dfbbf4907c886f8b507e097",
+      "kind": "zip",
+      "packageRevision": "4"
+    },
     "system-image-apk31": {
       "version": "31-r14",
       "url": "https://dl.google.com/android/repository/sys-img/google_apis/x86_64-31_r14.zip",

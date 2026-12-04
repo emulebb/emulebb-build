@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 import hashlib
@@ -9,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+from runpy import run_path
 import socket
 import subprocess
 import sys
@@ -19,6 +21,7 @@ from typing import Iterator
 AVD = "emulebb-smoke-x64"
 SERIAL = "emulator-5580"
 CONSOLE_PORT = 5580
+GUESTS = {"min": (28, 4096), "apk29": (29, 4096), "apk30": (30, 4096), "tv36": (36, 4096), "apk37": (37, 16384)}
 
 
 @dataclass(frozen=True)
@@ -33,6 +36,9 @@ class OwnedEmulator:
 def run_smoke(harness: Path, *, environment=None, **inputs) -> None:
     """Use the shared APK admission and installation proof."""
     command = [sys.executable, "-B", str(harness / "scripts/smoke-android-debug-apk.py")]
+    for flag in ("universal_tv", "tv_dpad"):
+        if inputs.pop(flag, False):
+            command.append("--" + flag.replace("_", "-"))
     for name, value in inputs.items():
         command.extend(("--" + name.replace("_", "-"), str(value)))
     subprocess.run(command, env=environment, check=True)
@@ -74,13 +80,14 @@ def _private_port() -> int:
         return listener.getsockname()[1]
 
 
-def prepare_hosted_emulator(output: Path) -> tuple[Path, Path, Path]:
-    """Install the existing reviewed Linux emulator and API 37 guest pins."""
+def prepare_hosted_emulator(output: Path, *, image: str = "apk37") -> tuple[Path, Path, Path]:
+    """Install the reviewed Linux emulator and the selected guest pin."""
     from .android_inputs import emulator_inputs, emulator_subset
     from .android_install import emulator_layout, install_emulator_inputs
     from .android_toolchain import fetch_emulator_inputs
 
-    images = ("apk37",)
+    api, _page_size = GUESTS[image]
+    images = (image,)
     inputs = emulator_subset(emulator_inputs(), images)
     cache = fetch_emulator_inputs(images=images).parent
     sdk = output / "tools/android-debug-emulator"
@@ -89,14 +96,18 @@ def prepare_hosted_emulator(output: Path) -> tuple[Path, Path, Path]:
     avd_home = user_home / "avd"
     avd = avd_home / f"{AVD}.avd"
     avd.mkdir(parents=True)
-    (avd_home / f"{AVD}.ini").write_text(f"path={avd}\ntarget=android-37\n", encoding="utf-8")
-    image = sdk / emulator_layout(inputs)["system-image-apk37"][1]
+    (avd_home / f"{AVD}.ini").write_text(f"path={avd}\ntarget=android-{api}\n", encoding="utf-8")
+    image_dir = sdk / emulator_layout(inputs)["system-image-" + image][1]
     settings = {
         "AvdId": AVD, "avd.ini.encoding": "UTF-8", "abi.type": "x86_64",
         "hw.cpu.arch": "x86_64", "hw.lcd.width": "1080", "hw.lcd.height": "1920",
         "hw.lcd.density": "420", "hw.gpu.enabled": "yes",
-        "image.sysdir.1": f"{image}/", "disk.dataPartition.size": "8G",
+        "image.sysdir.1": f"{image_dir}/", "disk.dataPartition.size": "8G",
     }
+    if image == "tv36":
+        settings.update({"tag.id": "android-tv", "hw.lcd.width": "1920", "hw.lcd.height": "1080",
+                         "hw.lcd.density": "213", "hw.dPad": "yes", "hw.keyboard": "no",
+                         "hw.screen": "no-touch"})
     (avd / "config.ini").write_text("".join(f"{key}={value}\n" for key, value in settings.items()),
                                    encoding="utf-8")
     return sdk, user_home, avd_home
@@ -105,7 +116,8 @@ def prepare_hosted_emulator(output: Path) -> tuple[Path, Path, Path]:
 @contextmanager
 def owned_emulator(*, output: Path, sdk: Path, user_home: Path, avd_home: Path,
                    directory: Path, avd: str, expected_api: int,
-                   expected_page_size: int) -> Iterator[OwnedEmulator]:
+                   expected_page_size: int,
+                   parse_auxv: Callable[[bytes], int] | None = None) -> Iterator[OwnedEmulator]:
     """Yield an identified read-only AVD on an isolated loopback ADB session."""
     output = output.resolve()
     if not all(path.resolve().is_relative_to(output) for path in (user_home, avd_home, directory)):
@@ -155,9 +167,9 @@ def owned_emulator(*, output: Path, sdk: Path, user_home: Path, avd_home: Path,
         version = match[1]
     directory.mkdir(parents=True, exist_ok=True)
 
-    def command(*args):
+    def command(*args, binary: bool = False):
         return subprocess.run([adb, "-P", str(port), "-s", SERIAL, *args], env=environment,
-                              capture_output=True, text=True, timeout=10)
+                              capture_output=True, text=not binary, timeout=10)
 
     adb_command = [adb, "-P", str(port), "server", "nodaemon"]
     emulator_command = [emulator, "-avd", avd, "-port", str(CONSOLE_PORT), "-no-window",
@@ -191,7 +203,14 @@ def owned_emulator(*, output: Path, sdk: Path, user_home: Path, avd_home: Path,
                 raise RuntimeError("ADB selected a different virtual device")
             try:
                 api = command("shell", "getprop", "ro.build.version.sdk").stdout.strip()
-                page_size = command("shell", "getconf", "PAGE_SIZE").stdout.strip()
+                if parse_auxv is None:
+                    page_size = command("shell", "getconf", "PAGE_SIZE").stdout.strip()
+                else:
+                    # WHY: Android 9 lacks getconf PAGE_SIZE. Read the kernel fact
+                    # without saving the auxiliary vector's process addresses.
+                    auxv = command("exec-out", "cat", "/proc/self/auxv", binary=True)
+                    auxv.check_returncode()
+                    page_size = str(parse_auxv(auxv.stdout))
                 image = command("shell", "getprop", "ro.build.fingerprint").stdout.strip()
                 if ((api, page_size) != (str(expected_api), str(expected_page_size))
                         or re.fullmatch(r"[A-Za-z0-9_./:+-]{1,180}", image) is None):
@@ -209,7 +228,8 @@ def owned_emulator(*, output: Path, sdk: Path, user_home: Path, avd_home: Path,
 def boot_and_smoke(harness: Path, *, output: Path, sdk: Path, user_home: Path,
                    avd_home: Path, manifest: Path, report: Path,
                    source_sha: str | None = None, manifest_sha256: str | None = None,
-                   certificate_sha256: str | None = None) -> Path:
+                   certificate_sha256: str | None = None, image: str = "apk37",
+                   universal_tv: bool = False) -> Path:
     """Verify a retained x86_64 APK on one disposable, loopback-owned ADB session."""
     output = output.resolve()
     if (manifest.is_symlink() or not manifest.resolve().is_relative_to(output)
@@ -226,19 +246,34 @@ def boot_and_smoke(harness: Path, *, output: Path, sdk: Path, user_home: Path,
         raise ValueError("Select a debug manifest with its build identity")
     source = metadata["buildIdentity"].get("sourceRevision")
     certificate = metadata.get("signerSha256")
-    if (metadata.get("debug") is not True or metadata.get("abis") != ["x86_64"]
+    expected_api, expected_page_size = GUESTS[image]
+    tv_dpad = image == "tv36"
+    if (universal_tv and image == "apk37") or (tv_dpad and not universal_tv):
+        raise ValueError("Select the matching development guest and universal TV APK")
+    min_sdk = 28 if expected_api < 31 or tv_dpad else 31
+    expected_abis = ["arm64-v8a", "x86_64", "armeabi-v7a"] if universal_tv else ["x86_64"]
+    if (metadata.get("debug") is not True or metadata.get("abis") != expected_abis
+            or metadata.get("minSdk") != min_sdk
             or not isinstance(source, str) or re.fullmatch(r"[0-9a-f]{40}", source) is None
             or not isinstance(certificate, str) or re.fullmatch(r"[0-9a-f]{64}", certificate) is None
             or (source_sha is not None and source != source_sha)
             or (manifest_sha256 is not None and digest != manifest_sha256)
             or (certificate_sha256 is not None and certificate != certificate_sha256)):
-        raise ValueError("Select the exact retained single-ABI x86_64 debug package")
+        raise ValueError("Select the exact retained debug APK for the requested guest and ABI inventory")
 
+    parse_auxv = None
+    if expected_api < 31:
+        parse_auxv = run_path(str(harness / "emule_test_harness/android_guest_properties.py"))["page_size_from_auxv"]
     with owned_emulator(output=output, sdk=sdk, user_home=user_home, avd_home=avd_home,
-                        directory=report.parent, avd=AVD, expected_api=37, expected_page_size=16384) as session:
+                        directory=report.parent, avd=AVD, expected_api=expected_api,
+                        expected_page_size=expected_page_size, parse_auxv=parse_auxv) as session:
+        sdk_selection = {"min_sdk": min_sdk, "universal_tv": universal_tv,
+                         "expected_api": expected_api} if min_sdk == 28 else {}
+        if tv_dpad:
+            sdk_selection["tv_dpad"] = True
         run_smoke(harness, environment=session.environment, adb=session.adb, serial=session.serial,
                   server_port=session.server_port, manifest=manifest, manifest_sha256=digest,
-                  source_sha=source, certificate_sha256=certificate, abi="x86_64", report=report)
+                  source_sha=source, certificate_sha256=certificate, abi="x86_64", report=report, **sdk_selection)
         with (report.parent / "emulator.json").open("x", encoding="utf-8") as stream:
             json.dump(session.guest_facts, stream, indent=2)
             stream.write("\n")

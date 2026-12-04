@@ -131,6 +131,44 @@ def test_apk_binds_seven_guest_proofs_to_distinct_producer_and_native_authoritie
         apk_sources=None, apk_signer_sha256=None, apk_harness_root=None, apk_version_code=None)) == set(public_names(VERSION).values())
 
 
+@pytest.mark.parametrize("api", [28, 29, 30])
+def test_api28_opt_in_requires_basic_receipts_only_on_the_older_guests(evidence, api):
+    _, context, metadata, proof, _ = evidence
+    guest = deepcopy(proof["proofs"][0])
+    guest.update(selectedGuest=f"apk{api}", scope="apk-basic", applicationQualification="apk-basic", inputs={"api": api})
+    guest["guest"]["sdk"] = api
+    runtime = guest["apk"]
+    runtime.update(androidApiLevel=api, qualificationMode="older-api-basic", installedAbi="x86_64", runtimeAbi="x86_64",
+                   cases=[{"name": "start-stop", "status": "passed"}])
+    for field in ("localTransfer", "fileLinks", "endurance"):
+        del runtime[field]
+    inputs = dict(identity=metadata["buildIdentity"], apk_sha256=metadata["apk"]["sha256"],
+                  manifest_sha256=guest["apkManifestSha256"], api=api,
+                  contract={"required_apk_cases": lambda api, universal_api28: {"start-stop"}})
+    expanded = replace(context, apk_universal_api28=True)
+    assert apk.qualification_apis(True) == frozenset(range(28, 38))
+    apk.validate_guest(guest, context=expanded, **inputs)
+    with pytest.raises(RuntimeError, match="APK guest receipt"):
+        apk.validate_guest(guest, context=context, **inputs)
+    runtime["installedAbi"] = "armeabi-v7a"
+    with pytest.raises(RuntimeError, match="APK runtime ABI"):
+        apk.validate_guest(guest, context=expanded, **inputs)
+
+
+def test_api28_opt_in_still_requires_the_modern_transfer_proof(evidence):
+    _, context, metadata, proof, _ = evidence
+    guest = proof["proofs"][0]
+    contract = apk.apk_contract(context)
+    legacy_cases = contract["required_apk_cases"]
+    contract["required_apk_cases"] = lambda api, universal_api28: legacy_cases(api)
+    guest["apk"].update(qualificationMode="modern-full", installedAbi="x86_64", runtimeAbi="x86_64")
+    del guest["apk"]["localTransfer"]
+    with pytest.raises(RuntimeError, match="APK local transfer"):
+        apk.validate_guest(guest, context=replace(context, apk_universal_api28=True),
+            identity=metadata["buildIdentity"], apk_sha256=metadata["apk"]["sha256"],
+            manifest_sha256=guest["apkManifestSha256"], api=31, contract=contract)
+
+
 @pytest.mark.parametrize("fault", ["missing-middle-api", "duplicate-api", "wrong-cert", "wrong-run", "wrong-harness", "wrong-apk",
     "missing-case", "failed-case", "browser-not-executed", "collision-not-preserved", "short-doze", "two-samples", "activity-not-closed", "activity-closed-missing", "wrong-page-size", "wrong-input-pins",
     "wrong-version-code", "wrong-installed-code"])

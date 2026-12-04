@@ -1,0 +1,344 @@
+"""Qualify a digest-pinned NAS Compose bundle from an exact same-run OCI archive."""
+
+from __future__ import annotations
+
+import argparse
+from contextlib import contextmanager
+import hashlib
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from uuid import uuid4
+from zipfile import BadZipFile, ZIP_DEFLATED, ZIP_STORED, ZipFile
+from zlib import error as ZlibError
+
+from .release import _emulebb_rust_artifact_origin, _sha256
+from .release_candidate import (
+    CandidateContext, DIGEST, HASH, OPTIONAL_DISTRIBUTION_CHECKS, OPTIONAL_DISTRIBUTION_SCHEMA,
+    _base_distribution_context, _checked_checkout, _fields, _hosted, _object, _positive, _read, _record,
+    _records, _regular_artifact, _same,
+)
+from .rust_distribution import prepare_nas_template, prepare_release_distribution
+from .rust_images import image_prefix
+
+
+ARCHITECTURES = ("amd64", "arm64")
+PUBLIC_REPOSITORY = "ghcr.io/emulebb/emulebb-rust"
+MIRROR_REPOSITORY = "emulebb/emulebb-rust"
+REGISTRY_IMAGE = "docker.io/library/registry@sha256:6c5666b861f3505b116bb9aa9b25175e71210414bd010d92035ff64018f9457e"
+NAMESPACE = "emulebb-rust-qualified-distro-nas"
+TEMPLATES = ("compose.yaml", "compose.read-only-share.yaml")
+
+
+def _oci_members(version: str) -> tuple[str, str, str]:
+    prefix = image_prefix(version, "alpine")
+    return (f"{prefix}-multiarch.oci.digest", f"{prefix}-multiarch.oci.tar.manifest.json",
+            f"{prefix}-image-security.json")
+
+
+def _identity(core: Path, context: CandidateContext) -> dict:
+    """Recover the exact Alpine identity from records the core assembler verifies."""
+    digest_file, metadata_file, security_file = _oci_members(context.version)
+    index_digest = _regular_artifact(core, digest_file).read_text(encoding="ascii").removesuffix("\n")
+    metadata = _read(_regular_artifact(core, metadata_file))
+    security = _read(_regular_artifact(core, security_file))
+    archive = metadata_file.removesuffix(".manifest.json")
+    archive_digest = metadata.get("archiveSha256")
+    if (DIGEST.fullmatch(index_digest) is None or not isinstance(archive_digest, str)
+            or HASH.fullmatch(archive_digest) is None):
+        raise RuntimeError("NAS requires the admitted Alpine archive and OCI index identities")
+    exact = {"archive": archive, "archiveSha256": archive_digest, "ociManifestDigest": index_digest,
+             "variant": "alpine", "version": context.version, "sourceSha": context.source["emulebbRust"]}
+    _hosted(metadata, context, metadata_file)
+    _hosted(security, context, security_file)
+    _fields(metadata, {"schema": "emulebb.rust.image/2", "sourceDirty": False, **exact}, metadata_file)
+    _fields(security, {"schema": "emulebb.rust.image-security-set/1", "status": "passed", **exact}, security_file)
+    proofs = security.get("nativeEvidence")
+    if not isinstance(proofs, list) or len(proofs) != len(ARCHITECTURES):
+        raise RuntimeError("NAS requires both admitted native Alpine image identities")
+    platforms = {}
+    for entry in proofs:
+        proof = _object(entry, security_file)
+        platform = proof.get("platform")
+        if not isinstance(platform, str) or platform not in {f"linux/{arch}" for arch in ARCHITECTURES} or platform in platforms:
+            raise RuntimeError("NAS requires one image identity per native Linux CPU")
+        parts = {name: proof.get(name) for name in ("manifestDigest", "configDigest")}
+        if any(not isinstance(value, str) or DIGEST.fullmatch(value) is None for value in parts.values()):
+            raise RuntimeError("NAS requires both child manifest and config digests")
+        platforms[platform] = parts
+    return {"archive": archive, "archiveSha256": archive_digest,
+            "ociManifestDigest": index_digest, "platforms": platforms}
+
+
+def _base_inputs(core: Path, args: argparse.Namespace) -> tuple[CandidateContext, dict]:
+    origin = _emulebb_rust_artifact_origin()
+    if origin["origin"] != "github-actions":
+        raise RuntimeError("NAS candidate staging requires its hosted Nightly run")
+    context, data = _base_distribution_context(
+        core, args.version, args.source, args.base_digest, origin["workflow"]
+    )
+    if context.workflow["repository"] != "emulebb/emulebb-rust":
+        raise RuntimeError("NAS candidates require the trusted Rust release repository")
+    if context.source["emulebbBuildTests"] != args.harness_sha:
+        raise RuntimeError("NAS Harness differs from the base candidate authority")
+    artifacts = data.get("artifacts")
+    if not isinstance(artifacts, list):
+        raise RuntimeError("Base candidate artifact inventory is missing")
+    for name in _oci_members(args.version):
+        current = _record(_regular_artifact(core, name))
+        matches = [item for item in artifacts if isinstance(item, dict) and item.get("name") == name]
+        _same(matches, [current], name)
+    identity = _identity(core, context)
+    _same(_object(data.get("images"), "Base candidate images").get("alpine"), identity, "Base Alpine OCI")
+    return context, identity
+
+
+def _compose_zip(path: Path, version: str, image: str) -> dict[str, bytes]:
+    """Reject any ZIP that changes the public digest or the native Compose topology."""
+    expected = {*TEMPLATES, "README.md"}
+    try:
+        with ZipFile(path) as bundle:
+            entries = bundle.infolist()
+            if len(entries) != len(expected) or {entry.filename for entry in entries} != expected:
+                raise RuntimeError("NAS ZIP contains an unexpected Compose inventory")
+            if any(entry.is_dir() or (entry.external_attr >> 16) & 0o170000 == 0o120000
+                   or entry.flag_bits & 1 or entry.compress_type not in {ZIP_STORED, ZIP_DEFLATED}
+                   or not 0 < entry.file_size <= 32 * 1024 for entry in entries):
+                raise RuntimeError("NAS ZIP requires bounded regular Compose documents")
+            documents = {name: bundle.read(name) for name in expected}
+    except (OSError, BadZipFile, ZlibError) as error:
+        raise RuntimeError("Cannot read the qualified NAS Compose ZIP") from error
+    with tempfile.TemporaryDirectory(prefix="nas-template-") as scratch:
+        canonical = prepare_nas_template(Path(scratch), version, image)
+        for name in TEMPLATES:
+            if documents[name] != (canonical / name).read_bytes():
+                raise RuntimeError(f"NAS ZIP changed the public template: {name}")
+    return {name: documents[name] for name in TEMPLATES}
+
+
+def _verify_native(root: Path, context: CandidateContext, arch: str, identity: dict, bundle: Path,
+                   templates: dict[str, bytes], base_digest: str) -> None:
+    name = f"{context.stem}-distribution-nas-{arch}-smoke.json"
+    receipt = _read(_regular_artifact(root, name))
+    _hosted(receipt, context, name)
+    source = context.source["emulebbRust"]
+    platform = f"linux/{arch}"
+    index = identity["ociManifestDigest"]
+    exact = identity["platforms"][platform]
+    image = f"{PUBLIC_REPOSITORY}@{index}"
+    _fields(receipt, {
+        "schema": "emulebb.rust.nas-compose-smoke/1", "status": "passed", "releaseVersion": context.version,
+        "sourceSha": source, "harnessSha": context.source["emulebbBuildTests"],
+        "baseCandidateManifestSha256": base_digest, "bundleSha256": _sha256(bundle),
+        "archiveSha256": identity["archiveSha256"], "ociManifestDigest": index,
+        "image": image, "imageManifestDigest": exact["manifestDigest"], "imageConfigDigest": exact["configDigest"],
+        "platform": platform, "runtimeExecution": "native", "registryOverride": "loopback-image-only",
+        "registryCleanup": "passed", "composeSha256": {part: hashlib.sha256(data).hexdigest()
+                                                      for part, data in templates.items()},
+        "readOnlyShare": "passed", "persistentProfileAndData": True, "gracefulShutdown": True, "cleanup": "passed",
+        "mountOwnership": {"PUID": "1234", "PGID": "1235"},
+    }, name)
+    runtime = receipt.get("runtimeImage")
+    mirror = re.fullmatch(r"127\.0\.0\.1:([1-9][0-9]{0,4})/emulebb/emulebb-rust@"
+                          + re.escape(index), runtime) if isinstance(runtime, str) else None
+    if mirror is None or int(mirror[1]) > 65535:
+        raise RuntimeError(f"{name} requires the exact OCI index at an isolated loopback registry")
+    transfer = _object(receipt.get("transferResume"), name)
+    _fields(transfer, {
+        "checkpointAfterRestart": True, "checkpointAfterReplacement": True, "exactDeliveryVerified": True,
+    }, name)
+    partial = _positive(transfer.get("verifiedPartialBytes"), name)
+    total = _positive(transfer.get("sizeBytes"), name)
+    if (partial >= total or not isinstance(transfer.get("sha256"), str)
+            or HASH.fullmatch(transfer["sha256"]) is None):
+        raise RuntimeError(f"{name} requires an identified payload and a partial transfer checkpoint")
+    phases = [_object(receipt.get(phase), name) for phase in ("started", "restarted", "replaced")]
+    for phase in phases:
+        _fields(phase, {
+            "authenticatedStatus": 200, "unauthenticatedStatus": 401, "webui": True,
+            "appVersion": context.version, "appBuild": "release", "appSourceRevision": source,
+            "appPlatform": "x64" if arch == "amd64" else "arm64",
+            "tcpEd2kHelloAnswer": True, "udpKadPong": True,
+        }, name)
+        if (not isinstance(phase.get("containerId"), str) or HASH.fullmatch(phase["containerId"]) is None
+                or not isinstance(phase.get("startedAt"), str) or not phase["startedAt"]):
+            raise RuntimeError(f"{name} requires the owned Compose container transitions")
+    started, restarted, replaced = phases
+    if (started["containerId"] != restarted["containerId"] or started["startedAt"] == restarted["startedAt"]
+            or started["containerId"] == replaced["containerId"]):
+        raise RuntimeError(f"{name} requires both restart and replacement")
+
+
+def verify_nas_distribution(root: Path, core: Path, context: CandidateContext, *,
+                            base_manifest_sha256: str | None = None) -> None:
+    """Verify public Compose bytes and their exact native lifecycle and mirror receipts."""
+    envelope = _read(_regular_artifact(root, f"{context.stem}-distribution-nas.json"))
+    base_digest = envelope.get("baseCandidateManifestSha256")
+    if (context.channel != "nightly" or not isinstance(base_digest, str) or HASH.fullmatch(base_digest) is None
+            or base_manifest_sha256 is not None and base_digest != base_manifest_sha256):
+        raise RuntimeError("NAS distribution has no matching base candidate digest")
+    identity = _identity(core, context)
+    bundle = _regular_artifact(root, f"{context.stem}-nas-compose.zip")
+    image = f"{PUBLIC_REPOSITORY}@{identity['ociManifestDigest']}"
+    templates = _compose_zip(bundle, context.version, image)
+    for arch in ARCHITECTURES:
+        _verify_native(root, context, arch, identity, bundle, templates, base_digest)
+
+
+def stage(base: Path, destination: Path, args: argparse.Namespace) -> None:
+    """Copy only exact base identity files and the public bundle into the NAS job inputs."""
+    context, _ = _base_inputs(base, args)
+    destination.mkdir()
+    core = destination / "core"
+    core.mkdir()
+    for name in (*_oci_members(args.version), f"{context.stem}-candidate-manifest.json"):
+        shutil.copyfile(_regular_artifact(base, name), core / name)
+    with tempfile.TemporaryDirectory(prefix="nas-package-", dir=destination.parent) as scratch:
+        package = prepare_release_distribution(Path(scratch), base, args.base_digest, "nas", None)
+        name = f"{context.stem}-nas-compose.zip"
+        shutil.copyfile(_regular_artifact(package, name), destination / name)
+
+
+def _command(*arguments: str, timeout: int = 120) -> str:
+    return subprocess.check_output(arguments, timeout=timeout, text=True).strip()
+
+
+@contextmanager
+def _registry():
+    """Expose a disposable Distribution registry only on an ephemeral IPv4 loopback port."""
+    name = "emulebb-nas-registry-" + uuid4().hex
+    container = _command("docker", "run", "--detach", "--rm", "--name", name, "--publish",
+                         "127.0.0.1::5000", REGISTRY_IMAGE, timeout=180)
+    try:
+        address = _command("docker", "port", container, "5000/tcp")
+        match = re.fullmatch(r"127\.0\.0\.1:([1-9][0-9]{0,4})", address)
+        if match is None:
+            raise RuntimeError("NAS mirror registry was not bound to an isolated loopback port")
+        deadline = time.monotonic() + 15
+        while True:
+            connection = http.client.HTTPConnection("127.0.0.1", int(match[1]), timeout=2)
+            try:
+                connection.request("GET", "/v2/")
+                if connection.getresponse().status == 200:
+                    break
+            except (OSError, http.client.HTTPException):
+                pass
+            finally:
+                connection.close()
+            if time.monotonic() >= deadline:
+                raise RuntimeError("NAS loopback registry did not become ready")
+            time.sleep(0.3)
+        yield address
+    finally:
+        _command("docker", "container", "rm", "--force", "--volumes", container)
+
+
+def native(inputs: Path, archives: Path, harness: Path, arch: str, report: Path, args: argparse.Namespace) -> None:
+    """Import the exact admitted archive and run the persisted native Compose lifecycle."""
+    context, identity = _base_inputs(inputs / "core", args)
+    harness = _checked_checkout(harness, args.harness_sha, label="NAS lifecycle Harness")
+    platform = f"linux/{arch}"
+    archive = _regular_artifact(archives, identity["archive"])
+    if _sha256(archive) != identity["archiveSha256"]:
+        raise RuntimeError("Same-run Alpine OCI archive differs from the base candidate")
+    manifest = archive.name + ".manifest.json"
+    _same(_record(_regular_artifact(archives, manifest)), _record(_regular_artifact(inputs / "core", manifest)),
+          "Same-run Alpine archive manifest")
+    script = harness / "scripts/smoke-rust-container.py"
+    identities = runpy.run_path(str(script))["oci_platform_identities"]
+    _same(identities(archive), identity["platforms"], "Alpine archive platform identities")
+    index = identity["ociManifestDigest"]
+    public = f"{PUBLIC_REPOSITORY}@{index}"
+    bundle = _regular_artifact(inputs, f"{context.stem}-nas-compose.zip")
+    templates = _compose_zip(bundle, context.version, public)
+    with tempfile.TemporaryDirectory(prefix="nas-mirror-", dir=report.parent) as scratch:
+        root = Path(scratch)
+        for name, data in templates.items():
+            (root / name).write_bytes(data)
+        with _registry() as address:
+            target = f"{address}/{MIRROR_REPOSITORY}"
+            client = ("regctl", "--host", f"reg={address},tls=disabled", "image")
+            _command(*client, "import", f"{target}:admitted", str(archive), timeout=300)
+            _same(_command(*client, "digest", f"{target}:admitted"), index, "Mirrored Alpine OCI index")
+            subprocess.run([
+                sys.executable, "-B", str(script), "--nas-compose", str(root / TEMPLATES[0]),
+                "--nas-share", str(root / TEMPLATES[1]), "--image", public, "--nas-test-image", f"{target}@{index}",
+                "--nas-expected-source-sha", args.source, "--platform", platform, "--release-version", args.version,
+                "--scratch-root", str(root), "--report-path", str(report),
+            ], check=True, timeout=720)
+    raw = _read(report)
+    raw.update({
+        "origin": "github-actions", "workflow": context.workflow, "sourceSha": args.source,
+        "harnessSha": args.harness_sha, "baseCandidateManifestSha256": args.base_digest,
+        "bundleSha256": _sha256(bundle), "archiveSha256": identity["archiveSha256"],
+        "ociManifestDigest": index, "registryCleanup": "passed",
+    })
+    report.write_text(json.dumps(raw, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    _verify_native(report.parent, context, arch, identity, bundle, templates, args.base_digest)
+
+
+def seal(inputs: Path, reports: Path, destination: Path, args: argparse.Namespace) -> None:
+    """Retain the ZIP and both exact native receipts in one public admission envelope."""
+    context, identity = _base_inputs(inputs / "core", args)
+    destination.mkdir(parents=True)
+    bundle = f"{context.stem}-nas-compose.zip"
+    shutil.copyfile(_regular_artifact(inputs, bundle), destination / bundle)
+    names = {bundle}
+    for arch in ARCHITECTURES:
+        name = f"{context.stem}-distribution-nas-{arch}-smoke.json"
+        shutil.copyfile(_regular_artifact(reports / f"emulebb-rust-nas-native-{arch}", name), destination / name)
+        names.add(name)
+    envelope = {
+        "schema": OPTIONAL_DISTRIBUTION_SCHEMA, "lane": "nas", "version": context.version,
+        "sourceSha": args.source, "harnessSha": args.harness_sha, "origin": "github-actions",
+        "workflow": context.workflow, "baseCandidateManifestSha256": args.base_digest,
+        "artifacts": _records(destination, names),
+        "platforms": {arch: {
+            "status": "passed", "runtimeExecution": "native", "inputDigest": identity["ociManifestDigest"],
+            "assetSha256": _sha256(destination / bundle), "checks": list(OPTIONAL_DISTRIBUTION_CHECKS["nas"]),
+        } for arch in ARCHITECTURES},
+    }
+    (destination / f"{context.stem}-distribution-nas.json").write_text(
+        json.dumps(envelope, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    verify_nas_distribution(destination, inputs / "core", context, base_manifest_sha256=args.base_digest)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("mode", choices=("stage", "native", "seal"))
+    parser.add_argument("--inputs", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--archives", type=Path)
+    parser.add_argument("--reports", type=Path)
+    parser.add_argument("--harness", type=Path)
+    parser.add_argument("--arch", choices=ARCHITECTURES)
+    parser.add_argument("--version", default=os.environ.get("RELEASE_VERSION"), required="RELEASE_VERSION" not in os.environ)
+    parser.add_argument("--source", default=os.environ.get("BASE_SOURCE"), required="BASE_SOURCE" not in os.environ)
+    parser.add_argument("--base-digest", default=os.environ.get("BASE_MANIFEST_SHA"),
+                        required="BASE_MANIFEST_SHA" not in os.environ)
+    parser.add_argument("--harness-sha", default=os.environ.get("HARNESS_REF"), required="HARNESS_REF" not in os.environ)
+    args = parser.parse_args()
+    if args.mode == "stage":
+        stage(args.inputs, args.output, args)
+    elif args.mode == "native":
+        if not (args.archives and args.harness and args.arch):
+            parser.error("Native NAS qualification requires --archives, --harness, and --arch")
+        native(args.inputs, args.archives, args.harness, args.arch, args.output, args)
+    else:
+        if not args.reports:
+            parser.error("NAS sealing requires --reports")
+        seal(args.inputs, args.reports, args.output / NAMESPACE, args)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

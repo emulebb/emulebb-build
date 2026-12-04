@@ -42,6 +42,34 @@ def test_ci_android_guest_rejects_local_execution(monkeypatch):
     assert result.exit_code != 0 and "requires GitHub Actions" in result.output
 
 
+@pytest.mark.parametrize("fault", [None, "attempt", "signer", "publishable", "same-run", "source", "image"])
+def test_debug_apk_replay_binds_the_exact_original_workflow(tmp_path, monkeypatch, fault):
+    import json
+    from click import ClickException
+
+    monkeypatch.setenv("GITHUB_REPOSITORY", "emulebb/emulebb-build")
+    monkeypatch.setenv("GITHUB_RUN_ID", "999")
+    inputs = {"manifest_sha256": "a" * 64, "source_sha": "b" * 40, "certificate_sha256": "c" * 64}
+    proof = {"kind": "debug-apk-replay", "publishable": False, "guestImage": "min",
+             "manifestSha256": inputs["manifest_sha256"], "sourceSha": inputs["source_sha"],
+             "signerSha256": inputs["certificate_sha256"], "producerRun": "123",
+             "producerAttempt": "1", "artifactId": "456", "workflowSha": "d" * 40,
+             "artifactDigest": "sha256:" + "e" * 64}
+    package = {"origin": "github-actions", "debug": True,
+               "workflow": {"repository": "emulebb/emulebb-build", "runId": "123",
+                            "runAttempt": "1", "workflowSha": "d" * 40}}
+    overrides = {"attempt": {"producerAttempt": "2"}, "signer": {"signerSha256": "f" * 64},
+                 "publishable": {"publishable": True}, "same-run": {"producerRun": "999"},
+                 "source": {"sourceSha": "a" * 40}, "image": {"guestImage": "tv36"}}
+    receipt = tmp_path / "replay.json"
+    receipt.write_text(json.dumps({**proof, **overrides.get(fault, {})}), encoding="utf-8")
+    if fault is None:
+        cli._assert_debug_apk_replay_provenance(receipt, tmp_path, package, "min", inputs)
+    else:
+        with pytest.raises(ClickException, match="Debug APK replay"):
+            cli._assert_debug_apk_replay_provenance(receipt, tmp_path, package, "min", inputs)
+
+
 def test_managed_debug_smoke_rejects_changed_manifest_before_boot(tmp_path):
     import json
     from emule_workspace.android_debug_smoke import boot_and_smoke
@@ -51,31 +79,39 @@ def test_managed_debug_smoke_rejects_changed_manifest_before_boot(tmp_path):
                                     "signerSha256": "b" * 64, "debug": True, "abis": ["x86_64"]}),
                         encoding="utf-8")
     report = tmp_path / "reports/smoke.json"
-    with pytest.raises(ValueError, match="exact retained single-ABI"):
+    with pytest.raises(ValueError, match="exact retained debug APK"):
         boot_and_smoke(tmp_path / "harness", output=tmp_path, sdk=tmp_path / "sdk",
                        user_home=tmp_path / "user", avd_home=tmp_path / "user/avd",
                        manifest=manifest, manifest_sha256="c" * 64, report=report)
     assert not report.parent.exists()
 
 
-def test_managed_debug_smoke_uses_existing_emulator_defaults(tmp_path, monkeypatch):
+@pytest.mark.parametrize("image,min_sdk,api,page_size,universal_tv", [
+    ("apk37", 31, 37, 16384, False), ("min", 28, 28, 4096, False), ("min", 28, 28, 4096, True),
+    ("tv36", 28, 36, 4096, True),
+])
+def test_managed_debug_smoke_selects_reviewed_emulator_and_manifest(
+    tmp_path, monkeypatch, image, min_sdk, api, page_size, universal_tv,
+):
     from contextlib import contextmanager
     import json
     from emule_workspace import android_debug_smoke as smoke
 
     manifest = tmp_path / "apk.manifest.json"
     manifest.write_text(json.dumps({"buildIdentity": {"sourceRevision": "a" * 40},
-                                    "signerSha256": "b" * 64, "debug": True, "abis": ["x86_64"]}),
+                                    "signerSha256": "b" * 64, "debug": True, "minSdk": min_sdk,
+                                    "abis": ["arm64-v8a", "x86_64", "armeabi-v7a"] if universal_tv else ["x86_64"]}),
                         encoding="utf-8")
     report = tmp_path / "reports/smoke.json"
-    facts = {"api": 37, "pageSizeBytes": 16384, "systemImageFingerprint": "system/image",
+    facts = {"api": api, "pageSizeBytes": page_size, "systemImageFingerprint": "system/image",
              "emulatorVersion": "36.1.2", "accelerator": "accelerated"}
 
     @contextmanager
     def owned(**options):
         assert (options["avd"], options["expected_api"], options["expected_page_size"]) == (
-            "emulebb-smoke-x64", 37, 16384,
+            "emulebb-smoke-x64", api, page_size,
         )
+        assert (options["parse_auxv"] is not None) == (api < 31)
         assert options["directory"] == report.parent
         options["directory"].mkdir()
         yield smoke.OwnedEmulator(tmp_path / "adb", "emulator-5580", 49153, {}, facts)
@@ -84,16 +120,26 @@ def test_managed_debug_smoke_uses_existing_emulator_defaults(tmp_path, monkeypat
         assert environment == {}
         assert (inputs["abi"], inputs["serial"], inputs["server_port"]) == ("x86_64", "emulator-5580", 49153)
         assert inputs["manifest"] == manifest and inputs["report"] == report
+        assert inputs.get("min_sdk", 31) == min_sdk
+        assert inputs.get("universal_tv", False) is universal_tv
+        assert inputs.get("tv_dpad", False) == (image == "tv36")
+        if min_sdk == 28:
+            assert inputs["expected_api"] == api
 
     monkeypatch.setattr(smoke, "owned_emulator", owned)
     monkeypatch.setattr(smoke, "run_smoke", run)
+    def read_guest_properties(path):
+        assert api < 31
+        assert str(path).endswith("android_guest_properties.py")
+        return {"page_size_from_auxv": lambda _data: page_size}
+    monkeypatch.setattr(smoke, "run_path", read_guest_properties)
     assert smoke.boot_and_smoke(tmp_path / "harness", output=tmp_path, sdk=tmp_path / "sdk",
                                 user_home=tmp_path / "user", avd_home=tmp_path / "user/avd",
-                                manifest=manifest, report=report) == report
+                                manifest=manifest, report=report, image=image, universal_tv=universal_tv) == report
     assert json.loads(report.with_name("emulator.json").read_bytes()) == facts
 
 
-@pytest.mark.parametrize("scenario", ["expected-guest", "wrong-api", "outside-avd"])
+@pytest.mark.parametrize("scenario", ["expected-guest", "legacy-auxv", "wrong-api", "outside-avd"])
 def test_managed_emulator_checks_selected_guest_and_cleans_up(tmp_path, monkeypatch, scenario):
     from contextlib import contextmanager, nullcontext
     from types import SimpleNamespace
@@ -118,6 +164,11 @@ def test_managed_emulator_checks_selected_guest_and_cleans_up(tmp_path, monkeypa
         monkeypatch.setenv(key, value)
     monkeypatch.setattr(smoke, "_private_port", lambda: 49153)
     events = []
+    legacy = scenario == "legacy-auxv"
+
+    def parse_auxv(data):
+        assert data == b"synthetic ELF64 auxv"
+        return 4096
 
     def connect(address, *, timeout):
         assert address == ("127.0.0.1", 49153)
@@ -145,6 +196,11 @@ def test_managed_emulator_checks_selected_guest_and_cleans_up(tmp_path, monkeypa
             case [tool, "-version"] if tool == emulator:
                 stdout = "Android emulator version 36.1.2\n"
             case [tool, "-P", "49153", "-s", "emulator-5580", *args] if tool == adb:
+                if tuple(args) == ("exec-out", "cat", "/proc/self/auxv"):
+                    assert legacy and kwargs["text"] is False
+                    return SimpleNamespace(stdout=b"synthetic ELF64 auxv", check_returncode=lambda: None)
+                if tuple(args) == ("shell", "getconf", "PAGE_SIZE"):
+                    assert not legacy
                 stdout = {
                     ("shell", "getprop", "sys.boot_completed"): "1",
                     ("emu", "avd", "name"): "owned-api35\nOK\n",
@@ -163,13 +219,14 @@ def test_managed_emulator_checks_selected_guest_and_cleans_up(tmp_path, monkeypa
     monkeypatch.setattr(smoke.subprocess, "run", run)
     session = smoke.owned_emulator(output=tmp_path, sdk=sdk, user_home=user_home, avd_home=avd_home,
                                    directory=tmp_path / "report", avd="owned-api35",
-                                   expected_api=35, expected_page_size=4096)
+                                   expected_api=35, expected_page_size=4096,
+                                   parse_auxv=parse_auxv if legacy else None)
     if scenario == "outside-avd":
         with pytest.raises(RuntimeError, match="isolated Android AVD home"), session:
             pytest.fail("An external AVD must not be yielded")
         assert not events
         return
-    if scenario == "expected-guest":
+    if scenario in {"expected-guest", "legacy-auxv"}:
         with session as guest:
             assert (guest.adb, guest.serial, guest.server_port) == (adb, "emulator-5580", 49153)
             assert guest.guest_facts == {"api": 35, "pageSizeBytes": 4096, "systemImageFingerprint": "google/test:15/test",

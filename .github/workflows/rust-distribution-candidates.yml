@@ -1,393 +1,52 @@
 name: Rust distribution candidates
 on:
   push:
-    branches-ignore: [main]
+    branches-ignore: [main, feature/distribution-phase-1]
     paths:
       - .github/workflows/rust-distribution-candidates.yml
+      - .github/workflows/rust-distribution-qualification.yml
       - emule_workspace/rust_distribution.py
   workflow_dispatch:
     inputs:
       release_version:
-        description: Exact published Rust release version without the rust-v prefix
+        description: Exact published version, or the exact retained version for Linux smoke
         required: true
         type: string
       nas_image:
         description: Optional verified eMuleBB Rust image digest reference for NAS templates
         required: false
         type: string
-  workflow_call:
-    inputs:
-      release_version:
-        required: true
-        type: string
-      builder_ref:
-        required: true
-        type: string
+      nas_only:
+        description: Stage and exercise only the NAS Compose candidate on both native CPUs
+        type: boolean
+        default: false
+      openwrt_arm64_replay:
+        description: Exercise the retained OpenWrt 25.12.6 ARM64 SDK package in its firmware guest
+        type: boolean
+        default: false
+      phase1_only:
+        description: Skip Windows catalogs and F-Droid candidate staging
+        type: boolean
+        default: false
+      retained_linux_smoke:
+        description: Smoke the exact retained 66932609 Linux packages in Actions only
+        type: boolean
+        default: false
+      servercore_x64_baseline:
+        description: Inspect the pinned stock Server Core x64 baseline for the retained 66932609 ZIP
+        type: boolean
+        default: false
 permissions:
+  actions: read
   contents: read
-env:
-  RELEASE_REPOSITORY: emulebb/emulebb-rust
 jobs:
-  select-release:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    outputs:
-      version: ${{ steps.select.outputs.version }}
-    steps:
-      - id: select
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REQUESTED_VERSION: ${{ inputs.release_version }}
-        run: |
-          version="$REQUESTED_VERSION"
-          if [[ -z "$version" ]]; then
-            tag=$(gh release list --repo "$RELEASE_REPOSITORY" --limit 30 --json tagName,isDraft --jq '[.[] | select(.isDraft == false and (.tagName | startswith("rust-v")))] | first | .tagName')
-            version="${tag#rust-v}"
-          fi
-          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-(beta|rc)\.[0-9]+)?(\.nightly\.[0-9]{8}\.g[0-9a-f]{7,40})?$ ]]
-          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
-
-  windows-catalogs:
-    needs: select-release
-    continue-on-error: ${{ inputs.builder_ref != '' }}
-    runs-on: windows-latest
-    timeout-minutes: 12
-    env:
-      RELEASE_VERSION: ${{ needs.select-release.outputs.version }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          repository: emulebb/emulebb-build
-          ref: ${{ inputs.builder_ref || github.sha }}
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
-        with:
-          python-version: "3.15.2"
-      - name: Download exact Windows release inputs
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: pwsh
-        run: |
-          $inputDir = Join-Path $env:RUNNER_TEMP 'distribution-input'
-          gh release download "rust-v$env:RELEASE_VERSION" --repo $env:RELEASE_REPOSITORY --dir $inputDir --pattern '*windows-*.zip' --pattern '*windows-*.zip.manifest.json'
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Build and validate catalog candidates
-        shell: pwsh
-        run: |
-          python -m pip install PyYAML==6.0.4 pydantic==2.14.3 click==8.4.1
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python -B -c "from pathlib import Path; from types import SimpleNamespace; import os; from emule_workspace.rust_distribution import prepare_windows_catalogs; root=Path(os.environ['RUNNER_TEMP']); print(prepare_windows_catalogs(SimpleNamespace(output_root=root), root/'distribution-input', os.environ['RELEASE_VERSION']))"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $candidate = Get-ChildItem (Join-Path $env:RUNNER_TEMP 'artifacts/rust-distribution') -Directory | Select-Object -First 1
-          winget validate --manifest (Join-Path $candidate.FullName 'winget')
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if (!(Get-ChildItem (Join-Path $candidate.FullName 'chocolatey') -Filter '*.nupkg')) { throw 'Chocolatey candidate missing' }
-          $scoop = Get-Content (Join-Path $candidate.FullName 'scoop/emulebb-rust.json') -Raw | ConvertFrom-Json
-          if ($scoop.version -ne $env:RELEASE_VERSION -or !$scoop.architecture.'64bit'.hash -or !$scoop.architecture.arm64.hash) { throw 'Scoop candidate incomplete' }
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: windows-catalog-candidates
-          overwrite: true
-          path: ${{ runner.temp }}/artifacts/rust-distribution/
-          if-no-files-found: error
-
-  fedora:
-    needs: select-release
-    continue-on-error: ${{ inputs.builder_ref != '' }}
-    env:
-      RELEASE_VERSION: ${{ needs.select-release.outputs.version }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: ubuntu-24.04
-            machine: x86_64
-            deb: amd64
-          - runner: ubuntu-24.04-arm
-            machine: aarch64
-            deb: arm64
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          repository: emulebb/emulebb-build
-          ref: ${{ inputs.builder_ref || github.sha }}
-          persist-credentials: false
-      - name: Download native GNU payload
-        env:
-          GH_TOKEN: ${{ github.token }}
-          DEB_ARCH: ${{ matrix.deb }}
-        run: |
-          gh release download "rust-v$RELEASE_VERSION" --repo "$RELEASE_REPOSITORY" --dir "$RUNNER_TEMP/distribution-input" --pattern "*-linux-$DEB_ARCH.deb*"
-      - name: Build Fedora RPM candidate
-        env:
-          FEDORA: fedora@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c
-          MACHINE: ${{ matrix.machine }}
-        run: |
-          docker run --rm -e RELEASE_VERSION -e MACHINE \
-            -v "$GITHUB_WORKSPACE:/builder:ro" -v "$RUNNER_TEMP:/output" -w /builder "$FEDORA" \
-            sh -e -c 'dnf -qy install --setopt=install_weak_deps=False rpm-build dpkg python3-pyyaml python3-pydantic python3-click desktop-file-utils appstream &&
-              python3 -B -c "from pathlib import Path; import os; from emule_workspace.rust_distribution import prepare_fedora_candidate; root=Path(\"/output\"); print(prepare_fedora_candidate(root, root/\"distribution-input\", os.environ[\"RELEASE_VERSION\"], os.environ[\"MACHINE\"]))" &&
-              chmod -R a+rX /output/artifacts/rust-distribution'
-      - name: Verify installation and removal in fresh Fedora
-        env:
-          FEDORA: fedora@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c
-        run: |
-          docker run --rm -v "$RUNNER_TEMP/artifacts/rust-distribution:/candidates:ro" "$FEDORA" sh -e -c '
-            dnf -qy install /candidates/*/*.rpm
-            emulebb-rust --version
-            test -s /usr/lib/emulebb-rust/webui/index.html
-            dnf -qy remove emulebb-rust
-            test ! -e /usr/bin/emulebb-rust'
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: fedora-${{ matrix.machine }}-rpm-candidate
-          overwrite: true
-          path: ${{ runner.temp }}/artifacts/rust-distribution/
-          if-no-files-found: error
-
-  deb:
-    needs: select-release
-    continue-on-error: ${{ inputs.builder_ref != '' }}
-    env:
-      RELEASE_VERSION: ${{ needs.select-release.outputs.version }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: ubuntu-24.04
-            deb: amd64
-          - runner: ubuntu-24.04-arm
-            deb: arm64
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 15
-    steps:
-      - name: Download exact DEB candidate
-        env:
-          GH_TOKEN: ${{ github.token }}
-          DEB_ARCH: ${{ matrix.deb }}
-        working-directory: ${{ runner.temp }}
-        run: |
-          mkdir distribution-input
-          gh release download "rust-v$RELEASE_VERSION" --repo "$RELEASE_REPOSITORY" --dir distribution-input --pattern "*-linux-$DEB_ARCH.deb" --pattern SHA256SUMS
-          cd distribution-input
-          sha256sum --check --ignore-missing SHA256SUMS
-      - name: Verify install and removal on Debian and Ubuntu
-        run: |
-          for image in \
-            debian@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 \
-            ubuntu@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b; do
-            docker run --rm -e DEBIAN_FRONTEND=noninteractive -v "$RUNNER_TEMP/distribution-input:/candidates:ro" "$image" sh -e -c '
-              apt-get -qq update
-              apt-get -qy install /candidates/*.deb
-              emulebb-rust --version
-              test -s /usr/lib/emulebb-rust/webui/index.html
-              apt-get -qy remove emulebb-rust
-              test ! -e /usr/bin/emulebb-rust'
-          done
-
-  recipes:
-    needs: select-release
-    continue-on-error: ${{ inputs.builder_ref != '' }}
-    env:
-      RELEASE_VERSION: ${{ needs.select-release.outputs.version }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - lane: arch
-            machine: x86_64
-            runner: ubuntu-24.04
-            pattern: "*linux-amd64-musl.tar.zst*"
-          - lane: alpine-x86_64
-            machine: x86_64
-            runner: ubuntu-24.04
-            pattern: "*linux-amd64-musl.tar.zst*"
-          - lane: alpine-aarch64
-            machine: aarch64
-            runner: ubuntu-24.04-arm
-            pattern: "*linux-arm64-musl.tar.zst*"
-          - lane: openwrt
-            machine: x86_64
-            runner: ubuntu-24.04
-            pattern: "*linux-amd64-musl.tar.zst*"
-          - lane: fdroid
-            runner: ubuntu-24.04
-            pattern: "*android-universal.apk*"
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          repository: emulebb/emulebb-build
-          ref: ${{ inputs.builder_ref || github.sha }}
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
-        with:
-          python-version: "3.15.2"
-      - name: Stage verified inputs and generate recipes
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PATTERN: ${{ matrix.pattern }}
-          LANE: ${{ matrix.lane }}
-          MACHINE: ${{ matrix.machine }}
-        run: |
-          gh release download "rust-v$RELEASE_VERSION" --repo "$RELEASE_REPOSITORY" --dir "$RUNNER_TEMP/distribution-input" --pattern "$PATTERN"
-          python -m pip install PyYAML==6.0.4 pydantic==2.14.3 click==8.4.1
-          python -B - <<'PY'
-          from pathlib import Path
-          import os
-          from emule_workspace.rust_distribution import prepare_fdroid_candidate, prepare_musl_recipes
-          root = Path(os.environ["RUNNER_TEMP"])
-          args = (root, root / "distribution-input", os.environ["RELEASE_VERSION"])
-          lane = os.environ["LANE"]
-          print(prepare_fdroid_candidate(*args) if lane == "fdroid" else
-                prepare_musl_recipes(*args, os.environ["MACHINE"]))
-          PY
-      - name: Build and install Arch package in a disposable container
-        if: matrix.lane == 'arch'
-        run: |
-          docker run --rm \
-            -v "$RUNNER_TEMP/artifacts/rust-distribution:/candidates" \
-            -v "$RUNNER_TEMP/distribution-input:/inputs:ro" \
-            archlinux@sha256:949ecb1661609ab7e8f6854ba03efd62792e7a796313738e94b040c095c20d91 sh -e -c '
-            useradd -m packager
-            mkdir /work
-            cp /candidates/*/PKGBUILD /inputs/*.tar.zst /work/
-            chown -R packager:packager /work
-            cd /work
-            runuser -u packager -- makepkg --nodeps --noconfirm
-            pacman -U --noconfirm ./*.pkg.tar.zst
-            emulebb-rust --version
-            test -s /usr/lib/emulebb-rust/webui/index.html
-            pacman -R --noconfirm emulebb-rust
-            cp ./*.pkg.tar.zst /candidates/'
-      - name: Build and install Alpine package in a disposable container
-        if: startsWith(matrix.lane, 'alpine-')
-        run: |
-          docker run --rm \
-            -v "$RUNNER_TEMP/artifacts/rust-distribution:/candidates" \
-            -v "$RUNNER_TEMP/distribution-input:/inputs:ro" \
-            alpine@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf sh -e -c '
-            apk add alpine-sdk zstd ca-certificates
-            mkdir -p /work/local/emulebb-rust /packages
-            cp /candidates/*/APKBUILD /work/local/emulebb-rust/
-            cp /inputs/*.tar.zst /work/
-            cd /work/local/emulebb-rust
-            abuild-keygen -a -n
-            cp /root/.abuild/*.rsa.pub /etc/apk/keys/
-            abuild -F -P /packages -s /work
-            package=$(find /packages -type f -name "emulebb-rust-*.apk" -print -quit)
-            test -f "$package"
-            apk add "$package"
-            emulebb-rust --version
-            test -s /usr/lib/emulebb-rust/webui/index.html
-            apk del emulebb-rust
-            cp "$package" /candidates/
-            cp /root/.abuild/*.rsa.pub /candidates/'
-      - name: Compile the OpenWrt x86_64 package with the pinned SDK
-        if: matrix.lane == 'openwrt'
-        env:
-          SDK: openwrt-sdk-25.12.6-x86-64_gcc-14.3.0_musl.Linux-x86_64.tar.zst
-          SDK_SHA256: 1864152619092e781fa36a401960c8e9ae42d6a364c44ee5f0b197ca5f3c0fcc
-        run: |
-          cd "$RUNNER_TEMP"
-          curl --fail --location --retry 2 --output "$SDK" "https://downloads.openwrt.org/releases/25.12.6/targets/x86/64/$SDK"
-          printf '%s  %s\n' "$SDK_SHA256" "$SDK" | sha256sum --check --strict
-          mkdir sdk
-          tar --zstd -xf "$SDK" -C sdk --strip-components=1
-          cd sdk
-          cp -a "$RUNNER_TEMP"/artifacts/rust-distribution/*/openwrt/emulebb-rust package/
-          mkdir -p dl
-          cp "$RUNNER_TEMP"/distribution-input/*.tar.zst dl/
-          make defconfig
-          make package/emulebb-rust/compile V=s
-          find bin/packages -name 'emulebb-rust-*.apk' -type f -exec cp {} "$RUNNER_TEMP/artifacts/rust-distribution/" \;
-          test -n "$(find "$RUNNER_TEMP/artifacts/rust-distribution" -maxdepth 1 -name 'emulebb-rust-*.apk' -print -quit)"
-      - name: Record candidate artifact checksums
-        working-directory: ${{ runner.temp }}/artifacts/rust-distribution
-        run: |
-          sums=$(mktemp "$RUNNER_TEMP/distribution-sums.XXXXXX")
-          find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > "$sums"
-          mv "$sums" SHA256SUMS
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: ${{ matrix.lane }}-recipes-candidate
-          overwrite: true
-          path: ${{ runner.temp }}/artifacts/rust-distribution/
-          if-no-files-found: error
-
-  macos-universal2:
-    needs: select-release
-    continue-on-error: ${{ inputs.builder_ref != '' }}
-    runs-on: macos-15
-    timeout-minutes: 18
-    env:
-      RELEASE_VERSION: ${{ needs.select-release.outputs.version }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          repository: emulebb/emulebb-build
-          ref: ${{ inputs.builder_ref || github.sha }}
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
-        with:
-          python-version: "3.15.2"
-      - name: Download matching Intel and Apple Silicon DMGs
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release download "rust-v$RELEASE_VERSION" --repo "$RELEASE_REPOSITORY" --dir "$RUNNER_TEMP/distribution-input" --pattern '*macos-*.dmg' --pattern '*macos-*.dmg.manifest.json'
-      - name: Assemble and verify the Universal2 image
-        run: |
-          python -m pip install PyYAML==6.0.4 pydantic==2.14.3 click==8.4.1
-          python -B -c 'from pathlib import Path; import os; from emule_workspace.rust_distribution import prepare_universal_macos; root=Path(os.environ["RUNNER_TEMP"]); print(prepare_universal_macos(root, root/"distribution-input", os.environ["RELEASE_VERSION"]))'
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: macos-universal2-candidate
-          overwrite: true
-          path: ${{ runner.temp }}/artifacts/rust-distribution/
-          if-no-files-found: error
-
-  nas:
-    needs: select-release
-    continue-on-error: ${{ inputs.builder_ref != '' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    env:
-      RELEASE_VERSION: ${{ needs.select-release.outputs.version }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          repository: emulebb/emulebb-build
-          ref: ${{ inputs.builder_ref || github.sha }}
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
-        with:
-          python-version: "3.15.2"
-      - name: Generate the appliance template and verify the digest exists
-        env:
-          REQUESTED_IMAGE: ${{ inputs.nas_image }}
-        run: |
-          image_repository=ghcr.io/emulebb/emulebb-rust
-          image_version="$image_repository:$RELEASE_VERSION-alpine"
-          digest=$(docker buildx imagetools inspect "$image_version" --format '{{json .Manifest}}' | jq -er '.digest')
-          export NAS_IMAGE="$image_repository@$digest"
-          if [[ -n "$REQUESTED_IMAGE" && "$REQUESTED_IMAGE" != "$NAS_IMAGE" ]]; then
-            echo 'The requested image must match the selected release image digest.' >&2
-            exit 1
-          fi
-          docker buildx imagetools inspect "$NAS_IMAGE" --raw | jq -e '
-            [.manifests[].platform | select(.os == "linux") | .architecture]
-            | index("amd64") != null and index("arm64") != null'
-          python -m pip install PyYAML==6.0.4 pydantic==2.14.3 click==8.4.1
-          python -B -c 'from pathlib import Path; import os; from emule_workspace.rust_distribution import prepare_nas_template; print(prepare_nas_template(Path(os.environ["RUNNER_TEMP"]), os.environ["RELEASE_VERSION"], os.environ["NAS_IMAGE"]))'
-          export EMULEBB_PUID=1000 EMULEBB_PGID=1000 EMULEBB_CONFIG_DIR=/candidate/config EMULEBB_DATA_DIR=/candidate/data
-          docker compose -f "$RUNNER_TEMP"/artifacts/rust-distribution/*/compose.yaml config --quiet
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: nas-compose-candidate
-          overwrite: true
-          path: ${{ runner.temp }}/artifacts/rust-distribution/
-          if-no-files-found: error
+  qualify:
+    uses: ./.github/workflows/rust-distribution-qualification.yml
+    with:
+      release_version: ${{ inputs.release_version || '' }}
+      nas_image: ${{ inputs.nas_image || '' }}
+      nas_only: ${{ inputs.nas_only || false }}
+      openwrt_arm64_replay: ${{ inputs.openwrt_arm64_replay || false }}
+      phase1_only: ${{ inputs.phase1_only || false }}
+      retained_linux_smoke: ${{ inputs.retained_linux_smoke || false }}
+      servercore_x64_baseline: ${{ inputs.servercore_x64_baseline || false }}

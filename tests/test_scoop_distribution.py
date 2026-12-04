@@ -1,0 +1,98 @@
+"""Regression checks for the prepublication Scoop evidence boundary."""
+
+from types import SimpleNamespace
+from urllib.request import urlopen
+from zipfile import ZipFile
+
+import pytest
+
+from emule_workspace import scoop_distribution as scoop
+
+
+def _fixture(tmp_path, monkeypatch):
+    core = tmp_path / "core"
+    core.mkdir()
+    root = tmp_path / "qualified"
+    root.mkdir()
+    version = "1.2.3"
+    stem = f"emulebb-rust-v{version}"
+    digest = "7" * 64
+    source = {"emulebbRust": "a" * 40, "emulebbBuildTests": "b" * 40}
+    workflow = {"repository": "emulebb/emulebb-rust", "runId": "10", "runAttempt": "2", "workflowSha": "c" * 40}
+    context = SimpleNamespace(stem=stem, version=version, source=source, workflow=workflow)
+    payloads = {}
+    for arch in scoop.SCOOP_ARCH:
+        asset = core / f"{stem}-windows-{arch}.zip"
+        with ZipFile(asset, "w") as archive:
+            archive.writestr("emulebb-rust/emulebb-rust.exe", arch.encode())
+            archive.writestr("emulebb-rust/webui/index.html", b"<html></html>")
+        payloads[arch] = {
+            "arch": arch, "asset": asset.name, "sha256": scoop._sha256(asset),
+            "url": f"https://example.invalid/{asset.name}", "source": source["emulebbRust"],
+        }
+    public = root / f"{stem}-scoop.json"
+    scoop._public_manifest(public, context, payloads)
+    scoop._write_json(root / f"{stem}-distribution-scoop.json", {"origin": "github-actions", "workflow": workflow})
+    monkeypatch.setattr(scoop, "_inputs", lambda *_: payloads)
+    for arch, payload in payloads.items():
+        scoop._write_json(root / scoop._distribution_smoke_name(context, "scoop", arch), {
+            **scoop._identity(context, digest, arch), "workflow": workflow,
+            **scoop._payload_proof(payload, core / payload["asset"], public),
+            "appVersion": version, "appBuild": "release", "appPlatform": arch, "appChannel": "nightly",
+            "appSourceRevision": source["emulebbRust"], "profile": "fresh-local-only",
+            "unauthenticatedStatus": 401, "restStatus": True, "webuiAssets": 1, "gracefulShutdown": True,
+            "externalProfile": {name: {"before": digest, "after": digest} for name in scoop.PROFILE_FILES},
+        })
+    return root, core, context, digest
+
+
+def test_scoop_requires_both_verified_native_receipts(tmp_path, monkeypatch):
+    root, core, context, digest = _fixture(tmp_path, monkeypatch)
+    assert scoop.verify_scoop_distribution(root, core, context, base_manifest_sha256=digest) is None
+    (root / scoop._distribution_smoke_name(context, "scoop", "arm64")).unlink()
+    with pytest.raises(RuntimeError, match="arm64-smoke"):
+        scoop.verify_scoop_distribution(root, core, context, base_manifest_sha256=digest)
+
+
+@pytest.mark.parametrize(("field", "altered"), [
+    ("inputSha256", "2" * 64),
+    ("manifestSha256", "3" * 64),
+    ("runnerMachine", "amd64"),
+    ("workflow", {"repository": "emulebb/emulebb-rust", "runId": "10", "runAttempt": "1", "workflowSha": "c" * 40}),
+    ("harnessSha", "d" * 40),
+    ("checksumMismatchRejected", False),
+    ("unauthenticatedStatus", 200),
+    ("gracefulShutdown", False),
+    ("externalProfile", {name: {"before": "2" * 64, "after": "3" * 64} for name in scoop.PROFILE_FILES}),
+])
+def test_scoop_refuses_mismatched_evidence(tmp_path, monkeypatch, field, altered):
+    root, core, context, digest = _fixture(tmp_path, monkeypatch)
+    native = root / scoop._distribution_smoke_name(context, "scoop", "arm64")
+    data = scoop._read(native)
+    data[field] = altered
+    scoop._write_json(native, data)
+    with pytest.raises(RuntimeError):
+        scoop.verify_scoop_distribution(root, core, context, base_manifest_sha256=digest)
+
+
+def test_public_urls_cannot_be_remapped(tmp_path, monkeypatch):
+    root, core, context, digest = _fixture(tmp_path, monkeypatch)
+    public = root / f"{context.stem}-scoop.json"
+    data = scoop._read(public)
+    data["architecture"]["arm64"]["url"] = "http://127.0.0.1/arm64.zip"
+    scoop._write_json(public, data)
+    with pytest.raises(RuntimeError, match="public manifest"):
+        scoop.verify_scoop_distribution(root, core, context, base_manifest_sha256=digest)
+
+
+def test_checksum_probe_reuses_the_exact_release_route(tmp_path):
+    asset = tmp_path / "current.zip"
+    asset.write_bytes(b"real archive")
+    payloads = {"x64": {"asset": asset.name}}
+    with scoop._local_zip_server(tmp_path, payloads, asset.name) as (url, state):
+        route = f"{url}/{asset.name}"
+        with urlopen(route, timeout=2) as response:
+            assert response.read() != asset.read_bytes()
+        state["corrupt"] = False
+        with urlopen(route, timeout=2) as response:
+            assert response.read() == asset.read_bytes()
