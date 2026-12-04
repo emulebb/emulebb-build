@@ -36,7 +36,7 @@ permissions:
 env:
   RELEASE_REPOSITORY: emulebb/emulebb-rust
   # Integration advances this pin to the reviewed ARM64 and x64 readiness harness revision.
-  P2P_SMOKE_HARNESS_SHA: c84f850b6840f9d12ab97f24e80a5efaf08e1823
+  P2P_SMOKE_HARNESS_SHA: 7e05c37acd4b29353477c488fa369c2be48c8742
 jobs:
   retained-linux-smoke:
     name: Retained Linux package smoke (${{ matrix.machine }})
@@ -711,6 +711,7 @@ jobs:
         env:
           MACHINE: ${{ matrix.machine }}
           LANE: ${{ matrix.lane }}
+          ARM_MIRROR: https://ca.us.mirror.archlinuxarm.org
           EXPECTED_SOURCE: ${{ needs.select-release.outputs.source }}
           EXPECTED_CHANNEL: ${{ needs.select-release.outputs.channel }}
         run: |
@@ -737,14 +738,28 @@ jobs:
             printf 'key=%s\nkey_sha256=%s\n' "${keys[0]}" "$key_digest" >> "$GITHUB_OUTPUT"
           fi
           image=$(head -n 1 "${candidate[0]}/build-environment.txt")
+          container_options=()
+          if [[ "$LANE" == arch-arm ]]; then
+            # Apply the repository's OpenSSL ownership transition as a full
+            # signed update before running the exact package smoke offline.
+            bootstrap=$(docker create -e ARM_MIRROR "$image" sh -e -c '
+              test "$(uname -m)" = aarch64
+              pacman-key --init
+              pacman-key --populate archlinuxarm
+              printf "Server = %s/%s/%s\n" "$ARM_MIRROR" "\$arch" "\$repo" >/etc/pacman.d/mirrorlist
+              pacman --disable-sandbox-filesystem -Syu --needed --noconfirm python git binutils ca-certificates
+              pacman -Q python git binutils ca-certificates')
+            trap 'docker rm -f "$bootstrap" >/dev/null' EXIT
+            docker start --attach "$bootstrap"
+            test "$(docker inspect --format '{{.State.ExitCode}}' "$bootstrap")" = 0
+            image=$(docker commit "$bootstrap")
+            [[ "$image" =~ ^sha256:[0-9a-f]{64}$ ]]
+            container_options+=(--network none)
+          fi
           jq -n --arg builder "$(git rev-parse HEAD)" \
             --arg image "$image" --argjson run "$GITHUB_RUN_ID" --argjson attempt "$GITHUB_RUN_ATTEMPT" \
             '{environment: "container", image: $image, builderSha: $builder, runId: $run, runAttempt: $attempt}' \
             > "${candidate[0]}/qualification-environment.json"
-          container_options=()
-          if [[ "$LANE" == arch-arm ]]; then
-            container_options+=(--network none -v "$RUNNER_TEMP/native-recipe-guest/dependencies:/dependencies:ro")
-          fi
           docker run --rm --init "${container_options[@]}" -e MACHINE \
             -e RELEASE_VERSION -e EXPECTED_SOURCE -e EXPECTED_CHANNEL -e "format=$format" -e "cpu=$cpu" \
             -e GITHUB_ACTIONS -e GITHUB_REPOSITORY -e GITHUB_RUN_ID -e GITHUB_RUN_ATTEMPT -e GITHUB_WORKFLOW_SHA \
@@ -755,23 +770,7 @@ jobs:
               if [ "$format" = alpine ]; then
                 cp /candidates/*.rsa.pub /etc/apk/keys/
                 apk add python3 git binutils
-              elif [ "$MACHINE" = aarch64 ]; then
-                pacman-key --init
-                pacman-key --populate archlinuxarm
-                printf "%s\n" "[options]" "Architecture = auto" "LocalFileSigLevel = Required" >/tmp/signed.conf
-                for package in /dependencies/*.pkg.tar.xz /dependencies/*.pkg.tar.zst; do
-                  if [ ! -f "$package" ]; then continue; fi
-                  requested=$(pacman -Qp "$package")
-                  installed=$(pacman -Q "${requested%% *}" 2>/dev/null || :)
-                  if [ -n "$installed" ] && [ "$requested" != "$installed" ]; then
-                    echo "Rolling dependency plan would change the pinned Arch Linux ARM rootfs: $requested"
-                    exit 1
-                  fi
-                  set -- "$@" "$package"
-                done
-                test "$#" -gt 0
-                pacman --config /tmp/signed.conf -U --needed --noconfirm "$@"
-              else
+              elif [ "$MACHINE" != aarch64 ]; then
                 pacman -Syu --noconfirm python git binutils
               fi
               harness=/workspace/repos/emulebb-build-tests
