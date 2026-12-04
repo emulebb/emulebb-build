@@ -754,7 +754,7 @@ def package_rust_android_apk_ci(*, release_version: str, channel: str,
 @click.option("--github-output", required=True, type=click.Path(path_type=Path, dir_okay=False))
 @click.option("--tv-development", is_flag=True, help="Build an isolated API 28 x86_64 development APK.")
 def package_rust_android_debug_apk_ci(*, source_sha: str, github_output: Path, tv_development: bool) -> None:
-    """Build one hosted x86_64 debug APK and export its smoke-test inputs."""
+    """Build the requested hosted debug APK and export its smoke-test inputs."""
     from datetime import datetime, timezone
     from .android_apk import package_apk
     from .python_runtime import sha256
@@ -768,7 +768,8 @@ def package_rust_android_debug_apk_ci(*, source_sha: str, github_output: Path, t
         version = _emulebb_rust_workspace_version(selected.emulebb_rust_repo_root)
         apk = package_apk(selected, release_version=f"{version}.nightly.{day}.g{source_sha[:8]}",
                           channel="nightly", expected_source_sha=source_sha,
-                          version_code=int(day), debug=True, debug_abi="x86_64", tv_development=tv_development)
+                          version_code=int(day), debug=True, debug_abi=None if tv_development else "x86_64",
+                          tv_development=tv_development)
         manifest = apk.with_name(apk.name + ".manifest.json")
         data = json.loads(manifest.read_text(encoding="utf-8"))
         with github_output.open("a", encoding="utf-8", newline="\n") as stream:
@@ -1170,14 +1171,17 @@ def package_rust_android_apk(*, release_version: str, expected_source_sha: str,
 @click.option("--certificate-sha256", required=True)
 @click.option("--abi", required=True, type=click.Choice(["arm64-v8a", "x86_64", "armeabi-v7a"]))
 @click.option("--min-sdk", type=click.Choice([28, 31]), default=31)
+@click.option("--universal-tv", is_flag=True)
 @click.option("--report", required=True, type=click.Path(path_type=Path, dir_okay=False))
 @_common_options
-def smoke_rust_android_debug_apk(*, workspace_options, layout, min_sdk: int, **inputs) -> None:
+def smoke_rust_android_debug_apk(*, workspace_options, layout, min_sdk: int, universal_tv: bool, **inputs) -> None:
     """Smoke one exact debug APK on an already booted, empty emulator."""
     from .android_debug_smoke import run_smoke
 
     def smoke(**kwargs):
-        sdk_selection = {"min_sdk": min_sdk} if min_sdk == 28 else {}
+        if universal_tv and min_sdk != 28:
+            raise click.ClickException("Select --min-sdk 28 for universal TV development smoke")
+        sdk_selection = {"min_sdk": min_sdk, "universal_tv": universal_tv} if min_sdk == 28 else {}
         run_smoke(kwargs["layout"].tests_repo_root, **inputs, **sdk_selection)
 
     _locked("smoke-rust-android-debug-apk", smoke)(workspace_options=workspace_options, layout=layout)
@@ -1187,8 +1191,10 @@ def smoke_rust_android_debug_apk(*, workspace_options, layout, min_sdk: int, **i
 @click.option("--manifest", required=True, type=click.Path(path_type=Path, exists=True, dir_okay=False))
 @click.option("--sdk-root", type=click.Path(path_type=Path, exists=True, file_okay=False))
 @click.option("--image", type=click.Choice(["min", "apk37"]), default="apk37")
+@click.option("--universal-tv", is_flag=True)
 @_common_options
-def test_rust_android_debug_apk(*, workspace_options, layout, manifest: Path, sdk_root: Path | None, image: str) -> None:
+def test_rust_android_debug_apk(*, workspace_options, layout, manifest: Path, sdk_root: Path | None,
+                               image: str, universal_tv: bool) -> None:
     """Boot the local x86_64 Windows emulator and test a retained debug APK."""
     from uuid import uuid4
     from .android_debug_smoke import boot_and_smoke
@@ -1200,7 +1206,8 @@ def test_rust_android_debug_apk(*, workspace_options, layout, manifest: Path, sd
         user_home = sdk / "user"
         report = output / "reports/android-debug-apk-smoke" / uuid4().hex / "smoke.json"
         print(boot_and_smoke(selected.tests_repo_root, output=output, sdk=sdk, user_home=user_home,
-                             avd_home=user_home / "avd", manifest=manifest.absolute(), report=report, image=image))
+                             avd_home=user_home / "avd", manifest=manifest.absolute(), report=report,
+                             image=image, universal_tv=universal_tv))
 
     _locked("test-rust-android-debug-apk", smoke)(workspace_options=workspace_options, layout=layout)
 
@@ -1210,7 +1217,7 @@ def test_rust_android_debug_apk(*, workspace_options, layout, manifest: Path, sd
 @click.option("--manifest-sha256", required=True)
 @click.option("--source-sha", required=True)
 @click.option("--certificate-sha256", required=True)
-@click.option("--image", type=click.Choice(["min", "apk37"]), default="apk37")
+@click.option("--image", type=click.Choice(["min", "apk29", "apk30", "apk37"]), default="apk37")
 def test_rust_android_debug_apk_ci(*, image: str, **inputs) -> None:
     """Smoke the exact same-run retained APK on a fresh hosted Linux emulator."""
     from .android_debug_smoke import boot_and_smoke, prepare_hosted_emulator
@@ -1235,7 +1242,7 @@ def test_rust_android_debug_apk_ci(*, image: str, **inputs) -> None:
         sdk, user_home, avd_home = prepare_hosted_emulator(kwargs["layout"].output_root, image=image)
         report = output / "reports/android-debug-apk-smoke/smoke.json"
         print(boot_and_smoke(harness, output=output, sdk=sdk, user_home=user_home,
-                             avd_home=avd_home, report=report, image=image, **inputs))
+                             avd_home=avd_home, report=report, image=image, universal_tv=image != "apk37", **inputs))
 
     _locked("test-rust-android-debug-apk-ci", smoke)(workspace_options=options, layout=layout)
 

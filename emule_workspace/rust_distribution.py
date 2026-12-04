@@ -589,6 +589,10 @@ def prepare_nas_template(output: Path, version: str, image: str) -> Path:
                     "${EMULEBB_DATA_DIR:?set the persistent transfer directory}:/data"],
     }}}
     (folder / "compose.yaml").write_text(yaml.safe_dump(compose, sort_keys=False), encoding="utf-8")
+    share = {"services": {"emulebb-rust": {"volumes": [
+        "${EMULEBB_SHARED_DIR:?set the existing shared library directory}:/shared:ro",
+    ]}}}
+    (folder / "compose.read-only-share.yaml").write_text(yaml.safe_dump(share, sort_keys=False), encoding="utf-8")
     (folder / "candidate.json").write_text(json.dumps({
         "version": version, "image": image, "status": "candidate", "applianceQualification": "pending",
     }, indent=2) + "\n", encoding="utf-8")
@@ -667,11 +671,7 @@ def prepare_release_distribution(
         folder = prepare_nas_template(output, version, image)
         with zipfile.ZipFile(folder / f"{stem}-nas-compose.zip", "x", zipfile.ZIP_DEFLATED) as bundle:
             bundle.writestr("compose.yaml", (folder / "compose.yaml").read_bytes())
-            bundle.writestr("compose.read-only-share.yaml", yaml.safe_dump({
-                "services": {"emulebb-rust": {"volumes": [
-                    "${EMULEBB_SHARED_DIR:?set the existing shared library directory}:/shared:ro",
-                ]}},
-            }, sort_keys=False))
+            bundle.writestr("compose.read-only-share.yaml", (folder / "compose.read-only-share.yaml").read_bytes())
             bundle.writestr("README.md", """# eMuleBB Rust on a NAS
 
 Use Docker with Compose on an amd64 or arm64 Linux host. Set
@@ -692,6 +692,7 @@ and data before replacing the image. Use a matching binary and profile
 for rollback.
 """)
         (folder / "compose.yaml").unlink()
+        (folder / "compose.read-only-share.yaml").unlink()
         (folder / "candidate.json").unlink()
     else:
         raise ValueError("Select scoop, nas, or fedora with its native architecture.")

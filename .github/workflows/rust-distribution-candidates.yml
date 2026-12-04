@@ -168,29 +168,67 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: emulebb/emulebb-build-tests
+          ref: 67c176e9cd3571fd9d483c650fdffa349540dcfe
+          path: candidate-harness
+          persist-credentials: false
       - name: Download exact DEB candidate
+        id: deb-source
         env:
           GH_TOKEN: ${{ github.token }}
           DEB_ARCH: ${{ matrix.deb }}
         working-directory: ${{ runner.temp }}
         run: |
           mkdir distribution-input
-          gh release download "rust-v$RELEASE_VERSION" --repo "$RELEASE_REPOSITORY" --dir distribution-input --pattern "*-linux-$DEB_ARCH.deb" --pattern SHA256SUMS
+          tag="rust-v$RELEASE_VERSION"
+          package="emulebb-rust-v$RELEASE_VERSION-linux-$DEB_ARCH.deb"
+          gh release download "$tag" --repo "$RELEASE_REPOSITORY" --dir distribution-input \
+            --pattern "$package" --pattern "$package.manifest.json" \
+            --pattern "*-linux-$DEB_ARCH.deb.sbom.spdx.json" --pattern SHA256SUMS
           cd distribution-input
-          sha256sum --check --ignore-missing SHA256SUMS
-      - name: Verify install and removal on Debian and Ubuntu
+          sha256sum --check --strict --ignore-missing SHA256SUMS
+          source=$(gh api "repos/$RELEASE_REPOSITORY/commits/$tag" --jq .sha)
+          digest=$(awk -v name="$package" '$2 == name {print $1}' SHA256SUMS)
+          channel=$(jq -er '.channel | select(. == "nightly" or . == "beta" or . == "candidate")' "$package.manifest.json")
+          [[ "$source" =~ ^[0-9a-f]{40}$ && "$digest" =~ ^[0-9a-f]{64}$ ]]
+          printf 'source=%s\ndigest=%s\nchannel=%s\n' "$source" "$digest" "$channel" >> "$GITHUB_OUTPUT"
+      - name: Verify installed DEB lifecycle on Debian and Ubuntu
+        env:
+          EXPECTED_SOURCE: ${{ steps.deb-source.outputs.source }}
+          DEB_SHA256: ${{ steps.deb-source.outputs.digest }}
+          EXPECTED_CHANNEL: ${{ steps.deb-source.outputs.channel }}
+          CPU: ${{ matrix.deb == 'arm64' && 'ARM64' || 'x64' }}
         run: |
+          mkdir "$RUNNER_TEMP/deb-smoke"
+          result=0
           for image in \
             debian@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 \
             ubuntu@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b; do
-            docker run --rm -e DEBIAN_FRONTEND=noninteractive -v "$RUNNER_TEMP/distribution-input:/candidates:ro" "$image" sh -e -c '
+            distro="${image%@*}"
+            docker run --rm --init -e DEBIAN_FRONTEND=noninteractive \
+              -e RELEASE_VERSION -e EXPECTED_SOURCE -e EXPECTED_CHANNEL -e DEB_SHA256 -e CPU -e "DISTRO=$distro" \
+              -e EMULEBB_WORKSPACE_ROOT=/workspace -e EMULEBB_WORKSPACE_OUTPUT_ROOT=/reports \
+              -v "$RUNNER_TEMP/distribution-input:/candidates:ro" -v "$RUNNER_TEMP/deb-smoke:/reports" \
+              -v "$GITHUB_WORKSPACE/candidate-harness:/workspace/repos/emulebb-build-tests:ro" "$image" sh -e -c '
               apt-get -qq update
-              apt-get -qy install /candidates/*.deb
-              emulebb-rust --version
-              test -s /usr/lib/emulebb-rust/webui/index.html
-              apt-get -qy remove emulebb-rust
-              test ! -e /usr/bin/emulebb-rust'
+              apt-get -qy install --no-install-recommends python3 git
+              harness=/workspace/repos/emulebb-build-tests
+              git config --global --add safe.directory "$harness"
+              python3 -B "$harness/scripts/smoke-rust-release-package.py" \
+                --release-dir /candidates --release-version "$RELEASE_VERSION" \
+                --target-os linux --platform "$CPU" --linux-install deb --basic-deb-sha256 "$DEB_SHA256" \
+                --expected-source-sha "$EXPECTED_SOURCE" --expected-channel "$EXPECTED_CHANNEL" \
+                --failure-report-path "/reports/$DISTRO-failure.json" --report-path "/reports/$DISTRO-smoke.json"' || result=1
           done
+          exit "$result"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: ${{ !cancelled() }}
+        with:
+          name: deb-installed-smoke-${{ matrix.deb }}
+          path: ${{ runner.temp }}/deb-smoke/
+          if-no-files-found: warn
 
   recipes:
     needs: select-release
@@ -270,7 +308,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: emulebb/emulebb-build-tests
-          ref: f100a312930de7e702f7cb03df2050788c6b8c2d
+          ref: 67c176e9cd3571fd9d483c650fdffa349540dcfe
           path: candidate-harness
           persist-credentials: false
       - name: Build Arch package on the native CPU
@@ -348,9 +386,9 @@ jobs:
           docker run --rm --init \
             -e RELEASE_VERSION -e EXPECTED_SOURCE -e EXPECTED_CHANNEL -e "format=$format" -e "cpu=$cpu" \
             -e GITHUB_ACTIONS -e GITHUB_REPOSITORY -e GITHUB_RUN_ID -e GITHUB_RUN_ATTEMPT -e GITHUB_WORKFLOW_SHA \
-            -e EMULEBB_WORKSPACE_OUTPUT_ROOT=/reports \
+            -e EMULEBB_WORKSPACE_ROOT=/workspace -e EMULEBB_WORKSPACE_OUTPUT_ROOT=/reports \
             -v "${candidate[0]}:/candidates:ro" -v "$root:/reports" \
-            -v "$GITHUB_WORKSPACE/candidate-harness:/harness:ro" \
+            -v "$GITHUB_WORKSPACE/candidate-harness:/workspace/repos/emulebb-build-tests:ro" \
             "$image" sh -e -c '
               if [ "$format" = alpine ]; then
                 cp /candidates/*.rsa.pub /etc/apk/keys/
@@ -358,8 +396,9 @@ jobs:
               else
                 pacman -Syu --noconfirm python git binutils
               fi
-              git config --global --add safe.directory /harness
-              python3 -B /harness/scripts/smoke-rust-release-package.py \
+              harness=/workspace/repos/emulebb-build-tests
+              git config --global --add safe.directory "$harness"
+              python3 -B "$harness/scripts/smoke-rust-release-package.py" \
                 --release-dir /candidates --release-version "$RELEASE_VERSION" \
                 --target-os linux --platform "$cpu" --linux-install "$format" \
                 --expected-source-sha "$EXPECTED_SOURCE" --expected-channel "$EXPECTED_CHANNEL" \
@@ -420,7 +459,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: emulebb/emulebb-build-tests
-          ref: f100a312930de7e702f7cb03df2050788c6b8c2d
+          ref: 67c176e9cd3571fd9d483c650fdffa349540dcfe
           path: openwrt-harness
           persist-credentials: false
       - name: Smoke the exact OpenWrt firmware and x86_64 APK
@@ -467,6 +506,11 @@ jobs:
     continue-on-error: ${{ inputs.builder_ref != '' }}
     runs-on: macos-15
     timeout-minutes: 18
+    outputs:
+      artifact_id: ${{ steps.retain.outputs.artifact-id }}
+      source: ${{ steps.identity.outputs.source }}
+      channel: ${{ steps.identity.outputs.channel }}
+      sha256: ${{ steps.identity.outputs.sha256 }}
     env:
       RELEASE_VERSION: ${{ needs.select-release.outputs.version }}
     steps:
@@ -487,18 +531,84 @@ jobs:
         run: |
           python -m pip install PyYAML==6.0.4 pydantic==2.14.3 click==8.4.1
           python -B -c 'from pathlib import Path; import os; from emule_workspace.rust_distribution import prepare_universal_macos; root=Path(os.environ["RUNNER_TEMP"]); print(prepare_universal_macos(root, root/"distribution-input", os.environ["RELEASE_VERSION"]))'
+      - name: Bind the universal DMG to its producer identity
+        id: identity
+        run: |
+          receipt=$(find "$RUNNER_TEMP/artifacts/rust-distribution" -type f -name candidate.json -print)
+          test -f "$receipt"
+          source=$(jq -er '.source.emulebbRust.commit | select(test("^[0-9a-f]{40}$"))' "$receipt")
+          digest=$(jq -er '.sha256 | select(test("^[0-9a-f]{64}$"))' "$receipt")
+          channel=$(jq -er '.channel | select(. == "nightly" or . == "beta" or . == "candidate")' \
+            "$RUNNER_TEMP/distribution-input/emulebb-rust-v$RELEASE_VERSION-macos-x64.dmg.manifest.json")
+          printf 'source=%s\nsha256=%s\nchannel=%s\n' "$source" "$digest" "$channel" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        id: retain
         with:
           name: macos-universal2-candidate
           overwrite: true
           path: ${{ runner.temp }}/artifacts/rust-distribution/
           if-no-files-found: error
 
+  macos-universal2-native-smoke:
+    needs: [select-release, macos-universal2]
+    continue-on-error: ${{ inputs.builder_ref != '' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15-intel
+            arch: x64
+          - runner: macos-15
+            arch: ARM64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: emulebb/emulebb-build-tests
+          ref: 67c176e9cd3571fd9d483c650fdffa349540dcfe
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.15.2"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.macos-universal2.outputs.artifact_id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/universal2-candidate
+      - name: Install the same DMG and exercise this native slice
+        env:
+          RELEASE_VERSION: ${{ needs.select-release.outputs.version }}
+          EXPECTED_SOURCE: ${{ needs.macos-universal2.outputs.source }}
+          EXPECTED_CHANNEL: ${{ needs.macos-universal2.outputs.channel }}
+          DMG_SHA: ${{ needs.macos-universal2.outputs.sha256 }}
+          CPU: ${{ matrix.arch }}
+          EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
+          EMULEBB_WORKSPACE_OUTPUT_ROOT: ${{ runner.temp }}
+        run: |
+          receipt=$(find "$RUNNER_TEMP/universal2-candidate" -type f -name candidate.json -print)
+          test -f "$receipt"
+          python -B scripts/smoke-rust-release-package.py \
+            --release-dir "$(dirname "$receipt")" --release-version "$RELEASE_VERSION" \
+            --target-os macos --platform "$CPU" --expected-source-sha "$EXPECTED_SOURCE" \
+            --expected-channel "$EXPECTED_CHANNEL" --macos-universal2-sha256 "$DMG_SHA" \
+            --report-path "$RUNNER_TEMP/macos-universal2-smoke.json" \
+            --failure-report-path "$RUNNER_TEMP/macos-universal2-failure.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: ${{ !cancelled() }}
+        with:
+          name: macos-universal2-native-smoke-${{ matrix.arch }}
+          path: ${{ runner.temp }}/macos-universal2-*.json
+          if-no-files-found: warn
+
   nas:
     needs: select-release
     continue-on-error: ${{ inputs.builder_ref != '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    outputs:
+      artifact_id: ${{ steps.retain.outputs.artifact-id }}
+      image: ${{ steps.template.outputs.image }}
     env:
       RELEASE_VERSION: ${{ needs.select-release.outputs.version }}
     steps:
@@ -511,6 +621,7 @@ jobs:
         with:
           python-version: "3.15.2"
       - name: Generate the appliance template and verify the digest exists
+        id: template
         env:
           REQUESTED_IMAGE: ${{ inputs.nas_image }}
         run: |
@@ -529,9 +640,59 @@ jobs:
           python -B -c 'from pathlib import Path; import os; from emule_workspace.rust_distribution import prepare_nas_template; print(prepare_nas_template(Path(os.environ["RUNNER_TEMP"]), os.environ["RELEASE_VERSION"], os.environ["NAS_IMAGE"]))'
           export EMULEBB_PUID=1000 EMULEBB_PGID=1000 EMULEBB_CONFIG_DIR=/candidate/config EMULEBB_DATA_DIR=/candidate/data
           docker compose -f "$RUNNER_TEMP"/artifacts/rust-distribution/*/compose.yaml config --quiet
+          printf 'image=%s\n' "$NAS_IMAGE" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        id: retain
         with:
           name: nas-compose-candidate
           overwrite: true
           path: ${{ runner.temp }}/artifacts/rust-distribution/
           if-no-files-found: error
+
+  nas-native-smoke:
+    needs: [select-release, nas]
+    continue-on-error: ${{ inputs.builder_ref != '' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            platform: amd64
+          - runner: ubuntu-24.04-arm
+            platform: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: emulebb/emulebb-build-tests
+          ref: 67c176e9cd3571fd9d483c650fdffa349540dcfe
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.15.2"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.nas.outputs.artifact_id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/nas-candidate
+      - name: Qualify native Compose lifecycle
+        env:
+          RELEASE_VERSION: ${{ needs.select-release.outputs.version }}
+          NAS_PLATFORM: linux/${{ matrix.platform }}
+          EXPECTED_IMAGE: ${{ needs.nas.outputs.image }}
+        run: |
+          receipt=$(find "$RUNNER_TEMP/nas-candidate" -type f -name candidate.json -print)
+          test -f "$receipt"
+          candidate=$(dirname "$receipt")
+          test "$(jq -er .image "$receipt")" = "$EXPECTED_IMAGE"
+          python -B scripts/smoke-rust-container.py \
+            --nas-compose "$candidate/compose.yaml" --nas-share "$candidate/compose.read-only-share.yaml" \
+            --image "$EXPECTED_IMAGE" --platform "$NAS_PLATFORM" --release-version "$RELEASE_VERSION" \
+            --scratch-root "$RUNNER_TEMP" --report-path "$RUNNER_TEMP/nas-smoke.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: ${{ !cancelled() }}
+        with:
+          name: nas-native-smoke-${{ matrix.platform }}
+          path: ${{ runner.temp }}/nas-smoke.json
+          if-no-files-found: warn
