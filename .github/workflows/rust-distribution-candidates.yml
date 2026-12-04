@@ -36,7 +36,7 @@ permissions:
 env:
   RELEASE_REPOSITORY: emulebb/emulebb-rust
   # Integration advances this pin to the reviewed ARM64 and x64 readiness harness revision.
-  OPENWRT_HARNESS_SHA: c9b3f413a18780e62d0f385d23d39d08528e509b
+  OPENWRT_HARNESS_SHA: affec80fe7ecb9a6f8e5cac00090325738d988a1
 jobs:
   retained-linux-smoke:
     name: Retained Linux package smoke (${{ matrix.machine }})
@@ -440,7 +440,16 @@ jobs:
             accel=kvm
           fi
           # The harness bounds ARM64 TCG boot to 300 seconds per boot. Never retry a failed guest as TCG.
-          python -B -m emule_test_harness.openwrt_smoke --target aarch64 --uefi "$UEFI" --accel "$accel" \
+          # QEMU and the host probes share a fresh, loopback-only network namespace.
+          sudo unshare --net -- sh -ec '
+            runner_uid=$1
+            runner_gid=$2
+            shift 2
+            ip link set dev lo up
+            exec setpriv --reuid="$runner_uid" --regid="$runner_gid" --init-groups \
+              --no-new-privs --inh-caps=-all --ambient-caps=-all --bounding-set=-all -- "$@"
+          ' openwrt-netns "$(id -u)" "$(id -g)" "$(command -v env)" "LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-}" \
+            "$(command -v python)" -B -m emule_test_harness.openwrt_smoke --target aarch64 --uefi "$UEFI" --accel "$accel" \
             --firmware "$RUNNER_TEMP/$FIRMWARE" --sdk "$RUNNER_TEMP/$SDK" --apk "$candidate"/emulebb-rust-*.apk \
             --payload "$RUNNER_TEMP/openwrt-arm64-input/"*.tar.zst --version "$RELEASE_VERSION" \
             --builder-sha "$(cat "$candidate/openwrt-builder-commit.txt")" --harness-sha "$(git rev-parse HEAD)" \
@@ -846,7 +855,16 @@ jobs:
           harness_sha=$(git rev-parse HEAD)
           accel=tcg
           if [[ -r /dev/kvm && -w /dev/kvm ]]; then accel=kvm; fi
-          python -B -m emule_test_harness.openwrt_smoke \
+          # QEMU and the host probes share a fresh, loopback-only network namespace.
+          sudo unshare --net -- sh -ec '
+            runner_uid=$1
+            runner_gid=$2
+            shift 2
+            ip link set dev lo up
+            exec setpriv --reuid="$runner_uid" --regid="$runner_gid" --init-groups \
+              --no-new-privs --inh-caps=-all --ambient-caps=-all --bounding-set=-all -- "$@"
+          ' openwrt-netns "$(id -u)" "$(id -g)" "$(command -v env)" "LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-}" \
+            "$(command -v python)" -B -m emule_test_harness.openwrt_smoke \
             --firmware "$RUNNER_TEMP/$FIRMWARE" --sdk "$RUNNER_TEMP/$SDK" \
             --apk "$candidate"/emulebb-rust-*.apk --payload "$RUNNER_TEMP/distribution-input/"*.tar.zst \
             --builder-sha "$builder_sha" --harness-sha "$harness_sha" --version "$RELEASE_VERSION" \
