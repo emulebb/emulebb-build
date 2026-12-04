@@ -18,6 +18,16 @@ try {
         throw 'Select the exact retained version and no other diagnostic'
     }
     $os = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+    $dockerService = Get-Service -Name docker -ErrorAction SilentlyContinue
+    if ($dockerService) {
+        $report.dockerServiceInitialStatus = [string]$dockerService.Status
+        if ($dockerService.Status -eq 'Stopped') {
+            Start-Service -InputObject $dockerService
+            $dockerService.WaitForStatus('Running', [TimeSpan]::FromSeconds(25))
+        }
+    } else {
+        $report.dockerServiceInitialStatus = 'Unavailable'
+    }
     $engine = docker info --format '{{json .}}' | ConvertFrom-Json
     if ($LASTEXITCODE -or $engine.OSType -ne 'windows' -or $engine.Architecture -notin @('x86_64', 'amd64') -or
         $os.CurrentBuildNumber -ne '26100') { throw 'Expected Windows x64 Docker and host build 26100' }
