@@ -43,10 +43,21 @@ on:
       builder_ref:
         required: true
         type: string
+      base_candidate_artifact_id:
+        description: Exact same-run base Nightly candidate artifact ID
+        type: string
+      base_candidate_manifest_sha256:
+        description: Trusted same-run base candidate manifest digest
+        type: string
+      base_candidate_source_sha:
+        description: Exact source revision from the base candidate job
+        type: string
 permissions:
   contents: read
 env:
   RELEASE_REPOSITORY: emulebb/emulebb-rust
+  BASE_MANIFEST_SHA: ${{ inputs.base_candidate_manifest_sha256 }}
+  MACOS_SMOKE_HARNESS_SHA: c9b3f413a18780e62d0f385d23d39d08528e509b
   # Integration advances this pin to the reviewed ARM64 and x64 readiness harness revision.
   P2P_SMOKE_HARNESS_SHA: 413979ce96d0b4187831fadc3a01b7b86f9b8559
 jobs:
@@ -182,14 +193,98 @@ jobs:
   select-release:
     if: ${{ !inputs.retained_linux_smoke && !inputs.servercore_x64_baseline }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 10
+    continue-on-error: ${{ inputs.base_candidate_artifact_id != '' }}
+    permissions:
+      actions: read
+      contents: read
     outputs:
-      version: ${{ steps.select.outputs.version }}
-      source: ${{ steps.select.outputs.source }}
-      channel: ${{ steps.select.outputs.channel }}
-      sums_sha256: ${{ steps.select.outputs.sums_sha256 }}
+      version: ${{ steps.base.outputs.version || steps.select.outputs.version }}
+      source: ${{ steps.base.outputs.source || steps.select.outputs.source }}
+      channel: ${{ steps.base.outputs.channel || steps.select.outputs.channel }}
+      sums_sha256: ${{ steps.base.outputs.sums_sha256 || steps.select.outputs.sums_sha256 }}
+      linux_input: ${{ steps.linux.outputs.artifact-id }}
+      macos_input: ${{ steps.macos.outputs.artifact-id }}
     steps:
+      - name: Validate prepublication invocation
+        if: ${{ inputs.base_candidate_artifact_id != '' || inputs.base_candidate_manifest_sha256 != '' || inputs.base_candidate_source_sha != '' }}
+        env:
+          BASE_ID: ${{ inputs.base_candidate_artifact_id }}
+          BASE_SOURCE: ${{ inputs.base_candidate_source_sha }}
+          BUILDER_REF: ${{ inputs.builder_ref }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$GITHUB_REPOSITORY" = emulebb/emulebb-rust
+          [[ "$BASE_ID" =~ ^[1-9][0-9]*$ ]]
+          [[ "$BASE_SOURCE" =~ ^[0-9a-f]{40}$ && "$BUILDER_REF" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$BASE_MANIFEST_SHA" =~ ^[0-9a-f]{64}$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$BASE_ID" |
+            jq -e --arg id "$BASE_ID" --arg run "$GITHUB_RUN_ID" '
+              .id == ($id | tonumber) and .name == "emulebb-rust-base-candidate" and .expired == false
+              and .workflow_run.id == ($run | tonumber)' >/dev/null
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: ${{ inputs.base_candidate_artifact_id != '' }}
+        with:
+          repository: emulebb/emulebb-build
+          ref: ${{ inputs.builder_ref }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        if: ${{ inputs.base_candidate_artifact_id != '' }}
+        with:
+          python-version: "3.15.2"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        if: ${{ inputs.base_candidate_artifact_id != '' }}
+        with:
+          artifact-ids: ${{ inputs.base_candidate_artifact_id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/base-candidate
+      - name: Verify the base manifest and stage lane inputs
+        if: ${{ inputs.base_candidate_artifact_id != '' }}
+        id: base
+        env:
+          RELEASE_VERSION: ${{ inputs.release_version }}
+          EXPECTED_SOURCE: ${{ inputs.base_candidate_source_sha }}
+        run: |
+          python -m pip install PyYAML==6.0.4 pydantic==2.14.3 click==8.4.1
+          python -B - <<'PY'
+          from pathlib import Path
+          import os
+          from emule_workspace.release_candidate import stage_base_distribution_inputs
+          env = os.environ
+          root = Path(env["RUNNER_TEMP"])
+          workflow = {key: env[name] for key, name in {
+              "repository": "GITHUB_REPOSITORY", "runId": "GITHUB_RUN_ID",
+              "runAttempt": "GITHUB_RUN_ATTEMPT", "workflowSha": "GITHUB_WORKFLOW_SHA",
+          }.items()}
+          digest = stage_base_distribution_inputs(
+              root / "base-candidate", root / "distribution-stage",
+              version=env["RELEASE_VERSION"], source=env["EXPECTED_SOURCE"],
+              digest=env["BASE_MANIFEST_SHA"], workflow=workflow,
+          )
+          with Path(env["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
+              output.write(f'version={env["RELEASE_VERSION"]}\nsource={env["EXPECTED_SOURCE"]}\n')
+              output.write(f"channel=nightly\nsums_sha256={digest}\n")
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        id: linux
+        if: ${{ inputs.base_candidate_artifact_id != '' }}
+        with:
+          name: emulebb-rust-distribution-input-linux
+          path: ${{ runner.temp }}/distribution-stage/linux/
+          overwrite: true
+          compression-level: 0
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        id: macos
+        if: ${{ inputs.base_candidate_artifact_id != '' }}
+        with:
+          name: emulebb-rust-distribution-input-macos
+          path: ${{ runner.temp }}/distribution-stage/macos/
+          overwrite: true
+          compression-level: 0
+          if-no-files-found: error
       - id: select
+        if: ${{ inputs.base_candidate_artifact_id == '' }}
         env:
           GH_TOKEN: ${{ github.token }}
           REQUESTED_VERSION: ${{ inputs.release_version }}
@@ -221,7 +316,7 @@ jobs:
             "$version" "$source" "$channel" "$sums" >> "$GITHUB_OUTPUT"
 
   windows-catalogs:
-    if: ${{ !inputs.phase1_only && !inputs.nas_only && !inputs.openwrt_arm64_replay }}
+    if: ${{ inputs.base_candidate_artifact_id == '' && !inputs.phase1_only && !inputs.nas_only && !inputs.openwrt_arm64_replay }}
     needs: select-release
     continue-on-error: ${{ inputs.builder_ref != '' }}
     runs-on: windows-latest
@@ -266,7 +361,7 @@ jobs:
           if-no-files-found: error
 
   fedora:
-    if: ${{ !inputs.nas_only && !inputs.openwrt_arm64_replay }}
+    if: ${{ inputs.base_candidate_artifact_id == '' && !inputs.nas_only && !inputs.openwrt_arm64_replay }}
     needs: select-release
     continue-on-error: ${{ inputs.builder_ref != '' }}
     env:
@@ -323,7 +418,7 @@ jobs:
           if-no-files-found: error
 
   deb:
-    if: ${{ !inputs.nas_only && !inputs.openwrt_arm64_replay }}
+    if: ${{ inputs.base_candidate_artifact_id == '' && !inputs.nas_only && !inputs.openwrt_arm64_replay }}
     needs: select-release
     continue-on-error: ${{ inputs.builder_ref != '' }}
     env:
@@ -412,7 +507,9 @@ jobs:
 
   openwrt-arm64-guest:
     needs: [select-release, recipes]
-    if: ${{ !cancelled() && !inputs.nas_only && needs.select-release.result == 'success' }}
+    if: >-
+      ${{ !cancelled() && !inputs.nas_only && needs.select-release.result == 'success' &&
+          (inputs.base_candidate_artifact_id == '' || needs.select-release.outputs.linux_input != '') }}
     continue-on-error: ${{ inputs.builder_ref != '' }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 25
@@ -465,6 +562,12 @@ jobs:
           gh api "$api/zip" > "$archive"
           printf '%s  %s\n' "$ARCHIVE_SHA" "$archive" | sha256sum --check --strict
           unzip -q "$archive" -d "$RUNNER_TEMP/openwrt-arm64-candidate"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        if: ${{ inputs.base_candidate_artifact_id != '' }}
+        with:
+          artifact-ids: ${{ needs.select-release.outputs.linux_input }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/base-distribution-linux
       - name: Verify exact ARM64 SDK package and source input
         env:
           GH_TOKEN: ${{ github.token }}
@@ -473,8 +576,14 @@ jobs:
           input="$RUNNER_TEMP/openwrt-arm64-input"
           (cd "$candidate" && sha256sum --check --strict SHA256SUMS)
           payload="emulebb-rust-v$RELEASE_VERSION-linux-arm64-musl.tar.zst"
-          gh release download "rust-v$RELEASE_VERSION" --repo "$RELEASE_REPOSITORY" --dir "$input" \
-            --pattern "$payload" --pattern "$payload.manifest.json" --pattern SHA256SUMS
+          if [[ -n "$BASE_MANIFEST_SHA" ]]; then
+            mkdir "$input"
+            source="$RUNNER_TEMP/base-distribution-linux"
+            cp "$source/$payload" "$source/$payload.manifest.json" "$source/SHA256SUMS" "$input/"
+          else
+            gh release download "rust-v$RELEASE_VERSION" --repo "$RELEASE_REPOSITORY" --dir "$input" \
+              --pattern "$payload" --pattern "$payload.manifest.json" --pattern SHA256SUMS
+          fi
           cmp "$input/$payload.manifest.json" "$candidate/$payload.manifest.json"
           test "$(jq -er '.source.emulebbRust.commit' "$input/$payload.manifest.json")" = "$EXPECTED_SOURCE"
           cd "$input"
@@ -525,6 +634,29 @@ jobs:
             --payload "$RUNNER_TEMP/openwrt-arm64-input/"*.tar.zst --version "$RELEASE_VERSION" \
             --builder-sha "$(cat "$candidate/openwrt-builder-commit.txt")" --harness-sha "$(git rev-parse HEAD)" \
             --work-directory "$RUNNER_TEMP/openwrt-arm64-smoke" --receipt "$output/openwrt-smoke.json"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: ${{ inputs.base_candidate_artifact_id != '' }}
+        with:
+          repository: emulebb/emulebb-build
+          ref: ${{ inputs.builder_ref }}
+          path: optional-builder
+          persist-credentials: false
+      - name: Stage the qualified OpenWrt ARM64 package
+        if: ${{ inputs.base_candidate_artifact_id != '' }}
+        working-directory: optional-builder
+        env:
+          DISTRIBUTION_LANE: openwrt-arm64
+          DISTRIBUTION_HARNESS_SHA: ${{ env.P2P_SMOKE_HARNESS_SHA }}
+        run: |
+          python -m pip install PyYAML==6.0.4 pydantic==2.14.3 click==8.4.1
+          python -B -c 'import os; from pathlib import Path; from emule_workspace.release_candidate import stage_workflow_distribution as stage; env = os.environ; stage(Path(env["RUNNER_TEMP"]), env["DISTRIBUTION_LANE"], version=env["RELEASE_VERSION"], source=env["EXPECTED_SOURCE"], digest=env["BASE_MANIFEST_SHA"], harness_sha=env["DISTRIBUTION_HARNESS_SHA"])'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: ${{ inputs.base_candidate_artifact_id != '' }}
+        with:
+          name: emulebb-rust-qualified-distro-openwrt-arm64
+          path: ${{ runner.temp }}/qualified-distribution/
+          overwrite: true
+          if-no-files-found: error
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: ${{ !cancelled() }}
         with:
@@ -537,7 +669,9 @@ jobs:
           if-no-files-found: warn
 
   recipes:
-    if: ${{ !inputs.nas_only && !inputs.openwrt_arm64_replay }}
+    if: >-
+      ${{ !inputs.nas_only && !inputs.openwrt_arm64_replay &&
+          (inputs.base_candidate_artifact_id == '' || needs.select-release.outputs.linux_input != '') }}
     needs: select-release
     continue-on-error: ${{ inputs.builder_ref != '' }}
     env:
@@ -545,35 +679,19 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - lane: arch
-            machine: x86_64
-            runner: ubuntu-24.04
-            pattern: "*linux-amd64-musl.tar.zst*"
-          - lane: arch-arm
-            machine: aarch64
-            runner: ubuntu-24.04-arm
-            pattern: "*linux-arm64-musl.tar.zst*"
-          - lane: alpine-x86_64
-            machine: x86_64
-            runner: ubuntu-24.04
-            pattern: "*linux-amd64-musl.tar.zst*"
-          - lane: alpine-aarch64
-            machine: aarch64
-            runner: ubuntu-24.04-arm
-            pattern: "*linux-arm64-musl.tar.zst*"
-          - lane: openwrt
-            machine: x86_64
-            runner: ubuntu-24.04
-            pattern: "*linux-amd64-musl.tar.zst*"
-          - lane: openwrt-arm64
-            machine: aarch64
-            # The official armsr SDK is built for x86_64 hosts.
-            runner: ubuntu-24.04
-            pattern: "*linux-arm64-musl.tar.zst*"
-          - lane: fdroid
-            runner: ubuntu-24.04
-            pattern: "*android-universal.apk*"
+        # The official ARM64 SDK runs on an x86_64 host.
+        include: >-
+          ${{ fromJSON(inputs.base_candidate_artifact_id != '' &&
+          '[{"lane":"openwrt","machine":"x86_64","runner":"ubuntu-24.04","pattern":"*linux-amd64-musl.tar.zst*"},
+          {"lane":"openwrt-arm64","machine":"aarch64","runner":"ubuntu-24.04","pattern":"*linux-arm64-musl.tar.zst*"}]'
+          ||
+          '[{"lane":"arch","machine":"x86_64","runner":"ubuntu-24.04","pattern":"*linux-amd64-musl.tar.zst*"},
+          {"lane":"arch-arm","machine":"aarch64","runner":"ubuntu-24.04-arm","pattern":"*linux-arm64-musl.tar.zst*"},
+          {"lane":"alpine-x86_64","machine":"x86_64","runner":"ubuntu-24.04","pattern":"*linux-amd64-musl.tar.zst*"},
+          {"lane":"alpine-aarch64","machine":"aarch64","runner":"ubuntu-24.04-arm","pattern":"*linux-arm64-musl.tar.zst*"},
+          {"lane":"openwrt","machine":"x86_64","runner":"ubuntu-24.04","pattern":"*linux-amd64-musl.tar.zst*"},
+          {"lane":"openwrt-arm64","machine":"aarch64","runner":"ubuntu-24.04","pattern":"*linux-arm64-musl.tar.zst*"},
+          {"lane":"fdroid","runner":"ubuntu-24.04","pattern":"*android-universal.apk*"}]') }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: ${{ matrix.lane == 'arch-arm' && 55 || matrix.lane == 'fdroid' && 25 || 40 }}
     steps:
@@ -585,6 +703,12 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: "3.15.2"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        if: ${{ inputs.base_candidate_artifact_id != '' }}
+        with:
+          artifact-ids: ${{ needs.select-release.outputs.linux_input }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/base-distribution-linux
       - name: Stage verified inputs and generate recipes
         if: matrix.lane != 'fdroid' || !inputs.phase1_only
         env:
@@ -593,7 +717,17 @@ jobs:
           LANE: ${{ matrix.lane }}
           MACHINE: ${{ matrix.machine }}
         run: |
-          gh release download "rust-v$RELEASE_VERSION" --repo "$RELEASE_REPOSITORY" --dir "$RUNNER_TEMP/distribution-input" --pattern "$PATTERN"
+          root="$RUNNER_TEMP/distribution-input"
+          if [[ -n "$BASE_MANIFEST_SHA" ]]; then
+            mkdir "$root"
+            source="$RUNNER_TEMP/base-distribution-linux"
+            architecture=amd64
+            if [[ "$MACHINE" == aarch64 ]]; then architecture=arm64; fi
+            payload="emulebb-rust-v$RELEASE_VERSION-linux-$architecture-musl.tar.zst"
+            cp "$source/$payload" "$source/$payload.manifest.json" "$root/"
+          else
+            gh release download "rust-v$RELEASE_VERSION" --repo "$RELEASE_REPOSITORY" --dir "$root" --pattern "$PATTERN"
+          fi
           python -m pip install PyYAML==6.0.4 pydantic==2.14.3 click==8.4.1
           python -B - <<'PY'
           from pathlib import Path
@@ -605,7 +739,7 @@ jobs:
           print(prepare_fdroid_candidate(*args) if lane == "fdroid" else
                 prepare_musl_recipes(*args, os.environ["MACHINE"]))
           PY
-      - name: Resolve the exact published musl source and SBOM
+      - name: Resolve the exact musl source and SBOM
         if: startsWith(matrix.lane, 'arch') || startsWith(matrix.lane, 'alpine-') || startsWith(matrix.lane, 'openwrt')
         env:
           GH_TOKEN: ${{ github.token }}
@@ -620,7 +754,11 @@ jobs:
           manifest="${manifests[0]}"
           payload="${manifest%.manifest.json}"
           sbom="${payload%.tar.zst}.sbom.spdx.json"
-          gh release download "$tag" --repo "$RELEASE_REPOSITORY" --dir "$root" --pattern "${sbom##*/}" --pattern SHA256SUMS
+          if [[ -n "$BASE_MANIFEST_SHA" ]]; then
+            cp "$RUNNER_TEMP/base-distribution-linux/${sbom##*/}" "$RUNNER_TEMP/base-distribution-linux/SHA256SUMS" "$root/"
+          else
+            gh release download "$tag" --repo "$RELEASE_REPOSITORY" --dir "$root" --pattern "${sbom##*/}" --pattern SHA256SUMS
+          fi
           (
             cd "$root"
             printf '%s  SHA256SUMS\n' "$EXPECTED_SUMS_SHA256" | sha256sum --check --strict
@@ -942,6 +1080,21 @@ jobs:
             --apk "$candidate"/emulebb-rust-*.apk --payload "$RUNNER_TEMP/distribution-input/"*.tar.zst \
             --builder-sha "$builder_sha" --harness-sha "$harness_sha" --version "$RELEASE_VERSION" \
             --work-directory "$RUNNER_TEMP/openwrt-smoke" --receipt "$candidate/openwrt-smoke.json" --accel "$accel"
+      - name: Stage the qualified OpenWrt x64 package
+        if: ${{ inputs.base_candidate_artifact_id != '' && matrix.lane == 'openwrt' }}
+        env:
+          DISTRIBUTION_LANE: openwrt
+          DISTRIBUTION_HARNESS_SHA: ${{ env.P2P_SMOKE_HARNESS_SHA }}
+          EXPECTED_SOURCE: ${{ needs.select-release.outputs.source }}
+        run: |
+          python -B -c 'import os; from pathlib import Path; from emule_workspace.release_candidate import stage_workflow_distribution as stage; env = os.environ; stage(Path(env["RUNNER_TEMP"]), env["DISTRIBUTION_LANE"], version=env["RELEASE_VERSION"], source=env["EXPECTED_SOURCE"], digest=env["BASE_MANIFEST_SHA"], harness_sha=env["DISTRIBUTION_HARNESS_SHA"])'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: ${{ inputs.base_candidate_artifact_id != '' && matrix.lane == 'openwrt' }}
+        with:
+          name: emulebb-rust-qualified-distro-openwrt
+          path: ${{ runner.temp }}/qualified-distribution/
+          overwrite: true
+          if-no-files-found: error
       - name: Record candidate artifact checksums
         if: ${{ !cancelled() && (matrix.lane != 'fdroid' || !inputs.phase1_only) && (success() || (matrix.lane == 'openwrt' && steps.openwrt-sdk.outcome == 'success')) }}
         working-directory: ${{ runner.temp }}/artifacts/rust-distribution
@@ -966,8 +1119,8 @@ jobs:
           test "$(uname -m)" = "$MACHINE"
           reports="$RUNNER_TEMP/recipe-guest-reports"
           mkdir "$reports"
-          qemu=qemu-system-x86
-          if [[ "$MACHINE" == aarch64 ]]; then qemu=qemu-system-arm; fi
+          qemu="qemu-system-x86"
+          if [[ "$MACHINE" == aarch64 ]]; then qemu="qemu-system-arm"; fi
           tools=("$qemu" qemu-system-common e2fsprogs acl)
           case "$LANE" in
             arch) tools+=(qemu-utils cloud-image-utils) ;;
@@ -1123,7 +1276,9 @@ jobs:
 
 
   macos-universal2:
-    if: ${{ !inputs.nas_only && !inputs.openwrt_arm64_replay }}
+    if: >-
+      ${{ !inputs.nas_only && !inputs.openwrt_arm64_replay &&
+          (inputs.base_candidate_artifact_id == '' || needs.select-release.outputs.macos_input != '') }}
     needs: select-release
     continue-on-error: ${{ inputs.builder_ref != '' }}
     runs-on: macos-15
@@ -1144,15 +1299,23 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: "3.15.2"
-      - name: Download matching Intel and Apple Silicon DMGs
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        if: ${{ inputs.base_candidate_artifact_id != '' }}
+        with:
+          artifact-ids: ${{ needs.select-release.outputs.macos_input }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/distribution-input
+      - name: Verify matching Intel and Apple Silicon DMGs
         env:
           GH_TOKEN: ${{ github.token }}
           EXPECTED_SOURCE: ${{ needs.select-release.outputs.source }}
           EXPECTED_SUMS_SHA256: ${{ needs.select-release.outputs.sums_sha256 }}
         run: |
           root="$RUNNER_TEMP/distribution-input"
-          gh release download "rust-v$RELEASE_VERSION" --repo "$RELEASE_REPOSITORY" --dir "$root" \
-            --pattern '*macos-*.dmg' --pattern '*macos-*.dmg.manifest.json' --pattern SHA256SUMS
+          if [[ -z "$BASE_MANIFEST_SHA" ]]; then
+            gh release download "rust-v$RELEASE_VERSION" --repo "$RELEASE_REPOSITORY" --dir "$root" \
+              --pattern '*macos-*.dmg' --pattern '*macos-*.dmg.manifest.json' --pattern SHA256SUMS
+          fi
           cd "$root"
           printf '%s  SHA256SUMS\n' "$EXPECTED_SUMS_SHA256" | shasum -a 256 --check --strict
           for cpu in x64 arm64; do
@@ -1206,7 +1369,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: emulebb/emulebb-build-tests
-          ref: c9b3f413a18780e62d0f385d23d39d08528e509b
+          ref: ${{ env.MACOS_SMOKE_HARNESS_SHA }}
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
@@ -1241,8 +1404,56 @@ jobs:
           path: ${{ runner.temp }}/macos-universal2-*.json
           if-no-files-found: warn
 
+  macos-universal2-publication:
+    needs: [select-release, macos-universal2, macos-universal2-native-smoke]
+    if: ${{ inputs.base_candidate_artifact_id != '' && needs.select-release.outputs.macos_input != '' }}
+    continue-on-error: true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      RELEASE_VERSION: ${{ needs.select-release.outputs.version }}
+      EXPECTED_SOURCE: ${{ needs.select-release.outputs.source }}
+      DISTRIBUTION_LANE: macos-universal2
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: emulebb/emulebb-build
+          ref: ${{ inputs.builder_ref }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.15.2"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.select-release.outputs.macos_input }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/distribution-input
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.macos-universal2.outputs.artifact_id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/universal2-candidate
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: macos-universal2-native-smoke-*
+          merge-multiple: false
+          path: ${{ runner.temp }}/universal2-proofs
+      - name: Require both exact native Universal2 receipts
+        env:
+          DISTRIBUTION_HARNESS_SHA: ${{ env.MACOS_SMOKE_HARNESS_SHA }}
+        run: |
+          python -m pip install PyYAML==6.0.4 pydantic==2.14.3 click==8.4.1
+          python -B -c 'import os; from pathlib import Path; from emule_workspace.release_candidate import stage_workflow_distribution as stage; env = os.environ; stage(Path(env["RUNNER_TEMP"]), env["DISTRIBUTION_LANE"], version=env["RELEASE_VERSION"], source=env["EXPECTED_SOURCE"], digest=env["BASE_MANIFEST_SHA"], harness_sha=env["DISTRIBUTION_HARNESS_SHA"])'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: success()
+        with:
+          name: emulebb-rust-qualified-distro-macos-universal2
+          path: ${{ runner.temp }}/qualified-distribution/
+          overwrite: true
+          if-no-files-found: error
+
   nas:
-    if: ${{ !inputs.openwrt_arm64_replay }}
+    if: ${{ inputs.base_candidate_artifact_id == '' && !inputs.openwrt_arm64_replay }}
     needs: select-release
     continue-on-error: ${{ inputs.builder_ref != '' }}
     runs-on: ubuntu-24.04

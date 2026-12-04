@@ -277,7 +277,7 @@ def test_optional_distributions_publish_only_independently_qualified_lanes(evide
     context = options["context"]
     release_dir = options["release_dir"]
     staging = tmp_path / "optional"
-    for lane in candidate.OPTIONAL_DISTRIBUTION_CHECKS:
+    for lane in ("fedora", "nas", "scoop"):
         folder = staging / lane
         folder.mkdir(parents=True)
         receipt, inputs, assets = candidate._distribution_files(context, lane)
@@ -340,6 +340,98 @@ def test_optional_distributions_publish_only_independently_qualified_lanes(evide
     (release_dir / f"{STEM}-scoop.json").write_text("changed after admission", encoding="utf-8")
     with pytest.raises(RuntimeError, match="scoop/x64 proof"):
         candidate.verify_public_candidate(release_dir=release_dir, context=context, verified_candidate_sha256=_sha256(path))
+
+
+def test_base_distribution_stage_requires_exact_same_run_bytes(evidence, tmp_path):
+    root = evidence["release_dir"]
+    context = replace(evidence["context"], channel="nightly")
+    manifest = candidate.candidate_path(root, context)
+    manifest.write_text(json.dumps({
+        "formatVersion": 5, "releaseVersion": VERSION, "channel": "nightly", "platformProfile": "full",
+        "source": context.source, "workflow": context.workflow,
+        "artifacts": candidate._records(root, {path.name for path in root.iterdir()}),
+    }), encoding="utf-8")
+    options = {"version": VERSION, "source": context.source["emulebbRust"],
+               "digest": _sha256(manifest), "workflow": context.workflow}
+    staged = tmp_path / "staged"
+    assert candidate.stage_base_distribution_inputs(root, staged, **options) == _sha256(root / "SHA256SUMS")
+    assert len(list((staged / "linux").iterdir())) == len(list((staged / "macos").iterdir())) == 8
+    assert (staged / "macos" / manifest.name).read_bytes() == manifest.read_bytes()
+    with pytest.raises(RuntimeError, match="required release identity"):
+        candidate.stage_base_distribution_inputs(root, tmp_path / "foreign", **{
+            **options, "workflow": {**context.workflow, "runId": "999"},
+        })
+    (root / f"{STEM}-linux-arm64-musl.tar.zst").write_text("altered", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="Base artifact"):
+        candidate.stage_base_distribution_inputs(root, tmp_path / "changed", **options)
+
+
+@pytest.mark.parametrize("lane", ["openwrt", "openwrt-arm64", "macos-universal2"])
+def test_qualified_package_is_bound_to_native_receipts_and_base_bytes(evidence, tmp_path, lane):
+    root = evidence["release_dir"]
+    context = replace(evidence["context"], channel="nightly")
+    manifest = candidate.candidate_path(root, context)
+    receipt_name, inputs, assets = candidate._distribution_files(context, lane)
+    manifest.write_text(json.dumps({
+        "formatVersion": 5, "releaseVersion": VERSION, "channel": "nightly", "platformProfile": "full",
+        "source": context.source, "workflow": context.workflow,
+        "artifacts": candidate._records(root, {name for name, _ in inputs.values()}),
+    }), encoding="utf-8")
+    material = {key: {"commit": value} for key, value in context.materials.items()}
+    package = tmp_path / "native-package"
+    package.write_bytes(b"qualified candidate bytes")
+    package_digest = _sha256(package)
+    package_manifest = tmp_path / "candidate.json"
+    asset, = {name for _, name in inputs.values()}
+    package_manifest.write_text(json.dumps({
+        "version": VERSION, "asset": asset, "sha256": package_digest, "source": material,
+        "derivedFrom": [_sha256(root / name) for name, _ in inputs.values()],
+    }), encoding="utf-8")
+    source = context.source["emulebbRust"]
+    harness = candidate._DISTRIBUTION_HARNESS[lane]
+    proofs = {}
+    for arch, (input_name, _) in inputs.items():
+        proof_path = tmp_path / f"{arch}.json"
+        if lane == "macos-universal2":
+            proof = {
+                "origin": "github-actions", "workflow": context.workflow, "schema": "emulebb.rust.package-smoke/3",
+                "status": "passed", "sourceSha": source, "harnessSha": harness, "platform": f"macos-{arch}",
+                "runtimeExecution": "native", "results": [{
+                    "asset": asset, "assetSha256": package_digest, "candidateManifestSha256": _sha256(package_manifest),
+                    "sourceSha": source, "status": "passed", "appSourceRevision": source, "appVersion": VERSION,
+                    "appChannel": "nightly", "appBuild": "release", "appPlatform": arch, "restStatus": True,
+                    "unauthenticatedStatus": 401, "gracefulShutdown": True, "installedApp": True,
+                    "executedSlice": "x86_64" if arch == "x64" else "arm64",
+                }],
+            }
+        else:
+            firmware_release, firmware_digest = candidate._OPENWRT_FIRMWARE[arch]
+            boot = {"authenticatedRest": True, "unauthenticatedRestRejected": True,
+                    "tcpEd2kHelloAnswer": True, "udpKadPong": True, "gracefulShutdown": True}
+            proof = {
+                "verdict": "guest-basic-smoke", "version": VERSION, "packageSha256": package_digest,
+                "payloadSha256": _sha256(root / input_name), "harnessSha": harness, "guestArchitecture": arch,
+                "hostArchitecture": arch, "profileNicknameRetained": True, "removalRetainedProfileAndData": True,
+                "firmware": {"release": firmware_release}, "firmwareSha256": firmware_digest,
+                "source": material, "boot1": boot, "boot2": boot,
+            }
+        proof_path.write_text(json.dumps(proof), encoding="utf-8")
+        proofs[arch] = proof_path
+    output = tmp_path / (candidate.DISTRIBUTION_ARTIFACT_PREFIX + lane)
+    options = dict(lane=lane, version=VERSION, source=source, digest=_sha256(manifest),
+                   workflow=context.workflow, harness_sha=harness, package=package, proofs=proofs,
+                   package_manifest=package_manifest)
+    path = candidate.write_qualified_distribution(output, root, **options)
+    assert path.name == receipt_name
+    assert candidate._distribution_evidence(output, root, context, lane)[1] == assets | {receipt_name}
+    with pytest.raises(RuntimeError, match="matching base candidate"):
+        candidate._distribution_evidence(output, root, context, lane, base_manifest_sha256="0" * 64)
+    del proofs[next(iter(proofs))]
+    with pytest.raises(RuntimeError, match="complete architecture-specific"):
+        candidate.write_qualified_distribution(tmp_path / "compile-only", root, **options)
+    (output / asset).write_bytes(b"changed")
+    with pytest.raises(RuntimeError, match="proof"):
+        candidate._distribution_evidence(output, root, context, lane)
 
 
 def test_complete_candidate_covers_all_native_and_musl_cpus_and_both_images(evidence):
