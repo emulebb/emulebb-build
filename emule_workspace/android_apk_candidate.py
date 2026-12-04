@@ -7,16 +7,22 @@ import re
 import runpy
 import tempfile
 
-from .android_apk import APK_PACKAGE_SCHEMA, APPLICATION_ID, MIN_SDK, TARGET_SDK, public_names
+from .android_apk import APK_PACKAGE_SCHEMA, APPLICATION_ID, MIN_SDK, TARGET_SDK, UNIVERSAL_API28_ABIS, public_names
 from .android_apk_notices import APACHE_SHA, KOTLIN_NOTICES, audit_packaged_notices, spdx_components
 from .android_inputs import emulator_inputs, emulator_subset, tool_inputs
-from .android_validation import TARGETS, SYSTEM_LIBRARIES, audit_android_elf, needed_libraries
+from .android_validation import MIN_API, TARGETS, SYSTEM_LIBRARIES, audit_android_elf, needed_libraries
 from .image_security import _material_commits
 from .release import _sha256
 from .release_candidate import (HASH, ApkSourceContext, CandidateContext, _checked_checkout, _checked_reader, _fields,
                                 _hosted, _object, _positive, _read, _same)
 
 APIS = frozenset({31, 32, 33, 34, 35, 36, 37})
+OLDER_APIS = frozenset({28, 29, 30})
+
+
+def qualification_apis(universal_api28: bool) -> frozenset[int]:
+    """Select the release matrix from the caller's APK contract."""
+    return APIS | OLDER_APIS if universal_api28 else APIS
 
 
 def apk_contract(context: CandidateContext) -> dict:
@@ -24,7 +30,11 @@ def apk_contract(context: CandidateContext) -> dict:
     context.checked()
     if context.apk_sources is None:
         raise RuntimeError("APK validation requires its explicit source context")
-    return load_apk_contract(context.apk_harness_root, context.apk_sources.harness_sha)
+    contract = load_apk_contract(context.apk_harness_root, context.apk_sources.harness_sha)
+    if context.apk_universal_api28 and (contract.get("OLDER_ANDROID_APIS") != OLDER_APIS
+            or tuple(contract.get("TV_DEVELOPMENT_ABIS", ())) != UNIVERSAL_API28_ABIS):
+        raise RuntimeError("Selected APK Harness lacks the exact Android 9–11 or three-ABI contract")
+    return contract
 
 
 def load_apk_contract(harness: Path, harness_sha: str) -> dict:
@@ -56,15 +66,25 @@ def _cases(value: object, required: set | frozenset, label: str) -> None:
 
 
 def validate_runtime(execution: dict, *, api: int, identity: dict, apk_sha256: str,
-                     expected_cert_sha256: str, version_code: int, contract: dict) -> None:
-    """Check one actual lifecycle/transfer/browser proof without accepting its own authority."""
-    if type(api) is not int or api not in APIS:
+                     expected_cert_sha256: str, version_code: int, contract: dict,
+                     universal_api28: bool = False) -> None:
+    """Check the actual lifecycle and every proof required for the selected API."""
+    if type(api) is not int or api not in qualification_apis(universal_api28):
         raise RuntimeError("APK qualification requires one supported Android API")
     _fields(execution, {"schema": "emulebb.android.apk-lifecycle/1", "status": "passed",
         "apkSha256": apk_sha256, "sourceRevision": identity["sourceRevision"],
         "signerSha256": expected_cert_sha256, "versionCode": version_code, "androidApiLevel": api, "runtimeExecution": "executed",
         "deviceQualification": "emulator-only", "physicalDevice": "not-run"}, "APK lifecycle")
-    _cases(execution.get("cases"), contract["required_apk_cases"](api), "APK lifecycle")
+    if universal_api28:
+        mode = "older-api-basic" if api in OLDER_APIS else "modern-full"
+        _fields(execution, {"qualificationMode": mode, "installedAbi": "x86_64",
+                            "runtimeAbi": "x86_64"}, "APK runtime ABI")
+        cases = contract["required_apk_cases"](api, universal_api28=True)
+    else:
+        cases = contract["required_apk_cases"](api)
+    _cases(execution.get("cases"), cases, "APK lifecycle")
+    if api in OLDER_APIS:
+        return
     transfer = _object(execution.get("localTransfer"), "APK local transfer")
     _fields(transfer, {"status": "passed", "collisionPreserved": True, "deliveredInSharedStorage": True,
                       "completedDeliverySurvivesRestart": True,
@@ -110,15 +130,17 @@ def validate_guest(receipt: dict, *, context: CandidateContext, identity: dict,
     _hosted(receipt, context, "APK guest receipt")
     validate_guest_execution(receipt, identity=identity, apk_sha256=apk_sha256, manifest_sha256=manifest_sha256,
                              api=api, contract=contract, source=context.apk_sources,
-                             signer_sha256=context.apk_signer_sha256, version_code=context.apk_version_code)
+                             signer_sha256=context.apk_signer_sha256, version_code=context.apk_version_code,
+                             universal_api28=context.apk_universal_api28)
 
 
 def validate_guest_execution(receipt: dict, *, identity: dict, apk_sha256: str, manifest_sha256: str,
                              api: int, contract: dict, source: ApkSourceContext,
-                             signer_sha256: str, version_code: int) -> None:
-    """Verify the guest and full lifecycle against independently admitted inputs."""
+                             signer_sha256: str, version_code: int, universal_api28: bool = False) -> None:
+    """Verify the guest and lifecycle against independently admitted inputs."""
+    scope = "apk-basic" if universal_api28 and api in OLDER_APIS else "apk-lifecycle"
     _fields(receipt, {"schema": "emulebb.android.guest-validation/1", "status": "passed",
-        "scope": "apk-lifecycle", "applicationQualification": "apk-lifecycle", "selectedGuest": "apk" + str(api),
+        "scope": scope, "applicationQualification": scope, "selectedGuest": "apk" + str(api),
         "apkSha256": apk_sha256, "apkManifestSha256": manifest_sha256,
         "signerSha256": signer_sha256, "versionCode": version_code,
         "buildIdentity": identity, "kvm": True}, "APK guest receipt")
@@ -130,7 +152,8 @@ def validate_guest_execution(receipt: dict, *, identity: dict, apk_sha256: str, 
     _same(receipt.get("guest"), {"sdk": api, "codename": "REL", "machine": "x86_64",
           "pageSize": 16384 if api == 37 else 4096, "emulator": True}, "APK actual guest facts")
     validate_runtime(_object(receipt.get("apk"), "APK guest execution"), api=api, identity=identity,
-        apk_sha256=apk_sha256, expected_cert_sha256=signer_sha256, version_code=version_code, contract=contract)
+        apk_sha256=apk_sha256, expected_cert_sha256=signer_sha256, version_code=version_code, contract=contract,
+        universal_api28=universal_api28)
 
 
 def _sbom(sbom: dict, metadata: dict, context: CandidateContext, apk_hash: str) -> None:
@@ -151,7 +174,7 @@ def _sbom(sbom: dict, metadata: dict, context: CandidateContext, apk_hash: str) 
         raise RuntimeError("APK SPDX requires its actual bounded runtime graph")
     expected_runtime = spdx_components(runtime)
     required = set(sources) | {item["name"] for item in expected_runtime} | {"emulebb-rust-android-universal"}
-    if any(metadata["native"][abi]["runtimeDependencies"]["bundled"] for abi in TARGETS):
+    if any(item["runtimeDependencies"]["bundled"] for item in metadata["native"].values()):
         required.add("Android NDK libc++ runtime")
     if set(by_name) != required:
         raise RuntimeError("APK SPDX must contain exactly selected source/runtime components")
@@ -171,10 +194,12 @@ def _sbom(sbom: dict, metadata: dict, context: CandidateContext, apk_hash: str) 
 
 
 def verify_apk(root: Path, context: CandidateContext) -> dict:
-    """Require all seven real emulator proofs in addition to native candidate gates."""
+    """Require independently bound emulator proofs for the selected APK contract."""
     context.checked()
     _checked_reader(context)
     contract = apk_contract(context)
+    abis = UNIVERSAL_API28_ABIS if context.apk_universal_api28 else tuple(TARGETS)
+    apis = qualification_apis(context.apk_universal_api28)
     names = public_names(context.version)
     metadata = _read(root / names["manifest"])
     apk = root / names["apk"]
@@ -184,10 +209,10 @@ def verify_apk(root: Path, context: CandidateContext) -> dict:
     if "experimental" in metadata:
         raise RuntimeError("APK producer receipt uses retired qualification metadata")
     _fields(metadata, {"schema": APK_PACKAGE_SCHEMA, "status": "passed", "debug": False,
-        "applicationId": APPLICATION_ID, "minSdk": MIN_SDK, "targetSdk": TARGET_SDK, "sourceDirty": False,
+        "applicationId": APPLICATION_ID, "minSdk": MIN_API if context.apk_universal_api28 else MIN_SDK, "targetSdk": TARGET_SDK, "sourceDirty": False,
         "signerSha256": context.apk_signer_sha256, "versionCode": context.apk_version_code,
         "buildIdentity": identity, "runtimeExecution": "not-run",
-        "toolInputs": tool_inputs(), "abis": list(TARGETS), "sbom": names["sbom"],
+        "toolInputs": tool_inputs(), "abis": list(abis), "sbom": names["sbom"],
         "sbomSha256": _sha256(root / names["sbom"])}, "APK producer")
     _positive(metadata.get("versionCode"), "APK version code")
     if metadata["versionCode"] > 2_100_000_000:
@@ -195,10 +220,10 @@ def verify_apk(root: Path, context: CandidateContext) -> dict:
     _same(_material_commits(metadata.get("source")), context.apk_materials, "APK producer sources")
     _same(metadata.get("apk"), {"path": names["apk"], "sha256": apk_hash, "sizeBytes": apk.stat().st_size}, "APK distributed bytes")
     native = _object(metadata.get("native"), "APK native inventory")
-    if set(native) != set(TARGETS):
-        raise RuntimeError("APK producer requires both native ABIs")
+    if set(native) != set(abis):
+        raise RuntimeError("APK producer native inventory differs from the selected ABI list")
     runtime = {}
-    for abi in TARGETS:
+    for abi in abis:
         dependencies = _object(native[abi].get("runtimeDependencies"), "APK native runtime closure")
         needed = needed_libraries(dependencies.get("readelf", ""))
         _same(dependencies.get("needed"), needed, "APK native DT_NEEDED")
@@ -214,10 +239,11 @@ def verify_apk(root: Path, context: CandidateContext) -> dict:
         for item in bundled:
             _fields(item, {"ndkVersion": ndk["version"], "ndkArchiveSha256": ndk["sha256"]}, "APK pinned NDK runtime")
         runtime[abi] = {item["name"]: item["sha256"] for item in bundled}
+    native_options = {"universal_api28": True} if context.apk_universal_api28 else {}
     with tempfile.TemporaryDirectory(prefix="apk-candidate-", dir=root.parent) as temporary:
         audited = contract["audit_native_payloads"](apk, scratch=Path(temporary).resolve(),
-                    elf_auditor=audit_android_elf, runtime_libraries=runtime)
-    for abi in TARGETS:
+                    elf_auditor=audit_android_elf, runtime_libraries=runtime, **native_options)
+    for abi in abis:
         _fields(audited["native"][abi], {"sha256": native[abi]["sha256"], "elf": native[abi]["elfAudit"]}, "APK actual native bytes")
         for item in native[abi]["runtimeDependencies"]["bundled"]:
             _fields(audited["runtime"][abi][item["name"]], {"sha256": item["sha256"], "elf": item["elfAudit"]}, "APK actual NDK runtime bytes")
@@ -233,7 +259,7 @@ def verify_apk(root: Path, context: CandidateContext) -> dict:
                 if notices.get(name) != digest:
                     raise RuntimeError("APK Kotlin JVM third-party notices differ from reviewed inputs")
     audit_packaged_notices(apk, notices)
-    for abi in TARGETS:
+    for abi in abis:
         for item in native[abi]["runtimeDependencies"]["bundled"]:
             if item.get("licenseSha256") != notices.get("Android-NDK-NOTICE"):
                 raise RuntimeError("APK native runtime NOTICE differs from packaged bytes")
@@ -247,11 +273,11 @@ def verify_apk(root: Path, context: CandidateContext) -> dict:
     _same(qualification.get("source"), {"build": {"commit": context.apk_sources.build_sha},
         "harness": {"commit": context.apk_sources.harness_sha}}, "APK qualification sources")
     proofs = qualification.get("proofs")
-    if not isinstance(proofs, list) or len(proofs) != len(APIS) or any(not isinstance(item, dict) for item in proofs):
-        raise RuntimeError("APK requires separate Android API 31–37 guest proofs")
+    if not isinstance(proofs, list) or len(proofs) != len(apis) or any(not isinstance(item, dict) for item in proofs):
+        raise RuntimeError("APK requires separate guest proofs for every selected Android API")
     actual_apis = [_object(item.get("guest"), "APK guest facts").get("sdk") for item in proofs]
-    if any(type(api) is not int for api in actual_apis) or set(actual_apis) != APIS:
-        raise RuntimeError("APK requires separate Android API 31–37 guest proofs")
+    if any(type(api) is not int for api in actual_apis) or set(actual_apis) != apis:
+        raise RuntimeError("APK requires separate guest proofs for every selected Android API")
     for proof in proofs:
         validate_guest(proof, context=context, identity=identity, apk_sha256=apk_hash,
                        manifest_sha256=manifest_hash, api=proof["guest"]["sdk"], contract=contract)
@@ -259,6 +285,6 @@ def verify_apk(root: Path, context: CandidateContext) -> dict:
     _checked_reader(context)
     return {"asset": names["apk"], "sha256": apk_hash, "manifest": names["manifest"],
             "manifestSha256": manifest_hash, "qualification": names["proof"],
-            "qualificationSha256": _sha256(root / names["proof"]), "androidApis": sorted(APIS),
+            "qualificationSha256": _sha256(root / names["proof"]), "androidApis": sorted(apis),
             "signerSha256": context.apk_signer_sha256, "versionCode": context.apk_version_code,
             "runtimeExecution": qualification["runtimeExecution"], "deviceQualification": qualification["deviceQualification"]}

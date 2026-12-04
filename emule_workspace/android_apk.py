@@ -24,6 +24,7 @@ from .linux_containers import LinuxDocker, _builder_user, run_owned_container
 APPLICATION_ID = "org.emulebb.android"
 APK_PACKAGE_SCHEMA = "emulebb.android.apk-package/2"
 MIN_SDK = 31
+UNIVERSAL_API28_ABIS = (*TARGETS, ARMV7_ABI)
 TARGET_SDK = 37
 SIGNING_ENV = ("EMULEBB_ANDROID_KEYSTORE", "EMULEBB_ANDROID_KEY_ALIAS",
                "EMULEBB_ANDROID_KEYSTORE_PASSWORD", "EMULEBB_ANDROID_KEY_PASSWORD")
@@ -74,7 +75,8 @@ def public_names(version: str) -> dict[str, str]:
             "sbom": stem + ".sbom.spdx.json", "proof": stem + "-apk-lifecycle.json"}
 
 
-def write_github_outputs(apk: Path, destination: Path, *, version: str, source_sha: str, signer_sha256: str, version_code: int) -> None:
+def write_github_outputs(apk: Path, destination: Path, *, version: str, source_sha: str, signer_sha256: str,
+                         version_code: int, universal_api28: bool = False) -> None:
     """Expose only a completed production artifact's verified paths and identities."""
     names = public_names(version)
     root = apk.parent
@@ -82,6 +84,8 @@ def write_github_outputs(apk: Path, destination: Path, *, version: str, source_s
     data = json.loads(manifest.read_text(encoding="utf-8"))
     release._assert_emulebb_rust_hosted_artifact(data)
     if (apk.name != names["apk"] or data.get("status") != "passed" or data.get("debug") is not False
+            or data.get("minSdk") != (MIN_API if universal_api28 else MIN_SDK)
+            or data.get("abis") != list(UNIVERSAL_API28_ABIS if universal_api28 else TARGETS)
             or data.get("buildIdentity") != {"sourceRevision": source_sha, "version": version, "channel": "nightly"}
             or type(data.get("versionCode")) is not int or data["versionCode"] != version_code
             or data.get("signerSha256") != signer_sha256 or data.get("apk", {}).get("sha256") != release._sha256(apk)
@@ -202,7 +206,7 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
                 retained_signing: bool = False, author_gradle_verification: bool = False,
                 kotlin_only: bool = False, lint_only: bool = False,
                 expected_cert_sha256: str | None = None, debug_abi: str | None = None,
-                tv_development: bool = False,
+                tv_development: bool = False, universal_api28: bool = False,
                 cargo_jobs: int | None = None, reproducibility_input: bool = False) -> Path:
     """Build the selected JNI ABIs, bundled SPA and APK from immutable sources.
 
@@ -220,13 +224,16 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
         raise ValueError("APK reproducibility input requires a complete unsigned release build.")
     if tv_development and not debug:
         raise ValueError("TV development requires a debug APK")
+    if universal_api28 and debug:
+        raise ValueError("The API 28 production contract requires a release APK")
+    expanded_abis = tv_development or universal_api28
     targets = {abi: target for abi, (target, _machine) in TARGETS.items()}
-    if tv_development:
+    if expanded_abis:
         targets[ARMV7_ABI] = ARMV7_RUST_TARGET
     if debug_abi is not None and (not debug or debug_abi not in targets or kotlin_only or lint_only):
         raise ValueError("Select one supported ABI only for a debug APK build")
     abis = tuple(targets) if debug_abi is None else (debug_abi,)
-    min_sdk = MIN_API if tv_development else MIN_SDK
+    min_sdk = MIN_API if expanded_abis else MIN_SDK
     selected_signing, retained_certificate = None, None
     if retained_signing:
         from .android_signing import retained_signing_inputs
@@ -322,6 +329,7 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
                         "-PemulebbRuntimeInventoryDir=" + path(runtime_inventory),
                         "-PemulebbRuntimeVariant=" + ("debug" if debug else "release"),
                         *(["-PemulebbTvDevelopment=true"] if tv_development else []),
+                        *(["-PemulebbUniversalApi28=true"] if universal_api28 else []),
                         "-PemulebbVersionName=" + release_version, "-PemulebbVersionCode=" + str(version_code),
                         ":app:" + task], network="bridge")
                 finally:
@@ -400,7 +408,7 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
                 tools = "/opt/android-tools/sdk/build-tools/" + tool_inputs()["assets"]["build-tools"]["version"]
                 execute("zip-alignment", [tools + "/zipalign", "-c", "-P", "16", "4", path(unsigned)])
                 badging = execute("apk-manifest", [tools + "/aapt2", "dump", "badging", path(unsigned)], capture=True)
-                audit_badging(badging, version=release_version, version_code=version_code, abis=abis)
+                audit_badging(badging, version=release_version, version_code=version_code, abis=abis, min_sdk=min_sdk)
                 audit_packaged_notices(unsigned, notice_inventory(notices))
                 release._assert_emulebb_rust_package_provenance(layout, rust, provenance)
                 candidate = root / "app-release-unsigned.apk"

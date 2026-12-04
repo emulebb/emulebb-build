@@ -14,7 +14,7 @@ EMULATOR_ROLES = frozenset({"emulator", "system-image-min", "system-image-curren
                            "system-image-apk34", "system-image-apk35", "system-image-apk36",
                            "system-image-apk29", "system-image-apk30", "system-image-tv36"})
 APK_IMAGES = ("apk31", "apk32", "apk33", "apk34", "apk35", "apk36", "apk37")
-ADDITIONAL_DEVELOPMENT_IMAGES = ("apk29", "apk30", "tv36")
+ADDITIONAL_DEVELOPMENT_IMAGES = ("apk28", "apk29", "apk30", "tv36")
 
 
 def tool_inputs(config: Path = CONFIG) -> dict:
@@ -29,7 +29,8 @@ def emulator_inputs(config: Path = EMULATOR_CONFIG) -> dict:
 
 def emulator_subset(inputs: dict, images: tuple[str, ...]) -> dict:
     """Select emulator/ADB and requested guests without compiler-only inputs."""
-    canonical = ["current" if image == "apk37" else image for image in images]
+    aliases = {"apk28": "min", "apk37": "current"}
+    canonical = [aliases.get(image, image) for image in images]
     if len(set(canonical)) != len(canonical) or any(image not in {"min", "current", *APK_IMAGES, *ADDITIONAL_DEVELOPMENT_IMAGES} for image in images):
         raise ValueError("Select unique supported native or APK Android images")
     assets = {"emulator": inputs["assets"]["emulator"]}

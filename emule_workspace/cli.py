@@ -732,19 +732,21 @@ def package_rust_android(*, abi: str, release_version: str, channel: str, expect
 @click.option("--expected-cert-sha256", required=True)
 @click.option("--version-code", required=True, type=click.IntRange(1, 2_100_000_000))
 @click.option("--github-output", type=click.Path(path_type=Path, dir_okay=False))
+@click.option("--universal-api28", is_flag=True, help="Build the signed Android 9+ candidate with three native ABIs.")
 def package_rust_android_apk_ci(*, release_version: str, channel: str,
                                expected_source_sha: str, expected_cert_sha256: str, version_code: int,
-                               github_output: Path | None) -> None:
+                               github_output: Path | None, universal_api28: bool) -> None:
     """Build and sign the source-bound universal Android application."""
     from .android_apk import package_apk, write_github_outputs
     options, layout = _android_ci_layout()
     def package(**kwargs):
         artifact = package_apk(kwargs["layout"], release_version=release_version, channel=channel,
               expected_source_sha=expected_source_sha, expected_cert_sha256=expected_cert_sha256,
-              version_code=version_code)
+              version_code=version_code, universal_api28=universal_api28)
         if github_output is not None:
-            write_github_outputs(artifact, github_output, version=release_version,
-                                 source_sha=expected_source_sha, signer_sha256=expected_cert_sha256, version_code=version_code)
+            write_github_outputs(artifact, github_output, version=release_version, source_sha=expected_source_sha,
+                                 signer_sha256=expected_cert_sha256, version_code=version_code,
+                                 universal_api28=universal_api28)
         print(artifact)
     _locked("package-rust-android-apk-ci", package)(workspace_options=options, layout=layout)
 
@@ -819,6 +821,7 @@ def _apk_evidence_options(function):
         ("--release-version", {}), ("--apk-build-ref", {}), ("--apk-harness-ref", {}),
     ):
         function = click.option(name, required=True, **options)(function)
+    function = click.option("--universal-api28", is_flag=True)(function)
     return click.option("--github-output", type=click.Path(path_type=Path, dir_okay=False))(function)
 
 
@@ -826,7 +829,8 @@ def _apk_evidence_arguments(values):
     return {"payload": values["apk_payload"], "manifest_name": values["apk_manifest_name"],
         "manifest_sha256": values["apk_manifest_sha256"], "source_sha": values["apk_source_sha"],
         "signer_sha256": values["expected_cert_sha256"], "version_code": values["apk_version_code"],
-        "version": values["release_version"], "build_ref": values["apk_build_ref"], "harness_ref": values["apk_harness_ref"]}
+        "version": values["release_version"], "build_ref": values["apk_build_ref"], "harness_ref": values["apk_harness_ref"],
+        "universal_api28": values["universal_api28"]}
 
 
 def _apk_evidence_layout():
@@ -848,9 +852,9 @@ def _apk_evidence_output(path, destination, name):
 
 
 @main.command("qualify-rust-android-apk-ci")
-@click.option("--image", required=True, type=click.Choice(APK_IMAGES))
-@click.option("--peer-artifacts", required=True, type=click.Path(path_type=Path, exists=True, file_okay=False))
-@click.option("--peer-build-ref", required=True)
+@click.option("--image", required=True, type=click.Choice(("apk28", "apk29", "apk30", *APK_IMAGES)))
+@click.option("--peer-artifacts", type=click.Path(path_type=Path, exists=True, file_okay=False))
+@click.option("--peer-build-ref")
 @click.option("--soak-seconds", default=0, show_default=True, type=click.IntRange(0, 7 * 86400))
 @_apk_evidence_options
 def qualify_rust_android_apk_ci(**values) -> None:
@@ -1137,6 +1141,7 @@ def provision_rust_android_signing(*, workspace_options, layout) -> None:
 @click.option("--debug", is_flag=True, help="Explicit local test APK; never publication evidence.")
 @click.option("--debug-abi", type=click.Choice(["arm64-v8a", "x86_64", "armeabi-v7a"]), help="Build one ABI for a debug APK.")
 @click.option("--tv-development", is_flag=True, help="Debug only: use API 28 and enable the ARMv7 JNI slice.")
+@click.option("--universal-api28", is_flag=True, help="Production only: use API 28 and all three JNI slices.")
 @click.option("--cargo-jobs", type=click.IntRange(min=1), help="Limit Cargo jobs for this APK build.")
 @click.option("--retained-signing", is_flag=True, help="Explicitly use the verified operator-owned retained release identity.")
 @click.option("--author-gradle-verification", is_flag=True, help="Debug only: retain resolved dependency checksums for source review.")
@@ -1147,7 +1152,8 @@ def provision_rust_android_signing(*, workspace_options, layout) -> None:
 def package_rust_android_apk(*, release_version: str, expected_source_sha: str,
                             expected_cert_sha256: str | None, version_code: int, debug: bool, retained_signing: bool,
                             author_gradle_verification: bool, kotlin_only: bool, lint_only: bool,
-                            debug_abi: str | None, tv_development: bool, cargo_jobs: int | None, reproducibility_input: bool,
+                            debug_abi: str | None, tv_development: bool, universal_api28: bool,
+                            cargo_jobs: int | None, reproducibility_input: bool,
                             workspace_options, layout) -> None:
     """Build the universal APK through the selected registered source set."""
     from .android_apk import package_apk
@@ -1156,7 +1162,7 @@ def package_rust_android_apk(*, release_version: str, expected_source_sha: str,
               expected_source_sha=expected_source_sha, version_code=version_code, debug=debug,
               retained_signing=retained_signing, author_gradle_verification=author_gradle_verification,
               kotlin_only=kotlin_only, lint_only=lint_only, expected_cert_sha256=expected_cert_sha256,
-              debug_abi=debug_abi, tv_development=tv_development,
+              debug_abi=debug_abi, tv_development=tv_development, universal_api28=universal_api28,
               cargo_jobs=cargo_jobs, reproducibility_input=reproducibility_input))
     _locked("package-rust-android-apk", package)(workspace_options=workspace_options, layout=layout)
 

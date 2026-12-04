@@ -61,7 +61,8 @@ def emulator_layout(inputs: dict) -> dict[str, tuple[str, str]]:
         if role in {"emulator", "platform-tools"}:
             continue
         api = item["version"].split("-r")[0]
-        tag = {"system-image-min": "default", "system-image-current": "google_apis_ps16k",
+        tag = {"system-image-min": "default", "system-image-apk28": "default",
+               "system-image-current": "google_apis_ps16k",
                "system-image-apk37": "google_apis_ps16k", "system-image-tv36": "android-tv"}.get(role, "google_apis")
         layout[role] = ("x86_64", f"system-images/android-{api}/{tag}/x86_64")
     return layout

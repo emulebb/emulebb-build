@@ -112,6 +112,7 @@ class CandidateContext:
     apk_harness_root: Path | None = None
     apk_version_code: int | None = None
     producer_build_root: Path | None = None
+    apk_universal_api28: bool = False
 
     def checked(self) -> CandidateContext:
         if not isinstance(self.version, str) or not _is_release_version(self.version):
@@ -139,8 +140,11 @@ class CandidateContext:
         if self.release_validator_build_sha is not None and (
                 not isinstance(self.release_validator_build_sha, str) or SHA.fullmatch(self.release_validator_build_sha) is None):
             raise RuntimeError("Candidate reader requires an explicit full Build revision")
+        if type(self.apk_universal_api28) is not bool:
+            raise RuntimeError("APK API 28 selection must be explicit caller input")
         if self.apk_sources is None:
-            if self.apk_signer_sha256 is not None or self.apk_harness_root is not None or self.apk_version_code is not None:
+            if (self.apk_signer_sha256 is not None or self.apk_harness_root is not None
+                    or self.apk_version_code is not None or self.apk_universal_api28):
                 raise RuntimeError("APK signer and Harness require an explicit APK source context")
         else:
             if not isinstance(self.apk_sources, ApkSourceContext):
@@ -176,6 +180,8 @@ def _authority_record(context: CandidateContext) -> dict:
     if context.apk_sources is not None:
         result.update(apkSources=context.apk_sources.record(), apkSignerSha256=context.apk_signer_sha256,
                       apkVersionCode=context.apk_version_code)
+        if context.apk_universal_api28:
+            result["apkUniversalApi28"] = True
     return result
 
 

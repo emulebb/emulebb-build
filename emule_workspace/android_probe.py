@@ -95,7 +95,8 @@ def probe_emulator(*, require_kvm: bool = False, browser: bool = False) -> dict:
                 raise RuntimeError("Installed emulator ADB package revision differs from its pin")
         else:
             api, _publication_revision = item["version"].split("-r")
-            tag = {"system-image-min": "default", "system-image-current": "page_size_16kb",
+            tag = {"system-image-min": "default", "system-image-apk28": "default",
+                   "system-image-current": "page_size_16kb",
                    "system-image-apk37": "page_size_16kb", "system-image-tv36": "android-tv"}.get(role, "google_apis")
             if (properties.get("Pkg.Revision") != item["packageRevision"] or properties.get("AndroidVersion.ApiLevel") != api
                     or properties.get("SystemImage.Abi") != "x86_64"

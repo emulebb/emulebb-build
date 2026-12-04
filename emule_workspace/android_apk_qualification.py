@@ -12,15 +12,17 @@ from uuid import uuid4
 import zipfile
 
 from . import android_package, release
-from .android_apk import APK_PACKAGE_SCHEMA, public_names
-from .android_apk_candidate import APIS, apk_contract, validate_guest
+from .android_apk import APK_PACKAGE_SCHEMA, MIN_SDK, UNIVERSAL_API28_ABIS, public_names
+from .android_apk_candidate import OLDER_APIS, apk_contract, qualification_apis, validate_guest
 from .android_inputs import APK_IMAGES, tool_inputs
+from .android_validation import MIN_API, TARGETS
 from .image_security import _material_commits
 from .release_candidate import ApkSourceContext, CandidateContext, _checked_checkout, _fields, _hosted, _read, _same
 
 
 def qualification_context(layout, *, version: str, source_sha: str, signer_sha256: str,
-                          version_code: int, build_ref: str, harness_ref: str) -> CandidateContext:
+                          version_code: int, build_ref: str, harness_ref: str,
+                          universal_api28: bool = False) -> CandidateContext:
     """Use selected clean source checkouts and caller pins, never artifact-chosen identities."""
     provenance = release._emulebb_rust_package_provenance(layout, layout.emulebb_rust_repo_root)
     materials = _material_commits(provenance["source"])
@@ -32,7 +34,8 @@ def qualification_context(layout, *, version: str, source_sha: str, signer_sha25
         raise RuntimeError("Hosted APK qualification requires the actual GitHub workflow context")
     return CandidateContext(version, "nightly", {**materials, "emulebbBuildTests": harness_ref}, origin["workflow"],
         apk_sources=ApkSourceContext(build_ref, harness_ref), apk_signer_sha256=signer_sha256,
-        release_validator_build_sha=build_ref, apk_harness_root=layout.tests_repo_root.resolve(), apk_version_code=version_code).checked()
+        release_validator_build_sha=build_ref, apk_harness_root=layout.tests_repo_root.resolve(),
+        apk_version_code=version_code, apk_universal_api28=universal_api28).checked()
 
 
 def admitted_apk(payload: Path, *, manifest_name: str, manifest_sha256: str, context: CandidateContext,
@@ -52,6 +55,10 @@ def admitted_apk(payload: Path, *, manifest_name: str, manifest_sha256: str, con
     _fields(value, {"schema": schema, "status": "passed", "debug": False, "sourceDirty": False, "runtimeExecution": "not-run",
         "signerSha256": context.apk_signer_sha256, "versionCode": context.apk_version_code,
         "buildIdentity": {"sourceRevision": context.source["emulebbRust"], "version": context.version, "channel": "nightly"}}, "APK qualification producer")
+    if not legacy_metadata:
+        abis = UNIVERSAL_API28_ABIS if context.apk_universal_api28 else tuple(TARGETS)
+        _fields(value, {"minSdk": MIN_API if context.apk_universal_api28 else MIN_SDK, "abis": list(abis)},
+                "APK qualification producer ABI/SDK contract")
     _same(_material_commits(value.get("source")), context.apk_materials, "APK qualification materials")
     apk = payload / names["apk"]
     if apk.is_symlink() or not apk.is_file():
@@ -297,35 +304,46 @@ def diagnose(layout, *, producer_run_id: str, producer_source_sha: str, manifest
 
 def qualify(layout, *, image: str, payload: Path, manifest_name: str, manifest_sha256: str,
             source_sha: str, signer_sha256: str, version_code: int, version: str,
-            peer_artifacts: Path, peer_build_ref: str, build_ref: str, harness_ref: str, soak_seconds: int = 0) -> Path:
+            peer_artifacts: Path | None, peer_build_ref: str | None, build_ref: str, harness_ref: str,
+            soak_seconds: int = 0, universal_api28: bool = False) -> Path:
     from .android_toolchain import probe_emulator_guest
-    if image not in APK_IMAGES:
-        raise ValueError("Select one of the seven supported APK guest APIs")
-    context = qualification_context(layout, version=version, source_sha=source_sha, signer_sha256=signer_sha256,
-        version_code=version_code, build_ref=build_ref, harness_ref=harness_ref)
-    metadata = admitted_apk(payload, manifest_name=manifest_name, manifest_sha256=manifest_sha256, context=context)
+    if image not in {"apk" + str(api) for api in qualification_apis(universal_api28)}:
+        raise ValueError("Select an APK guest in the independently requested qualification matrix")
+    older_guest = universal_api28 and int(image.removeprefix("apk")) in OLDER_APIS
     if type(soak_seconds) is not int or not 0 <= soak_seconds <= 7 * 86400:
         raise ValueError("APK observation requires an explicit bounded duration")
-    peer = prepare_peer(layout, artifacts=peer_artifacts, abi="x86_64", version=version, source_sha=source_sha, peer_build_ref=peer_build_ref)
+    if older_guest and (peer_artifacts is not None or peer_build_ref is not None or soak_seconds):
+        raise ValueError("Older Android basic qualification cannot accept a peer or endurance inputs")
+    if not older_guest and (peer_artifacts is None or peer_build_ref is None):
+        raise ValueError("Full Android lifecycle requires the exact same-source peer")
+    context = qualification_context(layout, version=version, source_sha=source_sha, signer_sha256=signer_sha256,
+        version_code=version_code, build_ref=build_ref, harness_ref=harness_ref, universal_api28=universal_api28)
+    metadata = admitted_apk(payload, manifest_name=manifest_name, manifest_sha256=manifest_sha256, context=context)
+    peer_inputs = {}
+    if not older_guest:
+        peer = prepare_peer(layout, artifacts=peer_artifacts, abi="x86_64", version=version,
+                            source_sha=source_sha, peer_build_ref=peer_build_ref)
+        peer_inputs = {"peer": peer, "peerManifestSha256": release._sha256(peer / "manifest.json")}
     return probe_emulator_guest(layout, image=image, apk_payload={"context": context, "metadata": metadata,
         "payload": payload.resolve(), "manifestName": manifest_name, "manifestSha256": manifest_sha256,
-        "peer": peer, "peerManifestSha256": release._sha256(peer / "manifest.json"), "soakSeconds": soak_seconds,
+        "soakSeconds": soak_seconds, **peer_inputs,
         "provenance": release._emulebb_rust_package_provenance(layout, layout.emulebb_rust_repo_root)})
 
 
 def assemble(layout, *, payload: Path, manifest_name: str, manifest_sha256: str, evidence_dir: Path,
              release_dir: Path, source_sha: str, signer_sha256: str, version_code: int, version: str,
-             build_ref: str, harness_ref: str) -> Path:
+             build_ref: str, harness_ref: str, universal_api28: bool = False) -> Path:
     context = qualification_context(layout, version=version, source_sha=source_sha, signer_sha256=signer_sha256,
-        version_code=version_code, build_ref=build_ref, harness_ref=harness_ref)
+        version_code=version_code, build_ref=build_ref, harness_ref=harness_ref, universal_api28=universal_api28)
     metadata = admitted_apk(payload, manifest_name=manifest_name, manifest_sha256=manifest_sha256, context=context)
     contract = apk_contract(context)
+    apis = qualification_apis(universal_api28)
     paths = sorted(evidence_dir.rglob("validation.json"))
-    if len(paths) != len(APIS) or any(path.is_symlink() or not path.resolve().is_relative_to(evidence_dir.resolve()) for path in paths):
-        raise RuntimeError("APK assembly requires exactly seven owned guest receipt files")
+    if len(paths) != len(apis) or any(path.is_symlink() or not path.resolve().is_relative_to(evidence_dir.resolve()) for path in paths):
+        raise RuntimeError("APK assembly requires one owned guest receipt file per selected Android API")
     proofs = [_read(path) for path in paths]
-    if {proof.get("guest", {}).get("sdk") for proof in proofs} != APIS:
-        raise RuntimeError("APK assembly requires Android APIs 31 through 37 separately")
+    if {proof.get("guest", {}).get("sdk") for proof in proofs} != apis:
+        raise RuntimeError("APK assembly requires separate receipts for the complete selected API matrix")
     for proof in proofs:
         validate_guest(proof, context=context, identity=metadata["buildIdentity"], apk_sha256=metadata["apk"]["sha256"],
             manifest_sha256=manifest_sha256, api=proof["guest"]["sdk"], contract=contract)

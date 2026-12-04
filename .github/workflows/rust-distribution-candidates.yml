@@ -37,6 +37,9 @@ jobs:
     timeout-minutes: 5
     outputs:
       version: ${{ steps.select.outputs.version }}
+      source: ${{ steps.select.outputs.source }}
+      channel: ${{ steps.select.outputs.channel }}
+      sums_sha256: ${{ steps.select.outputs.sums_sha256 }}
     steps:
       - id: select
         env:
@@ -49,7 +52,23 @@ jobs:
             version="${tag#rust-v}"
           fi
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-(beta|rc)\.[0-9]+)?(\.nightly\.[0-9]{8}\.g[0-9a-f]{7,40})?$ ]]
-          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+          tag="rust-v$version"
+          producer="emulebb-rust-v$version-candidate-manifest.json"
+          source=$(gh api "repos/$RELEASE_REPOSITORY/commits/$tag" --jq .sha)
+          [[ "$source" =~ ^[0-9a-f]{40}$ ]]
+          digest=$(gh api "repos/$RELEASE_REPOSITORY/releases/tags/$tag" \
+            | jq -er --arg asset "$producer" '.assets[] | select(.name == $asset) | .digest')
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          manifest="$RUNNER_TEMP/$producer"
+          gh release download "$tag" --repo "$RELEASE_REPOSITORY" --pattern "$producer" --output "$manifest"
+          printf '%s  %s\n' "${digest#sha256:}" "$manifest" | sha256sum --check --strict
+          jq -e --arg version "$version" --arg source "$source" \
+            '.releaseVersion == $version and .source.emulebbRust == $source' "$manifest" >/dev/null
+          channel=$(jq -er '.channel | select(. == "nightly" or . == "beta" or . == "candidate")' "$manifest")
+          sums=$(jq -er '.artifacts[] | select(.name == "SHA256SUMS") | .sha256' "$manifest")
+          [[ "$sums" =~ ^[0-9a-f]{64}$ ]]
+          printf 'version=%s\nsource=%s\nchannel=%s\nsums_sha256=%s\n' \
+            "$version" "$source" "$channel" "$sums" >> "$GITHUB_OUTPUT"
 
   windows-catalogs:
     if: ${{ !inputs.phase1_only }}
@@ -171,7 +190,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: emulebb/emulebb-build-tests
-          ref: 67c176e9cd3571fd9d483c650fdffa349540dcfe
+          ref: 9f99a2ef1ff8939a6954a39fc125e0e72cb19462
           path: candidate-harness
           persist-credentials: false
       - name: Download exact DEB candidate
@@ -179,6 +198,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           DEB_ARCH: ${{ matrix.deb }}
+          EXPECTED_SOURCE: ${{ needs.select-release.outputs.source }}
+          EXPECTED_SUMS_SHA256: ${{ needs.select-release.outputs.sums_sha256 }}
         working-directory: ${{ runner.temp }}
         run: |
           mkdir distribution-input
@@ -186,19 +207,22 @@ jobs:
           package="emulebb-rust-v$RELEASE_VERSION-linux-$DEB_ARCH.deb"
           gh release download "$tag" --repo "$RELEASE_REPOSITORY" --dir distribution-input \
             --pattern "$package" --pattern "$package.manifest.json" \
-            --pattern "*-linux-$DEB_ARCH.deb.sbom.spdx.json" --pattern SHA256SUMS
+            --pattern "$package.sbom.spdx.json" --pattern SHA256SUMS
           cd distribution-input
-          sha256sum --check --strict --ignore-missing SHA256SUMS
-          source=$(gh api "repos/$RELEASE_REPOSITORY/commits/$tag" --jq .sha)
+          printf '%s  SHA256SUMS\n' "$EXPECTED_SUMS_SHA256" | sha256sum --check --strict
+          for member in "$package" "$package.manifest.json" "$package.sbom.spdx.json"; do
+            digest=$(awk -v name="$member" '$2 == name {print $1}' SHA256SUMS)
+            [[ "$digest" =~ ^[0-9a-f]{64}$ ]]
+            printf '%s  %s\n' "$digest" "$member" | sha256sum --check --strict
+          done
+          test "$(jq -er '.source.emulebbRust.commit' "$package.manifest.json")" = "$EXPECTED_SOURCE"
           digest=$(awk -v name="$package" '$2 == name {print $1}' SHA256SUMS)
-          channel=$(jq -er '.channel | select(. == "nightly" or . == "beta" or . == "candidate")' "$package.manifest.json")
-          [[ "$source" =~ ^[0-9a-f]{40}$ && "$digest" =~ ^[0-9a-f]{64}$ ]]
-          printf 'source=%s\ndigest=%s\nchannel=%s\n' "$source" "$digest" "$channel" >> "$GITHUB_OUTPUT"
+          printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
       - name: Verify installed DEB lifecycle on Debian and Ubuntu
         env:
-          EXPECTED_SOURCE: ${{ steps.deb-source.outputs.source }}
+          EXPECTED_SOURCE: ${{ needs.select-release.outputs.source }}
           DEB_SHA256: ${{ steps.deb-source.outputs.digest }}
-          EXPECTED_CHANNEL: ${{ steps.deb-source.outputs.channel }}
+          EXPECTED_CHANNEL: ${{ needs.select-release.outputs.channel }}
           CPU: ${{ matrix.deb == 'arm64' && 'ARM64' || 'x64' }}
         run: |
           mkdir "$RUNNER_TEMP/deb-smoke"
@@ -259,7 +283,7 @@ jobs:
             runner: ubuntu-24.04
             pattern: "*android-universal.apk*"
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: ${{ matrix.lane == 'openwrt' && 40 || 25 }}
+    timeout-minutes: ${{ matrix.lane == 'fdroid' && 25 || 40 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -291,24 +315,37 @@ jobs:
           PY
       - name: Resolve the exact published musl source and SBOM
         if: matrix.lane == 'arch' || startsWith(matrix.lane, 'alpine-')
-        id: musl-source
         env:
           GH_TOKEN: ${{ github.token }}
+          EXPECTED_SOURCE: ${{ needs.select-release.outputs.source }}
+          EXPECTED_CHANNEL: ${{ needs.select-release.outputs.channel }}
+          EXPECTED_SUMS_SHA256: ${{ needs.select-release.outputs.sums_sha256 }}
         run: |
           root="$RUNNER_TEMP/distribution-input"
           tag="rust-v$RELEASE_VERSION"
-          gh release download "$tag" --repo "$RELEASE_REPOSITORY" --dir "$root" --pattern '*-musl.sbom.spdx.json'
-          source=$(gh api "repos/$RELEASE_REPOSITORY/commits/$tag" --jq .sha)
-          [[ "$source" =~ ^[0-9a-f]{40}$ ]]
-          test "$(jq -er '.source.emulebbRust.commit' "$root"/*musl.tar.zst.manifest.json)" = "$source"
-          channel=$(jq -er '.channel | select(. == "nightly" or . == "beta" or . == "candidate")' "$root"/*musl.tar.zst.manifest.json)
-          printf 'source=%s\nchannel=%s\n' "$source" "$channel" >> "$GITHUB_OUTPUT"
+          manifests=("$root"/*musl.tar.zst.manifest.json)
+          test "${#manifests[@]}" = 1
+          manifest="${manifests[0]}"
+          payload="${manifest%.manifest.json}"
+          sbom="${payload%.tar.zst}.sbom.spdx.json"
+          gh release download "$tag" --repo "$RELEASE_REPOSITORY" --dir "$root" --pattern "${sbom##*/}" --pattern SHA256SUMS
+          (
+            cd "$root"
+            printf '%s  SHA256SUMS\n' "$EXPECTED_SUMS_SHA256" | sha256sum --check --strict
+            for member in "$payload" "$manifest" "$sbom"; do
+              digest=$(awk -v name="${member##*/}" '$2 == name {print $1}' SHA256SUMS)
+              [[ "$digest" =~ ^[0-9a-f]{64}$ ]]
+              printf '%s  %s\n' "$digest" "${member##*/}" | sha256sum --check --strict
+            done
+          )
+          test "$(jq -er '.source.emulebbRust.commit' "$manifest")" = "$EXPECTED_SOURCE"
+          test "$(jq -er '.channel' "$manifest")" = "$EXPECTED_CHANNEL"
       - name: Checkout pinned installed-package harness
         if: matrix.lane == 'arch' || startsWith(matrix.lane, 'alpine-')
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: emulebb/emulebb-build-tests
-          ref: 67c176e9cd3571fd9d483c650fdffa349540dcfe
+          ref: 9f99a2ef1ff8939a6954a39fc125e0e72cb19462
           path: candidate-harness
           persist-credentials: false
       - name: Build Arch package on the native CPU
@@ -360,15 +397,17 @@ jobs:
             { printf "%s\n" "$IMAGE"; apk list --installed abuild apk-tools zstd; } > "$candidate/build-environment.txt"'
       - name: Record and preflight the exact native package in a fresh container
         if: matrix.lane == 'arch' || startsWith(matrix.lane, 'alpine-')
+        id: musl-container
         env:
           MACHINE: ${{ matrix.machine }}
           LANE: ${{ matrix.lane }}
-          EXPECTED_SOURCE: ${{ steps.musl-source.outputs.source }}
-          EXPECTED_CHANNEL: ${{ steps.musl-source.outputs.channel }}
+          EXPECTED_SOURCE: ${{ needs.select-release.outputs.source }}
+          EXPECTED_CHANNEL: ${{ needs.select-release.outputs.channel }}
         run: |
           set -euo pipefail
           root="$RUNNER_TEMP/artifacts/rust-distribution"
           candidate=("$root"/musl-recipes-*/)
+          test "${#candidate[@]}" = 1
           case "$LANE" in
             arch) format=arch; suffix=arch.pkg.tar.zst ;;
             alpine-*) format=alpine; suffix=alpine.apk ;;
@@ -378,6 +417,15 @@ jobs:
           package="${candidate[0]}/emulebb-rust-v$RELEASE_VERSION-linux-$MACHINE-$suffix"
           python -B -c 'import sys; from pathlib import Path; from emule_workspace.rust_distribution import record_musl_recipe_package; record_musl_recipe_package(Path(sys.argv[1]), Path(sys.argv[2]), *sys.argv[3:])' \
             "$package" "$RUNNER_TEMP/distribution-input" "$RELEASE_VERSION" "$MACHINE" "$format"
+          digest=$(jq -er '.sha256 | select(test("^[0-9a-f]{64}$"))' "$package.manifest.json")
+          printf '%s  %s\n' "$digest" "$package" | sha256sum --check --strict
+          printf 'directory=%s\npackage_sha256=%s\n' "${candidate[0]}" "$digest" >> "$GITHUB_OUTPUT"
+          if [[ "$format" == alpine ]]; then
+            keys=("${candidate[0]}"/*.rsa.pub)
+            [[ "${#keys[@]}" == 1 && -f "${keys[0]}" ]]
+            key_digest=$(sha256sum -- "${keys[0]}" | cut -d ' ' -f 1)
+            printf 'key=%s\nkey_sha256=%s\n' "${keys[0]}" "$key_digest" >> "$GITHUB_OUTPUT"
+          fi
           image=$(head -n 1 "${candidate[0]}/build-environment.txt")
           jq -n --arg builder "$(git rev-parse HEAD)" \
             --arg image "$image" --argjson run "$GITHUB_RUN_ID" --argjson attempt "$GITHUB_RUN_ATTEMPT" \
@@ -459,7 +507,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: emulebb/emulebb-build-tests
-          ref: 67c176e9cd3571fd9d483c650fdffa349540dcfe
+          ref: 9f99a2ef1ff8939a6954a39fc125e0e72cb19462
           path: openwrt-harness
           persist-credentials: false
       - name: Smoke the exact OpenWrt firmware and x86_64 APK
@@ -500,6 +548,161 @@ jobs:
           overwrite: true
           path: ${{ runner.temp }}/artifacts/rust-distribution/
           if-no-files-found: error
+      - name: Prepare the same-CPU Linux guest runner
+        if: matrix.lane == 'arch' || startsWith(matrix.lane, 'alpine-')
+        id: native-guest-tools
+        env:
+          MACHINE: ${{ matrix.machine }}
+          LANE: ${{ matrix.lane }}
+        run: |
+          test "$(uname -m)" = "$MACHINE"
+          reports="$RUNNER_TEMP/recipe-guest-reports"
+          mkdir "$reports"
+          qemu=qemu-system-x86
+          if [[ "$MACHINE" == aarch64 ]]; then qemu=qemu-system-arm; fi
+          tools=("$qemu" qemu-system-common e2fsprogs acl)
+          if [[ "$LANE" == arch ]]; then tools+=(qemu-utils cloud-image-utils); else tools+=(xorriso); fi
+          sudo apt-get update -q
+          qemu_version=$(apt-cache policy "$qemu" | awk '/Candidate:/ {print $2}')
+          [[ -n "$qemu_version" && "$qemu_version" != '(none)' ]]
+          sudo apt-get install -qy --no-install-recommends "$qemu=$qemu_version" "${tools[@]:1}"
+          dpkg-query -W "${tools[@]}" > "$reports/host-tools.txt"
+          accel=tcg
+          if [[ -c /dev/kvm && ( ! -r /dev/kvm || ! -w /dev/kvm ) ]]; then
+            sudo setfacl -m "u:$(id -un):rw" /dev/kvm || ls -l /dev/kvm >&2
+          fi
+          if [[ "$MACHINE" == x86_64 ]]; then
+            [[ -r /dev/kvm && -w /dev/kvm ]]
+            accel=kvm
+          elif [[ -r /dev/kvm && -w /dev/kvm ]]; then
+            if timeout 15s qemu-system-aarch64 -machine virt,gic-version=host,accel=kvm -cpu host \
+              -S -nodefaults -nic none -display none -qmp stdio > "$reports/kvm-probe.jsonl" <<'QMP'
+          {"execute":"qmp_capabilities"}
+          {"execute":"query-kvm"}
+          {"execute":"quit"}
+          QMP
+            then
+              if jq -es 'any(.[]; .return.enabled? == true)' "$reports/kvm-probe.jsonl" >/dev/null; then accel=kvm; fi
+            fi
+          fi
+          printf 'accelerator=%s\n' "$accel" >> "$GITHUB_OUTPUT"
+          printf '%s\n' "$accel" > "$reports/accelerator.txt"
+      - name: Stage the frozen Arch cloud image and signed dependency cache
+        if: matrix.lane == 'arch'
+        env:
+          ARCH_CLOUD: Arch-Linux-x86_64-cloudimg-20261201.633489.qcow2
+          ARCH_CLOUD_SHA256: 5f4797b16fa8a3eb8a0fcb1bb14ba779e5f229122a23c605715ad43a4d57f361
+          ARCH_REPOSITORY: https://archive.archlinux.org/repos/2026/12/01
+          ARCH_IMAGE: archlinux@sha256:949ecb1661609ab7e8f6854ba03efd62792e7a796313738e94b040c095c20d91
+        run: |
+          root="$RUNNER_TEMP/native-recipe-guest"
+          mkdir -p "$root/dependencies"
+          curl --fail --location --retry 2 --output "$root/$ARCH_CLOUD" \
+            "https://geo.mirror.pkgbuild.com/images/v20261201.633489/$ARCH_CLOUD"
+          printf '%s  %s\n' "$ARCH_CLOUD_SHA256" "$root/$ARCH_CLOUD" | sha256sum --check --strict
+          docker run --rm -e ARCH_REPOSITORY "$ARCH_IMAGE" bash -e -c '
+            printf "%s\n" "[options]" "Architecture = auto" "SigLevel = Required DatabaseOptional" \
+              "[core]" "Server = $ARCH_REPOSITORY/core/os/x86_64" \
+              "[extra]" "Server = $ARCH_REPOSITORY/extra/os/x86_64" > /tmp/guest-pacman.conf
+            mkdir /tmp/guest-db
+            pacman --config /tmp/guest-pacman.conf --dbpath /tmp/guest-db -Sy >&2
+            pacman --config /tmp/guest-pacman.conf --dbpath /tmp/guest-db -Sp --print-format "%l" git binutils
+          ' > "$root/arch-dependencies.urls"
+          test -s "$root/arch-dependencies.urls"
+          cp "$root/arch-dependencies.urls" "$RUNNER_TEMP/recipe-guest-reports/"
+          while IFS= read -r url; do
+            case "$url" in
+              "$ARCH_REPOSITORY"/core/os/x86_64/*.pkg.tar.zst|"$ARCH_REPOSITORY"/extra/os/x86_64/*.pkg.tar.zst) ;;
+              *) exit 1 ;;
+            esac
+            file="${url##*/}"
+            curl --fail --location --retry 2 --output "$root/dependencies/$file" "$url"
+            curl --fail --location --retry 2 --output "$root/dependencies/$file.sig" "$url.sig"
+          done < "$root/arch-dependencies.urls"
+      - name: Stage the exact Alpine ISO and signed offline repositories
+        if: startsWith(matrix.lane, 'alpine-')
+        env:
+          MACHINE: ${{ matrix.machine }}
+          ALPINE_REPOSITORY: https://dl-cdn.alpinelinux.org/alpine/v3.24
+          ALPINE_IMAGE: alpine@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+        run: |
+          root="$RUNNER_TEMP/native-recipe-guest"
+          reports="$RUNNER_TEMP/recipe-guest-reports"
+          iso="alpine-virt-3.24.4-$MACHINE.iso"
+          case "$MACHINE" in
+            x86_64) iso_digest=157d353f8e54252cad2d9812a0d56bb7fa2231fc154a110e1d180d7480ef8b4f ;;
+            aarch64) iso_digest=cf88d8ba67389d20d9ed307366b52e487c15d7d3ee3233b62b95f709daa1d430 ;;
+            *) exit 1 ;;
+          esac
+          mkdir -p "$root/dependencies"
+          curl --fail --location --retry 2 --output "$root/$iso" "$ALPINE_REPOSITORY/releases/$MACHINE/$iso"
+          printf '%s  %s\n' "$iso_digest" "$root/$iso" | sha256sum --check --strict
+          for repo in main community; do
+            directory="$repo/$MACHINE"
+            mkdir -p "$root/dependencies/$directory"
+            curl --fail --location --retry 2 --output "$root/dependencies/$directory/APKINDEX.tar.gz" \
+              "$ALPINE_REPOSITORY/$directory/APKINDEX.tar.gz"
+            cp "$root/dependencies/$directory/APKINDEX.tar.gz" "$reports/$repo-APKINDEX.tar.gz"
+          done
+          docker run --rm --network none -v "$root/dependencies:/cache:ro" "$ALPINE_IMAGE" \
+            apk --no-network --arch "$MACHINE" --repositories-file /dev/null \
+            --repository /cache/main --repository /cache/community \
+            fetch --from repositories --recursive --url --simulate python3 git binutils ca-certificates \
+            > "$root/alpine-dependencies.urls"
+          test -s "$root/alpine-dependencies.urls"
+          sed "s|^/cache/|$ALPINE_REPOSITORY/|" "$root/alpine-dependencies.urls" > "$reports/alpine-dependencies.urls"
+          while IFS= read -r url; do
+            case "$url" in
+              "/cache/main/$MACHINE/"*.apk|"/cache/community/$MACHINE/"*.apk) ;;
+              *) exit 1 ;;
+            esac
+            relative="${url#/cache/}"
+            curl --fail --location --retry 2 --output "$root/dependencies/$relative" "$ALPINE_REPOSITORY/$relative"
+          done < "$root/alpine-dependencies.urls"
+      - name: Exercise the exact Arch or Alpine package in a full-system guest
+        if: matrix.lane == 'arch' || startsWith(matrix.lane, 'alpine-')
+        env:
+          MACHINE: ${{ matrix.machine }}
+          LANE: ${{ matrix.lane }}
+          ACCEL: ${{ steps.native-guest-tools.outputs.accelerator }}
+          CANDIDATE: ${{ steps.musl-container.outputs.directory }}
+          PACKAGE_SHA256: ${{ steps.musl-container.outputs.package_sha256 }}
+          SIGNING_KEY: ${{ steps.musl-container.outputs.key }}
+          KEY_SHA256: ${{ steps.musl-container.outputs.key_sha256 }}
+          EXPECTED_SOURCE: ${{ needs.select-release.outputs.source }}
+          EXPECTED_CHANNEL: ${{ needs.select-release.outputs.channel }}
+          EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
+          EMULEBB_WORKSPACE_OUTPUT_ROOT: ${{ runner.temp }}/recipe-guest-reports
+        working-directory: ${{ github.workspace }}/candidate-harness
+        run: |
+          root="$RUNNER_TEMP/native-recipe-guest"
+          test -s "$RUNNER_TEMP/artifacts/rust-distribution/container-package-preflight.json"
+          jq -e --arg digest "$PACKAGE_SHA256" --arg source "$EXPECTED_SOURCE" \
+            '.status == "passed" and .sourceSha == $source and .results[0].assetSha256 == $digest' \
+            "$RUNNER_TEMP/artifacts/rust-distribution/container-package-preflight.json" >/dev/null
+          common=(
+            --release-dir "$CANDIDATE" --release-version "$RELEASE_VERSION"
+            --expected-source-sha "$EXPECTED_SOURCE" --expected-channel "$EXPECTED_CHANNEL"
+            --package-sha256 "$PACKAGE_SHA256" --dependency-cache "$root/dependencies"
+            --output-directory "$EMULEBB_WORKSPACE_OUTPUT_ROOT/guest"
+          )
+          if [[ "$LANE" == arch ]]; then
+            python -B -m emule_test_harness.arch_guest_smoke "${common[@]}" \
+              --image "$root/Arch-Linux-x86_64-cloudimg-20261201.633489.qcow2"
+          else
+            python -B -m emule_test_harness.alpine_guest_smoke "${common[@]}" \
+              --arch "$MACHINE" --accel "$ACCEL" --image "$root/alpine-virt-3.24.4-$MACHINE.iso" \
+              --signing-key "$SIGNING_KEY" --signing-key-sha256 "$KEY_SHA256"
+          fi
+      - name: Retain separate full-system guest evidence
+        if: ${{ !cancelled() && (matrix.lane == 'arch' || startsWith(matrix.lane, 'alpine-')) && steps.native-guest-tools.outcome != 'skipped' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ${{ matrix.lane }}-full-system-guest-evidence
+          overwrite: true
+          path: ${{ runner.temp }}/recipe-guest-reports/
+          if-no-files-found: warn
+
 
   macos-universal2:
     needs: select-release
@@ -508,8 +711,8 @@ jobs:
     timeout-minutes: 18
     outputs:
       artifact_id: ${{ steps.retain.outputs.artifact-id }}
-      source: ${{ steps.identity.outputs.source }}
-      channel: ${{ steps.identity.outputs.channel }}
+      source: ${{ needs.select-release.outputs.source }}
+      channel: ${{ needs.select-release.outputs.channel }}
       sha256: ${{ steps.identity.outputs.sha256 }}
     env:
       RELEASE_VERSION: ${{ needs.select-release.outputs.version }}
@@ -525,22 +728,40 @@ jobs:
       - name: Download matching Intel and Apple Silicon DMGs
         env:
           GH_TOKEN: ${{ github.token }}
+          EXPECTED_SOURCE: ${{ needs.select-release.outputs.source }}
+          EXPECTED_SUMS_SHA256: ${{ needs.select-release.outputs.sums_sha256 }}
         run: |
-          gh release download "rust-v$RELEASE_VERSION" --repo "$RELEASE_REPOSITORY" --dir "$RUNNER_TEMP/distribution-input" --pattern '*macos-*.dmg' --pattern '*macos-*.dmg.manifest.json'
+          root="$RUNNER_TEMP/distribution-input"
+          gh release download "rust-v$RELEASE_VERSION" --repo "$RELEASE_REPOSITORY" --dir "$root" \
+            --pattern '*macos-*.dmg' --pattern '*macos-*.dmg.manifest.json' --pattern SHA256SUMS
+          cd "$root"
+          printf '%s  SHA256SUMS\n' "$EXPECTED_SUMS_SHA256" | shasum -a 256 --check --strict
+          for cpu in x64 arm64; do
+            package="emulebb-rust-v$RELEASE_VERSION-macos-$cpu.dmg"
+            for member in "$package" "$package.manifest.json"; do
+              digest=$(awk -v name="$member" '$2 == name {print $1}' SHA256SUMS)
+              [[ "$digest" =~ ^[0-9a-f]{64}$ ]]
+              printf '%s  %s\n' "$digest" "$member" | shasum -a 256 --check --strict
+            done
+            test "$(jq -er '.source.emulebbRust.commit' "$package.manifest.json")" = "$EXPECTED_SOURCE"
+          done
       - name: Assemble and verify the Universal2 image
         run: |
           python -m pip install PyYAML==6.0.4 pydantic==2.14.3 click==8.4.1
           python -B -c 'from pathlib import Path; import os; from emule_workspace.rust_distribution import prepare_universal_macos; root=Path(os.environ["RUNNER_TEMP"]); print(prepare_universal_macos(root, root/"distribution-input", os.environ["RELEASE_VERSION"]))'
       - name: Bind the universal DMG to its producer identity
         id: identity
+        env:
+          EXPECTED_SOURCE: ${{ needs.select-release.outputs.source }}
         run: |
           receipt=$(find "$RUNNER_TEMP/artifacts/rust-distribution" -type f -name candidate.json -print)
           test -f "$receipt"
-          source=$(jq -er '.source.emulebbRust.commit | select(test("^[0-9a-f]{40}$"))' "$receipt")
+          test "$(jq -er '.source.emulebbRust.commit' "$receipt")" = "$EXPECTED_SOURCE"
           digest=$(jq -er '.sha256 | select(test("^[0-9a-f]{64}$"))' "$receipt")
-          channel=$(jq -er '.channel | select(. == "nightly" or . == "beta" or . == "candidate")' \
-            "$RUNNER_TEMP/distribution-input/emulebb-rust-v$RELEASE_VERSION-macos-x64.dmg.manifest.json")
-          printf 'source=%s\nsha256=%s\nchannel=%s\n' "$source" "$digest" "$channel" >> "$GITHUB_OUTPUT"
+          dmg="emulebb-rust-v$RELEASE_VERSION-macos-universal2.dmg"
+          test "$(jq -er '.asset' "$receipt")" = "$dmg"
+          printf '%s  %s\n' "$digest" "$(dirname "$receipt")/$dmg" | shasum -a 256 --check --strict
+          printf 'sha256=%s\n' "$digest" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         id: retain
         with:
@@ -566,7 +787,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: emulebb/emulebb-build-tests
-          ref: 67c176e9cd3571fd9d483c650fdffa349540dcfe
+          ref: 9f99a2ef1ff8939a6954a39fc125e0e72cb19462
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
@@ -666,7 +887,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: emulebb/emulebb-build-tests
-          ref: 67c176e9cd3571fd9d483c650fdffa349540dcfe
+          ref: 9f99a2ef1ff8939a6954a39fc125e0e72cb19462
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
