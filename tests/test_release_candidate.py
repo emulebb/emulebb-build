@@ -353,6 +353,37 @@ def test_optional_distributions_publish_only_independently_qualified_lanes(
         candidate.verify_public_candidate(release_dir=release_dir, context=context, verified_candidate_sha256=_sha256(path))
 
 
+@pytest.mark.parametrize("lane", ["nas", "scoop"])
+def test_current_nightly_requires_namespaced_catalog_bound_to_exact_base(evidence, tmp_path, lane):
+    root = evidence["release_dir"]
+    context = replace(evidence["context"], channel="nightly")
+    existing = {path.name for path in root.iterdir()}
+    nightly = candidate.public_names(context)
+    for name in existing - nightly:
+        (root / name).unlink()
+    for name in nightly - existing:
+        (root / name).write_text("Synthetic nightly member", encoding="ascii")
+    evidence["refresh_root"]()
+    staging = tmp_path / "qualifications"
+    legacy = staging / lane
+    legacy.mkdir(parents=True)
+    receipt, _, _ = candidate._distribution_files(context, lane)
+    (legacy / receipt).write_text(json.dumps({
+        "origin": "github-actions",
+        "workflow": context.workflow,
+        "baseCandidateManifestSha256": "f" * 64,
+    }), encoding="utf-8")
+    digest = "a" * 64
+    result = candidate.admit_optional_distributions(root, staging, context, base_manifest_sha256=digest)
+    assert result[lane] == "no qualified artifacts"
+
+    current = staging / (candidate.DISTRIBUTION_ARTIFACT_PREFIX + lane)
+    legacy.rename(current)
+    result = candidate.admit_optional_distributions(root, staging, context, base_manifest_sha256=digest)
+    assert "exact base candidate" in result[lane]
+    assert not (root / receipt).exists()
+
+
 def test_base_distribution_stage_requires_exact_same_run_bytes(evidence, tmp_path):
     root = evidence["release_dir"]
     context = replace(evidence["context"], channel="nightly")

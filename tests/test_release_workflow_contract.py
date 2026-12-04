@@ -4,7 +4,7 @@ import pytest
 
 from emule_workspace.release_workflow_contract import (
     APK_PREFLIGHT_ARGUMENTS, APK_PREFLIGHT_CHECKOUTS, CHECKOUTS, RELEASE_PREFLIGHT_CHECKOUTS, RELEASE_PREFLIGHT_COMMAND,
-    REQUIRED_DEPENDENCIES, check_nightly,
+    RELEASE_BASE_INPUTS, REQUIRED_DEPENDENCIES, _check_distribution_jobs, check_nightly,
     check_workflow,
 )
 
@@ -60,6 +60,50 @@ def test_nightly_requires_distribution_uses_and_checkout_to_advance_together():
     workflow["jobs"]["distribution-candidates"]["with"]["builder_ref"] = "b" * 40
     with pytest.raises(RuntimeError, match="Builder checkout must use the same SHA"):
         check_nightly(workflow)
+
+
+def test_nightly_forwards_verified_prepublication_mode():
+    package = {"uses": "./.github/workflows/release.yml", "needs": ["prepare", "verify-source"],
+               "if": "${{ needs.verify-source.result == 'success' }}",
+               "with": {"source_ref": "${{ needs.prepare.outputs.sha }}", "channel": "nightly",
+                        "publish": "${{ github.event_name == 'schedule' || inputs.publish }}",
+                        "rehearse_optional_distributions": "${{ inputs.rehearse_optional_distributions || false }}"}}
+    workflow = {"jobs": {"package": package}}
+    check_nightly(workflow, prepublication_distributions=True)
+    package["with"]["publish"] = True
+    with pytest.raises(RuntimeError, match="verified rehearsal and publication inputs"):
+        check_nightly(workflow, prepublication_distributions=True)
+
+
+def test_catalog_workflows_require_same_run_base_and_read_only_permissions():
+    validator, harness = "a" * 40, "b" * 40
+    jobs = {"seal-distributions": {
+        "permissions": {"actions": "read", "contents": "read"},
+        "if": "${{ !cancelled() && needs.prepare.result == 'success' && "
+              "needs.assemble-candidate.result == 'success' && "
+              "(inputs.rehearse_optional_distributions || (inputs.channel == 'nightly' && inputs.publish)) }}",
+    }}
+    for suffix, workflow in (("distributions", "rust-distribution-candidates"),
+                             ("nas", "rust-nas-candidate"), ("scoop", "release-scoop")):
+        job = jobs[f"optional-{suffix}"] = {
+            "uses": f"emulebb/emulebb-build/.github/workflows/{workflow}.yml@{validator}",
+            "needs": ["prepare", "assemble-candidate"],
+            "if": "${{ !cancelled() && needs.assemble-candidate.result == 'success' && "
+                  "inputs.channel == 'nightly' && (inputs.publish || inputs.rehearse_optional_distributions) }}",
+            "with": {**RELEASE_BASE_INPUTS, "builder_ref": validator},
+            "permissions": {"actions": "read", "contents": "read"},
+        }
+        if suffix != "distributions":
+            job["with"]["harness_ref"] = harness
+    errors = []
+    _check_distribution_jobs(jobs, validator, harness, errors)
+    assert errors == []
+    jobs["optional-nas"]["with"]["base_candidate_artifact_id"] = "1"
+    jobs["optional-scoop"]["permissions"]["contents"] = "write"
+    _check_distribution_jobs(jobs, validator, harness, errors)
+    assert len(errors) == 2
+    assert errors[0].startswith("optional-nas:")
+    assert errors[1].startswith("optional-scoop:")
 
 
 def test_candidate_assembly_requires_the_declared_conditional_readers():

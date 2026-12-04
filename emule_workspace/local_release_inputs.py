@@ -221,7 +221,7 @@ def _check_inputs(workspace: Path, output: Path, rust_sha: str, *, local_image: 
     except RuntimeError as error:
         failures.append(str(error))
     try:
-        check_nightly(nightly)
+        check_nightly(nightly, prepublication_distributions="seal-distributions" in release["jobs"])
     except RuntimeError as error:
         failures.append(str(error))
     tooling_sha = pins["EMULEBB_TOOLING_REF"]

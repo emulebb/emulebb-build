@@ -83,6 +83,60 @@ REQUIRED_DEPENDENCIES = {
     "publish-native": {"prepare", "assemble-candidate", "publish-image"},
     "publish-nightly-channel": {"prepare", "publish-image", "publish-native"},
 }
+PUBLICATION_CONDITIONS = {
+    "publish-image": "github.event_name == 'push' || inputs.publish",
+    "publish-native": "github.event_name == 'push' || inputs.publish",
+    "publish-nightly-channel": "inputs.channel == 'nightly' && inputs.publish",
+}
+_PUBLISH_REQUEST = "!cancelled() && (github.event_name == 'push' || inputs.publish)"
+_BASE_READY = "needs.prepare.result == 'success' && needs.assemble-candidate.result == 'success'"
+SEALED_PUBLICATION_CONDITIONS = {
+    "publish-image": f"{_PUBLISH_REQUEST} && needs.prepare.result == 'success' && "
+    "needs.image-candidate.result == 'success' && needs.assemble-candidate.result == 'success' && "
+    "((inputs.channel == 'nightly' && needs.seal-distributions.result == 'success') || "
+    "(inputs.channel != 'nightly' && needs.seal-distributions.result == 'skipped'))",
+    "publish-native": f"{_PUBLISH_REQUEST} && {_BASE_READY} && needs.publish-image.result == 'success'",
+    "publish-nightly-channel": "!cancelled() && inputs.channel == 'nightly' && inputs.publish && "
+    "needs.prepare.result == 'success' && needs.publish-image.result == 'success' && "
+    "needs.publish-native.result == 'success'",
+}
+SEALED_CHECKOUTS = {**PUBLICATION, "emulebb-build-tests": HARNESS}
+RELEASE_BASE_INPUTS = {
+    "release_version": "${{ needs.prepare.outputs.release_version }}",
+    "base_candidate_artifact_id": "${{ needs.assemble-candidate.outputs.artifact_id }}",
+    "base_candidate_manifest_sha256": "${{ needs.assemble-candidate.outputs.candidate_sha256 }}",
+    "base_candidate_source_sha": "${{ needs.prepare.outputs.source_sha }}",
+}
+PRODUCTION_API28 = "${{ inputs.channel == 'nightly' && 'true' || 'false' }}"
+
+
+def _condition(job: dict) -> str:
+    return " ".join(job.get("if", "").strip().removeprefix("${{").removesuffix("}}").split())
+
+
+def _check_distribution_jobs(jobs: dict, validator: str | None, harness: str | None, errors: list[str]) -> None:
+    producers = {
+        "optional-distributions": "rust-distribution-candidates",
+        "optional-nas": "rust-nas-candidate",
+        "optional-scoop": "release-scoop",
+    }
+    for name, workflow in producers.items():
+        job = jobs.get(name, {})
+        arguments = {**RELEASE_BASE_INPUTS, "builder_ref": validator}
+        if name != "optional-distributions":
+            arguments["harness_ref"] = harness
+        if (job.get("uses") != f"emulebb/emulebb-build/.github/workflows/{workflow}.yml@{validator}"
+                or job.get("with") != arguments or job.get("permissions") != {"actions": "read", "contents": "read"}
+                or set(job.get("needs", ())) != {"prepare", "assemble-candidate"}
+                or _condition(job) != ("!cancelled() && needs.assemble-candidate.result == 'success' && "
+                                       "inputs.channel == 'nightly' && (inputs.publish || inputs.rehearse_optional_distributions)")):
+            errors.append(f"{name}: require the trusted workflow and exact same-run base candidate")
+    seal = jobs.get("seal-distributions", {})
+    if _condition(seal) != (f"!cancelled() && {_BASE_READY} && "
+                            "(inputs.rehearse_optional_distributions || (inputs.channel == 'nightly' && inputs.publish))"):
+        errors.append("seal-distributions: require successful base assembly and an eligible run")
+    if seal.get("permissions") != {"actions": "read", "contents": "read"}:
+        errors.append("seal-distributions: must be read-only")
 
 
 def has_release_preflight(workflow: dict) -> bool:
@@ -98,15 +152,16 @@ def has_apk_schema_preflight(workflow: dict) -> bool:
                for step in source.get("steps", ()))
 
 
-def _check_api28_authorities(jobs: dict, authorities: dict, errors: list[str]) -> None:
+def _check_api28_authorities(jobs: dict, authorities: dict, errors: list[str], *, production: bool) -> None:
     prepare = jobs.get("prepare", {})
     selectors = [step for step in prepare.get("steps", ()) if step.get("id") == "apk-authority"]
     for kind, legacy_pin in (("build", APK_BUILDER[1]), ("harness", APK_HARNESS[1])):
         pin = f"EMULEBB_APK_API28_{kind.upper()}_REF"
         variable = f"APK_{kind.upper()}_REF"
-        expected = "${{ inputs.android_api28_candidate && env." + pin + " || env." + legacy_pin + " }}"
+        expected = ("${{ env." + legacy_pin + " }}" if production else
+                    "${{ inputs.android_api28_candidate && env." + pin + " || env." + legacy_pin + " }}")
         output = f"{kind}_ref"
-        if (not re.fullmatch(r"[0-9a-f]{40}", str(authorities.get(pin, "")))
+        if (not production and not re.fullmatch(r"[0-9a-f]{40}", str(authorities.get(pin, "")))
                 or not re.fullmatch(r"[0-9a-f]{40}", str(authorities.get(legacy_pin, "")))
                 or prepare.get("outputs", {}).get("apk_" + output) != "${{ steps.apk-authority.outputs." + output + " }}"
                 or len(selectors) != 1 or selectors[0].get("env", {}).get(variable) != expected
@@ -131,13 +186,15 @@ def check_workflow(workflow: dict, *, require_apk_admission: bool = False,
     errors = []
     events = workflow.get("on", workflow.get(True, {}))
     authorities = workflow.get("env", {})
+    sealed = "seal-distributions" in jobs
+    production_api28 = authorities.get("EMULEBB_APK_UNIVERSAL_API28") == PRODUCTION_API28
     api28 = "android_api28_candidate" in ((events.get("workflow_call") or {}).get("inputs") or {})
     if api28:
         assembly_job = "assemble-android-api28-candidate"
         checkouts = {**checkouts, assembly_job: checkouts["android-apk-qualification"]}
         dependencies = {**dependencies, assembly_job: {
             "prepare", "android-apk-package", "android-apk-admission", "android-apk-qualification"}}
-        _check_api28_authorities(jobs, authorities, errors)
+        _check_api28_authorities(jobs, authorities, errors, production=production_api28)
     assembly = dict(CHECKOUTS["assemble-candidate"])
     assembly_steps = jobs.get("assemble-candidate", {}).get("steps", ())
     # WHY: older releases assembled APK evidence from the same Builder used
@@ -146,10 +203,19 @@ def check_workflow(workflow: dict, *, require_apk_admission: bool = False,
     if ((apk_build_ref is not None and apk_build_ref != authorities.get(VALIDATOR[1]))
             or any(step.get("with", {}).get("path") == "emulebb-apk-build" for step in assembly_steps)):
         assembly["emulebb-apk-build"] = APK_BUILDER
-    if any("rehearse_optional_distributions" in ((events.get(event) or {}).get("inputs") or {})
+    if not sealed and any("rehearse_optional_distributions" in ((events.get(event) or {}).get("inputs") or {})
            for event in ("workflow_dispatch", "workflow_call")):
         assembly["optional-release-reader"] = OPTIONAL_READER
     checkouts = {**checkouts, "assemble-candidate": assembly}
+    if sealed:
+        if not production_api28:
+            errors.append("Sealed Nightly requires the production Android API 28 authority")
+        checkouts["seal-distributions"] = SEALED_CHECKOUTS
+        dependencies = {**dependencies,
+                        "seal-distributions": {"prepare", "assemble-candidate", "optional-distributions",
+                                               "optional-fedora", "optional-nas", "optional-scoop"},
+                        "publish-image": dependencies["publish-image"] | {"seal-distributions"}}
+        _check_distribution_jobs(jobs, authorities.get(VALIDATOR[1]), authorities.get(HARNESS[1]), errors)
     pin_names = {pin for roles in checkouts.values() for _, pin in roles.values()}
     for path in ASSEMBLY_CONDITIONS:
         if path not in assembly:
@@ -222,7 +288,18 @@ def check_workflow(workflow: dict, *, require_apk_admission: bool = False,
     matrix = jobs.get("android-apk-qualification", {}).get("strategy", {}).get("matrix")
     modern_images = [f"apk{api}" for api in range(31, 38)]
     expected_images = modern_images
-    if api28:
+    if production_api28:
+        expected_images = [f"apk{api}" for api in range(28, 38)]
+        for name, command in (
+            ("android-apk-package", "package-rust-android-apk-ci"),
+            ("android-apk-admission", "tools/check_release_apk.py"),
+            ("android-apk-qualification", "qualify-rust-android-apk-ci"),
+            ("assemble-candidate", "assemble-rust-android-apk-evidence-ci"),
+        ):
+            if not any(command in step.get("run", "") and "--universal-api28" in step["run"]
+                       for step in jobs.get(name, {}).get("steps", ())):
+                errors.append(f"{name}: the ordinary Nightly must use Android API 28 qualification")
+    elif api28:
         expanded = [f"apk{api}" for api in range(28, 38)]
         modern_json = json.dumps(modern_images, separators=(",", ":"))
         expanded_json = json.dumps(expanded, separators=(",", ":"))
@@ -230,13 +307,9 @@ def check_workflow(workflow: dict, *, require_apk_admission: bool = False,
                            f"'{expanded_json}' || '{modern_json}'" + ") }}")
     if matrix != {"image": expected_images}:
         errors.append("android-apk-qualification: expected every Android API 31 through 37")
-    for name, condition in {
-        "publish-image": "github.event_name == 'push' || inputs.publish",
-        "publish-native": "github.event_name == 'push' || inputs.publish",
-        "publish-nightly-channel": "inputs.channel == 'nightly' && inputs.publish",
-    }.items():
-        actual = jobs.get(name, {}).get("if", "").removeprefix("${{").removesuffix("}}").strip()
-        if " ".join(actual.split()) != condition:
+    publication_conditions = SEALED_PUBLICATION_CONDITIONS if sealed else PUBLICATION_CONDITIONS
+    for name, condition in publication_conditions.items():
+        if _condition(jobs.get(name, {})) != condition:
             errors.append(f"{name}: publication condition differs from the reviewed release condition")
     if events.get("push") != {"tags": ["rust-v*"]}:
         errors.append("release push trigger must be limited to rust-v tags")
@@ -253,7 +326,7 @@ def _matches_preflight(step: dict, expected: list[str]) -> bool:
             and step.get("env", {}).get("EXPECTED_SOURCE_SHA") == "${{ needs.prepare.outputs.source_sha }}")
 
 
-def check_nightly(workflow: dict) -> None:
+def check_nightly(workflow: dict, *, prepublication_distributions: bool = False) -> None:
     """Bind optional distribution's implementation and declared checkout to the same SHA."""
     jobs = workflow.get("jobs", {})
     package = jobs.get("package", {})
@@ -262,6 +335,16 @@ def check_nightly(workflow: dict) -> None:
             or package.get("with", {}).get("source_ref") != "${{ needs.prepare.outputs.sha }}"
             or not {"prepare", "verify-source"}.issubset(package.get("needs", ()))):
         raise RuntimeError("Nightly must call the release workflow with the actual verified source SHA")
+    if prepublication_distributions:
+        if "distribution-candidates" in jobs:
+            raise RuntimeError("Nightly must qualify distributions inside the release workflow")
+        inputs = package["with"]
+        if (inputs.get("channel") != "nightly"
+                or inputs.get("publish") != "${{ github.event_name == 'schedule' || inputs.publish }}"
+                or inputs.get("rehearse_optional_distributions") != "${{ inputs.rehearse_optional_distributions || false }}"
+                or "needs.verify-source.result == 'success'" not in _condition(package)):
+            raise RuntimeError("Nightly must forward verified rehearsal and publication inputs")
+        return
     pattern = r"emulebb/emulebb-build/\.github/workflows/rust-distribution-candidates\.yml@([0-9a-f]{40})"
     ref = re.fullmatch(pattern, candidates.get("uses", ""))
     if ref is None or ref[1] != candidates.get("with", {}).get("builder_ref"):

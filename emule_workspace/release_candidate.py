@@ -42,6 +42,9 @@ _MUSL_RECIPE_HARNESS = "c9b3f413a18780e62d0f385d23d39d08528e509b"
 _FEDORA_ARCHITECTURES = {"x86_64": "amd64", "aarch64": "arm64"}
 _FEDORA_CHECKS = ("dnf-install", "authenticated-webui", "verified-transfer", "clean-shutdown", "remove-preserves-profile")
 _FEDORA_LANES = {f"fedora-{architecture}": architecture for architecture in _FEDORA_ARCHITECTURES}
+_SAME_RUN_CATALOGS = {"nas", "scoop"}
+_SCOOP_NATIVE_CHECKS = ("install", "external-profile", "daemon-start", "authenticated-rest", "webui",
+                        "graceful-stop", "remove-preserves-profile")
 OPTIONAL_DISTRIBUTION_CHECKS = {
     "fedora": _FEDORA_CHECKS,
     **dict.fromkeys(_FEDORA_LANES, _FEDORA_CHECKS),
@@ -782,7 +785,19 @@ def _distribution_evidence(root: Path, core: Path, context: CandidateContext, la
     receipt, inputs, files = _distribution_files(context, lane)
     data = _read(_regular_artifact(root, receipt))
     _hosted(data, context, f"{lane} distribution")
+    catalog_base = data.get("baseCandidateManifestSha256")
+    same_run_catalog = lane in _SAME_RUN_CATALOGS and (
+        base_manifest_sha256 is not None or "baseCandidateManifestSha256" in data
+    )
+    required_checks = OPTIONAL_DISTRIBUTION_CHECKS[lane]
     harness_sha = data.get("harnessSha") if lane in _NEW_DISTRIBUTIONS else context.source["emulebbBuildTests"]
+    if same_run_catalog:
+        if (context.channel != "nightly" or not isinstance(catalog_base, str) or HASH.fullmatch(catalog_base) is None
+                or base_manifest_sha256 is not None and catalog_base != base_manifest_sha256):
+            raise RuntimeError(f"{lane} distribution does not match the exact base candidate")
+        files.update(_distribution_smoke_name(context, lane, arch) for arch in inputs)
+        if lane == "scoop":
+            required_checks = _SCOOP_NATIVE_CHECKS
     if lane in _NEW_DISTRIBUTIONS:
         if (context.channel != "nightly" or not isinstance(data.get("baseCandidateManifestSha256"), str)
                 or HASH.fullmatch(data["baseCandidateManifestSha256"]) is None
@@ -802,7 +817,7 @@ def _distribution_evidence(root: Path, core: Path, context: CandidateContext, la
         _fields(_object(checks[arch], f"{lane}/{arch} proof"), {
             "status": "passed", "inputDigest": input_digest,
             "assetSha256": _sha256(_regular_artifact(root, output_name)),
-            "checks": list(OPTIONAL_DISTRIBUTION_CHECKS[lane]), "runtimeExecution": "native",
+            "checks": list(required_checks), "runtimeExecution": "native",
         }, f"{lane}/{arch} proof")
         if lane == "fedora" or lane in _FEDORA_LANES:
             _verify_fedora_distribution(root, core, context, arch, input_name, output_name)
@@ -810,6 +825,14 @@ def _distribution_evidence(root: Path, core: Path, context: CandidateContext, la
             _verify_musl_recipe_distribution(root, core, context, lane, input_name, output_name, harness_sha)
         elif lane in _NEW_DISTRIBUTIONS:
             _verify_new_distribution(root, core, context, lane, arch, input_name, output_name, harness_sha)
+    if same_run_catalog and lane == "nas":
+        from .nas_distribution import verify_nas_distribution
+
+        verify_nas_distribution(root, core, context, base_manifest_sha256=catalog_base)
+    if same_run_catalog and lane == "scoop":
+        from .scoop_distribution import verify_scoop_distribution
+
+        verify_scoop_distribution(root, core, context, base_manifest_sha256=catalog_base)
     expected = [_record(_regular_artifact(root, name)) for name in sorted(files)]
     _same(data.get("artifacts"), expected, f"{lane} distribution artifact inventory")
     return {"receipt": receipt, "artifacts": expected}, files | {receipt}
@@ -889,8 +912,9 @@ def admit_optional_distributions(release_dir: Path, proof_dir: Path, context: Ca
     temporary_sums = None
     try:
         for lane in OPTIONAL_DISTRIBUTION_CHECKS:
+            same_run_catalog = lane in _SAME_RUN_CATALOGS and base_manifest_sha256 is not None
             prefix = "emulebb-rust-qualified-" if lane in _FEDORA_LANES else (
-                DISTRIBUTION_ARTIFACT_PREFIX if lane in _NEW_DISTRIBUTIONS else ""
+                DISTRIBUTION_ARTIFACT_PREFIX if lane in _NEW_DISTRIBUTIONS or same_run_catalog else ""
             )
             incoming = proof_dir / (prefix + lane)
             if not incoming.exists():
