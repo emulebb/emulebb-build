@@ -145,6 +145,118 @@ def test_distribution_uses_only_selected_assembly(tmp_path, monkeypatch, version
         rust_distribution.prepare_release_distribution(tmp_path, release_dir, digest, "scoop", None)
 
 
+@pytest.fixture
+def catalog_assembly(tmp_path):
+    directory = tmp_path / "catalog-inputs"
+    directory.mkdir()
+    return directory
+
+
+def _write_catalog_assembly(directory, lane, fault=None):
+    from emule_workspace.release_candidate import CANDIDATE_FORMAT_VERSION
+
+    source = "abcdef1" + "0" * 33
+    stem = f"emulebb-rust-v{VERSION}"
+    platforms = ("macos-x64", "macos-arm64") if lane == "homebrew" else ("linux-amd64-musl", "linux-arm64-musl")
+    for platform_name in platforms:
+        asset = directory / (stem + "-" + platform_name + (".dmg" if lane == "homebrew" else ".tar.zst"))
+        asset.write_bytes(platform_name.encode("ascii"))
+        sbom = directory / (asset.name.removesuffix(".tar.zst") + ".sbom.spdx.json")
+        sbom.write_bytes(b'{"spdxVersion":"SPDX-2.3"}')
+        metadata = {
+            "asset": asset.name, "sha256": rust_distribution._sha256(asset), "version": VERSION,
+            "schema": "emulebb.rust.package/2", "sourceDirty": False, "platform": platform_name,
+            "source": {"emulebbRust": {"commit": source}},
+            "sbom": sbom.name, "sbomSha256": rust_distribution._sha256(sbom),
+        }
+        if lane == "homebrew":
+            metadata.update(signed=False, notarized=False)
+        else:
+            cpu = "x86_64" if "-amd64-" in platform_name else "aarch64"
+            metadata.update(libc="musl", target=f"{cpu}-unknown-linux-musl", files={
+                f"emulebb-rust/{name}": "a" * 64 for name in (
+                    "emulebb-rust", "LICENSE", "emulebb-rust-settings.toml", "webui/index.html",
+                    "webui/assets/index.js", "licenses/native.txt",
+                )
+            })
+        if platform_name == platforms[-1]:
+            if fault == "source":
+                metadata["source"]["emulebbRust"]["commit"] = "b" * 40
+            elif fault == "platform":
+                metadata["platform"] = platforms[0]
+            elif fault == "sbom":
+                metadata["sbomSha256"] = "b" * 64
+            elif fault == "layout":
+                del metadata["files"]["emulebb-rust/webui/assets/index.js"]
+            elif fault == "target":
+                metadata["target"] = "x86_64-unknown-linux-musl"
+            elif fault == "signing":
+                del metadata["notarized"]
+        asset.with_name(asset.name + ".manifest.json").write_text(json.dumps(metadata), encoding="utf-8")
+
+    manifest = directory / f"{stem}-candidate-manifest.json"
+    manifest.write_text(json.dumps({
+        "releaseVersion": VERSION, "source": {"emulebbRust": source}, "channel": "nightly",
+        "formatVersion": CANDIDATE_FORMAT_VERSION,
+        "artifacts": [
+            {"name": path.name, "sha256": rust_distribution._sha256(path), "sizeBytes": path.stat().st_size}
+            for path in sorted(directory.iterdir())
+        ],
+    }), encoding="utf-8")
+    if fault == "bytes":
+        asset.write_bytes(b"changed")
+    elif fault == "missing":
+        sbom.unlink()
+    return rust_distribution._sha256(manifest)
+
+
+@pytest.mark.parametrize("lane", ["homebrew", "aur"])
+def test_catalog_stages_exact_deterministic_recipes(tmp_path, catalog_assembly, lane):
+    candidate = _write_catalog_assembly(catalog_assembly, lane)
+    folders = [rust_distribution.prepare_release_distribution(tmp_path, catalog_assembly, candidate, lane, None)
+               for _ in range(2)]
+    artifacts = [{path.name: path.read_bytes() for path in folder.iterdir()} for folder in folders]
+    assert artifacts[0] == artifacts[1]
+    receipt = json.loads(artifacts[0]["distribution.json"])
+    assert receipt["candidateSha256"] == candidate and receipt["status"] == "candidate"
+    for payload in receipt["payloads"]:
+        assert payload["url"].endswith(f"/rust-v{VERSION}/{payload['asset']}")
+        for path_key, digest_key in (("asset", "sha256"), ("manifest", "manifestSha256"), ("sbom", "sbomSha256")):
+            assert payload[digest_key] == rust_distribution._sha256(catalog_assembly / payload[path_key])
+    if lane == "homebrew":
+        intel, arm = receipt["payloads"]
+        cask = artifacts[0]["emulebb-rust-nightly.rb"].decode()
+        assert 'app "eMuleBB Rust.app"' in cask
+        assert f'sha256 arm: "{arm["sha256"]}"' in cask and f'intel: "{intel["sha256"]}"' in cask
+        assert all(payload["notarized"] is False for payload in receipt["payloads"])
+    else:
+        recipe = artifacts[0]["PKGBUILD"].decode()
+        srcinfo = artifacts[0][".SRCINFO"].decode()
+        for payload in receipt["payloads"]:
+            cpu = payload["architecture"]
+            assert f"source_{cpu}=({payload['url']})" in recipe
+            assert f"\tsha256sums_{cpu} = {payload['sha256']}" in srcinfo
+        assert rust_distribution._MUSL_PACKAGE_RECIPE in recipe
+        assert "systemctl" not in recipe
+
+
+@pytest.mark.parametrize(("lane", "fault", "message"), [
+    ("homebrew", "source", "wrong source or platform"),
+    ("homebrew", "platform", "wrong source or platform"),
+    ("homebrew", "signing", "explicit signing"),
+    ("homebrew", "bytes", "inventory does not match"),
+    ("aur", "sbom", "SBOM differs"),
+    ("aur", "missing", "inventory does not match"),
+    ("aur", "layout", "matching static daemon"),
+    ("aur", "target", "matching static daemon"),
+])
+def test_catalog_rejects_unrelated_material_before_staging(tmp_path, catalog_assembly, lane, fault, message):
+    candidate = _write_catalog_assembly(catalog_assembly, lane, fault)
+    with pytest.raises(ValueError, match=message):
+        rust_distribution.prepare_release_distribution(tmp_path, catalog_assembly, candidate, lane, None)
+    assert not (tmp_path / "artifacts").exists()
+
+
 def test_macos_deployment_target_accepts_legacy_and_current_load_commands():
     legacy = "Load command 9\n      cmd LC_VERSION_MIN_MACOSX\n  cmdsize 16\n  version 10.12\n      sdk 15.5\n"
     current = "Load command 9\n      cmd LC_BUILD_VERSION\n platform MACOS\n    minos 11.0\n      sdk 15.5\n"

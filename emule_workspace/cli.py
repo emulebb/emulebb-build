@@ -2737,7 +2737,7 @@ def prepare_rust_nas_template(*, release_version: str, image: str, workspace_opt
 @main.command("prepare-rust-release-distribution")
 @click.option("--release-dir", required=True, type=click.Path(path_type=Path, exists=True, file_okay=False))
 @click.option("--candidate-sha256", required=True, help="Digest of the verified release candidate manifest.")
-@click.option("--lane", required=True, type=click.Choice(["scoop", "fedora", "nas"]))
+@click.option("--lane", required=True, type=click.Choice(["scoop", "fedora", "nas", "homebrew", "aur"]))
 @click.option("--architecture", type=click.Choice(["x86_64", "aarch64"]), help="Native Fedora architecture.")
 @_common_options
 def prepare_rust_release_distribution(
