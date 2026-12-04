@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from itertools import chain
+import json
 import re
 import shlex
 
@@ -16,6 +17,7 @@ VALIDATOR = ("emulebb-build", "EMULEBB_RELEASE_VALIDATOR_REF")
 APK_BUILDER = ("emulebb-build", "EMULEBB_APK_BUILD_REF")
 HARNESS = ("emulebb-build-tests", "EMULEBB_BUILD_TESTS_REF")
 APK_HARNESS = ("emulebb-build-tests", "EMULEBB_APK_BUILD_TESTS_REF")
+APK_SELECTED_REFS = {APK_BUILDER[1]: "apk_build_ref", APK_HARNESS[1]: "apk_harness_ref"}
 TOOLING = ("emulebb-tooling", "EMULEBB_TOOLING_REF")
 OPTIONAL_READER = ("emulebb-build", "EMULEBB_OPTIONAL_REHEARSAL_BUILDER_REF")
 ASSEMBLY_CONDITIONS = {
@@ -96,6 +98,22 @@ def has_apk_schema_preflight(workflow: dict) -> bool:
                for step in source.get("steps", ()))
 
 
+def _check_api28_authorities(jobs: dict, authorities: dict, errors: list[str]) -> None:
+    prepare = jobs.get("prepare", {})
+    selectors = [step for step in prepare.get("steps", ()) if step.get("id") == "apk-authority"]
+    for kind, legacy_pin in (("build", APK_BUILDER[1]), ("harness", APK_HARNESS[1])):
+        pin = f"EMULEBB_APK_API28_{kind.upper()}_REF"
+        variable = f"APK_{kind.upper()}_REF"
+        expected = "${{ inputs.android_api28_candidate && env." + pin + " || env." + legacy_pin + " }}"
+        output = f"{kind}_ref"
+        if (not re.fullmatch(r"[0-9a-f]{40}", str(authorities.get(pin, "")))
+                or not re.fullmatch(r"[0-9a-f]{40}", str(authorities.get(legacy_pin, "")))
+                or prepare.get("outputs", {}).get("apk_" + output) != "${{ steps.apk-authority.outputs." + output + " }}"
+                or len(selectors) != 1 or selectors[0].get("env", {}).get(variable) != expected
+                or selectors[0].get("if") or selectors[0].get("continue-on-error")):
+            errors.append(f"prepare: API 28 APK requires its explicit immutable {kind} authority")
+
+
 def check_workflow(workflow: dict, *, require_apk_admission: bool = False,
                    require_release_preflight: bool = False, require_apk_schema_preflight: bool = False) -> None:
     """Require each support checkout to consume its intended immutable pin."""
@@ -113,6 +131,13 @@ def check_workflow(workflow: dict, *, require_apk_admission: bool = False,
     errors = []
     events = workflow.get("on", workflow.get(True, {}))
     authorities = workflow.get("env", {})
+    api28 = "android_api28_candidate" in ((events.get("workflow_call") or {}).get("inputs") or {})
+    if api28:
+        assembly_job = "assemble-android-api28-candidate"
+        checkouts = {**checkouts, assembly_job: checkouts["android-apk-qualification"]}
+        dependencies = {**dependencies, assembly_job: {
+            "prepare", "android-apk-package", "android-apk-admission", "android-apk-qualification"}}
+        _check_api28_authorities(jobs, authorities, errors)
     assembly = dict(CHECKOUTS["assemble-candidate"])
     assembly_steps = jobs.get("assemble-candidate", {}).get("steps", ())
     # WHY: older releases assembled APK evidence from the same Builder used
@@ -139,6 +164,9 @@ def check_workflow(workflow: dict, *, require_apk_admission: bool = False,
         if apk_preflight:
             expected_checkouts.update(APK_PREFLIGHT_CHECKOUTS)
             expected_command.extend(APK_PREFLIGHT_ARGUMENTS)
+            if api28:
+                replacements = {"$EMULEBB_APK_BUILD_REF": "$APK_BUILD_REF", "$EMULEBB_APK_BUILD_TESTS_REF": "$APK_HARNESS_REF"}
+                expected_command = [replacements.get(item, item) for item in expected_command]
         checkouts = {**checkouts, "verify-source": expected_checkouts}
         dependencies = {**dependencies, "verify-source": {"prepare"}}
         pin_names.add("EMULEBB_LINUX_PREPARED_IMAGE")
@@ -147,6 +175,11 @@ def check_workflow(workflow: dict, *, require_apk_admission: bool = False,
         if (source.get("if") or source.get("continue-on-error") or len(commands) != 1
                 or not _matches_preflight(commands[0], expected_command)):
             errors.append("verify-source: must run the exact release input gate before packaging")
+        elif api28 and any(commands[0].get("env", {}).get(name) != "${{ needs.prepare.outputs." + output + " }}"
+                for name, output in (("APK_BUILD_REF", "apk_build_ref"), ("APK_HARNESS_REF", "apk_harness_ref"))):
+            errors.append("verify-source: must use the selected APK authorities for preflight")
+    selected_jobs = {"verify-source", "android-apk-package", "android-apk-admission",
+                     "android-apk-qualification", "assemble-android-api28-candidate"}
     for name, job in jobs.items():
         steps = job.get("steps", ())
         expected = checkouts.get(name, {})
@@ -163,7 +196,10 @@ def check_workflow(workflow: dict, *, require_apk_admission: bool = False,
                 continue
             found.add(path)
             repo, pin = expected[path]
-            if options["repository"] != f"emulebb/{repo}" or options.get("ref") != "${{ env." + pin + " }}":
+            ref = "${{ env." + pin + " }}"
+            if api28 and name in selected_jobs and pin in APK_SELECTED_REFS:
+                ref = "${{ needs.prepare.outputs." + APK_SELECTED_REFS[pin] + " }}"
+            if options["repository"] != f"emulebb/{repo}" or options.get("ref") != ref:
                 errors.append(f"{name}: {path} must check out emulebb/{repo} at {pin}")
             if name == "verify-source" and (step.get("if") or step.get("continue-on-error")
                                             or options.get("persist-credentials") is not False):
@@ -184,7 +220,15 @@ def check_workflow(workflow: dict, *, require_apk_admission: bool = False,
         if missing:
             errors.append(f"{name}: missing dependencies {', '.join(sorted(missing))}")
     matrix = jobs.get("android-apk-qualification", {}).get("strategy", {}).get("matrix")
-    if matrix != {"image": [f"apk{api}" for api in range(31, 38)]}:
+    modern_images = [f"apk{api}" for api in range(31, 38)]
+    expected_images = modern_images
+    if api28:
+        expanded = [f"apk{api}" for api in range(28, 38)]
+        modern_json = json.dumps(modern_images, separators=(",", ":"))
+        expanded_json = json.dumps(expanded, separators=(",", ":"))
+        expected_images = ("${{ fromJSON(inputs.android_api28_candidate && "
+                           f"'{expanded_json}' || '{modern_json}'" + ") }}")
+    if matrix != {"image": expected_images}:
         errors.append("android-apk-qualification: expected every Android API 31 through 37")
     for name, condition in {
         "publish-image": "github.event_name == 'push' || inputs.publish",

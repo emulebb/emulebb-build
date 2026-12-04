@@ -887,7 +887,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: emulebb/emulebb-build-tests
-          ref: 9f99a2ef1ff8939a6954a39fc125e0e72cb19462
+          ref: 69a219b74ec3bbd9ff8cedbdcd0e32999328eac5
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:

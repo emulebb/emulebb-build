@@ -465,8 +465,10 @@ define Build/Compile
 endef
 
 define Package/emulebb-rust/install
-	$(INSTALL_DIR) $(1)/usr/lib/emulebb-rust $(1)/usr/share/licenses/emulebb-rust
+	$(INSTALL_DIR) $(1)/usr/bin $(1)/usr/lib/emulebb-rust $(1)/usr/share/licenses/emulebb-rust
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/emulebb-rust $(1)/usr/lib/emulebb-rust/
+	printf '%s\\n' '#!/bin/sh' 'exec /usr/lib/emulebb-rust/emulebb-rust "$$$$@"' > $(1)/usr/bin/emulebb-rust
+	chmod 0755 $(1)/usr/bin/emulebb-rust
 	$(INSTALL_DATA) $(PKG_BUILD_DIR)/emulebb-rust-settings.toml $(1)/usr/lib/emulebb-rust/
 	$(CP) $(PKG_BUILD_DIR)/webui $(1)/usr/lib/emulebb-rust/
 	$(INSTALL_DATA) $(PKG_BUILD_DIR)/LICENSE $(1)/usr/share/licenses/emulebb-rust/
