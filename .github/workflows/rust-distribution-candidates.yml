@@ -40,7 +40,7 @@ permissions:
 env:
   RELEASE_REPOSITORY: emulebb/emulebb-rust
   # Integration advances this pin to the reviewed ARM64 and x64 readiness harness revision.
-  P2P_SMOKE_HARNESS_SHA: 7e05c37acd4b29353477c488fa369c2be48c8742
+  P2P_SMOKE_HARNESS_SHA: 23f3db86cee4724bfed3ca2e83da0c7cfd42374b
 jobs:
   retained-linux-smoke:
     name: Retained Linux package smoke (${{ matrix.machine }})
