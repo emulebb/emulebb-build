@@ -378,7 +378,7 @@ def test_base_distribution_stage_requires_exact_same_run_bytes(evidence, tmp_pat
 
 
 @pytest.mark.parametrize("lane", ["openwrt", "openwrt-arm64", "macos-universal2"])
-def test_qualified_package_is_bound_to_native_receipts_and_base_bytes(evidence, tmp_path, lane):
+def test_qualified_package_is_bound_to_native_receipts_and_base_bytes(evidence, tmp_path, monkeypatch, lane):
     root = evidence["release_dir"]
     context = replace(evidence["context"], channel="nightly")
     manifest = candidate.candidate_path(root, context)
@@ -435,6 +435,24 @@ def test_qualified_package_is_bound_to_native_receipts_and_base_bytes(evidence, 
     path = candidate.write_qualified_distribution(output, root, **options)
     assert path.name == receipt_name
     assert candidate._distribution_evidence(output, root, context, lane)[1] == assets | {receipt_name}
+    if lane == "openwrt":
+        root.rename(tmp_path / "base-distribution-linux")
+        workflow_input = tmp_path / "artifacts/rust-distribution"
+        workflow_input.mkdir(parents=True)
+        (workflow_input / asset).write_bytes(package.read_bytes())
+        (workflow_input / "openwrt-smoke.json").write_bytes(proofs["x86_64"].read_bytes())
+        for key, value in {
+            "GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY": context.workflow["repository"],
+            "GITHUB_RUN_ID": context.workflow["runId"], "GITHUB_RUN_ATTEMPT": context.workflow["runAttempt"],
+            "GITHUB_WORKFLOW_SHA": context.workflow["workflowSha"],
+        }.items():
+            monkeypatch.setenv(key, value)
+        staged = candidate.stage_workflow_distribution(
+            tmp_path, lane, version=VERSION, source=source, digest=options["digest"], harness_sha=harness,
+        )
+        assert staged == tmp_path / "qualified-distribution" / output.name / receipt_name
+        assert staged.read_bytes() == path.read_bytes()
+        (tmp_path / "base-distribution-linux").rename(root)
     with pytest.raises(RuntimeError, match="matching base candidate"):
         candidate._distribution_evidence(output, root, context, lane, base_manifest_sha256="0" * 64)
     del proofs[next(iter(proofs))]

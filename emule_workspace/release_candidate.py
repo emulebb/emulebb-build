@@ -652,7 +652,9 @@ def stage_workflow_distribution(root: Path, lane: str, *, version: str, source: 
             candidate = root / "artifacts/rust-distribution"
             proofs = {"x86_64": candidate / "openwrt-smoke.json"}
         package, = candidate.glob("emulebb-rust-*.apk")
-    return write_qualified_distribution(root / "qualified-distribution", core, lane=lane, version=version,
+    # WHY: the artifact downloader flattens a single match. Store the lane in the archive.
+    destination = root / "qualified-distribution" / (DISTRIBUTION_ARTIFACT_PREFIX + lane)
+    return write_qualified_distribution(destination, core, lane=lane, version=version,
                                         source=source, digest=digest, workflow=origin["workflow"],
                                         harness_sha=harness_sha, package=package, proofs=proofs,
                                         package_manifest=manifest, signing_key=signing_key)
