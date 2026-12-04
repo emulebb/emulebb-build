@@ -83,7 +83,7 @@ def test_catalog_workflows_require_same_run_base_and_read_only_permissions():
               "needs.assemble-candidate.result == 'success' && "
               "(inputs.rehearse_optional_distributions || (inputs.channel == 'nightly' && inputs.publish)) }}",
     }}
-    for suffix, workflow in (("distributions", "rust-distribution-candidates"),
+    for suffix, workflow in (("distributions", "rust-distribution-qualification"),
                              ("nas", "rust-nas-candidate"), ("scoop", "release-scoop")):
         job = jobs[f"optional-{suffix}"] = {
             "uses": f"emulebb/emulebb-build/.github/workflows/{workflow}.yml@{validator}",

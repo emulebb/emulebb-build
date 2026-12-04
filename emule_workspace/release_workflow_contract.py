@@ -116,7 +116,7 @@ def _condition(job: dict) -> str:
 
 def _check_distribution_jobs(jobs: dict, validator: str | None, harness: str | None, errors: list[str]) -> None:
     producers = {
-        "optional-distributions": "rust-distribution-candidates",
+        "optional-distributions": "rust-distribution-qualification",
         "optional-nas": "rust-nas-candidate",
         "optional-scoop": "release-scoop",
     }
