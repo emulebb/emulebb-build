@@ -78,6 +78,22 @@ def test_pinned_aapt2_badging_uses_explicit_min_sdk_version_field():
         apk.audit_badging(text + "minSdkVersion:'31'\n", version=version, version_code=1)
 
 
+def test_api28_armv7_badging_requires_explicit_development_bounds():
+    text = ("package: name='org.emulebb.android' versionName='0.1.0' versionCode='1'\n"
+            "minSdkVersion:'28'\ntargetSdkVersion:'37'\nnative-code: 'armeabi-v7a'\n")
+    apk.audit_badging(text, version="0.1.0", version_code=1, abis=("armeabi-v7a",), min_sdk=28)
+    with pytest.raises(RuntimeError, match="SDK bounds"):
+        apk.audit_badging(text, version="0.1.0", version_code=1)
+    with pytest.raises(RuntimeError, match="native ABIs"):
+        apk.audit_badging(text, version="0.1.0", version_code=1, min_sdk=28)
+
+
+def test_api28_development_mode_cannot_produce_a_release():
+    with pytest.raises(ValueError, match="requires a debug APK"):
+        apk.package_apk(SimpleNamespace(), release_version="0.1.0-beta.2.nightly.20261113.gaaaaaaa",
+                        channel="nightly", expected_source_sha="a" * 40, version_code=1, tv_development=True)
+
+
 def test_missing_release_signing_fails_before_build(monkeypatch):
     for name in apk.SIGNING_ENV:
         monkeypatch.delenv(name, raising=False)

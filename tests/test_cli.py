@@ -58,23 +58,24 @@ def test_managed_debug_smoke_rejects_changed_manifest_before_boot(tmp_path):
     assert not report.parent.exists()
 
 
-def test_managed_debug_smoke_uses_existing_emulator_defaults(tmp_path, monkeypatch):
+@pytest.mark.parametrize("image,min_sdk,api,page_size", [("apk37", 31, 37, 16384), ("min", 28, 28, 4096)])
+def test_managed_debug_smoke_selects_reviewed_emulator_and_manifest(tmp_path, monkeypatch, image, min_sdk, api, page_size):
     from contextlib import contextmanager
     import json
     from emule_workspace import android_debug_smoke as smoke
 
     manifest = tmp_path / "apk.manifest.json"
     manifest.write_text(json.dumps({"buildIdentity": {"sourceRevision": "a" * 40},
-                                    "signerSha256": "b" * 64, "debug": True, "abis": ["x86_64"]}),
+                                    "signerSha256": "b" * 64, "debug": True, "abis": ["x86_64"], "minSdk": min_sdk}),
                         encoding="utf-8")
     report = tmp_path / "reports/smoke.json"
-    facts = {"api": 37, "pageSizeBytes": 16384, "systemImageFingerprint": "system/image",
+    facts = {"api": api, "pageSizeBytes": page_size, "systemImageFingerprint": "system/image",
              "emulatorVersion": "36.1.2", "accelerator": "accelerated"}
 
     @contextmanager
     def owned(**options):
         assert (options["avd"], options["expected_api"], options["expected_page_size"]) == (
-            "emulebb-smoke-x64", 37, 16384,
+            "emulebb-smoke-x64", api, page_size,
         )
         assert options["directory"] == report.parent
         options["directory"].mkdir()
@@ -84,12 +85,13 @@ def test_managed_debug_smoke_uses_existing_emulator_defaults(tmp_path, monkeypat
         assert environment == {}
         assert (inputs["abi"], inputs["serial"], inputs["server_port"]) == ("x86_64", "emulator-5580", 49153)
         assert inputs["manifest"] == manifest and inputs["report"] == report
+        assert inputs.get("min_sdk", 31) == min_sdk
 
     monkeypatch.setattr(smoke, "owned_emulator", owned)
     monkeypatch.setattr(smoke, "run_smoke", run)
     assert smoke.boot_and_smoke(tmp_path / "harness", output=tmp_path, sdk=tmp_path / "sdk",
                                 user_home=tmp_path / "user", avd_home=tmp_path / "user/avd",
-                                manifest=manifest, report=report) == report
+                                manifest=manifest, report=report, image=image) == report
     assert json.loads(report.with_name("emulator.json").read_bytes()) == facts
 
 

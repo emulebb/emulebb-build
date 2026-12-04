@@ -361,6 +361,9 @@ def prepare_universal_macos(output: Path, release_dir: Path, version: str) -> Pa
     return destination
 
 
+_MUSL_RECIPE_LAUNCHER = '#!/bin/sh\nexec /usr/lib/emulebb-rust/emulebb-rust "$@"\n'
+
+
 def prepare_musl_recipes(output: Path, release_dir: Path, version: str, arch: str) -> Path:
     """Stage Arch and Alpine recipes for a checksum-bound static Linux payload."""
     from .release import _is_release_version
@@ -387,7 +390,7 @@ sha256sums=('{digest}')
   install -Dm644 "$srcdir/emulebb-rust/LICENSE" "$pkgdir/usr/share/licenses/emulebb-rust/LICENSE"
   cp -R "$srcdir/emulebb-rust/licenses/." "$pkgdir/usr/share/licenses/emulebb-rust"
   install -d "$pkgdir/usr/bin"
-  printf '%s\\n' '#!/bin/sh' 'exec /usr/lib/emulebb-rust/emulebb-rust "$@"' > "$pkgdir/usr/bin/emulebb-rust"
+  printf '%s\\n' """ + " ".join(f"'{line}'" for line in _MUSL_RECIPE_LAUNCHER.splitlines()) + """ > "$pkgdir/usr/bin/emulebb-rust"
   chmod 0755 "$pkgdir/usr/bin/emulebb-rust"
 }
 """
@@ -477,6 +480,53 @@ $(eval $(call BuildPackage,emulebb-rust))
         "source": manifest["source"], "inputAsset": asset.name, "inputSha256": digest,
     }, indent=2) + "\n", encoding="utf-8")
     return folder
+
+
+def record_musl_recipe_package(package: Path, release_dir: Path, version: str, arch: str, lane: str) -> Path:
+    """Record a native candidate and the source hashes required after installation."""
+    suffix = {"arch": "arch.pkg.tar.zst", "alpine": "alpine.apk"}[lane]
+    if package.name != f"emulebb-rust-v{version}-linux-{arch}-{suffix}" or not package.is_file():
+        raise ValueError("Missing native package for the selected recipe, version, and architecture.")
+    asset_arch = {"x86_64": "amd64", "aarch64": "arm64"}[arch]
+    asset, source = _verified_asset(release_dir, version, f"linux-{asset_arch}-musl.tar.zst")
+    if (source.get("schema") != "emulebb.rust.package/2" or source.get("sourceDirty") is not False
+            or source.get("libc") != "musl" or source.get("target") != f"{arch}-unknown-linux-musl"):
+        raise ValueError("Native recipe must derive from a clean, matching musl payload.")
+    sbom = source.get("sbom")
+    if (sbom != f"{asset.name.removesuffix('.tar.zst')}.sbom.spdx.json"
+            or not (release_dir / sbom).is_file() or _sha256(release_dir / sbom) != source.get("sbomSha256")):
+        raise ValueError("Missing or changed static musl payload SBOM.")
+
+    files = {"usr/bin/emulebb-rust": hashlib.sha256(_MUSL_RECIPE_LAUNCHER.encode()).hexdigest()}
+    for member, digest in source["files"].items():
+        if not member.startswith("emulebb-rust/"):
+            raise ValueError("Unexpected path in static musl payload manifest.")
+        relative = member.removeprefix("emulebb-rust/")
+        if relative in ("emulebb-rust", "emulebb-rust-settings.toml") or relative.startswith("webui/"):
+            installed = f"usr/lib/emulebb-rust/{relative}"
+        elif relative == "LICENSE" or relative.startswith("licenses/"):
+            installed = f"usr/share/licenses/emulebb-rust/{relative.removeprefix('licenses/')}"
+        else:
+            continue
+        if (any(part in {"", ".", ".."} for part in installed.split("/")) or "\\" in installed
+                or installed in files or re.fullmatch(r"[0-9a-f]{64}", digest) is None):
+            raise ValueError("Invalid file inventory in static musl payload manifest.")
+        files[installed] = digest
+    required = {"usr/lib/emulebb-rust/emulebb-rust", "usr/lib/emulebb-rust/emulebb-rust-settings.toml",
+                "usr/lib/emulebb-rust/webui/index.html", "usr/share/licenses/emulebb-rust/LICENSE"}
+    if not required.issubset(files) or not any(name.startswith("usr/lib/emulebb-rust/webui/assets/") for name in files):
+        raise ValueError("Static musl payload has an incomplete daemon, license, or WebUI inventory.")
+
+    source_manifest = asset.with_name(asset.name + ".manifest.json")
+    shutil.copy2(source_manifest, package.parent / source_manifest.name)
+    shutil.copy2(release_dir / sbom, package.parent / sbom)
+    candidate = {**source, "asset": package.name, "sha256": _sha256(package), "status": "candidate",
+                 "format": lane, "files": files, "runtimeDependencies": ["ca-certificates"],
+                 "derivedFrom": {"asset": asset.name, "sha256": source["sha256"],
+                                 "manifestSha256": _sha256(source_manifest)}}
+    destination = package.with_name(package.name + ".manifest.json")
+    destination.write_text(json.dumps(candidate, indent=2) + "\n", encoding="utf-8")
+    return destination
 
 
 def _sha512(path: Path) -> str:

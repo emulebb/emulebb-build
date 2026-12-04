@@ -1,7 +1,7 @@
 name: Rust distribution candidates
 on:
   push:
-    branches-ignore: [main]
+    branches-ignore: [main, feature/distribution-phase-1]
     paths:
       - .github/workflows/rust-distribution-candidates.yml
       - emule_workspace/rust_distribution.py
@@ -15,6 +15,10 @@ on:
         description: Optional verified eMuleBB Rust image digest reference for NAS templates
         required: false
         type: string
+      phase1_only:
+        description: Skip Windows catalogs and F-Droid candidate staging
+        type: boolean
+        default: false
   workflow_call:
     inputs:
       release_version:
@@ -48,6 +52,7 @@ jobs:
           printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
 
   windows-catalogs:
+    if: ${{ !inputs.phase1_only }}
     needs: select-release
     continue-on-error: ${{ inputs.builder_ref != '' }}
     runs-on: windows-latest
@@ -216,7 +221,7 @@ jobs:
             runner: ubuntu-24.04
             pattern: "*android-universal.apk*"
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 25
+    timeout-minutes: ${{ matrix.lane == 'openwrt' && 40 || 25 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -227,6 +232,7 @@ jobs:
         with:
           python-version: "3.15.2"
       - name: Stage verified inputs and generate recipes
+        if: matrix.lane != 'fdroid' || !inputs.phase1_only
         env:
           GH_TOKEN: ${{ github.token }}
           PATTERN: ${{ matrix.pattern }}
@@ -245,34 +251,65 @@ jobs:
           print(prepare_fdroid_candidate(*args) if lane == "fdroid" else
                 prepare_musl_recipes(*args, os.environ["MACHINE"]))
           PY
-      - name: Build and install Arch package in a disposable container
-        if: matrix.lane == 'arch'
+      - name: Resolve the exact published musl source and SBOM
+        if: matrix.lane == 'arch' || startsWith(matrix.lane, 'alpine-')
+        id: musl-source
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          docker run --rm \
+          root="$RUNNER_TEMP/distribution-input"
+          tag="rust-v$RELEASE_VERSION"
+          gh release download "$tag" --repo "$RELEASE_REPOSITORY" --dir "$root" --pattern '*-musl.sbom.spdx.json'
+          source=$(gh api "repos/$RELEASE_REPOSITORY/commits/$tag" --jq .sha)
+          [[ "$source" =~ ^[0-9a-f]{40}$ ]]
+          test "$(jq -er '.source.emulebbRust.commit' "$root"/*musl.tar.zst.manifest.json)" = "$source"
+          channel=$(jq -er '.channel | select(. == "nightly" or . == "beta" or . == "candidate")' "$root"/*musl.tar.zst.manifest.json)
+          printf 'source=%s\nchannel=%s\n' "$source" "$channel" >> "$GITHUB_OUTPUT"
+      - name: Checkout pinned installed-package harness
+        if: matrix.lane == 'arch' || startsWith(matrix.lane, 'alpine-')
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: emulebb/emulebb-build-tests
+          ref: f100a312930de7e702f7cb03df2050788c6b8c2d
+          path: candidate-harness
+          persist-credentials: false
+      - name: Build Arch package on the native CPU
+        if: matrix.lane == 'arch'
+        env:
+          MACHINE: ${{ matrix.machine }}
+          IMAGE: archlinux@sha256:949ecb1661609ab7e8f6854ba03efd62792e7a796313738e94b040c095c20d91
+        run: |
+          test "$(uname -m)" = "$MACHINE"
+          docker run --rm -e RELEASE_VERSION -e MACHINE -e IMAGE \
             -v "$RUNNER_TEMP/artifacts/rust-distribution:/candidates" \
             -v "$RUNNER_TEMP/distribution-input:/inputs:ro" \
-            archlinux@sha256:949ecb1661609ab7e8f6854ba03efd62792e7a796313738e94b040c095c20d91 sh -e -c '
+            "$IMAGE" sh -e -c '
             useradd -m packager
             mkdir /work
-            cp /candidates/*/PKGBUILD /inputs/*.tar.zst /work/
+            set -- /candidates/musl-recipes-*/
+            candidate="$1"
+            cp "$candidate/PKGBUILD" /inputs/*.tar.zst /work/
             chown -R packager:packager /work
             cd /work
             runuser -u packager -- makepkg --nodeps --noconfirm
-            pacman -U --noconfirm ./*.pkg.tar.zst
-            emulebb-rust --version
-            test -s /usr/lib/emulebb-rust/webui/index.html
-            pacman -R --noconfirm emulebb-rust
-            cp ./*.pkg.tar.zst /candidates/'
-      - name: Build and install Alpine package in a disposable container
+            cp ./*.pkg.tar.zst "$candidate/emulebb-rust-v$RELEASE_VERSION-linux-$MACHINE-arch.pkg.tar.zst"
+            { printf "%s\n" "$IMAGE"; pacman -Q pacman; } > "$candidate/build-environment.txt"'
+      - name: Build Alpine package on the native CPU
         if: startsWith(matrix.lane, 'alpine-')
+        env:
+          MACHINE: ${{ matrix.machine }}
+          IMAGE: alpine@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
         run: |
-          docker run --rm \
+          test "$(uname -m)" = "$MACHINE"
+          docker run --rm -e RELEASE_VERSION -e MACHINE -e IMAGE \
             -v "$RUNNER_TEMP/artifacts/rust-distribution:/candidates" \
             -v "$RUNNER_TEMP/distribution-input:/inputs:ro" \
-            alpine@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf sh -e -c '
+            "$IMAGE" sh -e -c '
+            set -- /candidates/musl-recipes-*/
+            candidate="$1"
             apk add alpine-sdk zstd ca-certificates
             mkdir -p /work/local/emulebb-rust /packages
-            cp /candidates/*/APKBUILD /work/local/emulebb-rust/
+            cp "$candidate/APKBUILD" /work/local/emulebb-rust/
             cp /inputs/*.tar.zst /work/
             cd /work/local/emulebb-rust
             abuild-keygen -a -n
@@ -280,38 +317,145 @@ jobs:
             abuild -F -P /packages -s /work
             package=$(find /packages -type f -name "emulebb-rust-*.apk" -print -quit)
             test -f "$package"
-            apk add "$package"
-            emulebb-rust --version
-            test -s /usr/lib/emulebb-rust/webui/index.html
-            apk del emulebb-rust
-            cp "$package" /candidates/
-            cp /root/.abuild/*.rsa.pub /candidates/'
+            cp "$package" "$candidate/emulebb-rust-v$RELEASE_VERSION-linux-$MACHINE-alpine.apk"
+            cp /root/.abuild/*.rsa.pub "$candidate/"
+            { printf "%s\n" "$IMAGE"; apk list --installed abuild apk-tools zstd; } > "$candidate/build-environment.txt"'
+      - name: Record and preflight the exact native package in a fresh container
+        if: matrix.lane == 'arch' || startsWith(matrix.lane, 'alpine-')
+        env:
+          MACHINE: ${{ matrix.machine }}
+          LANE: ${{ matrix.lane }}
+          EXPECTED_SOURCE: ${{ steps.musl-source.outputs.source }}
+          EXPECTED_CHANNEL: ${{ steps.musl-source.outputs.channel }}
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/artifacts/rust-distribution"
+          candidate=("$root"/musl-recipes-*/)
+          case "$LANE" in
+            arch) format=arch; suffix=arch.pkg.tar.zst ;;
+            alpine-*) format=alpine; suffix=alpine.apk ;;
+          esac
+          cpu=x64
+          if [[ "$MACHINE" == aarch64 ]]; then cpu=ARM64; fi
+          package="${candidate[0]}/emulebb-rust-v$RELEASE_VERSION-linux-$MACHINE-$suffix"
+          python -B -c 'import sys; from pathlib import Path; from emule_workspace.rust_distribution import record_musl_recipe_package; record_musl_recipe_package(Path(sys.argv[1]), Path(sys.argv[2]), *sys.argv[3:])' \
+            "$package" "$RUNNER_TEMP/distribution-input" "$RELEASE_VERSION" "$MACHINE" "$format"
+          image=$(head -n 1 "${candidate[0]}/build-environment.txt")
+          jq -n --arg builder "$(git rev-parse HEAD)" \
+            --arg image "$image" --argjson run "$GITHUB_RUN_ID" --argjson attempt "$GITHUB_RUN_ATTEMPT" \
+            '{environment: "container", image: $image, builderSha: $builder, runId: $run, runAttempt: $attempt}' \
+            > "${candidate[0]}/qualification-environment.json"
+          docker run --rm --init \
+            -e RELEASE_VERSION -e EXPECTED_SOURCE -e EXPECTED_CHANNEL -e format -e cpu \
+            -e GITHUB_ACTIONS -e GITHUB_REPOSITORY -e GITHUB_RUN_ID -e GITHUB_RUN_ATTEMPT -e GITHUB_WORKFLOW_SHA \
+            -e EMULEBB_WORKSPACE_OUTPUT_ROOT=/reports \
+            -v "${candidate[0]}:/candidates:ro" -v "$root:/reports" \
+            -v "$GITHUB_WORKSPACE/candidate-harness:/harness:ro" \
+            "$image" sh -e -c '
+              if [ "$format" = alpine ]; then
+                cp /candidates/*.rsa.pub /etc/apk/keys/
+                apk add python3 git binutils
+              else
+                pacman -Syu --noconfirm python git binutils
+              fi
+              git config --global --add safe.directory /harness
+              python3 -B /harness/scripts/smoke-rust-release-package.py \
+                --release-dir /candidates --release-version "$RELEASE_VERSION" \
+                --target-os linux --platform "$cpu" --linux-install "$format" \
+                --expected-source-sha "$EXPECTED_SOURCE" --expected-channel "$EXPECTED_CHANNEL" \
+                --failure-report-path /reports/container-package-preflight-failure.json \
+                --report-path /reports/container-package-preflight.json'
+      - name: Retain Arch or Alpine candidate and preflight diagnostics on failure
+        if: failure() && (matrix.lane == 'arch' || startsWith(matrix.lane, 'alpine-'))
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ${{ matrix.lane }}-package-preflight-failure
+          path: ${{ runner.temp }}/artifacts/rust-distribution/
+          if-no-files-found: ignore
       - name: Compile the OpenWrt x86_64 package with the pinned SDK
         if: matrix.lane == 'openwrt'
+        id: openwrt-sdk
         env:
+          GH_TOKEN: ${{ github.token }}
           SDK: openwrt-sdk-25.12.6-x86-64_gcc-14.3.0_musl.Linux-x86_64.tar.zst
           SDK_SHA256: 1864152619092e781fa36a401960c8e9ae42d6a364c44ee5f0b197ca5f3c0fcc
         run: |
+          inputs="$RUNNER_TEMP/distribution-input"
+          candidate="$RUNNER_TEMP/artifacts/rust-distribution"
+          gh release download "rust-v$RELEASE_VERSION" --repo "$RELEASE_REPOSITORY" --dir "$inputs" \
+            --pattern '*linux-amd64-musl.sbom.spdx.json' --pattern SHA256SUMS
+          source=$(gh api "repos/$RELEASE_REPOSITORY/commits/rust-v$RELEASE_VERSION" --jq .sha)
+          [[ "$source" =~ ^[0-9a-f]{40}$ ]]
+          manifest="$inputs/emulebb-rust-v$RELEASE_VERSION-linux-amd64-musl.tar.zst.manifest.json"
+          test "$(jq -er '.source.emulebbRust.commit' "$manifest")" = "$source"
+          sbom="emulebb-rust-v$RELEASE_VERSION-linux-amd64-musl.sbom.spdx.json"
+          test "$(jq -er .sbom "$manifest")" = "$sbom"
+          printf '%s  %s\n' "$(jq -er .sbomSha256 "$manifest")" "$inputs/$sbom" | sha256sum --check --strict
+          (cd "$inputs" && sha256sum --check --ignore-missing SHA256SUMS)
+          cp "$manifest" "$inputs/$sbom" "$candidate/"
           cd "$RUNNER_TEMP"
           curl --fail --location --retry 2 --output "$SDK" "https://downloads.openwrt.org/releases/25.12.6/targets/x86/64/$SDK"
           printf '%s  %s\n' "$SDK_SHA256" "$SDK" | sha256sum --check --strict
           mkdir sdk
           tar --zstd -xf "$SDK" -C sdk --strip-components=1
           cd sdk
+          # The SDK ships the firmware commit in feeds.conf.default. Resolve the ca-bundle metadata there.
+          ./scripts/feeds update base
+          ./scripts/feeds install -p base ca-bundle
+          git -C feeds/base rev-parse HEAD > "$candidate/openwrt-base-feed.txt"
           cp -a "$RUNNER_TEMP"/artifacts/rust-distribution/*/openwrt/emulebb-rust package/
           mkdir -p dl
           cp "$RUNNER_TEMP"/distribution-input/*.tar.zst dl/
+          printf '%s\n' 'CONFIG_PACKAGE_emulebb-rust=m' >> .config
           make defconfig
           make package/emulebb-rust/compile V=s
-          find bin/packages -name 'emulebb-rust-*.apk' -type f -exec cp {} "$RUNNER_TEMP/artifacts/rust-distribution/" \;
-          test -n "$(find "$RUNNER_TEMP/artifacts/rust-distribution" -maxdepth 1 -name 'emulebb-rust-*.apk' -print -quit)"
+          mapfile -t packages < <(find bin/packages -name 'emulebb-rust-*.apk' -type f)
+          test "${#packages[@]}" = 1
+          cp "${packages[0]}" "$candidate/"
+          cd "$candidate"
+          printf '%s  %s\n' "$SDK_SHA256" "$SDK" > openwrt-sdk.sha256
+          sha256sum -- "$(basename "${packages[0]}")" > openwrt-package.sha256
+      - name: Checkout pinned OpenWrt guest harness
+        if: matrix.lane == 'openwrt'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: emulebb/emulebb-build-tests
+          ref: f100a312930de7e702f7cb03df2050788c6b8c2d
+          path: openwrt-harness
+          persist-credentials: false
+      - name: Smoke the exact OpenWrt firmware and x86_64 APK
+        if: matrix.lane == 'openwrt'
+        env:
+          FIRMWARE: openwrt-25.12.6-x86-64-generic-ext4-combined.img.gz
+          SDK: openwrt-sdk-25.12.6-x86-64_gcc-14.3.0_musl.Linux-x86_64.tar.zst
+        run: |
+          candidate="$RUNNER_TEMP/artifacts/rust-distribution"
+          sudo apt-get update -q
+          qemu_version=$(apt-cache policy qemu-system-x86 | awk '/Candidate:/ {print $2}')
+          test -n "$qemu_version" && test "$qemu_version" != '(none)'
+          sudo apt-get install -qy --no-install-recommends "qemu-system-x86=$qemu_version" e2fsprogs
+          dpkg-query -W qemu-system-x86 qemu-system-common qemu-system-data libslirp0 e2fsprogs > "$candidate/openwrt-host-tools.txt"
+          curl --fail --location --retry 2 --output "$RUNNER_TEMP/$FIRMWARE" \
+            "https://downloads.openwrt.org/releases/25.12.6/targets/x86/64/$FIRMWARE"
+          builder_sha=$(git rev-parse HEAD)
+          cd openwrt-harness
+          harness_sha=$(git rev-parse HEAD)
+          accel=tcg
+          if [[ -r /dev/kvm && -w /dev/kvm ]]; then accel=kvm; fi
+          python -B -m emule_test_harness.openwrt_smoke \
+            --firmware "$RUNNER_TEMP/$FIRMWARE" --sdk "$RUNNER_TEMP/$SDK" \
+            --apk "$candidate"/emulebb-rust-*.apk --payload "$RUNNER_TEMP/distribution-input/"*.tar.zst \
+            --builder-sha "$builder_sha" --harness-sha "$harness_sha" --version "$RELEASE_VERSION" \
+            --work-directory "$RUNNER_TEMP/openwrt-smoke" --receipt "$candidate/openwrt-smoke.json" --accel "$accel"
       - name: Record candidate artifact checksums
+        if: ${{ !cancelled() && (matrix.lane != 'fdroid' || !inputs.phase1_only) && (success() || (matrix.lane == 'openwrt' && steps.openwrt-sdk.outcome == 'success')) }}
         working-directory: ${{ runner.temp }}/artifacts/rust-distribution
         run: |
           sums=$(mktemp "$RUNNER_TEMP/distribution-sums.XXXXXX")
           find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > "$sums"
           mv "$sums" SHA256SUMS
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: ${{ !cancelled() && (matrix.lane != 'fdroid' || !inputs.phase1_only) && (success() || (matrix.lane == 'openwrt' && steps.openwrt-sdk.outcome == 'success')) }}
         with:
           name: ${{ matrix.lane }}-recipes-candidate
           overwrite: true

@@ -752,7 +752,8 @@ def package_rust_android_apk_ci(*, release_version: str, channel: str,
 @main.command("package-rust-android-debug-apk-ci")
 @click.option("--source-sha", required=True)
 @click.option("--github-output", required=True, type=click.Path(path_type=Path, dir_okay=False))
-def package_rust_android_debug_apk_ci(*, source_sha: str, github_output: Path) -> None:
+@click.option("--tv-development", is_flag=True, help="Build an isolated API 28 x86_64 development APK.")
+def package_rust_android_debug_apk_ci(*, source_sha: str, github_output: Path, tv_development: bool) -> None:
     """Build one hosted x86_64 debug APK and export its smoke-test inputs."""
     from datetime import datetime, timezone
     from .android_apk import package_apk
@@ -767,7 +768,7 @@ def package_rust_android_debug_apk_ci(*, source_sha: str, github_output: Path) -
         version = _emulebb_rust_workspace_version(selected.emulebb_rust_repo_root)
         apk = package_apk(selected, release_version=f"{version}.nightly.{day}.g{source_sha[:8]}",
                           channel="nightly", expected_source_sha=source_sha,
-                          version_code=int(day), debug=True, debug_abi="x86_64")
+                          version_code=int(day), debug=True, debug_abi="x86_64", tv_development=tv_development)
         manifest = apk.with_name(apk.name + ".manifest.json")
         data = json.loads(manifest.read_text(encoding="utf-8"))
         with github_output.open("a", encoding="utf-8", newline="\n") as stream:
@@ -1133,7 +1134,8 @@ def provision_rust_android_signing(*, workspace_options, layout) -> None:
 @click.option("--expected-cert-sha256", help="Trusted public release certificate SHA-256; required for production.")
 @click.option("--version-code", required=True, type=click.IntRange(1, 2_100_000_000))
 @click.option("--debug", is_flag=True, help="Explicit local test APK; never publication evidence.")
-@click.option("--debug-abi", type=click.Choice(["arm64-v8a", "x86_64"]), help="Build one ABI for a debug APK.")
+@click.option("--debug-abi", type=click.Choice(["arm64-v8a", "x86_64", "armeabi-v7a"]), help="Build one ABI for a debug APK.")
+@click.option("--tv-development", is_flag=True, help="Debug only: use API 28 and enable the ARMv7 JNI slice.")
 @click.option("--cargo-jobs", type=click.IntRange(min=1), help="Limit Cargo jobs for this APK build.")
 @click.option("--retained-signing", is_flag=True, help="Explicitly use the verified operator-owned retained release identity.")
 @click.option("--author-gradle-verification", is_flag=True, help="Debug only: retain resolved dependency checksums for source review.")
@@ -1144,7 +1146,7 @@ def provision_rust_android_signing(*, workspace_options, layout) -> None:
 def package_rust_android_apk(*, release_version: str, expected_source_sha: str,
                             expected_cert_sha256: str | None, version_code: int, debug: bool, retained_signing: bool,
                             author_gradle_verification: bool, kotlin_only: bool, lint_only: bool,
-                            debug_abi: str | None, cargo_jobs: int | None, reproducibility_input: bool,
+                            debug_abi: str | None, tv_development: bool, cargo_jobs: int | None, reproducibility_input: bool,
                             workspace_options, layout) -> None:
     """Build the universal APK through the selected registered source set."""
     from .android_apk import package_apk
@@ -1153,7 +1155,8 @@ def package_rust_android_apk(*, release_version: str, expected_source_sha: str,
               expected_source_sha=expected_source_sha, version_code=version_code, debug=debug,
               retained_signing=retained_signing, author_gradle_verification=author_gradle_verification,
               kotlin_only=kotlin_only, lint_only=lint_only, expected_cert_sha256=expected_cert_sha256,
-              debug_abi=debug_abi, cargo_jobs=cargo_jobs, reproducibility_input=reproducibility_input))
+              debug_abi=debug_abi, tv_development=tv_development,
+              cargo_jobs=cargo_jobs, reproducibility_input=reproducibility_input))
     _locked("package-rust-android-apk", package)(workspace_options=workspace_options, layout=layout)
 
 
@@ -1165,15 +1168,17 @@ def package_rust_android_apk(*, release_version: str, expected_source_sha: str,
 @click.option("--manifest-sha256", required=True)
 @click.option("--source-sha", required=True)
 @click.option("--certificate-sha256", required=True)
-@click.option("--abi", required=True, type=click.Choice(["arm64-v8a", "x86_64"]))
+@click.option("--abi", required=True, type=click.Choice(["arm64-v8a", "x86_64", "armeabi-v7a"]))
+@click.option("--min-sdk", type=click.Choice([28, 31]), default=31)
 @click.option("--report", required=True, type=click.Path(path_type=Path, dir_okay=False))
 @_common_options
-def smoke_rust_android_debug_apk(*, workspace_options, layout, **inputs) -> None:
+def smoke_rust_android_debug_apk(*, workspace_options, layout, min_sdk: int, **inputs) -> None:
     """Smoke one exact debug APK on an already booted, empty emulator."""
     from .android_debug_smoke import run_smoke
 
     def smoke(**kwargs):
-        run_smoke(kwargs["layout"].tests_repo_root, **inputs)
+        sdk_selection = {"min_sdk": min_sdk} if min_sdk == 28 else {}
+        run_smoke(kwargs["layout"].tests_repo_root, **inputs, **sdk_selection)
 
     _locked("smoke-rust-android-debug-apk", smoke)(workspace_options=workspace_options, layout=layout)
 
@@ -1181,8 +1186,9 @@ def smoke_rust_android_debug_apk(*, workspace_options, layout, **inputs) -> None
 @main.command("test-rust-android-debug-apk")
 @click.option("--manifest", required=True, type=click.Path(path_type=Path, exists=True, dir_okay=False))
 @click.option("--sdk-root", type=click.Path(path_type=Path, exists=True, file_okay=False))
+@click.option("--image", type=click.Choice(["min", "apk37"]), default="apk37")
 @_common_options
-def test_rust_android_debug_apk(*, workspace_options, layout, manifest: Path, sdk_root: Path | None) -> None:
+def test_rust_android_debug_apk(*, workspace_options, layout, manifest: Path, sdk_root: Path | None, image: str) -> None:
     """Boot the local x86_64 Windows emulator and test a retained debug APK."""
     from uuid import uuid4
     from .android_debug_smoke import boot_and_smoke
@@ -1194,7 +1200,7 @@ def test_rust_android_debug_apk(*, workspace_options, layout, manifest: Path, sd
         user_home = sdk / "user"
         report = output / "reports/android-debug-apk-smoke" / uuid4().hex / "smoke.json"
         print(boot_and_smoke(selected.tests_repo_root, output=output, sdk=sdk, user_home=user_home,
-                             avd_home=user_home / "avd", manifest=manifest.absolute(), report=report))
+                             avd_home=user_home / "avd", manifest=manifest.absolute(), report=report, image=image))
 
     _locked("test-rust-android-debug-apk", smoke)(workspace_options=workspace_options, layout=layout)
 
@@ -1204,7 +1210,8 @@ def test_rust_android_debug_apk(*, workspace_options, layout, manifest: Path, sd
 @click.option("--manifest-sha256", required=True)
 @click.option("--source-sha", required=True)
 @click.option("--certificate-sha256", required=True)
-def test_rust_android_debug_apk_ci(**inputs) -> None:
+@click.option("--image", type=click.Choice(["min", "apk37"]), default="apk37")
+def test_rust_android_debug_apk_ci(*, image: str, **inputs) -> None:
     """Smoke the exact same-run retained APK on a fresh hosted Linux emulator."""
     from .android_debug_smoke import boot_and_smoke, prepare_hosted_emulator
     from .release import _emulebb_rust_artifact_origin, _assert_emulebb_rust_hosted_artifact
@@ -1225,10 +1232,10 @@ def test_rust_android_debug_apk_ci(**inputs) -> None:
     layout = replace(build_ci_layout(output_root=output), emule_workspace_root=workspace, tests_repo_root=harness)
 
     def smoke(**kwargs):
-        sdk, user_home, avd_home = prepare_hosted_emulator(kwargs["layout"].output_root)
+        sdk, user_home, avd_home = prepare_hosted_emulator(kwargs["layout"].output_root, image=image)
         report = output / "reports/android-debug-apk-smoke/smoke.json"
         print(boot_and_smoke(harness, output=output, sdk=sdk, user_home=user_home,
-                             avd_home=avd_home, report=report, **inputs))
+                             avd_home=avd_home, report=report, image=image, **inputs))
 
     _locked("test-rust-android-debug-apk-ci", smoke)(workspace_options=options, layout=layout)
 

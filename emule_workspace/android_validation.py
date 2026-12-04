@@ -18,6 +18,11 @@ from .config import resolve_required_cargo_target_dir, resolve_required_workspac
 from .linux_containers import LinuxDocker, _builder_user, linux_quality_plan, run_owned_container
 
 TARGETS = {"arm64-v8a": ("aarch64-linux-android", 183), "x86_64": ("x86_64-linux-android", 62)}
+ARMV7_ABI = "armeabi-v7a"
+ARMV7_RUST_TARGET = "armv7-linux-androideabi"
+ARMV7_CLANG_TARGET = "armv7a-linux-androideabi"
+ARMV7_SYSROOT_TARGET = "arm-linux-androideabi"
+ARMV7_PAGE_SIZE = 4096
 MIN_API = 28
 PAGE_SIZE = 16384
 SYSTEM_LIBRARIES = frozenset({"libc.so", "libm.so", "libdl.so", "liblog.so", "libandroid.so", "libz.so"})
@@ -55,7 +60,8 @@ def _runtime_dependencies(docker, base: list[str], image: str, output: Path,
     if "libc++_shared.so" in needed:
         root = report_root / "runtime-libs" / abi
         root.mkdir(parents=True)
-        source = ndk + "/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/" + TARGETS[abi][0] + "/libc++_shared.so"
+        sysroot_target = ARMV7_SYSROOT_TARGET if abi == ARMV7_ABI else TARGETS[abi][0]
+        source = ndk + "/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/" + sysroot_target + "/libc++_shared.so"
         library, notice = root / "libc++_shared.so", root / "NOTICE.toolchain"
         for src, target in ((source, library), (ndk + "/NOTICE.toolchain", notice)):
             log = report_root / (abi + "-" + target.name + "-copy.log")
@@ -78,60 +84,77 @@ def _runtime_dependencies(docker, base: list[str], image: str, output: Path,
 
 def compiler_environment(abi: str, *, min_api: int = MIN_API) -> dict[str, str]:
     """Use the NDK's API-specific compiler drivers for Rust and native C/C++."""
-    if abi not in TARGETS or min_api not in {MIN_API, 31}:
-        raise ValueError("Android validation supports arm64-v8a and x86_64")
-    target, _machine = TARGETS[abi]
+    if min_api not in {MIN_API, 31} or (abi not in TARGETS and abi != ARMV7_ABI):
+        raise ValueError("Unsupported Android ABI or minimum compiler API")
+    if abi == ARMV7_ABI:
+        target, driver, page_size = ARMV7_RUST_TARGET, ARMV7_CLANG_TARGET, ARMV7_PAGE_SIZE
+    else:
+        target, _machine = TARGETS[abi]
+        driver, page_size = target, PAGE_SIZE
     version = tool_inputs()["assets"]["ndk"]["version"]
     compiler = f"/opt/android-tools/sdk/ndk/{version}/toolchains/llvm/prebuilt/linux-x86_64/bin/"
     key = target.replace("-", "_")
-    return {f"CARGO_TARGET_{key.upper()}_LINKER": compiler + target + str(min_api) + "-clang",
-            f"CC_{key}": compiler + target + str(min_api) + "-clang",
-            f"CXX_{key}": compiler + target + str(min_api) + "-clang++",
+    clang = compiler + driver + str(min_api) + "-clang"
+    return {f"CARGO_TARGET_{key.upper()}_LINKER": clang,
+            f"CC_{key}": clang, f"CXX_{key}": clang + "++",
             f"AR_{key}": compiler + "llvm-ar", f"RANLIB_{key}": compiler + "llvm-ranlib",
-            "RUSTFLAGS": f"-C link-arg=-Wl,-z,max-page-size={PAGE_SIZE}"}
+            "RUSTFLAGS": f"-C link-arg=-Wl,-z,max-page-size={page_size}"}
 
 
 def audit_android_elf(binary: Path, abi: str, *, shared_library: bool = False) -> dict:
-    """Reject wrong CPUs, non-PIE binaries, wrong loaders and 4KB-only segments."""
+    """Reject incorrect CPU, load alignment and Android loader layouts."""
     with binary.open("rb") as stream:
         return audit_android_elf_stream(stream, binary.stat().st_size, abi, shared_library=shared_library)
 
 
 def audit_android_elf_stream(stream, size: int, abi: str, *, shared_library: bool = False) -> dict:
     """Apply the same bounded ELF audit to regular files and archived members."""
-    if abi not in TARGETS:
+    if abi not in TARGETS and abi != ARMV7_ABI:
         raise ValueError("Unknown Android ABI")
-    header = stream.read(64)
-    if len(header) != 64 or header[:6] != b"\x7fELF\x02\x01":
-        raise RuntimeError("Android native payload must be a 64-bit little-endian ELF")
+    armv7 = abi == ARMV7_ABI
+    header_size = 52 if armv7 else 64
+    elf_class = 1 if armv7 else 2
+    page_size = ARMV7_PAGE_SIZE if armv7 else PAGE_SIZE
+    expected_machine = 40 if armv7 else TARGETS[abi][1]
+    program_header = struct.Struct("<IIIIIIII" if armv7 else "<IIQQQQQQ")
+    header = stream.read(header_size)
+    if len(header) != header_size or header[:6] != b"\x7fELF" + bytes((elf_class, 1)):
+        raise RuntimeError("Android native payload does not match the expected little-endian ELF class")
     kind, machine = struct.unpack_from("<HH", header, 16)
-    offset = struct.unpack_from("<Q", header, 32)[0]
-    entry_size, count = struct.unpack_from("<HH", header, 54)
-    if kind != 3 or machine != TARGETS[abi][1] or entry_size != 56 or not 1 <= count <= 128:
+    offset = struct.unpack_from("<I" if armv7 else "<Q", header, 28 if armv7 else 32)[0]
+    entry_size, count = struct.unpack_from("<HH", header, 42 if armv7 else 54)
+    if kind != 3 or machine != expected_machine or entry_size != program_header.size or not 1 <= count <= 128:
         raise RuntimeError("Android ELF type, CPU or program headers do not match the target")
-    if offset < 64 or offset + count * entry_size > size:
+    if offset < header_size or offset + count * entry_size > size:
         raise RuntimeError("Android ELF program headers are out of bounds")
     stream.seek(offset)
-    segments = [struct.unpack("<IIQQQQQQ", stream.read(56)) for _ in range(count)]
+    program_headers = stream.read(count * entry_size)
+    if len(program_headers) != count * entry_size:
+        raise RuntimeError("Android ELF program headers are truncated")
     loads = []
     interpreters = []
-    for segment in segments:
-        segment_type, _flags, file_offset, address, _physical, file_size, memory_size, alignment = segment
+    for segment in program_header.iter_unpack(program_headers):
+        # WHY: ELF32 stores p_flags after p_memsz, while ELF64 stores it after p_type.
+        if armv7:
+            segment_type, file_offset, address, _physical, file_size, memory_size, _flags, alignment = segment
+        else:
+            segment_type, _flags, file_offset, address, _physical, file_size, memory_size, alignment = segment
         if file_offset + file_size > size or file_size > memory_size:
             raise RuntimeError("Android ELF segment is out of bounds")
         if segment_type == 1:
-            if alignment < PAGE_SIZE or alignment & (alignment - 1) or file_offset % PAGE_SIZE != address % PAGE_SIZE:
-                raise RuntimeError("Android ELF load segments must support 16KB pages")
+            if alignment < page_size or alignment & (alignment - 1) or file_offset % page_size != address % page_size:
+                raise RuntimeError(f"Android ELF load segments must support {page_size // 1024}KB pages")
             loads.append(alignment)
         elif segment_type == 3:
             if not 1 <= file_size <= 256:
                 raise RuntimeError("Android ELF interpreter is invalid")
             stream.seek(file_offset)
             interpreters.append(stream.read(file_size))
-    expected = [] if shared_library else [b"/system/bin/linker64\0"]
+    loader = b"/system/bin/linker\0" if armv7 else b"/system/bin/linker64\0"
+    expected = [] if shared_library else [loader]
     if not loads or interpreters != expected:
         raise RuntimeError("Android ELF must use the expected Bionic loader and load segments")
-    return {"abi": abi, "elfMachine": machine, "pageSize": PAGE_SIZE,
+    return {"abi": abi, "elfMachine": machine, "pageSize": page_size,
             "loadAlignments": loads, "sharedLibrary": shared_library}
 
 

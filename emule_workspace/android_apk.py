@@ -16,7 +16,9 @@ from .android_package import identity
 from .android_apk_notices import (audit_packaged_notices, notice_inventory, spdx_components,
                                  stage_runtime_notices, stage_source_notices)
 from .android_toolchain import prepare_apk_toolchain as prepare_toolchain
-from .android_validation import TARGETS, audit_android_elf, compiler_environment, _runtime_dependencies
+from .android_validation import (
+    ARMV7_ABI, ARMV7_RUST_TARGET, MIN_API, TARGETS, _runtime_dependencies, audit_android_elf, compiler_environment,
+)
 from .linux_containers import LinuxDocker, _builder_user, run_owned_container
 
 APPLICATION_ID = "org.emulebb.android"
@@ -107,7 +109,7 @@ def signing_inputs(environment: dict[str, str]) -> tuple[Path, str]:
     return key, alias
 
 
-def audit_badging(text: str, *, version: str, version_code: int, abis=None) -> None:
+def audit_badging(text: str, *, version: str, version_code: int, abis=None, min_sdk: int = MIN_SDK) -> None:
     """Validate packaged manifest/ABI metadata using the pinned Android aapt2 output."""
     expected = {"name": APPLICATION_ID, "versionName": version, "versionCode": str(version_code)}
     packages = [line for line in text.splitlines() if line.startswith("package: ")]
@@ -116,12 +118,12 @@ def audit_badging(text: str, *, version: str, version_code: int, abis=None) -> N
     fields = dict(re.findall(r"([a-zA-Z]+)='([^']*)'", packages[0]))
     if any(fields.get(key) != value for key, value in expected.items()):
         raise RuntimeError("APK package identity differs from the requested source release")
-    for field, expected_value in (("minSdkVersion", MIN_SDK), ("targetSdkVersion", TARGET_SDK)):
+    for field, expected_value in (("minSdkVersion", min_sdk), ("targetSdkVersion", TARGET_SDK)):
         if re.findall(r"^" + field + r":'([0-9]+)'$", text, re.MULTILINE) != [str(expected_value)]:
             raise RuntimeError("APK SDK bounds differ from its declared package contract")
     native = [line for line in text.splitlines() if line.startswith("native-code:")]
     if len(native) != 1 or set(re.findall(r"'([^']+)'", native[0])) != set(TARGETS if abis is None else abis):
-        raise RuntimeError("APK must contain exactly both supported native ABIs")
+        raise RuntimeError("APK native ABIs differ from its declared package contract")
 
 
 def _write_json(path: Path, value: dict) -> None:
@@ -200,6 +202,7 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
                 retained_signing: bool = False, author_gradle_verification: bool = False,
                 kotlin_only: bool = False, lint_only: bool = False,
                 expected_cert_sha256: str | None = None, debug_abi: str | None = None,
+                tv_development: bool = False,
                 cargo_jobs: int | None = None, reproducibility_input: bool = False) -> Path:
     """Build the selected JNI ABIs, bundled SPA and APK from immutable sources.
 
@@ -215,9 +218,15 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
         raise ValueError("Select one Gradle-only validation scope")
     if reproducibility_input and (debug or retained_signing or kotlin_only or lint_only):
         raise ValueError("APK reproducibility input requires a complete unsigned release build.")
-    if debug_abi is not None and (not debug or debug_abi not in TARGETS or kotlin_only or lint_only):
+    if tv_development and not debug:
+        raise ValueError("TV development requires a debug APK")
+    targets = {abi: target for abi, (target, _machine) in TARGETS.items()}
+    if tv_development:
+        targets[ARMV7_ABI] = ARMV7_RUST_TARGET
+    if debug_abi is not None and (not debug or debug_abi not in targets or kotlin_only or lint_only):
         raise ValueError("Select one supported ABI only for a debug APK build")
-    abis = tuple(TARGETS) if debug_abi is None else (debug_abi,)
+    abis = tuple(targets) if debug_abi is None else (debug_abi,)
+    min_sdk = MIN_API if tv_development else MIN_SDK
     selected_signing, retained_certificate = None, None
     if retained_signing:
         from .android_signing import retained_signing_inputs
@@ -242,6 +251,8 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
     package_lane = ("rust-android-apk-reproduction" if reproducibility_input
                     else "rust-android-apk-debug" if debug else "rust-android-apk")
     root = output / "packages" / package_lane / release_version
+    if tv_development:
+        root /= "tv-development"
     if reproducibility_input:
         root /= run_id
     if debug_abi is not None:
@@ -310,6 +321,7 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
                         "-PemulebbNoticesDir=" + path(notices),
                         "-PemulebbRuntimeInventoryDir=" + path(runtime_inventory),
                         "-PemulebbRuntimeVariant=" + ("debug" if debug else "release"),
+                        *(["-PemulebbTvDevelopment=true"] if tv_development else []),
                         "-PemulebbVersionName=" + release_version, "-PemulebbVersionCode=" + str(version_code),
                         ":app:" + task], network="bridge")
                 finally:
@@ -361,8 +373,8 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
                 native_roots=(mini, pcp), execution_identity={"image": image, "inputs": tool_inputs()})
             report["native"] = {}
             for abi in abis:
-                triple, _machine = TARGETS[abi]
-                extra = _container_environment(compiler_environment(abi, min_api=MIN_SDK))
+                triple = targets[abi]
+                extra = _container_environment(compiler_environment(abi, min_api=min_sdk))
                 execute(abi + "-jni", ["cargo", "build", "--locked", "--offline", "--release",
                     "--manifest-path", "/source/Cargo.toml", "--target", triple, "-p", "emulebb-android"], extra=extra)
                 library = target / triple / "release/libemulebb_android.so"
@@ -413,7 +425,7 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
             tools = "/opt/android-tools/sdk/build-tools/" + tool_inputs()["assets"]["build-tools"]["version"]
             execute("zip-alignment", [tools + "/zipalign", "-c", "-P", "16", "4", path(signed)])
             badging = execute("apk-manifest", [tools + "/aapt2", "dump", "badging", path(signed)], capture=True)
-            audit_badging(badging, version=release_version, version_code=version_code, abis=abis)
+            audit_badging(badging, version=release_version, version_code=version_code, abis=abis, min_sdk=min_sdk)
             license_assets = notice_inventory(notices)
             audit_packaged_notices(signed, license_assets)
             sbom_root = scratch / "sbom-payload"
@@ -435,7 +447,7 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
                                                "relatedSpdxElement": component["SPDXID"]})
             _write_json(root / names["sbom"], sbom)
             manifest = {**provenance, "schema": APK_PACKAGE_SCHEMA, "status": "passed",
-                "applicationId": APPLICATION_ID, "minSdk": MIN_SDK, "targetSdk": TARGET_SDK,
+                "applicationId": APPLICATION_ID, "minSdk": min_sdk, "targetSdk": TARGET_SDK,
                 "versionCode": version_code, "debug": debug,
                 "source": provenance["source"], "buildIdentity": {"sourceRevision": expected_source_sha,
                 "version": release_version, "channel": channel}, "signerSha256": signer,

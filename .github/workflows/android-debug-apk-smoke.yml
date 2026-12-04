@@ -4,9 +4,13 @@ on:
   workflow_dispatch:
     inputs:
       rust_sha:
-        description: Exact current emulebb-rust main SHA
+        description: Exact Rust main SHA, or a Phase 1 Rust SHA for the TV development smoke
         required: true
         type: string
+      tv_development:
+        description: Build and smoke an isolated API 28 debug APK
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -15,7 +19,7 @@ permissions:
 jobs:
   package:
     name: Build x86_64 debug APK
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' || (inputs.tv_development && github.ref == 'refs/heads/feature/distribution-phase-1')
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     outputs:
@@ -37,13 +41,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: emulebb/emulebb-rust
-          ref: refs/heads/main
+          ref: ${{ inputs.tv_development && inputs.rust_sha || 'refs/heads/main' }}
           path: repos/emulebb-rust
           persist-credentials: false
-      - name: Verify requested official Rust main
+      - name: Verify requested Rust source
         env:
           RUST_SHA: ${{ inputs.rust_sha }}
-        run: test "$(git -C "$EMULEBB_RUST_REPO" rev-parse HEAD)" = "$RUST_SHA"
+        run: |
+          [[ "$RUST_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git -C "$EMULEBB_RUST_REPO" rev-parse HEAD)" = "$RUST_SHA"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: emulebb/emulebb-tooling
@@ -85,12 +91,15 @@ jobs:
         working-directory: repos/emulebb-build
         env:
           RUST_SHA: ${{ inputs.rust_sha }}
+          TV_DEVELOPMENT: ${{ inputs.tv_development }}
           EMULEBB_WORKSPACE_OUTPUT_ROOT: ${{ runner.temp }}/android-debug-out
           CARGO_TARGET_DIR: ${{ runner.temp }}/android-debug-out/builds/rust/target
         run: |
           mkdir -p "$CARGO_TARGET_DIR"
+          tv_args=()
+          if [[ "$TV_DEVELOPMENT" == true ]]; then tv_args+=(--tv-development); fi
           python -B -m emule_workspace package-rust-android-debug-apk-ci \
-            --source-sha "$RUST_SHA" --github-output "$GITHUB_OUTPUT"
+            --source-sha "$RUST_SHA" --github-output "$GITHUB_OUTPUT" "${tv_args[@]}"
       - name: Retain immutable test APK
         id: retain
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -126,7 +135,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: emulebb/emulebb-build-tests
-          ref: 69b65319b355414c2579aeb9e926cb644a6ce062
+          ref: f100a312930de7e702f7cb03df2050788c6b8c2d
           path: repos/emulebb-build-tests
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -165,11 +174,12 @@ jobs:
           APK_MANIFEST: ${{ needs.package.outputs.manifest }}
           APK_MANIFEST_SHA: ${{ needs.package.outputs.manifest_sha256 }}
           APK_SIGNER_SHA: ${{ needs.package.outputs.signer_sha256 }}
+          GUEST_IMAGE: ${{ inputs.tv_development && 'min' || 'apk37' }}
         run: |
           python -B -m emule_workspace test-rust-android-debug-apk-ci \
             --manifest "$EMULEBB_WORKSPACE_OUTPUT_ROOT/payload/$APK_MANIFEST" \
             --manifest-sha256 "$APK_MANIFEST_SHA" --source-sha "$RUST_SHA" \
-            --certificate-sha256 "$APK_SIGNER_SHA"
+            --certificate-sha256 "$APK_SIGNER_SHA" --image "$GUEST_IMAGE"
       - name: Retain smoke and emulator receipts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
