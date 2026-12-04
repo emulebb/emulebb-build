@@ -23,6 +23,10 @@ on:
         description: Smoke the exact retained 66932609 Linux packages in Actions only
         type: boolean
         default: false
+      servercore_x64_baseline:
+        description: Inspect the pinned stock Server Core x64 baseline for the retained 66932609 ZIP
+        type: boolean
+        default: false
   workflow_call:
     inputs:
       release_version:
@@ -40,7 +44,7 @@ env:
 jobs:
   retained-linux-smoke:
     name: Retained Linux package smoke (${{ matrix.machine }})
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.retained_linux_smoke }}
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.retained_linux_smoke && !inputs.servercore_x64_baseline }}
     permissions:
       actions: read
       contents: read
@@ -140,8 +144,35 @@ jobs:
             ${{ runner.temp }}/retained-musl/retained-linux-smoke.json
           if-no-files-found: error
 
+  servercore-x64-baseline:
+    name: Stock Server Core x64 baseline for retained Windows ZIP
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.servercore_x64_baseline }}
+    runs-on: windows-2025
+    timeout-minutes: 25
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Check exact stock Windows container baseline
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_VERSION: ${{ inputs.release_version }}
+          CONFLICTING_MODE: ${{ inputs.retained_linux_smoke || inputs.nas_image != '' }}
+        run: ./.github/scripts/servercore-x64-baseline.ps1
+      - name: Retain only baseline receipts
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: retained-servercore-x64-baseline
+          path: ${{ runner.temp }}/servercore-x64-baseline/baseline.json
+          if-no-files-found: error
+
   select-release:
-    if: ${{ !inputs.retained_linux_smoke }}
+    if: ${{ !inputs.retained_linux_smoke && !inputs.servercore_x64_baseline }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
