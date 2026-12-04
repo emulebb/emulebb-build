@@ -200,7 +200,6 @@ jobs:
       actions: read
       contents: read
     outputs:
-      builder_sha: ${{ steps.builder.outputs.sha }}
       version: ${{ steps.base.outputs.version || steps.select.outputs.version }}
       source: ${{ steps.base.outputs.source || steps.select.outputs.source }}
       channel: ${{ steps.base.outputs.channel || steps.select.outputs.channel }}
@@ -208,19 +207,13 @@ jobs:
       linux_input: ${{ steps.linux.outputs.artifact-id }}
       macos_input: ${{ steps.macos.outputs.artifact-id }}
     steps:
-      - name: Resolve the GitHub-selected Builder workflow revision
-        id: builder
-        env:
-          # GitHub exposes job.workflow_sha. The pinned actionlint predates this job property.
-          WORKFLOW_SOURCE: ${{ fromJSON(toJSON(job)).workflow_sha }}
-        run: |
-          [[ "$WORKFLOW_SOURCE" =~ ^[0-9a-f]{40}$ ]]
-          printf 'sha=%s\n' "$WORKFLOW_SOURCE" >> "$GITHUB_OUTPUT"
       - name: Verify the caller's Builder authority
         env:
           BUILDER_REF: ${{ inputs.builder_ref }}
-          WORKFLOW_SOURCE: ${{ steps.builder.outputs.sha }}
+          # GitHub provides job.workflow_sha. Read the same context through JSON for older actionlint.
+          WORKFLOW_SOURCE: ${{ fromJSON(toJSON(job)).workflow_sha }}
         run: |
+          [[ "$WORKFLOW_SOURCE" =~ ^[0-9a-f]{40}$ ]]
           case "$GITHUB_REPOSITORY" in
             emulebb/emulebb-build)
               test -z "$BUILDER_REF"
@@ -250,7 +243,7 @@ jobs:
         if: ${{ inputs.base_candidate_artifact_id != '' }}
         with:
           repository: emulebb/emulebb-build
-          ref: ${{ steps.builder.outputs.sha }}
+          ref: ${{ fromJSON(toJSON(job)).workflow_sha }}
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         if: ${{ inputs.base_candidate_artifact_id != '' }}
@@ -351,7 +344,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: emulebb/emulebb-build
-          ref: ${{ needs.select-release.outputs.builder_sha }}
+          ref: ${{ fromJSON(toJSON(job)).workflow_sha }}
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
@@ -406,7 +399,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: emulebb/emulebb-build
-          ref: ${{ needs.select-release.outputs.builder_sha }}
+          ref: ${{ fromJSON(toJSON(job)).workflow_sha }}
           persist-credentials: false
       - name: Download native GNU payload
         env:
@@ -662,7 +655,7 @@ jobs:
         if: ${{ inputs.base_candidate_artifact_id != '' }}
         with:
           repository: emulebb/emulebb-build
-          ref: ${{ needs.select-release.outputs.builder_sha }}
+          ref: ${{ fromJSON(toJSON(job)).workflow_sha }}
           path: optional-builder
           persist-credentials: false
       - name: Stage the qualified OpenWrt ARM64 package
@@ -720,7 +713,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: emulebb/emulebb-build
-          ref: ${{ needs.select-release.outputs.builder_sha }}
+          ref: ${{ fromJSON(toJSON(job)).workflow_sha }}
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
@@ -1340,7 +1333,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: emulebb/emulebb-build
-          ref: ${{ needs.select-release.outputs.builder_sha }}
+          ref: ${{ fromJSON(toJSON(job)).workflow_sha }}
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
@@ -1464,7 +1457,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: emulebb/emulebb-build
-          ref: ${{ needs.select-release.outputs.builder_sha }}
+          ref: ${{ fromJSON(toJSON(job)).workflow_sha }}
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
@@ -1513,7 +1506,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: emulebb/emulebb-build
-          ref: ${{ needs.select-release.outputs.builder_sha }}
+          ref: ${{ fromJSON(toJSON(job)).workflow_sha }}
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
