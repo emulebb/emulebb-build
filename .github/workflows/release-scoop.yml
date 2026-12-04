@@ -1,0 +1,222 @@
+name: Qualify Scoop against the exact Windows release ZIPs
+
+on:
+  workflow_call:
+    inputs:
+      release_version:
+        required: true
+        type: string
+      base_candidate_artifact_id:
+        required: true
+        type: string
+      base_candidate_manifest_sha256:
+        required: true
+        type: string
+      base_candidate_source_sha:
+        required: true
+        type: string
+      builder_ref:
+        required: true
+        type: string
+      harness_ref:
+        required: true
+        type: string
+    outputs:
+      artifact_id:
+        value: ${{ jobs.seal.outputs.artifact_id }}
+
+permissions:
+  actions: read
+  contents: read
+
+env:
+  BASE_ID: ${{ inputs.base_candidate_artifact_id }}
+  BASE_SHA: ${{ inputs.base_candidate_manifest_sha256 }}
+  SOURCE_SHA: ${{ inputs.base_candidate_source_sha }}
+  RELEASE_VERSION: ${{ inputs.release_version }}
+  BUILDER_REF: ${{ inputs.builder_ref }}
+  HARNESS_REF: ${{ inputs.harness_ref }}
+
+jobs:
+  authorize:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    continue-on-error: true
+    outputs:
+      ready: ${{ steps.base.outputs.ready }}
+    steps:
+      - name: Require the exact same-run base artifact and full repository pins
+        id: base
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REPOSITORY" == "emulebb/emulebb-rust" ]]
+          [[ "$BASE_ID" =~ ^[1-9][0-9]*$ && "$BASE_SHA" =~ ^[0-9a-f]{64}$ ]]
+          for pin in "$SOURCE_SHA" "$BUILDER_REF" "$HARNESS_REF"; do
+            [[ "$pin" =~ ^[0-9a-f]{40}$ ]]
+          done
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$BASE_ID" | jq -e \
+            --arg id "$BASE_ID" --arg run "$GITHUB_RUN_ID" \
+            '(.id|tostring) == $id and .name == "emulebb-rust-base-candidate" and
+             .expired == false and (.workflow_run.id|tostring) == $run' >/dev/null
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+      - name: Summarize missing base authority
+        if: ${{ failure() }}
+        run: echo "Scoop was omitted because the exact same-run base artifact or source pins could not be admitted." >> "$GITHUB_STEP_SUMMARY"
+
+  native:
+    needs: authorize
+    if: ${{ needs.authorize.outputs.ready == 'true' }}
+    continue-on-error: true
+    name: Scoop clean install, startup and removal (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: windows-2025
+          - arch: arm64
+            runner: windows-11-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: emulebb/emulebb-build
+          ref: ${{ inputs.builder_ref }}
+          path: builder
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: emulebb/emulebb-build-tests
+          ref: ${{ inputs.harness_ref }}
+          path: harness
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ScoopInstaller/Scoop
+          ref: e6aa3b366bdee8ed138c1e0f7b85192ebdd35d0f
+          path: scoop
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.15.2'
+          architecture: ${{ matrix.arch }}
+      - name: Download the exact base artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ inputs.base_candidate_artifact_id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/scoop-base
+      - name: Install, start and remove the exact native Scoop package
+        working-directory: builder
+        env:
+          QUALIFICATION_ARCH: ${{ matrix.arch }}
+        shell: pwsh
+        run: |
+          python -m pip install . PyYAML==6.0.4 psutil==7.2.2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m emule_workspace.scoop_distribution --base "$env:RUNNER_TEMP/scoop-base" `
+            --output "$env:RUNNER_TEMP/scoop-proof" --version "$env:RELEASE_VERSION" `
+            --source "$env:SOURCE_SHA" --digest "$env:BASE_SHA" --harness-ref "$env:HARNESS_REF" `
+            smoke --arch "$env:QUALIFICATION_ARCH" --harness "$env:GITHUB_WORKSPACE/harness" `
+            --scoop "$env:GITHUB_WORKSPACE/scoop"
+          exit $LASTEXITCODE
+      - name: Retain only the native smoke receipt
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: scoop-proof-${{ github.run_attempt }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/scoop-proof/*-distribution-scoop-${{ matrix.arch }}-smoke.json
+          if-no-files-found: error
+
+      - name: Summarize the failed native proof
+        if: ${{ failure() }}
+        shell: pwsh
+        env:
+          QUALIFICATION_ARCH: ${{ matrix.arch }}
+        run: '"Scoop $env:QUALIFICATION_ARCH did not produce a successful native install/start/stop/removal receipt." >> $env:GITHUB_STEP_SUMMARY'
+
+  seal:
+    needs: [authorize, native]
+    if: ${{ !cancelled() && needs.authorize.outputs.ready == 'true' }}
+    continue-on-error: true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - name: Require both current-attempt native proof artifacts
+        id: proofs
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" |
+            jq -e --arg prefix "scoop-proof-$GITHUB_RUN_ATTEMPT-" '
+              [.[].artifacts[] | select(.expired == false) | .name |
+               select(. == ($prefix + "x64") or . == ($prefix + "arm64"))] | sort ==
+              ([$prefix + "x64", $prefix + "arm64"] | sort)' >/dev/null
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: ${{ steps.proofs.outputs.ready == 'true' }}
+        with:
+          repository: emulebb/emulebb-build
+          ref: ${{ inputs.builder_ref }}
+          path: builder
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        if: ${{ steps.proofs.outputs.ready == 'true' }}
+        with:
+          python-version: '3.15.2'
+      - name: Download the original base artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        if: ${{ steps.proofs.outputs.ready == 'true' }}
+        with:
+          artifact-ids: ${{ inputs.base_candidate_artifact_id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/scoop-base
+      - name: Download exact x64 proof
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        if: ${{ steps.proofs.outputs.ready == 'true' }}
+        with:
+          name: scoop-proof-${{ github.run_attempt }}-x64
+          path: ${{ runner.temp }}/scoop-proofs/x64
+      - name: Download exact ARM64 proof
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        if: ${{ steps.proofs.outputs.ready == 'true' }}
+        with:
+          name: scoop-proof-${{ github.run_attempt }}-arm64
+          path: ${{ runner.temp }}/scoop-proofs/arm64
+      - name: Verify both native receipts and seal the public manifest
+        if: ${{ steps.proofs.outputs.ready == 'true' }}
+        shell: bash
+        working-directory: builder
+        run: |
+          set -euo pipefail
+          python -m pip install . PyYAML==6.0.4
+          python -m emule_workspace.scoop_distribution --base "$RUNNER_TEMP/scoop-base" \
+            --output "$RUNNER_TEMP/scoop-qualified/emulebb-rust-qualified-distro-scoop" \
+            --version "$RELEASE_VERSION" --source "$SOURCE_SHA" --digest "$BASE_SHA" --harness-ref "$HARNESS_REF" \
+            seal --proofs "$RUNNER_TEMP/scoop-proofs"
+      - id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: ${{ steps.proofs.outputs.ready == 'true' }}
+        with:
+          name: emulebb-rust-qualified-distro-scoop
+          path: ${{ runner.temp }}/scoop-qualified/
+          if-no-files-found: error
+
+      - name: Summarize the omitted Scoop manifest
+        if: ${{ failure() }}
+        shell: bash
+        env:
+          NATIVE_PROOFS_PRESENT: ${{ steps.proofs.outputs.ready }}
+        run: |
+          if [[ "$NATIVE_PROOFS_PRESENT" != "true" ]]; then
+            echo "Scoop was omitted because both current-attempt x64 and ARM64 proof artifacts could not be admitted." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Scoop was omitted because the exact base, native evidence, or qualified artifact could not be sealed." >> "$GITHUB_STEP_SUMMARY"
+          fi
