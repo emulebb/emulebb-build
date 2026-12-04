@@ -346,7 +346,7 @@ jobs:
             '{environment: "container", image: $image, builderSha: $builder, runId: $run, runAttempt: $attempt}' \
             > "${candidate[0]}/qualification-environment.json"
           docker run --rm --init \
-            -e RELEASE_VERSION -e EXPECTED_SOURCE -e EXPECTED_CHANNEL -e format -e cpu \
+            -e RELEASE_VERSION -e EXPECTED_SOURCE -e EXPECTED_CHANNEL -e "format=$format" -e "cpu=$cpu" \
             -e GITHUB_ACTIONS -e GITHUB_REPOSITORY -e GITHUB_RUN_ID -e GITHUB_RUN_ATTEMPT -e GITHUB_WORKFLOW_SHA \
             -e EMULEBB_WORKSPACE_OUTPUT_ROOT=/reports \
             -v "${candidate[0]}:/candidates:ro" -v "$root:/reports" \
