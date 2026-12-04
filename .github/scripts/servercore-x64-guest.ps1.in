@@ -1,5 +1,6 @@
 # Baseline fixture, run with the stock image's inbox Windows PowerShell.
 $ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
 $result = [ordered]@{status = 'failed'; daemonLaunched = $false}
 try {
     $live = @([Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() | Where-Object {
@@ -10,11 +11,18 @@ try {
     if (!$result.packageVerifiedInside) { throw 'Readonly mount did not expose the exact retained ZIP' }
     $redist = '^(vcruntime|msvcp[0-9]|msvcr[0-9]|concrt|vcomp|vccorlib|mfcm?[0-9]|atl[0-9]).*\.dll$'
     $runtimeFiles = @()
-    foreach ($path in @("$env:windir\System32", "$env:windir\SysWOW64", "$env:windir\WinSxS")) {
+    foreach ($path in @("$env:windir\System32", "$env:windir\SysWOW64")) {
         if (Test-Path -LiteralPath $path) {
-            $runtimeFiles += @(Get-ChildItem -LiteralPath $path -File -Filter '*.dll' -Recurse |
+            $runtimeFiles += @(Get-ChildItem -LiteralPath $path -File -Filter '*.dll' |
                 Where-Object { $_.Name -match $redist } | Select-Object -ExpandProperty Name)
         }
+    }
+    # Side-by-side image libraries live in architecture-prefixed component directories.
+    $components = Get-ChildItem -LiteralPath "$env:windir\WinSxS" -Directory |
+        Where-Object { $_.Name -match '^(amd64|wow64|x86|arm64|msil)_' }
+    foreach ($component in $components) {
+        $runtimeFiles += @(Get-ChildItem -LiteralPath $component.FullName -File -Filter '*.dll' -Recurse |
+            Where-Object { $_.Name -match $redist } | Select-Object -ExpandProperty Name)
     }
     $result.vcRuntimeFiles = @($runtimeFiles | Sort-Object -Unique)
     $registered = 0
