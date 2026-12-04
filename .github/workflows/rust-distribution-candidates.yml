@@ -649,9 +649,11 @@ jobs:
               pacman-key --init
               pacman-key --populate archlinuxarm
               printf "Server = %s/%s/%s\n" "$ARM_MIRROR" "\$arch" "\$repo" >/etc/pacman.d/mirrorlist
-              pacman -Sy --noconfirm
+              # The hosted OCI container cannot initialize nested Landlock.
+              # Keep package signatures and download syscall filtering active.
+              pacman --disable-sandbox-filesystem -Sy --noconfirm
               pacman -Sp --needed --print-format "%l" python git binutils ca-certificates > /receipt/arm-dependencies.urls
-              pacman -Syu --needed --noconfirm base-devel zstd ca-certificates
+              pacman --disable-sandbox-filesystem -Syu --needed --noconfirm base-devel zstd ca-certificates
               useradd -m packager
               mkdir /work
               set -- /candidates/musl-recipes-*/
