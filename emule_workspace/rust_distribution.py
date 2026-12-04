@@ -590,11 +590,15 @@ def prepare_nas_template(output: Path, version: str, image: str) -> Path:
         "volumes": ["${EMULEBB_CONFIG_DIR:?set the persistent configuration directory}:/config",
                     "${EMULEBB_DATA_DIR:?set the persistent transfer directory}:/data"],
     }}}
-    (folder / "compose.yaml").write_text(yaml.safe_dump(compose, sort_keys=False), encoding="utf-8")
+    (folder / "compose.yaml").write_text(
+        yaml.safe_dump(compose, sort_keys=False), encoding="utf-8", newline="\n",
+    )
     share = {"services": {"emulebb-rust": {"volumes": [
         "${EMULEBB_SHARED_DIR:?set the existing shared library directory}:/shared:ro",
     ]}}}
-    (folder / "compose.read-only-share.yaml").write_text(yaml.safe_dump(share, sort_keys=False), encoding="utf-8")
+    (folder / "compose.read-only-share.yaml").write_text(
+        yaml.safe_dump(share, sort_keys=False), encoding="utf-8", newline="\n",
+    )
     (folder / "candidate.json").write_text(json.dumps({
         "version": version, "image": image, "status": "candidate", "applianceQualification": "pending",
     }, indent=2) + "\n", encoding="utf-8")

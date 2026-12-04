@@ -6,7 +6,8 @@ from zipfile import ZipFile
 
 import pytest
 
-from emule_workspace import scoop_distribution as scoop
+from emule_workspace import release, rust_distribution, scoop_distribution as scoop
+from emule_workspace.release_candidate import _distribution_evidence
 
 
 def _fixture(tmp_path, monkeypatch):
@@ -19,7 +20,8 @@ def _fixture(tmp_path, monkeypatch):
     digest = "7" * 64
     source = {"emulebbRust": "a" * 40, "emulebbBuildTests": "b" * 40}
     workflow = {"repository": "emulebb/emulebb-rust", "runId": "10", "runAttempt": "2", "workflowSha": "c" * 40}
-    context = SimpleNamespace(stem=stem, version=version, source=source, workflow=workflow)
+    context = SimpleNamespace(stem=stem, version=version, source=source, workflow=workflow, channel="nightly")
+    monkeypatch.setattr(release, "_assert_emulebb_rust_package_contents", lambda *_: None)
     payloads = {}
     for arch in scoop.SCOOP_ARCH:
         asset = core / f"{stem}-windows-{arch}.zip"
@@ -28,12 +30,19 @@ def _fixture(tmp_path, monkeypatch):
             archive.writestr("emulebb-rust/webui/index.html", b"<html></html>")
         payloads[arch] = {
             "arch": arch, "asset": asset.name, "sha256": scoop._sha256(asset),
-            "url": f"https://example.invalid/{asset.name}", "source": source["emulebbRust"],
+            "url": f"{rust_distribution.RELEASES}/download/rust-v{version}/{asset.name}",
+            "source": source["emulebbRust"],
         }
+        scoop._write_json(asset.with_suffix(".zip.manifest.json"), {
+            "asset": asset.name, "version": version, "platform": arch,
+            "sha256": payloads[arch]["sha256"],
+            "source": {"emulebbRust": {"commit": source["emulebbRust"]}},
+        })
     public = root / f"{stem}-scoop.json"
     scoop._public_manifest(public, context, payloads)
-    scoop._write_json(root / f"{stem}-distribution-scoop.json", {"origin": "github-actions", "workflow": workflow})
-    monkeypatch.setattr(scoop, "_inputs", lambda *_: payloads)
+    scoop._write_json(root / f"{stem}-distribution-scoop.json", {
+        "origin": "github-actions", "workflow": workflow, "baseCandidateManifestSha256": digest,
+    })
     for arch, payload in payloads.items():
         scoop._write_json(root / scoop._distribution_smoke_name(context, "scoop", arch), {
             **scoop._identity(context, digest, arch), "workflow": workflow,
@@ -83,6 +92,41 @@ def test_public_urls_cannot_be_remapped(tmp_path, monkeypatch):
     scoop._write_json(public, data)
     with pytest.raises(RuntimeError, match="public manifest"):
         scoop.verify_scoop_distribution(root, core, context, base_manifest_sha256=digest)
+
+
+@pytest.mark.parametrize("sealed", [False, True])
+def test_scoop_revalidates_after_original_base_manifest_is_removed(tmp_path, monkeypatch, sealed):
+    root, core, context, digest = _fixture(tmp_path, monkeypatch)
+    base = core / f"{context.stem}-candidate-manifest.json"
+    if sealed:
+        scoop._write_json(base, {"optionalDistributions": {"scoop": {}}})
+        assert scoop._sha256(base) != digest
+    assert scoop.verify_scoop_distribution(root, core, context, base_manifest_sha256=digest) is None
+    with pytest.raises(RuntimeError, match="does not match the exact base candidate"):
+        _distribution_evidence(root, core, context, "scoop", base_manifest_sha256="8" * 64)
+
+
+@pytest.mark.parametrize("suffix", [".zip", ".zip.manifest.json"])
+def test_scoop_replay_rejects_tampered_retained_payload(tmp_path, monkeypatch, suffix):
+    root, core, context, digest = _fixture(tmp_path, monkeypatch)
+    artifact = core / f"{context.stem}-windows-arm64{suffix}"
+    artifact.write_bytes(b"tampered")
+    with pytest.raises(RuntimeError, match="Windows ZIPs failed exact package validation"):
+        scoop.verify_scoop_distribution(root, core, context, base_manifest_sha256=digest)
+
+
+def test_scoop_producer_requires_original_base_inventory(tmp_path, monkeypatch):
+    _, core, context, digest = _fixture(tmp_path, monkeypatch)
+    with pytest.raises(RuntimeError, match="candidate-manifest.json"):
+        scoop._base_inputs(core, context, digest)
+
+    records = [scoop._record(path) for path in sorted(core.iterdir())]
+    monkeypatch.setattr(scoop, "_base_distribution_context", lambda *_: (context, {"artifacts": records}))
+    assert set(scoop._base_inputs(core, context, digest)) == set(scoop.SCOOP_ARCH)
+    sidecar = core / f"{context.stem}-windows-arm64.zip.manifest.json"
+    sidecar.write_bytes(sidecar.read_bytes() + b" ")
+    with pytest.raises(RuntimeError, match="Scoop input .*zip.manifest.json"):
+        scoop._base_inputs(core, context, digest)
 
 
 def test_checksum_probe_reuses_the_exact_release_route(tmp_path):

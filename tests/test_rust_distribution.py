@@ -57,6 +57,8 @@ def test_linux_candidate_versions_and_nas_digest(tmp_path):
         rust_distribution.prepare_nas_template(tmp_path, VERSION, "ghcr.io/emulebb/emulebb-rust:nightly")
     image = "ghcr.io/emulebb/emulebb-rust@sha256:" + "a" * 64
     candidate = rust_distribution.prepare_nas_template(tmp_path, VERSION, image)
+    for name in ("compose.yaml", "compose.read-only-share.yaml"):
+        assert b"\r" not in (candidate / name).read_bytes()
     config = yaml.safe_load((candidate / "compose.yaml").read_text())
     assert config["services"]["emulebb-rust"]["image"] == image
     assert config["services"]["emulebb-rust"]["ports"][0] == "127.0.0.1:20017:20017/tcp"
