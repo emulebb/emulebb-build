@@ -39,8 +39,12 @@ _MUSL_RECIPE_DISTRIBUTIONS = {
 }
 _MUSL_RECIPE_SUFFIX = {"arch": "arch.pkg.tar.zst", "alpine": "alpine.apk"}
 _MUSL_RECIPE_HARNESS = "c9b3f413a18780e62d0f385d23d39d08528e509b"
+_FEDORA_ARCHITECTURES = {"x86_64": "amd64", "aarch64": "arm64"}
+_FEDORA_CHECKS = ("dnf-install", "authenticated-webui", "verified-transfer", "clean-shutdown", "remove-preserves-profile")
+_FEDORA_LANES = {f"fedora-{architecture}": architecture for architecture in _FEDORA_ARCHITECTURES}
 OPTIONAL_DISTRIBUTION_CHECKS = {
-    "fedora": ("dnf-install", "authenticated-webui", "verified-transfer", "clean-shutdown", "remove-preserves-profile"),
+    "fedora": _FEDORA_CHECKS,
+    **dict.fromkeys(_FEDORA_LANES, _FEDORA_CHECKS),
     "nas": ("compose-start", "authenticated-webui", "non-root", "read-only-share", "verified-transfer", "persistent-restart"),
     "scoop": ("install", "external-profile", "daemon-start", "update", "rollback", "remove-preserves-profile"),
     "openwrt": ("exact-firmware", "apk-install", "authenticated-webui", "lan-peers", "reboot", "remove-preserves-profile"),
@@ -461,10 +465,11 @@ def _distribution_files(context: CandidateContext, lane: str) -> tuple[str, dict
     """Return the fixed receipt, source-input and public payload names for one lane."""
     stem = context.stem
     receipt = f"{stem}-distribution-{lane}.json"
-    if lane == "fedora":
+    if lane == "fedora" or lane in _FEDORA_LANES:
         inputs = {
             arch: (f"{stem}-linux-{deb_arch}.deb", f"{stem}-linux-{arch}.rpm")
-            for arch, deb_arch in (("x86_64", "amd64"), ("aarch64", "arm64"))
+            for arch, deb_arch in _FEDORA_ARCHITECTURES.items()
+            if lane == "fedora" or _FEDORA_LANES[lane] == arch
         }
         sidecars = {asset + suffix for _, asset in inputs.values()
                     for suffix in (".manifest.json", ".sbom.spdx.json")}
@@ -797,7 +802,7 @@ def _distribution_evidence(root: Path, core: Path, context: CandidateContext, la
             "assetSha256": _sha256(_regular_artifact(root, output_name)),
             "checks": list(OPTIONAL_DISTRIBUTION_CHECKS[lane]), "runtimeExecution": "native",
         }, f"{lane}/{arch} proof")
-        if lane == "fedora":
+        if lane == "fedora" or lane in _FEDORA_LANES:
             _verify_fedora_distribution(root, core, context, arch, input_name, output_name)
         elif lane in _MUSL_RECIPE_DISTRIBUTIONS:
             _verify_musl_recipe_distribution(root, core, context, lane, input_name, output_name, harness_sha)
@@ -834,21 +839,23 @@ def _verify_fedora_distribution(root: Path, core: Path, context: CandidateContex
     _positive(result.get("uninstallPreservedProfiles"), f"{name} preserved profiles")
 
 
-def write_fedora_distribution_receipt(root: Path, core: Path, context: CandidateContext) -> Path:
-    """Bind two native, exact-source DNF lifecycle reports to a candidate lane."""
+def write_fedora_distribution_receipt(root: Path, core: Path, context: CandidateContext, *, lane: str = "fedora") -> Path:
+    """Bind exact-source DNF lifecycle reports for the selected architecture inventory."""
     context.checked()
-    name, inputs, files = _distribution_files(context, "fedora")
+    if lane != "fedora" and lane not in _FEDORA_LANES:
+        raise RuntimeError(f"Unknown Fedora lane: {lane}")
+    name, inputs, files = _distribution_files(context, lane)
     platforms = {}
     for arch, (deb, rpm) in inputs.items():
         _verify_fedora_distribution(root, core, context, arch, deb, rpm)
         platforms[arch] = {"status": "passed", "runtimeExecution": "native",
                            "inputDigest": _sha256(core / deb), "assetSha256": _sha256(root / rpm),
-                           "checks": list(OPTIONAL_DISTRIBUTION_CHECKS["fedora"])}
+                           "checks": list(_FEDORA_CHECKS)}
     _inventory(root, files)
     receipt = root / name
     with receipt.open("x", encoding="utf-8", newline="\n") as stream:
         json.dump({
-            "schema": OPTIONAL_DISTRIBUTION_SCHEMA, "lane": "fedora", "version": context.version,
+            "schema": OPTIONAL_DISTRIBUTION_SCHEMA, "lane": lane, "version": context.version,
             "sourceSha": context.source["emulebbRust"], "harnessSha": context.source["emulebbBuildTests"],
             "origin": "github-actions", "workflow": context.workflow, "platforms": platforms,
             "artifacts": _records(root, files),
@@ -863,6 +870,8 @@ def _included_distributions(root: Path, context: CandidateContext) -> tuple[dict
         receipt, _, _ = _distribution_files(context, lane)
         if (root / receipt).exists():
             distributions[lane], lane_names = _distribution_evidence(root, root, context, lane)
+            if names & lane_names:
+                raise RuntimeError("Optional distribution receipts overlap in the release inventory")
             names.update(lane_names)
     return distributions, names
 
@@ -878,7 +887,10 @@ def admit_optional_distributions(release_dir: Path, proof_dir: Path, context: Ca
     temporary_sums = None
     try:
         for lane in OPTIONAL_DISTRIBUTION_CHECKS:
-            incoming = proof_dir / (DISTRIBUTION_ARTIFACT_PREFIX + lane if lane in _NEW_DISTRIBUTIONS else lane)
+            prefix = "emulebb-rust-qualified-" if lane in _FEDORA_LANES else (
+                DISTRIBUTION_ARTIFACT_PREFIX if lane in _NEW_DISTRIBUTIONS else ""
+            )
+            incoming = proof_dir / (prefix + lane)
             if not incoming.exists():
                 result[lane] = "no qualified artifacts"
                 continue
@@ -886,8 +898,8 @@ def admit_optional_distributions(release_dir: Path, proof_dir: Path, context: Ca
                 if incoming.is_symlink() or not incoming.is_dir():
                     raise RuntimeError("Optional distribution requires a real staging directory")
                 receipt, _, _ = _distribution_files(context, lane)
-                if lane == "fedora" and not (incoming / receipt).exists():
-                    write_fedora_distribution_receipt(incoming, release_dir, context)
+                if (lane == "fedora" or lane in _FEDORA_LANES) and not (incoming / receipt).exists():
+                    write_fedora_distribution_receipt(incoming, release_dir, context, lane=lane)
                 if lane in _NEW_DISTRIBUTIONS and base_manifest_sha256 is None:
                     raise RuntimeError("A separately verified base candidate digest is required")
                 _, names = _distribution_evidence(incoming, release_dir, context, lane,

@@ -272,13 +272,18 @@ def args(evidence):
 
 
 @pytest.mark.parametrize("failure", ["missing architecture", "wrong staged image"])
-def test_optional_distributions_publish_only_independently_qualified_lanes(evidence, tmp_path, failure):
+@pytest.mark.parametrize(("fedora_lanes", "failed_fedora"), [
+    (("fedora",), None),
+    (("fedora-x86_64", "fedora-aarch64"), "fedora-x86_64"),
+])
+def test_optional_distributions_publish_only_independently_qualified_lanes(
+        evidence, tmp_path, failure, fedora_lanes, failed_fedora):
     options = args(evidence)
     context = options["context"]
     release_dir = options["release_dir"]
     staging = tmp_path / "optional"
-    for lane in ("fedora", "nas", "scoop"):
-        folder = staging / lane
+    for lane in (*fedora_lanes, "nas", "scoop"):
+        folder = staging / (f"emulebb-rust-qualified-{lane}" if lane.startswith("fedora-") else lane)
         folder.mkdir(parents=True)
         receipt, inputs, assets = candidate._distribution_files(context, lane)
         for name in assets:
@@ -292,7 +297,7 @@ def test_optional_distributions_publish_only_independently_qualified_lanes(evide
                 "assetSha256": _sha256(folder / output_name),
                 "checks": list(candidate.OPTIONAL_DISTRIBUTION_CHECKS[lane]),
             }
-            if lane == "fedora":
+            if lane in fedora_lanes:
                 upstream = evidence["read"](input_name + ".manifest.json")
                 sbom = folder / (output_name + ".sbom.spdx.json")
                 sbom.write_bytes((release_dir / upstream["sbom"]).read_bytes())
@@ -310,10 +315,12 @@ def test_optional_distributions_publish_only_independently_qualified_lanes(evide
                     "packageManifestSha256": _sha256(metadata_path), "packageManager": "dnf",
                     "uninstallPreservedProfiles": 1, "appChannel": context.channel,
                 }]
+                if lane == failed_fedora:
+                    smoke["results"][0]["assetSha256"] = "f" * 64
                 (folder / f"{STEM}-distribution-fedora-{arch}-smoke.json").write_text(
                     json.dumps(smoke), encoding="utf-8",
                 )
-        if lane == "fedora":
+        if lane in fedora_lanes:
             continue
         if lane == "nas" and failure == "missing architecture":
             del proofs["arm64"]
@@ -328,11 +335,15 @@ def test_optional_distributions_publish_only_independently_qualified_lanes(evide
         }), encoding="utf-8")
 
     selection = candidate.admit_optional_distributions(release_dir, staging, context)
-    assert selection["fedora"] == selection["scoop"] == "admitted"
+    expected_fedora = set(fedora_lanes) - {failed_fedora}
+    for lane in {*expected_fedora, "scoop"}:
+        assert selection[lane] == "admitted"
+    if failed_fedora:
+        assert selection[failed_fedora] != "admitted"
     assert "proof" in selection["nas"]
     path = candidate.write_candidate(**options)
     saved = candidate.verify_candidate(**options)
-    assert set(saved["optionalDistributions"]) == {"fedora", "scoop"}
+    assert set(saved["optionalDistributions"]) == {*expected_fedora, "scoop"}
     assert f"{STEM}-nas-compose.zip" not in {record["name"] for record in saved["artifacts"]}
     candidate.verify_public_candidate(release_dir=release_dir, context=context, verified_candidate_sha256=_sha256(path))
     assert f"  {STEM}-scoop.json\n" in (release_dir / "SHA256SUMS").read_text()
