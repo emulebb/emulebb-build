@@ -434,6 +434,93 @@ def test_qualified_package_is_bound_to_native_receipts_and_base_bytes(evidence, 
         candidate._distribution_evidence(output, root, context, lane)
 
 
+@pytest.mark.parametrize("lane", ["arch", "arch-arm", "alpine-x86_64", "alpine-aarch64"])
+def test_musl_recipe_requires_full_system_package_manifest_and_matching_alpine_key(evidence, tmp_path, lane):
+    root = evidence["release_dir"]
+    context = replace(evidence["context"], channel="nightly")
+    receipt, inputs, names = candidate._distribution_files(context, lane)
+    (arch, (input_name, asset)), = inputs.items()
+    cpu = "x64" if arch == "x86_64" else "arm64"
+    recipe = "arch" if lane.startswith("arch") else "alpine"
+    base = candidate.candidate_path(root, context)
+    sbom = candidate.package_sbom(input_name)
+    source_manifest = root / (input_name + ".manifest.json")
+    base.write_text(json.dumps({
+        "formatVersion": 5, "releaseVersion": VERSION, "channel": "nightly", "platformProfile": "full",
+        "source": context.source, "workflow": context.workflow,
+        "artifacts": candidate._records(root, {input_name, source_manifest.name, sbom}),
+    }), encoding="utf-8")
+    package = tmp_path / asset
+    package.write_bytes(b"qualified native package")
+    package_manifest = tmp_path / (asset + ".manifest.json")
+    package_manifest.write_text(json.dumps({
+        **json.loads(source_manifest.read_text(encoding="utf-8")),
+        "asset": asset, "sha256": _sha256(package), "channel": "nightly", "format": recipe,
+        "derivedFrom": {"asset": input_name, "sha256": _sha256(root / input_name),
+                        "manifestSha256": _sha256(source_manifest)},
+    }), encoding="utf-8")
+    source = context.source["emulebbRust"]
+    harness = candidate._DISTRIBUTION_HARNESS[lane]
+    audit = {"distribution": {"arch": "arch", "arch-arm": "archarm"}.get(lane, "alpine"),
+             "cpu": arch, "dynamicLibraries": [], "kernel": "6.0", "installedFileCount": 5,
+             "trustedCACertificates": 1}
+    report = {
+        "schema": f"emulebb.rust.{lane if recipe == 'arch' else 'alpine'}-guest-smoke/1",
+        "status": "passed", "environment": "full-system-guest", "network": "none",
+        "guestCpu": arch, "hostCpu": arch,
+        "packageSmoke": {
+            "schema": "emulebb.rust.package-smoke/3", "status": "passed", "origin": "local-development",
+            "workflow": None, "sourceSha": source, "harnessSha": harness, "platform": f"linux-{cpu}",
+            "runtimeExecution": "native",
+            "results": [{
+                "asset": asset, "assetSha256": _sha256(package), "sbomSha256": _sha256(root / sbom),
+                "packageManifestSha256": _sha256(package_manifest), "sourceSha": source, "status": "passed",
+                "appVersion": VERSION, "appChannel": "nightly", "appSourceRevision": source, "appBuild": "release",
+                "appPlatform": cpu, "packageManager": "apk" if recipe == "alpine" else "pacman",
+                "unauthenticatedStatus": 401, "restStatus": True, "gracefulShutdown": True,
+                "uninstallPreservedProfiles": 1, "webuiAssets": 2, "installedPackageAudit": audit,
+            }],
+        },
+    }
+    if lane == "arch-arm":
+        report.update({
+            "rootfs": {"signatureSha256": "0157d8cd6261c85205931c766b754d6d56112b28800666fb64add1de192ebe11",
+                       "signer": "68B3537F39A313B3E574D06777193F152BDBE6A6", "sha256": "2" * 64},
+            "stockKernelSha256": "3" * 64,
+        })
+    else:
+        report["imageSha256"] = candidate._MUSL_RECIPE_GUEST_IMAGES[lane]
+    key = None
+    if recipe == "alpine":
+        audit["distributionVersion"] = "3.24.4"
+        key = tmp_path / f"emulebb-rust-alpine-{arch}.rsa.pub"
+        key.write_bytes(b"exact guest-installed public key")
+        report["candidateSigningKeySha256"] = _sha256(key)
+    proof = tmp_path / "guest.json"
+    proof.write_text(json.dumps(report), encoding="utf-8")
+    options = dict(lane=lane, version=VERSION, source=source, digest=_sha256(base),
+                   workflow=context.workflow, harness_sha=harness, package=package, proofs={arch: proof},
+                   package_manifest=package_manifest, signing_key=key)
+    output = tmp_path / (candidate.DISTRIBUTION_ARTIFACT_PREFIX + lane)
+    assert candidate.write_qualified_distribution(output, root, **options).name == receipt
+    assert candidate._distribution_evidence(output, root, context, lane)[1] == names | {receipt}
+    if key is not None:
+        assert (output / key.name).read_bytes() == key.read_bytes()
+        with pytest.raises(RuntimeError, match="public signing key"):
+            candidate.write_qualified_distribution(tmp_path / "no-key", root, **(options | {"signing_key": None}))
+        key.write_bytes(b"other public key")
+        with pytest.raises(RuntimeError, match="identity or proof"):
+            candidate.write_qualified_distribution(tmp_path / "changed-key", root, **options)
+        key.write_bytes(b"exact guest-installed public key")
+    proof.write_text(json.dumps(report["packageSmoke"]), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="identity or proof"):
+        candidate.write_qualified_distribution(tmp_path / "container-only", root, **options)
+    proof.write_text(json.dumps(report), encoding="utf-8")
+    package_manifest.write_text(package_manifest.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="identity or proof"):
+        candidate.write_qualified_distribution(tmp_path / "changed-manifest", root, **options)
+
+
 def test_complete_candidate_covers_all_native_and_musl_cpus_and_both_images(evidence):
     path = candidate.write_candidate(**args(evidence))
     saved = candidate.verify_candidate(**args(evidence))

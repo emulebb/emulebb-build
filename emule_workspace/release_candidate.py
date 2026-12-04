@@ -31,6 +31,14 @@ PROOF_SUFFIXES = (
     "-scanner.txt", ".sbom.spdx.json", ".vulnerabilities.txt",
 )
 ArchiveIdentity = Callable[[Path], tuple[str, dict[str, dict[str, str]]]]
+_MUSL_RECIPE_DISTRIBUTIONS = {
+    "arch": ("x86_64", "arch", "arch", "arch-guest-smoke"),
+    "arch-arm": ("aarch64", "arch", "archarm", "arch-arm-guest-smoke"),
+    "alpine-x86_64": ("x86_64", "alpine", "alpine", "alpine-guest-smoke"),
+    "alpine-aarch64": ("aarch64", "alpine", "alpine", "alpine-guest-smoke"),
+}
+_MUSL_RECIPE_SUFFIX = {"arch": "arch.pkg.tar.zst", "alpine": "alpine.apk"}
+_MUSL_RECIPE_HARNESS = "c9b3f413a18780e62d0f385d23d39d08528e509b"
 OPTIONAL_DISTRIBUTION_CHECKS = {
     "fedora": ("dnf-install", "authenticated-webui", "verified-transfer", "clean-shutdown", "remove-preserves-profile"),
     "nas": ("compose-start", "authenticated-webui", "non-root", "read-only-share", "verified-transfer", "persistent-restart"),
@@ -38,14 +46,22 @@ OPTIONAL_DISTRIBUTION_CHECKS = {
     "openwrt": ("exact-firmware", "apk-install", "authenticated-webui", "lan-peers", "reboot", "remove-preserves-profile"),
     "openwrt-arm64": ("exact-firmware", "apk-install", "authenticated-webui", "lan-peers", "reboot", "remove-preserves-profile"),
     "macos-universal2": ("native-slice", "installed-app", "authenticated-webui", "clean-shutdown"),
+    **{lane: ("full-system-guest", "package-install", "authenticated-webui", "clean-shutdown",
+              "remove-preserves-profile") for lane in _MUSL_RECIPE_DISTRIBUTIONS},
 }
 OPTIONAL_DISTRIBUTION_SCHEMA = "emulebb.rust.optional-distribution/1"
 DISTRIBUTION_ARTIFACT_PREFIX = "emulebb-rust-qualified-distro-"
-_NEW_DISTRIBUTIONS = frozenset({"openwrt", "openwrt-arm64", "macos-universal2"})
 _DISTRIBUTION_HARNESS = {
     "openwrt": "413979ce96d0b4187831fadc3a01b7b86f9b8559",
     "openwrt-arm64": "413979ce96d0b4187831fadc3a01b7b86f9b8559",
     "macos-universal2": "c9b3f413a18780e62d0f385d23d39d08528e509b",
+    **dict.fromkeys(_MUSL_RECIPE_DISTRIBUTIONS, _MUSL_RECIPE_HARNESS),
+}
+_NEW_DISTRIBUTIONS = frozenset(_DISTRIBUTION_HARNESS)
+_MUSL_RECIPE_GUEST_IMAGES = {
+    "arch": "5f4797b16fa8a3eb8a0fcb1bb14ba779e5f229122a23c605715ad43a4d57f361",
+    "alpine-x86_64": "157d353f8e54252cad2d9812a0d56bb7fa2231fc154a110e1d180d7480ef8b4f",
+    "alpine-aarch64": "cf88d8ba67389d20d9ed307366b52e487c15d7d3ee3233b62b95f709daa1d430",
 }
 _OPENWRT_FIRMWARE = {
     "x86_64": ("25.12.6 x86/64 x86_64", "f8538784d0288b4133a99ac2a68443e4922ffde6343e80df56a5882364b9d499"),
@@ -457,11 +473,18 @@ def _distribution_files(context: CandidateContext, lane: str) -> tuple[str, dict
         if lane == "macos-universal2":
             asset = f"{stem}-macos-universal2.dmg"
             inputs = {arch: (f"{stem}-macos-{arch}.dmg", asset) for arch in ("x64", "arm64")}
+        elif lane in _MUSL_RECIPE_DISTRIBUTIONS:
+            arch, recipe, _, _ = _MUSL_RECIPE_DISTRIBUTIONS[lane]
+            platform = {"x86_64": "amd64", "aarch64": "arm64"}[arch]
+            asset = f"{stem}-linux-{arch}-{_MUSL_RECIPE_SUFFIX[recipe]}"
+            inputs = {arch: (f"{stem}-linux-{platform}-musl.tar.zst", asset)}
         else:
             arch, platform = ("aarch64", "arm64") if lane == "openwrt-arm64" else ("x86_64", "amd64")
             asset = f"{stem}-linux-{arch}-openwrt.apk"
             inputs = {arch: (f"{stem}-linux-{platform}-musl.tar.zst", asset)}
         sidecars = {asset + ".manifest.json", *(_distribution_smoke_name(context, lane, arch) for arch in inputs)}
+        if lane.startswith("alpine-"):
+            sidecars.add(_alpine_key_name(arch))
     elif lane == "nas":
         inputs = {arch: (f"{image_prefix(context.version, 'alpine')}-multiarch.oci.digest",
                          f"{stem}-nas-compose.zip") for arch in ("amd64", "arm64")}
@@ -478,6 +501,10 @@ def _regular_artifact(root: Path, name: str) -> Path:
     if path.is_symlink() or not path.is_file():
         raise RuntimeError(f"Optional distribution requires a regular file named {name}")
     return path
+
+
+def _alpine_key_name(arch: str) -> str:
+    return f"emulebb-rust-alpine-{arch}.rsa.pub"
 
 
 def _base_distribution_context(root: Path, version: str, source: str, digest: str,
@@ -529,7 +556,8 @@ def stage_base_distribution_inputs(base: Path, output: Path, *, version: str, so
 
 def write_qualified_distribution(destination: Path, core: Path, *, lane: str, version: str, source: str,
                                  digest: str, workflow: dict[str, str], harness_sha: str, package: Path,
-                                 proofs: dict[str, Path], package_manifest: Path | None = None) -> Path:
+                                 proofs: dict[str, Path], package_manifest: Path | None = None,
+                                 signing_key: Path | None = None) -> Path:
     """Write a flat publication artifact only after exact runtime reports validate."""
     if lane not in _NEW_DISTRIBUTIONS or harness_sha != _DISTRIBUTION_HARNESS[lane]:
         raise RuntimeError("Unknown prepublication distribution lane or Harness")
@@ -543,9 +571,9 @@ def write_qualified_distribution(destination: Path, core: Path, *, lane: str, ve
     destination.mkdir(parents=True)
     shutil.copyfile(package, destination / asset)
     manifest = destination / (asset + ".manifest.json")
-    if lane == "macos-universal2":
+    if lane == "macos-universal2" or lane in _MUSL_RECIPE_DISTRIBUTIONS:
         if package_manifest is None:
-            raise RuntimeError("Universal2 requires the original SMOKE-bound candidate manifest")
+            raise RuntimeError(f"{lane} requires the original smoke-bound candidate manifest")
         shutil.copyfile(package_manifest, manifest)
     else:
         (arch, (input_name, _)), = inputs.items()
@@ -554,11 +582,21 @@ def write_qualified_distribution(destination: Path, core: Path, *, lane: str, ve
             "sha256": _sha256(package), "architecture": arch, "sourceSha": source,
             "derivedFrom": {"asset": input_name, "sha256": _sha256(_regular_artifact(core, input_name))},
         }, indent=2) + "\n", encoding="utf-8")
+    if lane.startswith("alpine-"):
+        (arch,) = inputs
+        key_name = _alpine_key_name(arch)
+        if signing_key is None or signing_key.name != key_name:
+            raise RuntimeError(f"{lane} requires the public signing key named {key_name}")
+        shutil.copyfile(_regular_artifact(signing_key.parent, key_name), destination / key_name)
     platforms = {}
     for arch, (input_name, _) in inputs.items():
         input_digest = _sha256(_regular_artifact(core, input_name))
-        _same(next((item.get("sha256") for item in data["artifacts"] if item.get("name") == input_name), None),
-              input_digest, f"Selected {lane} source")
+        required = {input_name}
+        if lane in _MUSL_RECIPE_DISTRIBUTIONS:
+            required.update({input_name + ".manifest.json", package_sbom(input_name)})
+        for name in required:
+            _same(next((item for item in data["artifacts"] if item.get("name") == name), None),
+                  _record(_regular_artifact(core, name)), f"Selected {lane} source {name}")
         shutil.copyfile(proofs[arch], destination / _distribution_smoke_name(context, lane, arch))
         platforms[arch] = {"status": "passed", "inputDigest": input_digest, "assetSha256": _sha256(package),
                            "checks": list(OPTIONAL_DISTRIBUTION_CHECKS[lane]), "runtimeExecution": "native"}
@@ -582,6 +620,7 @@ def stage_workflow_distribution(root: Path, lane: str, *, version: str, source: 
     if origin["origin"] != "github-actions" or lane not in _NEW_DISTRIBUTIONS:
         raise RuntimeError("Only hosted supported distribution lanes can stage a publication artifact")
     manifest = None
+    signing_key = None
     if lane == "macos-universal2":
         core = root / "distribution-input"
         manifest, = (root / "universal2-candidate").rglob("candidate.json")
@@ -589,6 +628,16 @@ def stage_workflow_distribution(root: Path, lane: str, *, version: str, source: 
         reports = root / "universal2-proofs"
         proofs = {arch: reports / f"macos-universal2-native-smoke-{label}" / "macos-universal2-smoke.json"
                   for arch, label in (("x64", "x64"), ("arm64", "ARM64"))}
+    elif lane in _MUSL_RECIPE_DISTRIBUTIONS:
+        core = root / "base-distribution-linux"
+        arch, recipe, _, report = _MUSL_RECIPE_DISTRIBUTIONS[lane]
+        candidate, = (root / "artifacts/rust-distribution").glob("musl-recipes-*/")
+        asset = f"emulebb-rust-v{version}-linux-{arch}-{_MUSL_RECIPE_SUFFIX[recipe]}"
+        package = candidate / asset
+        manifest = candidate / (asset + ".manifest.json")
+        proofs = {arch: root / "recipe-guest-reports" / "guest" / (report + ".json")}
+        if recipe == "alpine":
+            signing_key = candidate / _alpine_key_name(arch)
     else:
         core = root / "base-distribution-linux"
         if lane == "openwrt-arm64":
@@ -601,11 +650,79 @@ def stage_workflow_distribution(root: Path, lane: str, *, version: str, source: 
     return write_qualified_distribution(root / "qualified-distribution", core, lane=lane, version=version,
                                         source=source, digest=digest, workflow=origin["workflow"],
                                         harness_sha=harness_sha, package=package, proofs=proofs,
-                                        package_manifest=manifest)
+                                        package_manifest=manifest, signing_key=signing_key)
 
 
 def _distribution_smoke_name(context: CandidateContext, lane: str, arch: str) -> str:
     return f"{context.stem}-distribution-{lane}-{arch}-smoke.json"
+
+
+def _verify_musl_recipe_distribution(root: Path, core: Path, context: CandidateContext, lane: str,
+                                     input_name: str, asset: str, harness_sha: str) -> None:
+    arch, recipe, distribution, report_schema = _MUSL_RECIPE_DISTRIBUTIONS[lane]
+    cpu = "x64" if arch == "x86_64" else "arm64"
+    manifest_path = _regular_artifact(root, asset + ".manifest.json")
+    manifest = _read(manifest_path)
+    source_manifest = _regular_artifact(core, input_name + ".manifest.json")
+    sbom = package_sbom(input_name)
+    sbom_digest = _sha256(_regular_artifact(core, sbom))
+    digest = _sha256(_regular_artifact(root, asset))
+    source = context.source["emulebbRust"]
+    _fields(manifest, {
+        "schema": "emulebb.rust.package/2", "version": context.version, "asset": asset, "sha256": digest,
+        "sourceDirty": False, "channel": context.channel, "format": recipe, "libc": "musl",
+        "target": f"{arch}-unknown-linux-musl", "sbom": sbom, "sbomSha256": sbom_digest,
+        "derivedFrom": {"asset": input_name, "sha256": _sha256(_regular_artifact(core, input_name)),
+                        "manifestSha256": _sha256(source_manifest)},
+    }, asset)
+    _same(_material_commits(manifest.get("source")), context.materials, asset)
+    _fields(_read(source_manifest), {"sbom": sbom, "sbomSha256": sbom_digest}, input_name)
+
+    name = _distribution_smoke_name(context, lane, arch)
+    proof = _read(_regular_artifact(root, name))
+    _fields(proof, {"schema": f"emulebb.rust.{report_schema}/1", "status": "passed",
+                    "environment": "full-system-guest", "network": "none"}, name)
+    if lane in _MUSL_RECIPE_GUEST_IMAGES:
+        _fields(proof, {"imageSha256": _MUSL_RECIPE_GUEST_IMAGES[lane]}, name)
+    else:
+        rootfs = _object(proof.get("rootfs"), name)
+        _fields(rootfs, {
+            "signatureSha256": "0157d8cd6261c85205931c766b754d6d56112b28800666fb64add1de192ebe11",
+            "signer": "68B3537F39A313B3E574D06777193F152BDBE6A6",
+        }, name)
+        for label, guest_digest in (("rootfs", rootfs.get("sha256")), ("stock kernel", proof.get("stockKernelSha256"))):
+            if not isinstance(guest_digest, str) or HASH.fullmatch(guest_digest) is None:
+                raise RuntimeError(f"{name} is missing its {label} digest")
+    if lane != "arch":
+        _fields(proof, {"guestCpu": arch, "hostCpu": arch}, name)
+    if recipe == "alpine":
+        key = _regular_artifact(root, _alpine_key_name(arch))
+        _fields(proof, {"candidateSigningKeySha256": _sha256(key)}, name)
+
+    smoke = _object(proof.get("packageSmoke"), name)
+    _fields(smoke, {"schema": "emulebb.rust.package-smoke/3", "status": "passed",
+                    "sourceSha": source, "harnessSha": harness_sha, "platform": f"linux-{cpu}",
+                    "runtimeExecution": "native"}, name)
+    results = smoke.get("results")
+    if not isinstance(results, list) or len(results) != 1:
+        raise RuntimeError(f"{name} requires one exact installed package result")
+    result = _object(results[0], name)
+    _fields(result, {"asset": asset, "assetSha256": digest, "packageManifestSha256": _sha256(manifest_path),
+                     "sbomSha256": sbom_digest, "sourceSha": source, "status": "passed",
+                     "appVersion": context.version, "appChannel": context.channel, "appSourceRevision": source,
+                     "appBuild": "release", "appPlatform": cpu, "packageManager": "apk" if recipe == "alpine" else "pacman",
+                     "unauthenticatedStatus": 401, "restStatus": True, "gracefulShutdown": True,
+                     "uninstallPreservedProfiles": 1}, name)
+    audit = _object(result.get("installedPackageAudit"), name)
+    _fields(audit, {"distribution": distribution, "cpu": arch, "dynamicLibraries": []}, name)
+    if recipe == "alpine":
+        _fields(audit, {"distributionVersion": "3.24.4"}, name)
+    if not isinstance(audit.get("kernel"), str) or not audit["kernel"]:
+        raise RuntimeError(f"{name} is missing its guest kernel identity")
+    for label, value in (("WebUI assets", result.get("webuiAssets")),
+                         ("installed files", audit.get("installedFileCount")),
+                         ("trusted CA certificates", audit.get("trustedCACertificates"))):
+        _positive(value, f"{name} {label}")
 
 
 def _verify_new_distribution(root: Path, core: Path, context: CandidateContext,
@@ -671,7 +788,7 @@ def _distribution_evidence(root: Path, core: Path, context: CandidateContext, la
     }, f"{lane} distribution")
     checks = _object(data.get("platforms"), f"{lane} platform proofs")
     if set(checks) != set(inputs):
-        raise RuntimeError(f"{lane} distribution requires proof for both architectures")
+        raise RuntimeError(f"{lane} distribution requires proof for its exact architecture inventory")
     for arch, (input_name, output_name) in inputs.items():
         input_path = _regular_artifact(core, input_name)
         input_digest = input_path.read_text(encoding="ascii").strip() if lane == "nas" else _sha256(input_path)
@@ -682,6 +799,8 @@ def _distribution_evidence(root: Path, core: Path, context: CandidateContext, la
         }, f"{lane}/{arch} proof")
         if lane == "fedora":
             _verify_fedora_distribution(root, core, context, arch, input_name, output_name)
+        elif lane in _MUSL_RECIPE_DISTRIBUTIONS:
+            _verify_musl_recipe_distribution(root, core, context, lane, input_name, output_name, harness_sha)
         elif lane in _NEW_DISTRIBUTIONS:
             _verify_new_distribution(root, core, context, lane, arch, input_name, output_name, harness_sha)
     expected = [_record(_regular_artifact(root, name)) for name in sorted(files)]
