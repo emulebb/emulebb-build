@@ -36,7 +36,7 @@ permissions:
 env:
   RELEASE_REPOSITORY: emulebb/emulebb-rust
   # Integration advances this pin to the reviewed ARM64 and x64 readiness harness revision.
-  OPENWRT_HARNESS_SHA: affec80fe7ecb9a6f8e5cac00090325738d988a1
+  P2P_SMOKE_HARNESS_SHA: c84f850b6840f9d12ab97f24e80a5efaf08e1823
 jobs:
   retained-linux-smoke:
     name: Retained Linux package smoke (${{ matrix.machine }})
@@ -385,7 +385,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: emulebb/emulebb-build-tests
-          ref: ${{ env.OPENWRT_HARNESS_SHA }}
+          ref: ${{ env.P2P_SMOKE_HARNESS_SHA }}
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
@@ -835,7 +835,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: emulebb/emulebb-build-tests
-          ref: ${{ env.OPENWRT_HARNESS_SHA }}
+          ref: ${{ env.P2P_SMOKE_HARNESS_SHA }}
           path: openwrt-harness
           persist-credentials: false
       - name: Smoke the exact OpenWrt firmware and x86_64 APK
@@ -1234,7 +1234,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: emulebb/emulebb-build-tests
-          ref: c9b3f413a18780e62d0f385d23d39d08528e509b
+          ref: ${{ env.P2P_SMOKE_HARNESS_SHA }}
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
