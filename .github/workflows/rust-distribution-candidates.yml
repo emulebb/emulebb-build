@@ -15,6 +15,10 @@ on:
         description: Optional verified eMuleBB Rust image digest reference for NAS templates
         required: false
         type: string
+      nas_only:
+        description: Stage and exercise only the NAS Compose candidate on both native CPUs
+        type: boolean
+        default: false
       phase1_only:
         description: Skip Windows catalogs and F-Droid candidate staging
         type: boolean
@@ -40,7 +44,7 @@ permissions:
 env:
   RELEASE_REPOSITORY: emulebb/emulebb-rust
   # Integration advances this pin to the reviewed ARM64 and x64 readiness harness revision.
-  P2P_SMOKE_HARNESS_SHA: 428313d45879447037265c0b616813a29c3ff282
+  P2P_SMOKE_HARNESS_SHA: 86beaa132ea6d67fe36fac5ee3e181f0d3e7631e
 jobs:
   retained-linux-smoke:
     name: Retained Linux package smoke (${{ matrix.machine }})
@@ -211,7 +215,7 @@ jobs:
             "$version" "$source" "$channel" "$sums" >> "$GITHUB_OUTPUT"
 
   windows-catalogs:
-    if: ${{ !inputs.phase1_only }}
+    if: ${{ !inputs.phase1_only && !inputs.nas_only }}
     needs: select-release
     continue-on-error: ${{ inputs.builder_ref != '' }}
     runs-on: windows-latest
@@ -256,6 +260,7 @@ jobs:
           if-no-files-found: error
 
   fedora:
+    if: ${{ !inputs.nas_only }}
     needs: select-release
     continue-on-error: ${{ inputs.builder_ref != '' }}
     env:
@@ -312,6 +317,7 @@ jobs:
           if-no-files-found: error
 
   deb:
+    if: ${{ !inputs.nas_only }}
     needs: select-release
     continue-on-error: ${{ inputs.builder_ref != '' }}
     env:
@@ -400,7 +406,7 @@ jobs:
 
   openwrt-arm64-guest:
     needs: [select-release, recipes]
-    if: ${{ !cancelled() && needs.select-release.result == 'success' }}
+    if: ${{ !cancelled() && !inputs.nas_only && needs.select-release.result == 'success' }}
     continue-on-error: ${{ inputs.builder_ref != '' }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 25
@@ -497,6 +503,7 @@ jobs:
           if-no-files-found: warn
 
   recipes:
+    if: ${{ !inputs.nas_only }}
     needs: select-release
     continue-on-error: ${{ inputs.builder_ref != '' }}
     env:
@@ -1082,6 +1089,7 @@ jobs:
 
 
   macos-universal2:
+    if: ${{ !inputs.nas_only }}
     needs: select-release
     continue-on-error: ${{ inputs.builder_ref != '' }}
     runs-on: macos-15
