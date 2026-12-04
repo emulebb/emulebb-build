@@ -263,7 +263,7 @@ def check_workflow(workflow: dict, *, require_apk_admission: bool = False,
             found.add(path)
             repo, pin = expected[path]
             ref = "${{ env." + pin + " }}"
-            if api28 and name in selected_jobs and pin in APK_SELECTED_REFS:
+            if api28 and not production_api28 and name in selected_jobs and pin in APK_SELECTED_REFS:
                 ref = "${{ needs.prepare.outputs." + APK_SELECTED_REFS[pin] + " }}"
             if options["repository"] != f"emulebb/{repo}" or options.get("ref") != ref:
                 errors.append(f"{name}: {path} must check out emulebb/{repo} at {pin}")
