@@ -11,15 +11,95 @@ on:
         description: Build and smoke an isolated API 28 debug APK
         type: boolean
         default: false
+      replay_run_id:
+        description: Prior Builder debug workflow run ID
+        type: string
+      replay_run_attempt:
+        description: Exact producer run attempt
+        type: string
+      replay_artifact_id:
+        description: Exact retained universal debug APK Actions artifact ID
+        type: string
+      replay_manifest_sha256:
+        description: Independently verified debug APK manifest SHA-256
+        type: string
+      replay_signer_sha256:
+        description: Independently verified debug APK certificate SHA-256
+        type: string
+      replay_workflow_sha:
+        description: Exact Builder source SHA of the original debug workflow run
+        type: string
 
 permissions:
   contents: read
   actions: read
 
+env:
+  DEBUG_APK_REPLAY_REQUESTED: ${{ inputs.replay_run_id != '' || inputs.replay_run_attempt != '' || inputs.replay_artifact_id != '' || inputs.replay_manifest_sha256 != '' || inputs.replay_signer_sha256 != '' || inputs.replay_workflow_sha != '' }}
+
 jobs:
+  replay:
+    name: Admit retained universal debug APK replay
+    if: inputs.replay_run_id != '' || inputs.replay_run_attempt != '' || inputs.replay_artifact_id != '' || inputs.replay_manifest_sha256 != '' || inputs.replay_signer_sha256 != '' || inputs.replay_workflow_sha != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      artifact_id: ${{ steps.producer.outputs.artifact_id }}
+      artifact_digest: ${{ steps.producer.outputs.artifact_digest }}
+    steps:
+      - name: Verify original run, package job and selected artifact
+        id: producer
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUST_SHA: ${{ inputs.rust_sha }}
+          TV_DEVELOPMENT: ${{ inputs.tv_development }}
+          RUN_ID: ${{ inputs.replay_run_id }}
+          ATTEMPT: ${{ inputs.replay_run_attempt }}
+          ARTIFACT_ID: ${{ inputs.replay_artifact_id }}
+          MANIFEST_SHA: ${{ inputs.replay_manifest_sha256 }}
+          SIGNER_SHA: ${{ inputs.replay_signer_sha256 }}
+          WORKFLOW_SHA: ${{ inputs.replay_workflow_sha }}
+        run: |
+          test "$GITHUB_REPOSITORY" = emulebb/emulebb-build
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch && test "$TV_DEVELOPMENT" = true
+          case "$GITHUB_REF" in
+            refs/heads/main|refs/heads/feature/distribution-phase-1) ;;
+            *) exit 1 ;;
+          esac
+          for id in "$RUN_ID" "$ATTEMPT" "$ARTIFACT_ID"; do [[ "$id" =~ ^[1-9][0-9]{0,14}$ ]]; done
+          for sha in "$RUST_SHA" "$WORKFLOW_SHA"; do [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; done
+          for sha in "$MANIFEST_SHA" "$SIGNER_SHA"; do [[ "$sha" =~ ^[0-9a-f]{64}$ ]]; done
+          test "$RUN_ID" != "$GITHUB_RUN_ID"
+          api="repos/$GITHUB_REPOSITORY/actions"
+          gh api "$api/runs/$RUN_ID/attempts/$ATTEMPT" | jq -e \
+            --arg repo "$GITHUB_REPOSITORY" --arg run "$RUN_ID" --arg attempt "$ATTEMPT" --arg sha "$WORKFLOW_SHA" '
+              .id == ($run | tonumber) and .run_attempt == ($attempt | tonumber)
+              and .workflow_id == 432741808 and .path == ".github/workflows/android-debug-apk-smoke.yml"
+              and .event == "workflow_dispatch" and .status == "completed" and .head_sha == $sha
+              and .repository.full_name == $repo and .head_repository.full_name == $repo
+              and (.head_branch == "main" or .head_branch == "feature/distribution-phase-1")
+            ' >/dev/null
+          # The enclosing run may have failed in a guest. The original producer must have built and retained the APK.
+          producer=$(gh api "$api/runs/$RUN_ID/attempts/$ATTEMPT/jobs" | jq -ce '
+            [.jobs[] | select(.name == "Build debug APK" and .conclusion == "success"
+              and any(.steps[]; .name == "Build one debug-signed APK" and .conclusion == "success")
+              and any(.steps[]; .name == "Retain immutable test APK" and .conclusion == "success"))]
+            | if length == 1 then .[0] else error("No unique green debug APK producer") end')
+          digest=$(gh api "$api/artifacts/$ARTIFACT_ID" | jq -er \
+            --argjson producer "$producer" --arg repo_id "$GITHUB_REPOSITORY_ID" \
+            --arg run "$RUN_ID" --arg attempt "$ATTEMPT" --arg id "$ARTIFACT_ID" --arg sha "$WORKFLOW_SHA" '
+              select(.id == ($id | tonumber) and .expired == false
+                and .name == ("android-debug-universal-tv-" + $attempt)
+                and .workflow_run.id == ($run | tonumber) and .workflow_run.head_sha == $sha
+                and .workflow_run.repository_id == ($repo_id | tonumber)
+                and .workflow_run.head_repository_id == ($repo_id | tonumber)
+                and .created_at >= $producer.started_at and .created_at <= $producer.completed_at)
+              | .digest | select(test("^sha256:[0-9a-f]{64}$"))')
+          printf 'artifact_id=%s\nartifact_digest=%s\n' "$ARTIFACT_ID" "$digest" >> "$GITHUB_OUTPUT"
+
   package:
     name: Build debug APK
-    if: github.ref == 'refs/heads/main' || (inputs.tv_development && github.ref == 'refs/heads/feature/distribution-phase-1')
+    if: (github.ref == 'refs/heads/main' || (inputs.tv_development && github.ref == 'refs/heads/feature/distribution-phase-1')) && inputs.replay_run_id == '' && inputs.replay_run_attempt == '' && inputs.replay_artifact_id == '' && inputs.replay_manifest_sha256 == '' && inputs.replay_signer_sha256 == '' && inputs.replay_workflow_sha == ''
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     outputs:
@@ -122,11 +202,12 @@ jobs:
 
   smoke:
     name: Smoke retained APK on x86_64 emulator (${{ matrix.image }})
-    needs: package
+    needs: [package, replay]
+    if: ${{ !cancelled() && (needs.package.result == 'success' || needs.replay.result == 'success') }}
     strategy:
       fail-fast: false
       matrix:
-        image: ${{ fromJSON(inputs.tv_development && '["min","apk29","apk30"]' || '["apk37"]') }}
+        image: ${{ fromJSON(needs.replay.result == 'success' && '["min","apk29","tv36"]' || inputs.tv_development && '["min","apk29","apk30","tv36"]' || '["apk37"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
@@ -139,7 +220,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: emulebb/emulebb-build-tests
-          ref: 67c176e9cd3571fd9d483c650fdffa349540dcfe
+          ref: 08475f0b624751a6affffc4642ac7d7ac21d82d5
           path: repos/emulebb-build-tests
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -165,31 +246,90 @@ jobs:
             sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=20 install -y --no-install-recommends "${missing[@]}"
           fi
       - name: Download exact producer artifact
+        if: needs.package.result == 'success'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.package.outputs.artifact_id }}
           merge-multiple: true
           path: ${{ runner.temp }}/android-debug-out/payload
+      - name: Download admitted prior-run debug APK archive
+        if: needs.replay.result == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ needs.replay.outputs.artifact_id }}
+          ARTIFACT_DIGEST: ${{ needs.replay.outputs.artifact_digest }}
+        run: |
+          archive="$RUNNER_TEMP/debug-replay.zip"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID/zip" > "$archive"
+          printf '%s  %s\n' "${ARTIFACT_DIGEST#sha256:}" "$archive" | sha256sum --check --strict
+          python -B - "$archive" "$RUNNER_TEMP/android-debug-out/payload" <<'PY'
+          import re
+          import stat
+          import sys
+          import zipfile
+          from pathlib import Path
+
+          with zipfile.ZipFile(sys.argv[1]) as archive:
+              members = archive.infolist()
+              names = {member.filename for member in members}
+              apks = [name for name in names if re.fullmatch(r"emulebb-rust-v[A-Za-z0-9.-]+-android-universal[.]apk", name)]
+              expected = set()
+              if len(apks) == 1:
+                  apk = apks[0]
+                  expected = {apk, apk + ".manifest.json", apk.removesuffix(".apk") + ".sbom.spdx.json", "SHA256SUMS"}
+              if (len(members) != 4 or names != expected
+                      or sum(member.file_size for member in members) > 512 * 1024**2
+                      or any(member.is_dir() or stat.S_IFMT(member.external_attr >> 16) not in (0, stat.S_IFREG)
+                             for member in members)):
+                  raise SystemExit("Unexpected debug APK Actions archive members")
+              destination = Path(sys.argv[2])
+              destination.mkdir(parents=True)
+              archive.extractall(destination)
+          PY
       - name: Install, launch and uninstall the exact debug APK
+        id: guest-smoke
         working-directory: repos/emulebb-build
         env:
           RUST_SHA: ${{ inputs.rust_sha }}
           EMULEBB_WORKSPACE_OUTPUT_ROOT: ${{ runner.temp }}/android-debug-out
           APK_MANIFEST: ${{ needs.package.outputs.manifest }}
-          APK_MANIFEST_SHA: ${{ needs.package.outputs.manifest_sha256 }}
-          APK_SIGNER_SHA: ${{ needs.package.outputs.signer_sha256 }}
+          APK_MANIFEST_SHA: ${{ needs.replay.result == 'success' && inputs.replay_manifest_sha256 || needs.package.outputs.manifest_sha256 }}
+          APK_SIGNER_SHA: ${{ needs.replay.result == 'success' && inputs.replay_signer_sha256 || needs.package.outputs.signer_sha256 }}
           GUEST_IMAGE: ${{ matrix.image }}
+          REPLAY_RUN_ID: ${{ inputs.replay_run_id }}
+          REPLAY_ATTEMPT: ${{ inputs.replay_run_attempt }}
+          REPLAY_WORKFLOW_SHA: ${{ inputs.replay_workflow_sha }}
+          REPLAY_ARTIFACT_ID: ${{ needs.replay.outputs.artifact_id }}
+          REPLAY_ARTIFACT_DIGEST: ${{ needs.replay.outputs.artifact_digest }}
         run: |
+          payload="$EMULEBB_WORKSPACE_OUTPUT_ROOT/payload"
+          replay_args=()
+          if [[ "$DEBUG_APK_REPLAY_REQUESTED" == true ]]; then
+            shopt -s nullglob
+            manifests=("$payload"/*-android-universal.apk.manifest.json)
+            test "${#manifests[@]}" = 1
+            APK_MANIFEST="${manifests[0]##*/}"
+            printf '%s  %s\n' "$APK_MANIFEST_SHA" "$payload/$APK_MANIFEST" | sha256sum --check --strict
+            jq -n --arg run "$REPLAY_RUN_ID" --arg attempt "$REPLAY_ATTEMPT" --arg artifact "$REPLAY_ARTIFACT_ID" \
+              --arg archive "$REPLAY_ARTIFACT_DIGEST" --arg workflow "$REPLAY_WORKFLOW_SHA" --arg source "$RUST_SHA" \
+              --arg manifest "$APK_MANIFEST_SHA" --arg signer "$APK_SIGNER_SHA" --arg image "$GUEST_IMAGE" \
+              '{kind:"debug-apk-replay",publishable:false,producerRun:$run,producerAttempt:$attempt,artifactId:$artifact,
+                artifactDigest:$archive,workflowSha:$workflow,sourceSha:$source,manifestSha256:$manifest,
+                signerSha256:$signer,guestImage:$image}' > "$EMULEBB_WORKSPACE_OUTPUT_ROOT/replay.json"
+            replay_args+=(--replay-provenance "$EMULEBB_WORKSPACE_OUTPUT_ROOT/replay.json")
+          fi
           python -B -m emule_workspace test-rust-android-debug-apk-ci \
-            --manifest "$EMULEBB_WORKSPACE_OUTPUT_ROOT/payload/$APK_MANIFEST" \
+            --manifest "$payload/$APK_MANIFEST" \
             --manifest-sha256 "$APK_MANIFEST_SHA" --source-sha "$RUST_SHA" \
-            --certificate-sha256 "$APK_SIGNER_SHA" --image "$GUEST_IMAGE"
+            --certificate-sha256 "$APK_SIGNER_SHA" --image "$GUEST_IMAGE" "${replay_args[@]}"
       - name: Retain smoke and emulator receipts
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: android-debug-smoke-${{ matrix.image }}-${{ github.run_attempt }}
+          name: android-debug-${{ needs.replay.result == 'success' && 'replay' || 'smoke' }}-${{ matrix.image }}-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/android-debug-out/reports/android-debug-apk-smoke/smoke.json
             ${{ runner.temp }}/android-debug-out/reports/android-debug-apk-smoke/emulator.json
-          if-no-files-found: error
+            ${{ runner.temp }}/android-debug-out/replay.json
+          if-no-files-found: ${{ steps.guest-smoke.outcome == 'success' && 'error' || 'warn' }}
           retention-days: 14

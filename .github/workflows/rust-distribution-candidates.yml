@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       release_version:
-        description: Exact published Rust release version without the rust-v prefix
+        description: Exact published version, or the exact retained version for Linux smoke
         required: true
         type: string
       nas_image:
@@ -17,6 +17,10 @@ on:
         type: string
       phase1_only:
         description: Skip Windows catalogs and F-Droid candidate staging
+        type: boolean
+        default: false
+      retained_linux_smoke:
+        description: Smoke the exact retained 66932609 Linux packages in Actions only
         type: boolean
         default: false
   workflow_call:
@@ -31,8 +35,113 @@ permissions:
   contents: read
 env:
   RELEASE_REPOSITORY: emulebb/emulebb-rust
+  # Integration advances this pin to the reviewed ARM64 and x64 readiness harness revision.
+  OPENWRT_HARNESS_SHA: 08475f0b624751a6affffc4642ac7d7ac21d82d5
 jobs:
+  retained-linux-smoke:
+    name: Retained Linux package smoke (${{ matrix.machine }})
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.retained_linux_smoke }}
+    permissions:
+      actions: read
+      contents: read
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 16
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            machine: x86_64
+          - runner: ubuntu-24.04-arm
+            machine: aarch64
+    env:
+      EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
+      EMULEBB_REST_OPENAPI_CONTRACT_PATH: ${{ github.workspace }}/.ci/retained-tooling/docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml
+      RETAINED_HARNESS: 08475f0b624751a6affffc4642ac7d7ac21d82d5
+      MACHINE: ${{ matrix.machine }}
+    steps:
+      - name: Checkout the retained Rust fixture source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: emulebb/emulebb-rust
+          ref: 66932609fbe75b4f4cfb78c3f9e0d6ef8d60e06e
+          path: .ci/retained-rust
+          persist-credentials: false
+      - name: Checkout the exact retained smoke harness
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: emulebb/emulebb-build-tests
+          ref: ${{ env.RETAINED_HARNESS }}
+          path: .ci/retained-harness
+          persist-credentials: false
+      - name: Checkout the retained OpenAPI contract
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: emulebb/emulebb-tooling
+          ref: 6a5bc2e484f4faab08d0bd32d7b5949d534f5868
+          path: .ci/retained-tooling
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.15.2"
+      - name: Install pinned profile and host prerequisites
+        id: preflight
+        env:
+          REQUESTED_VERSION: ${{ inputs.release_version }}
+        run: |
+          [[ "$REQUESTED_VERSION" == '0.1.0-beta.2.nightly.20261204.g66932609' ]]
+          [[ "$(uname -m)" == "$MACHINE" ]]
+          python -m pip install -r .ci/retained-rust/tools/requirements-ci.txt
+          command -v openssl readelf zstd ip mount unshare setpriv findmnt
+      - name: Download the exact AppImage producer artifact
+        id: fetch-appimage
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EMULEBB_WORKSPACE_OUTPUT_ROOT: ${{ runner.temp }}
+        run: |
+          python -B .ci/retained-harness/scripts/smoke-rust-retained-linux.py fetch \
+            --mode appimage --machine "$MACHINE" --work "$RUNNER_TEMP/retained-appimage"
+      - name: Smoke the native FUSE launch
+        if: ${{ steps.fetch-appimage.outcome == 'success' }}
+        env:
+          EMULEBB_WORKSPACE_OUTPUT_ROOT: ${{ runner.temp }}
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy --no-install-recommends fuse3 libfuse2t64
+          python -B .ci/retained-harness/scripts/smoke-rust-retained-linux.py probe \
+            --mode appimage --machine "$MACHINE" --work "$RUNNER_TEMP/retained-appimage" \
+            --rust .ci/retained-rust --harness .ci/retained-harness --tooling .ci/retained-tooling \
+            --harness-sha "$RETAINED_HARNESS"
+      - name: Download the exact static musl producer artifact
+        id: fetch-musl
+        if: ${{ !cancelled() && steps.preflight.outcome == 'success' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EMULEBB_WORKSPACE_OUTPUT_ROOT: ${{ runner.temp }}
+        run: |
+          python -B .ci/retained-harness/scripts/smoke-rust-retained-linux.py fetch \
+            --mode musl --machine "$MACHINE" --work "$RUNNER_TEMP/retained-musl"
+      - name: Smoke the native musl CA and TLS path
+        if: ${{ !cancelled() && steps.fetch-musl.outcome == 'success' }}
+        env:
+          EMULEBB_WORKSPACE_OUTPUT_ROOT: ${{ runner.temp }}
+        run: |
+          python -B .ci/retained-harness/scripts/smoke-rust-retained-linux.py probe \
+            --mode musl --machine "$MACHINE" --work "$RUNNER_TEMP/retained-musl" \
+            --rust .ci/retained-rust --harness .ci/retained-harness --tooling .ci/retained-tooling \
+            --harness-sha "$RETAINED_HARNESS"
+      - name: Retain independent FUSE and TLS receipts
+        if: ${{ !cancelled() && (steps.fetch-appimage.outcome == 'success' || steps.fetch-musl.outcome == 'success') }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: retained-linux-smoke-${{ matrix.machine }}
+          path: |
+            ${{ runner.temp }}/retained-appimage/retained-linux-smoke.json
+            ${{ runner.temp }}/retained-musl/retained-linux-smoke.json
+          if-no-files-found: error
+
   select-release:
+    if: ${{ !inputs.retained_linux_smoke }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -190,7 +299,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: emulebb/emulebb-build-tests
-          ref: 9f99a2ef1ff8939a6954a39fc125e0e72cb19462
+          ref: 08475f0b624751a6affffc4642ac7d7ac21d82d5
           path: candidate-harness
           persist-credentials: false
       - name: Download exact DEB candidate
@@ -238,6 +347,10 @@ jobs:
               -v "$GITHUB_WORKSPACE/candidate-harness:/workspace/repos/emulebb-build-tests:ro" "$image" sh -e -c '
               apt-get -qq update
               apt-get -qy install --no-install-recommends python3 git
+              # The base images drop docs. Include the eMuleBB package docs so the
+              # installed-byte check also covers its licenses and SBOM.
+              printf "%s\n" "path-include=/usr/share/doc/emulebb-rust" \
+                "path-include=/usr/share/doc/emulebb-rust/*" > /etc/dpkg/dpkg.cfg.d/zz-emulebb-smoke
               harness=/workspace/repos/emulebb-build-tests
               git config --global --add safe.directory "$harness"
               python3 -B "$harness/scripts/smoke-rust-release-package.py" \
@@ -254,6 +367,95 @@ jobs:
           path: ${{ runner.temp }}/deb-smoke/
           if-no-files-found: warn
 
+  openwrt-arm64-guest:
+    needs: [select-release, recipes]
+    if: ${{ !cancelled() && needs.select-release.result == 'success' }}
+    continue-on-error: ${{ inputs.builder_ref != '' }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    env:
+      RELEASE_VERSION: ${{ needs.select-release.outputs.version }}
+      EXPECTED_SOURCE: ${{ needs.select-release.outputs.source }}
+      EXPECTED_SUMS_SHA256: ${{ needs.select-release.outputs.sums_sha256 }}
+      FIRMWARE: openwrt-25.12.6-armsr-armv8-generic-ext4-combined-efi.img.gz
+      SDK: openwrt-sdk-25.12.6-armsr-armv8_gcc-14.3.0_musl.Linux-x86_64.tar.zst
+      UEFI: /usr/share/qemu-efi-aarch64/QEMU_EFI.fd
+    steps:
+      - name: Checkout pinned OpenWrt guest harness
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: emulebb/emulebb-build-tests
+          ref: ${{ env.OPENWRT_HARNESS_SHA }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.15.2"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: openwrt-arm64-recipes-candidate
+          path: ${{ runner.temp }}/openwrt-arm64-candidate
+      - name: Verify exact ARM64 SDK package and source input
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          candidate="$RUNNER_TEMP/openwrt-arm64-candidate"
+          input="$RUNNER_TEMP/openwrt-arm64-input"
+          (cd "$candidate" && sha256sum --check --strict SHA256SUMS)
+          payload="emulebb-rust-v$RELEASE_VERSION-linux-arm64-musl.tar.zst"
+          gh release download "rust-v$RELEASE_VERSION" --repo "$RELEASE_REPOSITORY" --dir "$input" \
+            --pattern "$payload" --pattern "$payload.manifest.json" --pattern SHA256SUMS
+          cmp "$input/$payload.manifest.json" "$candidate/$payload.manifest.json"
+          test "$(jq -er '.source.emulebbRust.commit' "$input/$payload.manifest.json")" = "$EXPECTED_SOURCE"
+          cd "$input"
+          printf '%s  SHA256SUMS\n' "$EXPECTED_SUMS_SHA256" | sha256sum --check --strict
+          for member in "$payload" "$payload.manifest.json"; do
+            digest=$(awk -v name="$member" '$2 == name {print $1}' SHA256SUMS)
+            [[ "$digest" =~ ^[0-9a-f]{64}$ ]]
+            printf '%s  %s\n' "$digest" "$member" | sha256sum --check --strict
+          done
+      - name: Smoke the exact ARM64 firmware and APK on native ARM64
+        run: |
+          test "$(uname -m)" = aarch64
+          output="$RUNNER_TEMP/openwrt-arm64-reports"
+          mkdir "$output"
+          sudo apt-get update -q
+          qemu_version=$(apt-cache policy qemu-system-arm | awk '/Candidate:/ {print $2}')
+          efi_version=$(apt-cache policy qemu-efi-aarch64 | awk '/Candidate:/ {print $2}')
+          test -n "$qemu_version" && test "$qemu_version" != '(none)'
+          test -n "$efi_version" && test "$efi_version" != '(none)'
+          sudo apt-get install -qy --no-install-recommends "qemu-system-arm=$qemu_version" "qemu-efi-aarch64=$efi_version" e2fsprogs
+          dpkg-query -W qemu-system-arm qemu-efi-aarch64 qemu-system-common qemu-system-data libslirp0 e2fsprogs \
+            > "$output/openwrt-host-tools.txt"
+          test -s "$UEFI"
+          sha256sum "$UEFI" > "$output/openwrt-uefi.sha256"
+          for member in "$FIRMWARE" "$SDK"; do
+            curl --fail --location --retry 2 --output "$RUNNER_TEMP/$member" \
+              "https://downloads.openwrt.org/releases/25.12.6/targets/armsr/armv8/$member"
+          done
+          candidate="$RUNNER_TEMP/openwrt-arm64-candidate"
+          accel=tcg
+          if [[ -r /dev/kvm && -w /dev/kvm ]] &&
+            printf 'quit\n' | timeout 15 qemu-system-aarch64 -machine virt -accel kvm -cpu host -S \
+              -display none -serial none -monitor stdio > "$output/openwrt-kvm-probe.log" 2>&1; then
+            accel=kvm
+          fi
+          # The harness bounds ARM64 TCG boot to 300 seconds per boot. Never retry a failed guest as TCG.
+          python -B -m emule_test_harness.openwrt_smoke --target aarch64 --uefi "$UEFI" --accel "$accel" \
+            --firmware "$RUNNER_TEMP/$FIRMWARE" --sdk "$RUNNER_TEMP/$SDK" --apk "$candidate"/emulebb-rust-*.apk \
+            --payload "$RUNNER_TEMP/openwrt-arm64-input/"*.tar.zst --version "$RELEASE_VERSION" \
+            --builder-sha "$(cat "$candidate/openwrt-builder-commit.txt")" --harness-sha "$(git rev-parse HEAD)" \
+            --work-directory "$RUNNER_TEMP/openwrt-arm64-smoke" --receipt "$output/openwrt-smoke.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: ${{ !cancelled() }}
+        with:
+          name: openwrt-arm64-guest-proof
+          path: |
+            ${{ runner.temp }}/openwrt-arm64-reports/openwrt-smoke.json
+            ${{ runner.temp }}/openwrt-arm64-reports/openwrt-host-tools.txt
+            ${{ runner.temp }}/openwrt-arm64-reports/openwrt-uefi.sha256
+            ${{ runner.temp }}/openwrt-arm64-reports/openwrt-kvm-probe.log
+          if-no-files-found: warn
+
   recipes:
     needs: select-release
     continue-on-error: ${{ inputs.builder_ref != '' }}
@@ -267,6 +469,10 @@ jobs:
             machine: x86_64
             runner: ubuntu-24.04
             pattern: "*linux-amd64-musl.tar.zst*"
+          - lane: arch-arm
+            machine: aarch64
+            runner: ubuntu-24.04-arm
+            pattern: "*linux-arm64-musl.tar.zst*"
           - lane: alpine-x86_64
             machine: x86_64
             runner: ubuntu-24.04
@@ -279,11 +485,16 @@ jobs:
             machine: x86_64
             runner: ubuntu-24.04
             pattern: "*linux-amd64-musl.tar.zst*"
+          - lane: openwrt-arm64
+            machine: aarch64
+            # The official armsr SDK is built for x86_64 hosts.
+            runner: ubuntu-24.04
+            pattern: "*linux-arm64-musl.tar.zst*"
           - lane: fdroid
             runner: ubuntu-24.04
             pattern: "*android-universal.apk*"
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: ${{ matrix.lane == 'fdroid' && 25 || 40 }}
+    timeout-minutes: ${{ matrix.lane == 'arch-arm' && 55 || matrix.lane == 'fdroid' && 25 || 40 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -314,7 +525,7 @@ jobs:
                 prepare_musl_recipes(*args, os.environ["MACHINE"]))
           PY
       - name: Resolve the exact published musl source and SBOM
-        if: matrix.lane == 'arch' || startsWith(matrix.lane, 'alpine-')
+        if: startsWith(matrix.lane, 'arch') || startsWith(matrix.lane, 'alpine-') || startsWith(matrix.lane, 'openwrt')
         env:
           GH_TOKEN: ${{ github.token }}
           EXPECTED_SOURCE: ${{ needs.select-release.outputs.source }}
@@ -341,11 +552,11 @@ jobs:
           test "$(jq -er '.source.emulebbRust.commit' "$manifest")" = "$EXPECTED_SOURCE"
           test "$(jq -er '.channel' "$manifest")" = "$EXPECTED_CHANNEL"
       - name: Checkout pinned installed-package harness
-        if: matrix.lane == 'arch' || startsWith(matrix.lane, 'alpine-')
+        if: startsWith(matrix.lane, 'arch') || startsWith(matrix.lane, 'alpine-')
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: emulebb/emulebb-build-tests
-          ref: 9f99a2ef1ff8939a6954a39fc125e0e72cb19462
+          ref: 08475f0b624751a6affffc4642ac7d7ac21d82d5
           path: candidate-harness
           persist-credentials: false
       - name: Build Arch package on the native CPU
@@ -369,6 +580,94 @@ jobs:
             runuser -u packager -- makepkg --nodeps --noconfirm
             cp ./*.pkg.tar.zst "$candidate/emulebb-rust-v$RELEASE_VERSION-linux-$MACHINE-arch.pkg.tar.zst"
             { printf "%s\n" "$IMAGE"; pacman -Q pacman; } > "$candidate/build-environment.txt"'
+      - name: Verify the original generic Arch Linux ARM rootfs
+        if: matrix.lane == 'arch-arm'
+        working-directory: candidate-harness
+        env:
+          EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
+          EMULEBB_WORKSPACE_OUTPUT_ROOT: ${{ runner.temp }}/native-recipe-guest
+        run: |
+          root="$EMULEBB_WORKSPACE_OUTPUT_ROOT"
+          mkdir -p "$root"
+          asset=ArchLinuxARM-aarch64-latest.tar.gz
+          mirror=https://ca.us.mirror.archlinuxarm.org/os
+          ring=91e6b11698f8df66042d56aaa56fbe9c9263847d
+          curl --fail --location --proto '=https' --proto-redir '=https' --retry 2 \
+            --output "$root/archlinuxarm.gpg" \
+            "https://raw.githubusercontent.com/archlinuxarm/archlinuxarm-keyring/$ring/archlinuxarm.gpg"
+          curl --fail --location --proto '=https' --proto-redir '=https' --retry 2 \
+            --output "$root/$asset.sig" "$mirror/$asset.sig"
+          printf '%s  %s\n' \
+            50a08f82ce3cd524a552da4bfa37f3e04b2c9da468e2fce5783474b58a34c518 "$root/archlinuxarm.gpg" \
+            0157d8cd6261c85205931c766b754d6d56112b28800666fb64add1de192ebe11 "$root/$asset.sig" \
+            | sha256sum --check --strict
+          curl --fail --location --proto '=https' --proto-redir '=https' --retry 2 \
+            --output "$root/$asset.part" "$mirror/$asset"
+          python -B -m emule_test_harness.arch_arm_guest_smoke \
+            --rootfs "$root/$asset.part" --signature "$root/$asset.sig" --keyring "$root/archlinuxarm.gpg" \
+            verify-rootfs > "$root/arch-arm-rootfs.json"
+          mv "$root/$asset.part" "$root/$asset"
+      - name: Retain the verified original Arch Linux ARM rootfs and proof
+        if: matrix.lane == 'arch-arm'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: arch-arm-original-rootfs
+          overwrite: true
+          compression-level: 0
+          path: |
+            ${{ runner.temp }}/native-recipe-guest/ArchLinuxARM-aarch64-latest.tar.gz
+            ${{ runner.temp }}/native-recipe-guest/ArchLinuxARM-aarch64-latest.tar.gz.sig
+            ${{ runner.temp }}/native-recipe-guest/archlinuxarm.gpg
+            ${{ runner.temp }}/native-recipe-guest/arch-arm-rootfs.json
+          if-no-files-found: error
+      - name: Build Arch Linux ARM package and freeze target smoke tools
+        if: matrix.lane == 'arch-arm'
+        env:
+          ARM_MIRROR: https://ca.us.mirror.archlinuxarm.org
+        run: |
+          test "$(uname -m)" = aarch64
+          root="$RUNNER_TEMP/native-recipe-guest"
+          asset="$root/ArchLinuxARM-aarch64-latest.tar.gz"
+          printf '%s  %s\n' "$(jq -er '.sha256' "$root/arch-arm-rootfs.json")" "$asset" | sha256sum --check --strict
+          image=$(docker import --platform linux/arm64 "$asset")
+          [[ "$image" =~ ^sha256:[0-9a-f]{64}$ ]]
+          mkdir -p "$root/dependencies"
+          docker run --rm -e RELEASE_VERSION -e ARM_MIRROR -e "IMAGE=$image" \
+            -v "$RUNNER_TEMP/artifacts/rust-distribution:/candidates" \
+            -v "$RUNNER_TEMP/distribution-input:/inputs:ro" -v "$root:/receipt" \
+            "$image" sh -e -c '
+              test "$(uname -m)" = aarch64
+              pacman-key --init
+              pacman-key --populate archlinuxarm
+              printf "Server = %s/%s/%s\n" "$ARM_MIRROR" "\$arch" "\$repo" >/etc/pacman.d/mirrorlist
+              pacman -Sy --noconfirm
+              pacman -Sp --needed --print-format "%l" python git binutils ca-certificates > /receipt/arm-dependencies.urls
+              pacman -Syu --needed --noconfirm base-devel zstd ca-certificates
+              useradd -m packager
+              mkdir /work
+              set -- /candidates/musl-recipes-*/
+              candidate="$1"
+              cp "$candidate/PKGBUILD" /inputs/*.tar.zst /work/
+              cp /etc/makepkg.conf /work/makepkg.conf
+              printf "\nPKGEXT=.pkg.tar.zst\n" >> /work/makepkg.conf
+              chown -R packager:packager /work
+              cd /work
+              runuser -u packager -- makepkg --config /work/makepkg.conf --noconfirm
+              cp ./*.pkg.tar.zst "$candidate/emulebb-rust-v$RELEASE_VERSION-linux-aarch64-arch.pkg.tar.zst"
+              { printf "%s\n" "$IMAGE"; pacman -Q pacman base-devel zstd; } > "$candidate/build-environment.txt"
+              cp /receipt/arch-arm-rootfs.json "$candidate/"'
+          test -s "$root/arm-dependencies.urls"
+          while IFS= read -r url; do
+            case "$url" in
+              "$ARM_MIRROR"/aarch64/*/*.pkg.tar.xz|"$ARM_MIRROR"/aarch64/*/*.pkg.tar.zst) ;;
+              *) exit 1 ;;
+            esac
+            file="${url##*/}"
+            curl --fail --location --proto '=https' --proto-redir '=https' --retry 2 \
+              --output "$root/dependencies/$file" "$url"
+            curl --fail --location --proto '=https' --proto-redir '=https' --retry 2 \
+              --output "$root/dependencies/$file.sig" "$url.sig"
+          done < "$root/arm-dependencies.urls"
       - name: Build Alpine package on the native CPU
         if: startsWith(matrix.lane, 'alpine-')
         env:
@@ -396,7 +695,7 @@ jobs:
             cp /root/.abuild/*.rsa.pub "$candidate/"
             { printf "%s\n" "$IMAGE"; apk list --installed abuild apk-tools zstd; } > "$candidate/build-environment.txt"'
       - name: Record and preflight the exact native package in a fresh container
-        if: matrix.lane == 'arch' || startsWith(matrix.lane, 'alpine-')
+        if: startsWith(matrix.lane, 'arch') || startsWith(matrix.lane, 'alpine-')
         id: musl-container
         env:
           MACHINE: ${{ matrix.machine }}
@@ -409,7 +708,7 @@ jobs:
           candidate=("$root"/musl-recipes-*/)
           test "${#candidate[@]}" = 1
           case "$LANE" in
-            arch) format=arch; suffix=arch.pkg.tar.zst ;;
+            arch|arch-arm) format=arch; suffix=arch.pkg.tar.zst ;;
             alpine-*) format=alpine; suffix=alpine.apk ;;
           esac
           cpu=x64
@@ -431,7 +730,11 @@ jobs:
             --arg image "$image" --argjson run "$GITHUB_RUN_ID" --argjson attempt "$GITHUB_RUN_ATTEMPT" \
             '{environment: "container", image: $image, builderSha: $builder, runId: $run, runAttempt: $attempt}' \
             > "${candidate[0]}/qualification-environment.json"
-          docker run --rm --init \
+          container_options=()
+          if [[ "$LANE" == arch-arm ]]; then
+            container_options+=(--network none -v "$RUNNER_TEMP/native-recipe-guest/dependencies:/dependencies:ro")
+          fi
+          docker run --rm --init "${container_options[@]}" -e MACHINE \
             -e RELEASE_VERSION -e EXPECTED_SOURCE -e EXPECTED_CHANNEL -e "format=$format" -e "cpu=$cpu" \
             -e GITHUB_ACTIONS -e GITHUB_REPOSITORY -e GITHUB_RUN_ID -e GITHUB_RUN_ATTEMPT -e GITHUB_WORKFLOW_SHA \
             -e EMULEBB_WORKSPACE_ROOT=/workspace -e EMULEBB_WORKSPACE_OUTPUT_ROOT=/reports \
@@ -441,6 +744,22 @@ jobs:
               if [ "$format" = alpine ]; then
                 cp /candidates/*.rsa.pub /etc/apk/keys/
                 apk add python3 git binutils
+              elif [ "$MACHINE" = aarch64 ]; then
+                pacman-key --init
+                pacman-key --populate archlinuxarm
+                printf "%s\n" "[options]" "Architecture = auto" "LocalFileSigLevel = Required" >/tmp/signed.conf
+                for package in /dependencies/*.pkg.tar.xz /dependencies/*.pkg.tar.zst; do
+                  if [ ! -f "$package" ]; then continue; fi
+                  requested=$(pacman -Qp "$package")
+                  installed=$(pacman -Q "${requested%% *}" 2>/dev/null || :)
+                  if [ -n "$installed" ] && [ "$requested" != "$installed" ]; then
+                    echo "Rolling dependency plan would change the pinned Arch Linux ARM rootfs: $requested"
+                    exit 1
+                  fi
+                  set -- "$@" "$package"
+                done
+                test "$#" -gt 0
+                pacman --config /tmp/signed.conf -U --needed --noconfirm "$@"
               else
                 pacman -Syu --noconfirm python git binutils
               fi
@@ -453,35 +772,33 @@ jobs:
                 --failure-report-path /reports/container-package-preflight-failure.json \
                 --report-path /reports/container-package-preflight.json'
       - name: Retain Arch or Alpine candidate and preflight diagnostics on failure
-        if: failure() && (matrix.lane == 'arch' || startsWith(matrix.lane, 'alpine-'))
+        if: failure() && (startsWith(matrix.lane, 'arch') || startsWith(matrix.lane, 'alpine-'))
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: ${{ matrix.lane }}-package-preflight-failure
           path: ${{ runner.temp }}/artifacts/rust-distribution/
           if-no-files-found: ignore
-      - name: Compile the OpenWrt x86_64 package with the pinned SDK
-        if: matrix.lane == 'openwrt'
+      - name: Compile the OpenWrt package with the firmware-matched x86_64-host SDK
+        if: startsWith(matrix.lane, 'openwrt')
         id: openwrt-sdk
         env:
-          GH_TOKEN: ${{ github.token }}
-          SDK: openwrt-sdk-25.12.6-x86-64_gcc-14.3.0_musl.Linux-x86_64.tar.zst
-          SDK_SHA256: 1864152619092e781fa36a401960c8e9ae42d6a364c44ee5f0b197ca5f3c0fcc
+          SDK_TARGET: ${{ matrix.lane == 'openwrt-arm64' && 'armsr/armv8' || 'x86/64' }}
+          SDK: ${{ matrix.lane == 'openwrt-arm64' && 'openwrt-sdk-25.12.6-armsr-armv8_gcc-14.3.0_musl.Linux-x86_64.tar.zst' || 'openwrt-sdk-25.12.6-x86-64_gcc-14.3.0_musl.Linux-x86_64.tar.zst' }}
+          SDK_SHA256: ${{ matrix.lane == 'openwrt-arm64' && 'cbf3343bc3d6dc6180fc84077b966c13596a79904adaadbfe68409d563b0b596' || '1864152619092e781fa36a401960c8e9ae42d6a364c44ee5f0b197ca5f3c0fcc' }}
         run: |
           inputs="$RUNNER_TEMP/distribution-input"
           candidate="$RUNNER_TEMP/artifacts/rust-distribution"
-          gh release download "rust-v$RELEASE_VERSION" --repo "$RELEASE_REPOSITORY" --dir "$inputs" \
-            --pattern '*linux-amd64-musl.sbom.spdx.json' --pattern SHA256SUMS
-          source=$(gh api "repos/$RELEASE_REPOSITORY/commits/rust-v$RELEASE_VERSION" --jq .sha)
-          [[ "$source" =~ ^[0-9a-f]{40}$ ]]
-          manifest="$inputs/emulebb-rust-v$RELEASE_VERSION-linux-amd64-musl.tar.zst.manifest.json"
-          test "$(jq -er '.source.emulebbRust.commit' "$manifest")" = "$source"
-          sbom="emulebb-rust-v$RELEASE_VERSION-linux-amd64-musl.sbom.spdx.json"
-          test "$(jq -er .sbom "$manifest")" = "$sbom"
-          printf '%s  %s\n' "$(jq -er .sbomSha256 "$manifest")" "$inputs/$sbom" | sha256sum --check --strict
-          (cd "$inputs" && sha256sum --check --ignore-missing SHA256SUMS)
-          cp "$manifest" "$inputs/$sbom" "$candidate/"
+          manifests=("$inputs"/*musl.tar.zst.manifest.json)
+          test "${#manifests[@]}" = 1
+          manifest="${manifests[0]}"
+          payload="${manifest%.manifest.json}"
+          sbom="${payload%.tar.zst}.sbom.spdx.json"
+          test "$(jq -er .sbom "$manifest")" = "${sbom##*/}"
+          printf '%s  %s\n' "$(jq -er .sbomSha256 "$manifest")" "$sbom" | sha256sum --check --strict
+          cp "$manifest" "$sbom" "$candidate/"
+          git rev-parse HEAD > "$candidate/openwrt-builder-commit.txt"
           cd "$RUNNER_TEMP"
-          curl --fail --location --retry 2 --output "$SDK" "https://downloads.openwrt.org/releases/25.12.6/targets/x86/64/$SDK"
+          curl --fail --location --retry 2 --output "$SDK" "https://downloads.openwrt.org/releases/25.12.6/targets/$SDK_TARGET/$SDK"
           printf '%s  %s\n' "$SDK_SHA256" "$SDK" | sha256sum --check --strict
           mkdir sdk
           tar --zstd -xf "$SDK" -C sdk --strip-components=1
@@ -507,7 +824,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: emulebb/emulebb-build-tests
-          ref: 9f99a2ef1ff8939a6954a39fc125e0e72cb19462
+          ref: ${{ env.OPENWRT_HARNESS_SHA }}
           path: openwrt-harness
           persist-credentials: false
       - name: Smoke the exact OpenWrt firmware and x86_64 APK
@@ -549,7 +866,7 @@ jobs:
           path: ${{ runner.temp }}/artifacts/rust-distribution/
           if-no-files-found: error
       - name: Prepare the same-CPU Linux guest runner
-        if: matrix.lane == 'arch' || startsWith(matrix.lane, 'alpine-')
+        if: startsWith(matrix.lane, 'arch') || startsWith(matrix.lane, 'alpine-')
         id: native-guest-tools
         env:
           MACHINE: ${{ matrix.machine }}
@@ -561,7 +878,11 @@ jobs:
           qemu=qemu-system-x86
           if [[ "$MACHINE" == aarch64 ]]; then qemu=qemu-system-arm; fi
           tools=("$qemu" qemu-system-common e2fsprogs acl)
-          if [[ "$LANE" == arch ]]; then tools+=(qemu-utils cloud-image-utils); else tools+=(xorriso); fi
+          case "$LANE" in
+            arch) tools+=(qemu-utils cloud-image-utils) ;;
+            arch-arm) tools+=(qemu-utils libarchive-tools) ;;
+            *) tools+=(xorriso) ;;
+          esac
           sudo apt-get update -q
           qemu_version=$(apt-cache policy "$qemu" | awk '/Candidate:/ {print $2}')
           [[ -n "$qemu_version" && "$qemu_version" != '(none)' ]]
@@ -660,7 +981,7 @@ jobs:
             curl --fail --location --retry 2 --output "$root/dependencies/$relative" "$ALPINE_REPOSITORY/$relative"
           done < "$root/alpine-dependencies.urls"
       - name: Exercise the exact Arch or Alpine package in a full-system guest
-        if: matrix.lane == 'arch' || startsWith(matrix.lane, 'alpine-')
+        if: startsWith(matrix.lane, 'arch') || startsWith(matrix.lane, 'alpine-')
         env:
           MACHINE: ${{ matrix.machine }}
           LANE: ${{ matrix.lane }}
@@ -689,13 +1010,19 @@ jobs:
           if [[ "$LANE" == arch ]]; then
             python -B -m emule_test_harness.arch_guest_smoke "${common[@]}" \
               --image "$root/Arch-Linux-x86_64-cloudimg-20261201.633489.qcow2"
+          elif [[ "$LANE" == arch-arm ]]; then
+            asset="$root/ArchLinuxARM-aarch64-latest.tar.gz"
+            cp "$root/arch-arm-rootfs.json" "$root/arm-dependencies.urls" "$EMULEBB_WORKSPACE_OUTPUT_ROOT/"
+            python -B -m emule_test_harness.arch_arm_guest_smoke \
+              --rootfs "$asset" --signature "$asset.sig" --keyring "$root/archlinuxarm.gpg" \
+              smoke "${common[@]}" --accel "$ACCEL"
           else
             python -B -m emule_test_harness.alpine_guest_smoke "${common[@]}" \
               --arch "$MACHINE" --accel "$ACCEL" --image "$root/alpine-virt-3.24.4-$MACHINE.iso" \
               --signing-key "$SIGNING_KEY" --signing-key-sha256 "$KEY_SHA256"
           fi
       - name: Retain separate full-system guest evidence
-        if: ${{ !cancelled() && (matrix.lane == 'arch' || startsWith(matrix.lane, 'alpine-')) && steps.native-guest-tools.outcome != 'skipped' }}
+        if: ${{ !cancelled() && (startsWith(matrix.lane, 'arch') || startsWith(matrix.lane, 'alpine-')) && steps.native-guest-tools.outcome != 'skipped' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: ${{ matrix.lane }}-full-system-guest-evidence
@@ -787,7 +1114,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: emulebb/emulebb-build-tests
-          ref: 9f99a2ef1ff8939a6954a39fc125e0e72cb19462
+          ref: 08475f0b624751a6affffc4642ac7d7ac21d82d5
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
@@ -887,11 +1214,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: emulebb/emulebb-build-tests
-          ref: 69a219b74ec3bbd9ff8cedbdcd0e32999328eac5
+          ref: 08475f0b624751a6affffc4642ac7d7ac21d82d5
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: "3.15.2"
+      - name: Use the reviewed platform-aware Docker image store
+        uses: docker/setup-docker-action@3f1ab1ab0e29231562e4db4ca600c1a49653bac6 # v5.7.0
+        with:
+          version: v29.6.1
+          daemon-config: '{"features":{"containerd-snapshotter":true}}'
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           artifact-ids: ${{ needs.nas.outputs.artifact_id }}

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -1223,9 +1224,10 @@ def test_rust_android_debug_apk(*, workspace_options, layout, manifest: Path, sd
 @click.option("--manifest-sha256", required=True)
 @click.option("--source-sha", required=True)
 @click.option("--certificate-sha256", required=True)
-@click.option("--image", type=click.Choice(["min", "apk29", "apk30", "apk37"]), default="apk37")
-def test_rust_android_debug_apk_ci(*, image: str, **inputs) -> None:
-    """Smoke the exact same-run retained APK on a fresh hosted Linux emulator."""
+@click.option("--image", type=click.Choice(["min", "apk29", "apk30", "tv36", "apk37"]), default="apk37")
+@click.option("--replay-provenance", type=click.Path(path_type=Path, exists=True, dir_okay=False))
+def test_rust_android_debug_apk_ci(*, image: str, replay_provenance: Path | None, **inputs) -> None:
+    """Smoke the exact retained debug APK on a fresh hosted Linux emulator."""
     from .android_debug_smoke import boot_and_smoke, prepare_hosted_emulator
     from .release import _emulebb_rust_artifact_origin, _assert_emulebb_rust_hosted_artifact
     from .python_runtime import sha256
@@ -1240,7 +1242,11 @@ def test_rust_android_debug_apk_ci(*, image: str, **inputs) -> None:
     if (manifest.is_symlink() or manifest.stat().st_size > 65536
             or not manifest.resolve().is_relative_to(output) or sha256(manifest) != inputs["manifest_sha256"]):
         raise click.ClickException("Retained debug APK manifest identity differs")
-    _assert_emulebb_rust_hosted_artifact(json.loads(manifest.read_text(encoding="utf-8")))
+    package = json.loads(manifest.read_text(encoding="utf-8"))
+    if replay_provenance is None:
+        _assert_emulebb_rust_hosted_artifact(package)
+    else:
+        _assert_debug_apk_replay_provenance(replay_provenance, output, package, image, inputs)
     options = WorkspaceOptions(workspace_root=workspace, output_root=output, workspace_name="ci")
     layout = replace(build_ci_layout(output_root=output), emule_workspace_root=workspace, tests_repo_root=harness)
 
@@ -1251,6 +1257,30 @@ def test_rust_android_debug_apk_ci(*, image: str, **inputs) -> None:
                              avd_home=avd_home, report=report, image=image, universal_tv=image != "apk37", **inputs))
 
     _locked("test-rust-android-debug-apk-ci", smoke)(workspace_options=options, layout=layout)
+
+
+def _assert_debug_apk_replay_provenance(receipt: Path, output: Path, package: dict, image: str, inputs: dict) -> None:
+    """Bind this debug-only launch to the original workflow admitted by the replay job."""
+    if (receipt.is_symlink() or receipt.stat().st_size > 8192
+            or not receipt.resolve().is_relative_to(output)):
+        raise click.ClickException("Debug APK replay provenance must be a bounded output file")
+    proof = json.loads(receipt.read_text(encoding="utf-8"))
+    if (not isinstance(proof, dict) or proof.get("kind") != "debug-apk-replay"
+            or proof.get("publishable") is not False or image not in {"min", "apk29", "tv36"}
+            or proof.get("guestImage") != image or proof.get("manifestSha256") != inputs["manifest_sha256"]
+            or proof.get("sourceSha") != inputs["source_sha"] or proof.get("signerSha256") != inputs["certificate_sha256"]
+            or package.get("debug") is not True or package.get("origin") != "github-actions"
+            or os.environ.get("GITHUB_REPOSITORY") != "emulebb/emulebb-build"):
+        raise click.ClickException("Debug APK replay provenance does not match the selected smoke")
+    for field in ("producerRun", "producerAttempt", "artifactId"):
+        if re.fullmatch(r"[1-9][0-9]{0,14}", str(proof.get(field, ""))) is None:
+            raise click.ClickException("Debug APK replay requires exact producer and artifact identifiers")
+    if (proof["producerRun"] == os.environ.get("GITHUB_RUN_ID")
+            or re.fullmatch(r"[0-9a-f]{40}", str(proof.get("workflowSha", ""))) is None
+            or re.fullmatch(r"sha256:[0-9a-f]{64}", str(proof.get("artifactDigest", ""))) is None
+            or package.get("workflow") != {"repository": "emulebb/emulebb-build", "runId": proof["producerRun"],
+                                          "runAttempt": proof["producerAttempt"], "workflowSha": proof["workflowSha"]}):
+        raise click.ClickException("Debug APK replay does not match the original package workflow")
 
 
 def _android_ci_layout():

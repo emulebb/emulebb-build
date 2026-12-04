@@ -42,6 +42,34 @@ def test_ci_android_guest_rejects_local_execution(monkeypatch):
     assert result.exit_code != 0 and "requires GitHub Actions" in result.output
 
 
+@pytest.mark.parametrize("fault", [None, "attempt", "signer", "publishable", "same-run", "source", "image"])
+def test_debug_apk_replay_binds_the_exact_original_workflow(tmp_path, monkeypatch, fault):
+    import json
+    from click import ClickException
+
+    monkeypatch.setenv("GITHUB_REPOSITORY", "emulebb/emulebb-build")
+    monkeypatch.setenv("GITHUB_RUN_ID", "999")
+    inputs = {"manifest_sha256": "a" * 64, "source_sha": "b" * 40, "certificate_sha256": "c" * 64}
+    proof = {"kind": "debug-apk-replay", "publishable": False, "guestImage": "min",
+             "manifestSha256": inputs["manifest_sha256"], "sourceSha": inputs["source_sha"],
+             "signerSha256": inputs["certificate_sha256"], "producerRun": "123",
+             "producerAttempt": "1", "artifactId": "456", "workflowSha": "d" * 40,
+             "artifactDigest": "sha256:" + "e" * 64}
+    package = {"origin": "github-actions", "debug": True,
+               "workflow": {"repository": "emulebb/emulebb-build", "runId": "123",
+                            "runAttempt": "1", "workflowSha": "d" * 40}}
+    overrides = {"attempt": {"producerAttempt": "2"}, "signer": {"signerSha256": "f" * 64},
+                 "publishable": {"publishable": True}, "same-run": {"producerRun": "999"},
+                 "source": {"sourceSha": "a" * 40}, "image": {"guestImage": "tv36"}}
+    receipt = tmp_path / "replay.json"
+    receipt.write_text(json.dumps({**proof, **overrides.get(fault, {})}), encoding="utf-8")
+    if fault is None:
+        cli._assert_debug_apk_replay_provenance(receipt, tmp_path, package, "min", inputs)
+    else:
+        with pytest.raises(ClickException, match="Debug APK replay"):
+            cli._assert_debug_apk_replay_provenance(receipt, tmp_path, package, "min", inputs)
+
+
 def test_managed_debug_smoke_rejects_changed_manifest_before_boot(tmp_path):
     import json
     from emule_workspace.android_debug_smoke import boot_and_smoke
@@ -60,6 +88,7 @@ def test_managed_debug_smoke_rejects_changed_manifest_before_boot(tmp_path):
 
 @pytest.mark.parametrize("image,min_sdk,api,page_size,universal_tv", [
     ("apk37", 31, 37, 16384, False), ("min", 28, 28, 4096, False), ("min", 28, 28, 4096, True),
+    ("tv36", 28, 36, 4096, True),
 ])
 def test_managed_debug_smoke_selects_reviewed_emulator_and_manifest(
     tmp_path, monkeypatch, image, min_sdk, api, page_size, universal_tv,
@@ -82,6 +111,7 @@ def test_managed_debug_smoke_selects_reviewed_emulator_and_manifest(
         assert (options["avd"], options["expected_api"], options["expected_page_size"]) == (
             "emulebb-smoke-x64", api, page_size,
         )
+        assert (options["parse_auxv"] is not None) == (api < 31)
         assert options["directory"] == report.parent
         options["directory"].mkdir()
         yield smoke.OwnedEmulator(tmp_path / "adb", "emulator-5580", 49153, {}, facts)
@@ -92,11 +122,14 @@ def test_managed_debug_smoke_selects_reviewed_emulator_and_manifest(
         assert inputs["manifest"] == manifest and inputs["report"] == report
         assert inputs.get("min_sdk", 31) == min_sdk
         assert inputs.get("universal_tv", False) is universal_tv
+        assert inputs.get("tv_dpad", False) == (image == "tv36")
+        if min_sdk == 28:
+            assert inputs["expected_api"] == api
 
     monkeypatch.setattr(smoke, "owned_emulator", owned)
     monkeypatch.setattr(smoke, "run_smoke", run)
     def read_guest_properties(path):
-        assert min_sdk == 28
+        assert api < 31
         assert str(path).endswith("android_guest_properties.py")
         return {"page_size_from_auxv": lambda _data: page_size}
     monkeypatch.setattr(smoke, "run_path", read_guest_properties)
