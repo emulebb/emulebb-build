@@ -19,6 +19,10 @@ on:
         description: Stage and exercise only the NAS Compose candidate on both native CPUs
         type: boolean
         default: false
+      openwrt_arm64_replay:
+        description: Exercise the retained OpenWrt 25.12.6 ARM64 SDK package in its firmware guest
+        type: boolean
+        default: false
       phase1_only:
         description: Skip Windows catalogs and F-Droid candidate staging
         type: boolean
@@ -44,7 +48,7 @@ permissions:
 env:
   RELEASE_REPOSITORY: emulebb/emulebb-rust
   # Integration advances this pin to the reviewed ARM64 and x64 readiness harness revision.
-  P2P_SMOKE_HARNESS_SHA: 86beaa132ea6d67fe36fac5ee3e181f0d3e7631e
+  P2P_SMOKE_HARNESS_SHA: 413979ce96d0b4187831fadc3a01b7b86f9b8559
 jobs:
   retained-linux-smoke:
     name: Retained Linux package smoke (${{ matrix.machine }})
@@ -189,7 +193,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REQUESTED_VERSION: ${{ inputs.release_version }}
+          CONFLICTING_TARGETS: ${{ inputs.nas_only && inputs.openwrt_arm64_replay }}
         run: |
+          test "$CONFLICTING_TARGETS" != true
           version="$REQUESTED_VERSION"
           if [[ -z "$version" ]]; then
             tag=$(gh release list --repo "$RELEASE_REPOSITORY" --limit 30 --json tagName,isDraft --jq '[.[] | select(.isDraft == false and (.tagName | startswith("rust-v")))] | first | .tagName')
@@ -215,7 +221,7 @@ jobs:
             "$version" "$source" "$channel" "$sums" >> "$GITHUB_OUTPUT"
 
   windows-catalogs:
-    if: ${{ !inputs.phase1_only && !inputs.nas_only }}
+    if: ${{ !inputs.phase1_only && !inputs.nas_only && !inputs.openwrt_arm64_replay }}
     needs: select-release
     continue-on-error: ${{ inputs.builder_ref != '' }}
     runs-on: windows-latest
@@ -260,7 +266,7 @@ jobs:
           if-no-files-found: error
 
   fedora:
-    if: ${{ !inputs.nas_only }}
+    if: ${{ !inputs.nas_only && !inputs.openwrt_arm64_replay }}
     needs: select-release
     continue-on-error: ${{ inputs.builder_ref != '' }}
     env:
@@ -317,7 +323,7 @@ jobs:
           if-no-files-found: error
 
   deb:
-    if: ${{ !inputs.nas_only }}
+    if: ${{ !inputs.nas_only && !inputs.openwrt_arm64_replay }}
     needs: select-release
     continue-on-error: ${{ inputs.builder_ref != '' }}
     env:
@@ -410,6 +416,9 @@ jobs:
     continue-on-error: ${{ inputs.builder_ref != '' }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 25
+    permissions:
+      actions: read
+      contents: read
     env:
       RELEASE_VERSION: ${{ needs.select-release.outputs.version }}
       EXPECTED_SOURCE: ${{ needs.select-release.outputs.source }}
@@ -428,9 +437,34 @@ jobs:
         with:
           python-version: "3.15.2"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        if: ${{ !inputs.openwrt_arm64_replay }}
         with:
           name: openwrt-arm64-recipes-candidate
           path: ${{ runner.temp }}/openwrt-arm64-candidate
+      - name: Admit the exact retained ARM64 SDK artifact
+        if: ${{ inputs.openwrt_arm64_replay }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT: '15840107134'
+          ARCHIVE_SHA: 3c49130ea2ef4dcb5c32a7140f2368a6c9dfade6a5edb11e2e0092d2d46f57a8
+        run: |
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          test "$GITHUB_REPOSITORY" = emulebb/emulebb-build
+          test "$RELEASE_VERSION" = 0.1.0-beta.2.nightly.20261130.gab3ba9ae
+          gh api "repos/$GITHUB_REPOSITORY/actions/jobs/145036892490" | jq -e '
+            .run_id == 47331016630 and .run_attempt == 1 and .status == "completed" and .conclusion == "success"
+            and (.name | startswith("recipes (openwrt-arm64, aarch64,"))
+          ' >/dev/null
+          api="repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT"
+          gh api "$api" | jq -e --arg id "$ARTIFACT" --arg digest "sha256:$ARCHIVE_SHA" '
+            .id == ($id | tonumber) and .digest == $digest and .expired == false
+            and .name == "openwrt-arm64-recipes-candidate" and .workflow_run.id == 47331016630
+            and .workflow_run.head_sha == "653402e370b80de3dfae060eccda36835c33b5c8"
+          ' >/dev/null
+          archive="$RUNNER_TEMP/openwrt-arm64-candidate.zip"
+          gh api "$api/zip" > "$archive"
+          printf '%s  %s\n' "$ARCHIVE_SHA" "$archive" | sha256sum --check --strict
+          unzip -q "$archive" -d "$RUNNER_TEMP/openwrt-arm64-candidate"
       - name: Verify exact ARM64 SDK package and source input
         env:
           GH_TOKEN: ${{ github.token }}
@@ -503,7 +537,7 @@ jobs:
           if-no-files-found: warn
 
   recipes:
-    if: ${{ !inputs.nas_only }}
+    if: ${{ !inputs.nas_only && !inputs.openwrt_arm64_replay }}
     needs: select-release
     continue-on-error: ${{ inputs.builder_ref != '' }}
     env:
@@ -1089,7 +1123,7 @@ jobs:
 
 
   macos-universal2:
-    if: ${{ !inputs.nas_only }}
+    if: ${{ !inputs.nas_only && !inputs.openwrt_arm64_replay }}
     needs: select-release
     continue-on-error: ${{ inputs.builder_ref != '' }}
     runs-on: macos-15
@@ -1208,6 +1242,7 @@ jobs:
           if-no-files-found: warn
 
   nas:
+    if: ${{ !inputs.openwrt_arm64_replay }}
     needs: select-release
     continue-on-error: ${{ inputs.builder_ref != '' }}
     runs-on: ubuntu-24.04
