@@ -36,7 +36,7 @@ permissions:
 env:
   RELEASE_REPOSITORY: emulebb/emulebb-rust
   # Integration advances this pin to the reviewed ARM64 and x64 readiness harness revision.
-  OPENWRT_HARNESS_SHA: 08475f0b624751a6affffc4642ac7d7ac21d82d5
+  OPENWRT_HARNESS_SHA: c9b3f413a18780e62d0f385d23d39d08528e509b
 jobs:
   retained-linux-smoke:
     name: Retained Linux package smoke (${{ matrix.machine }})
@@ -57,7 +57,7 @@ jobs:
     env:
       EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
       EMULEBB_REST_OPENAPI_CONTRACT_PATH: ${{ github.workspace }}/.ci/retained-tooling/docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml
-      RETAINED_HARNESS: 08475f0b624751a6affffc4642ac7d7ac21d82d5
+      RETAINED_HARNESS: c9b3f413a18780e62d0f385d23d39d08528e509b
       MACHINE: ${{ matrix.machine }}
     steps:
       - name: Checkout the retained Rust fixture source
@@ -299,7 +299,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: emulebb/emulebb-build-tests
-          ref: 08475f0b624751a6affffc4642ac7d7ac21d82d5
+          ref: c9b3f413a18780e62d0f385d23d39d08528e509b
           path: candidate-harness
           persist-credentials: false
       - name: Download exact DEB candidate
@@ -556,7 +556,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: emulebb/emulebb-build-tests
-          ref: 08475f0b624751a6affffc4642ac7d7ac21d82d5
+          ref: c9b3f413a18780e62d0f385d23d39d08528e509b
           path: candidate-harness
           persist-credentials: false
       - name: Build Arch package on the native CPU
@@ -1114,7 +1114,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: emulebb/emulebb-build-tests
-          ref: 08475f0b624751a6affffc4642ac7d7ac21d82d5
+          ref: c9b3f413a18780e62d0f385d23d39d08528e509b
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
@@ -1214,7 +1214,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: emulebb/emulebb-build-tests
-          ref: 08475f0b624751a6affffc4642ac7d7ac21d82d5
+          ref: c9b3f413a18780e62d0f385d23d39d08528e509b
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:

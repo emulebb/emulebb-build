@@ -175,10 +175,13 @@ def test_musl_recipe_candidate_preserves_installed_file_identity(tmp_path, lane,
     folder = rust_distribution.prepare_musl_recipes(tmp_path, tmp_path, VERSION, machine)
     recipe = folder / ("PKGBUILD" if lane == "arch" else "APKBUILD")
     assert "exec /usr/lib/emulebb-rust/emulebb-rust \"$@\"" in recipe.read_text(encoding="utf-8")
-    if machine == "x86_64":
-        makefile = (folder / "openwrt/emulebb-rust/Makefile").read_text(encoding="utf-8")
-        assert 'exec /usr/lib/emulebb-rust/emulebb-rust "$$$$@"' in makefile
-        assert "chmod 0755 $(1)/usr/bin/emulebb-rust" in makefile
+    makefile = (folder / "openwrt/emulebb-rust/Makefile").read_text(encoding="utf-8")
+    target = "x86_64" if machine == "x86_64" else "armsr_armv8"
+    assert f"DEPENDS:=@TARGET_{target} +ca-bundle" in makefile
+    assert f"PKG_SOURCE:={archive.name}" in makefile
+    assert f"PKG_HASH:={hashlib.sha256(archive.read_bytes()).hexdigest()}" in makefile
+    assert 'exec /usr/lib/emulebb-rust/emulebb-rust "$$$$@"' in makefile
+    assert "chmod 0755 $(1)/usr/bin/emulebb-rust" in makefile
     candidate = folder / f"emulebb-rust-v{VERSION}-linux-{machine}-{suffix}"
     candidate.write_bytes(b"native-package")
     manifest_path = rust_distribution.record_musl_recipe_package(candidate, tmp_path, VERSION, machine, lane)

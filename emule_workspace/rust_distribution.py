@@ -365,7 +365,7 @@ _MUSL_RECIPE_LAUNCHER = '#!/bin/sh\nexec /usr/lib/emulebb-rust/emulebb-rust "$@"
 
 
 def prepare_musl_recipes(output: Path, release_dir: Path, version: str, arch: str) -> Path:
-    """Stage Arch and Alpine recipes for a checksum-bound static Linux payload."""
+    """Stage Arch, Alpine and OpenWrt recipes for a checksum-bound static Linux payload."""
     from .release import _is_release_version
 
     if not _is_release_version(version):
@@ -432,10 +432,10 @@ source="{archive}"
 sha512sums="{_sha512(asset)}  {asset.name}"
 """ + package
     (folder / "APKBUILD").write_text(alpine_recipe, encoding="utf-8", newline="\n")
-    if arch == "x86_64":
-        package_dir = folder / "openwrt" / "emulebb-rust"
-        package_dir.mkdir(parents=True)
-        (package_dir / "Makefile").write_text(f"""include $(TOPDIR)/rules.mk
+    openwrt_target = {"x86_64": "x86_64", "aarch64": "armsr_armv8"}[arch]
+    package_dir = folder / "openwrt" / "emulebb-rust"
+    package_dir.mkdir(parents=True)
+    (package_dir / "Makefile").write_text(f"""include $(TOPDIR)/rules.mk
 
 PKG_NAME:=emulebb-rust
 PKG_VERSION:={apk_version}
@@ -455,7 +455,7 @@ define Package/emulebb-rust
   CATEGORY:=Network
   TITLE:=Headless eD2K and Kad client
   URL:=https://emulebb.github.io/
-  DEPENDS:=@TARGET_x86_64 +ca-bundle
+  DEPENDS:=@TARGET_{openwrt_target} +ca-bundle
 endef
 
 define Build/Configure
