@@ -252,7 +252,8 @@ def test_bad_keystore_and_alias_fail_before_signing(tmp_path):
 
 @pytest.mark.parametrize("scope,fail_task", [("kotlin", None), ("kotlin", "compileDebugKotlin"),
                                            ("lint", None), ("lint", "lintDebug")])
-def test_gradle_preflight_never_compiles_native_or_claims_an_apk(tmp_path, monkeypatch, scope, fail_task):
+@pytest.mark.parametrize("user", ["1000:1000", "1001:1001"])
+def test_gradle_preflight_never_compiles_native_or_claims_an_apk(tmp_path, monkeypatch, scope, fail_task, user):
     rust, output = tmp_path / "rust", tmp_path / "output"
     (rust / "android").mkdir(parents=True)
     (rust / "android/build.gradle.kts").write_text("synthetic staged Gradle source")
@@ -275,7 +276,7 @@ def test_gradle_preflight_never_compiles_native_or_claims_an_apk(tmp_path, monke
     monkeypatch.setattr(apk.release, "_emulebb_rust_workspace_version", lambda *_args: "0.1.0-beta.2")
     monkeypatch.setattr(apk.release, "_emulebb_rust_native_source_roots", lambda *_args: (mini, pcp))
     monkeypatch.setattr(apk, "prepare_toolchain", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(apk, "_builder_user", lambda _docker: "1000:1000")
+    monkeypatch.setattr(apk, "_builder_user", lambda _docker: user)
     monkeypatch.setenv("EMULEBB_ANDROID_KEYSTORE_PASSWORD", "synthetic-build-secret")
     def webui(arguments, **kwargs):
         assert not set(apk.SIGNING_ENV).intersection(kwargs["env"])
@@ -293,6 +294,15 @@ def test_gradle_preflight_never_compiles_native_or_claims_an_apk(tmp_path, monke
     def execute(_docker, arguments, _log, **_kwargs):
         calls.append(arguments)
         assert "cargo" not in arguments
+        owner = "uid-" + user.replace(":", "-gid-")
+        assert {"HOME=/apk-home", "CARGO_HOME=/apk-cargo-home", "CARGO_TARGET_DIR=/apk-cargo-target",
+                "GRADLE_USER_HOME=/apk-home/gradle"} <= set(arguments)
+        assert {
+            f"type=bind,source={output / 'cache/android-apk-home' / owner},target=/apk-home",
+            f"type=bind,source={output / 'cache/cargo-android-apk' / owner},target=/apk-cargo-home",
+            f"type=bind,source={output / 'builds/rust' / ('target-android-apk-' + owner)},target=/apk-cargo-target",
+        } <= set(arguments)
+        assert arguments[arguments.index("--project-cache-dir") + 1] == "/apk-home/gradle-project-cache"
         task = arguments[-1].removeprefix(":app:")
         assert task in {"compileDebugKotlin", "lintDebug", "emulebbRuntimeInventory"}
         if task == "lintDebug":

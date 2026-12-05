@@ -22,6 +22,7 @@ from .android_validation import (
     _runtime_dependencies, audit_android_elf, compiler_environment,
 )
 from .linux_containers import LinuxDocker, _builder_user, run_owned_container
+from .workstreams import _safe_path
 
 APPLICATION_ID = "org.emulebb.android"
 APK_PACKAGE_SCHEMA = "emulebb.android.apk-package/2"
@@ -298,19 +299,23 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
             if user.split(":")[0] == "0":
                 raise RuntimeError("APK production requires a non-root operator")
             owner = "uid-" + user.replace(":", "-gid-")
-            target = output / "builds/rust" / ("target-android-apk-" + owner)
-            home = output / "cache/android-apk-home" / owner
-            cargo_home = output / "cache/cargo-android-apk" / owner
+            target = _safe_path(output, output / "builds/rust" / ("target-android-apk-" + owner))
+            home = _safe_path(output, output / "cache/android-apk-home" / owner)
+            cargo_home = _safe_path(output, output / "cache/cargo-android-apk" / owner)
             for directory in (target, home, cargo_home):
                 directory.mkdir(parents=True, exist_ok=True)
             mini, pcp = release._emulebb_rust_native_source_roots(layout)
+            # WHY: Keep writable host caches partitioned by owner without
+            # embedding that owner's paths in compiled Android libraries.
             mounts = [argument for host, guest, readonly in (
                 (output, "/output", False), (rust, "/source", True),
-                (mini, "/native/miniupnp", True), (pcp, "/native/pcpnatpmp", True))
+                (mini, "/native/miniupnp", True), (pcp, "/native/pcpnatpmp", True),
+                (home, "/apk-home", False), (cargo_home, "/apk-cargo-home", False),
+                (target, "/apk-cargo-target", False))
                 for argument in ("--mount", f"type=bind,source={docker.path(host)},target={guest}" + (",readonly" if readonly else ""))]
             path = lambda item: "/output/" + item.relative_to(output).as_posix()
-            env = {"HOME": path(home), "CARGO_HOME": path(cargo_home), "CARGO_TARGET_DIR": path(target),
-                   "GRADLE_USER_HOME": path(home / "gradle"), "CARGO_BUILD_JOBS": str(jobs),
+            env = {"HOME": "/apk-home", "CARGO_HOME": "/apk-cargo-home", "CARGO_TARGET_DIR": "/apk-cargo-target",
+                   "GRADLE_USER_HOME": "/apk-home/gradle", "CARGO_BUILD_JOBS": str(jobs),
                    "RUSTUP_TOOLCHAIN": "1.98.1",
                    "MINIUPNP_ROOT": "/native/miniupnp", "PCPNATPMP_ROOT": "/native/pcpnatpmp",
                    "EMULEBB_SOURCE_REVISION": expected_source_sha, "EMULEBB_RELEASE_VERSION": release_version,
@@ -334,7 +339,7 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
             def gradle(task, label):
                 try:
                     execute(label, ["gradle", "--no-daemon", "--console=plain", "--project-dir", path(project),
-                        "--project-cache-dir", path(home / "gradle-project-cache"), *verification,
+                        "--project-cache-dir", "/apk-home/gradle-project-cache", *verification,
                         "-PandroidBuildRoot=" + path(scratch / "gradle-build"),
                         "-PemulebbNativeDir=" + path(native), "-PemulebbWebuiDir=" + path(webui),
                         "-PemulebbNoticesDir=" + path(notices),
@@ -391,7 +396,10 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
                     report_root / f"source-cache-{invocation}.log", timeout=120, capture=True)
             ensure_rust_source_cache(layout, target=target, runner=cache_cargo,
                 execution_source="/source", execution_target=env["CARGO_TARGET_DIR"],
-                native_roots=(mini, pcp), execution_identity={"image": image, "inputs": tool_inputs()})
+                native_roots=(mini, pcp), execution_identity={
+                    "image": image, "inputs": tool_inputs(),
+                    "cargoHome": env["CARGO_HOME"], "targetDirectory": env["CARGO_TARGET_DIR"],
+                })
             report["native"] = {}
             for abi in abis:
                 triple = targets[abi]
