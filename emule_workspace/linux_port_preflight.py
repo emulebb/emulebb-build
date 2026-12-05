@@ -53,11 +53,16 @@ PORTS = {
     "s390x-unknown-linux-gnu": LinuxPort(
         "s390x", "s390x-linux-gnu", "s390x", "trixie", "ELF64", "IBM S/390",
         "/lib/ld64.so.1", None, "qemu-system-s390x -M s390-ccw-virtio", byte_order="big"),
+    "loongarch64-unknown-linux-gnu": LinuxPort(
+        "loong64", "loongarch64-linux-gnu", "loong64", "forky", "ELF64", "LoongArch",
+        "/lib64/ld-linux-loongarch-lp64d.so.1", None, "qemu-system-loongarch64 -M virt -cpu la464"),
 }
 TOOLCHAIN_BASES = {
     "trixie": "docker.io/library/rust:1.98.1-trixie@sha256:a8a5f0a1e5fe7dfe1d352591e4a1c7dd2c08fd70475cae872cf3458ba0df0546",
     "bookworm": "docker.io/library/rust:1.98.1-bookworm@sha256:93ce27a88655056a51dbdd8f5f2d7ddc071c7b0070fb288a37b5a285fc83971e",
+    "forky": "docker.io/library/buildpack-deps:forky@sha256:339961d014ac643301a7310db5bbd37884eff3fd1fbe187336474374d4ed6f3b",
 }
+DEBIAN_RELEASES = {"bookworm": "Debian 12", "trixie": "Debian 13", "forky": "Debian Forky (testing)"}
 RECIPE = Path(__file__).parent / "release_assets/linux-ports/Dockerfile"
 C_PROBE = """\
 #define _FILE_OFFSET_BITS 64
@@ -120,7 +125,13 @@ def _build_toolchain(docker: LinuxDocker, target: str, port: LinuxPort, image: s
     command = [*docker.prefix, "docker", "build", "--platform", "linux/amd64", "--tag", image,
                "--build-arg", f"BASE_IMAGE={TOOLCHAIN_BASES[port.suite]}", "--build-arg", f"RUST_TARGET={target}",
                "--build-arg", f"GNU_TRIPLE={port.gnu_triple}", "--build-arg", f"DEBIAN_ARCH={port.debian_architecture}",
-               "--build-arg", f"DEBIAN_SUITE={port.suite}", docker.path(RECIPE.parent)]
+               "--build-arg", f"DEBIAN_SUITE={port.suite}"]
+    if port.suite == "forky":
+        # The official Rust image has no Forky variant. Keep its pinned compiler
+        # and let Forky supply the native GCC and glibc cross toolchain.
+        command.extend(("--build-arg", f"RUST_IMAGE={TOOLCHAIN_BASES['trixie']}",
+                        "--build-arg", "TOOLCHAIN_STAGE=with-pinned-rust"))
+    command.append(docker.path(RECIPE.parent))
     with log.open("w", encoding="utf-8") as stream:
         subprocess.run(command, stdout=stream, stderr=subprocess.STDOUT, check=True, timeout=1200)
     return docker.run("image", "inspect", "--format", "{{.Id}}", image, capture=True, timeout=30).stdout.strip()
@@ -145,10 +156,11 @@ def preflight_linux_port(layout, *, target: str, build_dependencies: bool) -> Pa
     scratch.mkdir(parents=True)
     receipt = scratch / "preflight.json"
     report = {"schema": "emulebb.rust.linux-port-preflight/1", "status": "running",
-              "target": target, "distribution": "Debian 12" if port.suite == "bookworm" else "Debian 13",
+              "target": target, "distribution": DEBIAN_RELEASES[port.suite],
               "sysrootSuite": port.suite, "sources": identity,
               "cargoLockSha256": _sha256(rust / "Cargo.lock"), "producerRecipeSha256": _sha256(RECIPE),
               "producerBase": TOOLCHAIN_BASES[port.suite],
+              "rustToolchainBase": TOOLCHAIN_BASES["trixie" if port.suite == "forky" else port.suite],
               "sysrootSnapshot": "20261130T000000Z", "guestPlan": port.qemu_machine,
               "publicationEligible": False, "runtimeExecuted": False}
     print(f"Linux port diagnostics: {scratch}", flush=True)

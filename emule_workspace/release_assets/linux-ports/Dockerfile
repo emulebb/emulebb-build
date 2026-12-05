@@ -1,6 +1,16 @@
 # syntax=docker/dockerfile:1@sha256:4edf897a3ffa55b89f906fc8cc78afdb3f1834cc9c7083565e611a8a7d5fe99e
 ARG BASE_IMAGE=docker.io/library/rust:1.98.1-trixie@sha256:a8a5f0a1e5fe7dfe1d352591e4a1c7dd2c08fd70475cae872cf3458ba0df0546
-FROM ${BASE_IMAGE}
+ARG RUST_IMAGE=${BASE_IMAGE}
+ARG TOOLCHAIN_STAGE=base
+
+FROM ${RUST_IMAGE} AS pinned-rust
+FROM ${BASE_IMAGE} AS base
+FROM base AS with-pinned-rust
+COPY --from=pinned-rust /usr/local/rustup /usr/local/rustup
+COPY --from=pinned-rust /usr/local/cargo /usr/local/cargo
+ENV RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo PATH=/usr/local/cargo/bin:$PATH
+
+FROM ${TOOLCHAIN_STAGE}
 ARG RUST_TARGET
 ARG GNU_TRIPLE
 ARG DEBIAN_ARCH

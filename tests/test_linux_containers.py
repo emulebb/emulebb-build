@@ -17,20 +17,28 @@ from emule_workspace import linux_containers
 from emule_workspace import linux_port_preflight
 
 
-def test_gnu_i686_toolchain_pins_bookworm_base_suite_and_target(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("target", "suite", "debian_arch"), [
+    ("i686-unknown-linux-gnu", "bookworm", "i386"),
+    ("loongarch64-unknown-linux-gnu", "forky", "loong64"),
+])
+def test_gnu_toolchain_pins_base_suite_and_target(tmp_path, monkeypatch, target, suite, debian_arch):
     docker = SimpleNamespace(prefix=[], path=lambda path: path.as_posix(),
                              run=lambda *args, **kwargs: SimpleNamespace(
                                  stdout="amd64" if args[0] == "version" else "sha256:image"))
     commands = []
     monkeypatch.setattr(linux_port_preflight.subprocess, "run",
                         lambda command, **kwargs: commands.append(command))
-    target = "i686-unknown-linux-gnu"
     port = linux_port_preflight.PORTS[target]
     assert linux_port_preflight._build_toolchain(
         docker, target, port, "owned-port", tmp_path / "docker.log") == "sha256:image"
     command, = commands
-    assert f"BASE_IMAGE={linux_port_preflight.TOOLCHAIN_BASES['bookworm']}" in command
-    assert {"DEBIAN_SUITE=bookworm", "DEBIAN_ARCH=i386", f"RUST_TARGET={target}"} <= set(command)
+    assert f"BASE_IMAGE={linux_port_preflight.TOOLCHAIN_BASES[suite]}" in command
+    assert {f"DEBIAN_SUITE={suite}", f"DEBIAN_ARCH={debian_arch}", f"RUST_TARGET={target}"} <= set(command)
+    if suite == "forky":
+        assert "TOOLCHAIN_STAGE=with-pinned-rust" in command
+        assert f"RUST_IMAGE={linux_port_preflight.TOOLCHAIN_BASES['trixie']}" in command
+    else:
+        assert not any(argument.startswith("TOOLCHAIN_STAGE=") for argument in command)
 
 
 @pytest.mark.parametrize("minimum", ["2.34", "2.38"])
@@ -51,6 +59,7 @@ def test_gnu_i686_elf_audit_enforces_bookworm_glibc_baseline(minimum):
 @pytest.mark.parametrize(("target", "machine", "order", "interpreter"), [
     ("powerpc64le-unknown-linux-gnu", "PowerPC64", "little", "/lib64/ld64.so.2"),
     ("s390x-unknown-linux-gnu", "IBM S/390", "big", "/lib/ld64.so.1"),
+    ("loongarch64-unknown-linux-gnu", "LoongArch", "little", "/lib64/ld-linux-loongarch-lp64d.so.1"),
 ])
 def test_screening_port_audit_checks_byte_order_and_loader(target, machine, order, interpreter):
     port = linux_port_preflight.PORTS[target]
