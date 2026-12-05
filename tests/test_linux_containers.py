@@ -37,7 +37,7 @@ def test_gnu_i686_toolchain_pins_bookworm_base_suite_and_target(tmp_path, monkey
 def test_gnu_i686_elf_audit_enforces_bookworm_glibc_baseline(minimum):
     port = linux_port_preflight.PORTS["i686-unknown-linux-gnu"]
     audit = (
-        "  Class: ELF32\n  Machine: Intel 80386\n"
+        "  Class: ELF32\n  Machine: Intel 80386\n  Data: 2's complement, little endian\n"
         "      [Requesting program interpreter: /lib/ld-linux.so.2]\n"
         f"  Name: GLIBC_2.3\n  Name: GLIBC_{minimum}\n"
     )
@@ -46,6 +46,26 @@ def test_gnu_i686_elf_audit_enforces_bookworm_glibc_baseline(minimum):
             linux_port_preflight._audit_probe(audit, port)
     else:
         assert linux_port_preflight._audit_probe(audit, port) == minimum
+
+
+@pytest.mark.parametrize(("target", "machine", "order", "interpreter"), [
+    ("powerpc64le-unknown-linux-gnu", "PowerPC64", "little", "/lib64/ld64.so.2"),
+    ("s390x-unknown-linux-gnu", "IBM S/390", "big", "/lib/ld64.so.1"),
+])
+def test_screening_port_audit_checks_byte_order_and_loader(target, machine, order, interpreter):
+    port = linux_port_preflight.PORTS[target]
+    audit = (
+        f"  Class: ELF64\n  Machine: {machine}\n  Data: 2's complement, {order} endian\n"
+        f"      [Requesting program interpreter: {interpreter}]\n"
+        "  Name: GLIBC_2.34\n"
+    )
+    assert target not in linux_port_preflight.PACKAGE_PORTS
+    assert linux_port_preflight._audit_probe(audit, port) == "2.34"
+    opposite = "big" if order == "little" else "little"
+    with pytest.raises(RuntimeError, match="expected ELF Data"):
+        linux_port_preflight._audit_probe(audit.replace(f"{order} endian", f"{opposite} endian"), port)
+    with pytest.raises(RuntimeError, match="wrong GNU loader"):
+        linux_port_preflight._audit_probe(audit.replace(interpreter, "/lib/unexpected.so"), port)
 
 
 @pytest.mark.parametrize("proof_ok,cleanup_ok", [(True, True), (False, True), (True, False)])

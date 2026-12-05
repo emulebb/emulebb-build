@@ -53,6 +53,7 @@ from .evidence import build_heavy_evidence_index, print_heavy_evidence_index, wr
 from .config import WORKSPACE_OUTPUT_ROOT_ENV
 from .layout import build_ci_layout, load_layout
 from .linux_port_preflight import PORTS as GNU_LINUX_PORTS
+from .linux_port_preflight import PACKAGE_PORTS as GNU_LINUX_PACKAGE_PORTS
 from .local_hammer_campaign import invoke_local_hammer_campaign
 from .local_package_install import install_local_package
 from .locks import WORKSPACE_LOCK_TOKEN_ENV, WorkspaceLock
@@ -2863,14 +2864,17 @@ def preflight_rust_linux_port(*, target: str, build_dependencies: bool, workspac
     from .linux_port_preflight import preflight_linux_port
 
     try:
-        click.echo(preflight_linux_port(layout, target=target, build_dependencies=build_dependencies))
+        path = _locked("preflight Rust Linux port", lambda **kwargs: preflight_linux_port(
+            kwargs["layout"], target=target, build_dependencies=build_dependencies,
+        ))(workspace_options=workspace_options, layout=layout)
+        click.echo(path)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         raise click.ClickException(str(error)) from error
 
 
 @main.command("package-rust-linux-port")
 @_common_options
-@click.option("--target", type=click.Choice(tuple(GNU_LINUX_PORTS)), required=True)
+@click.option("--target", type=click.Choice(tuple(GNU_LINUX_PACKAGE_PORTS)), required=True)
 @click.option("--release-version", required=True)
 @click.option("--expected-source-sha", required=True, help="Independently selected full Rust source commit.")
 def package_rust_linux_port(*, target: str, release_version: str, expected_source_sha: str,

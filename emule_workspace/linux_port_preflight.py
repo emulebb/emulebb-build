@@ -31,9 +31,10 @@ class LinuxPort:
     interpreter: str
     float_abi: str | None
     qemu_machine: str
+    byte_order: str = "little"
 
 
-PORTS = {
+PACKAGE_PORTS = {
     "riscv64gc-unknown-linux-gnu": LinuxPort(
         "riscv64", "riscv64-linux-gnu", "riscv64", "trixie", "ELF64", "RISC-V",
         "/lib/ld-linux-riscv64-lp64d.so.1", "double-float ABI", "qemu-system-riscv64 -M virt"),
@@ -43,6 +44,15 @@ PORTS = {
     "i686-unknown-linux-gnu": LinuxPort(
         "i686", "i686-linux-gnu", "i386", "bookworm", "ELF32", "Intel 80386",
         "/lib/ld-linux.so.2", None, "qemu-system-i386 -M pc"),
+}
+PORTS = {
+    **PACKAGE_PORTS,
+    "powerpc64le-unknown-linux-gnu": LinuxPort(
+        "ppc64le", "powerpc64le-linux-gnu", "ppc64el", "trixie", "ELF64", "PowerPC64",
+        "/lib64/ld64.so.2", None, "qemu-system-ppc64 -M pseries"),
+    "s390x-unknown-linux-gnu": LinuxPort(
+        "s390x", "s390x-linux-gnu", "s390x", "trixie", "ELF64", "IBM S/390",
+        "/lib/ld64.so.1", None, "qemu-system-s390x -M s390-ccw-virtio", byte_order="big"),
 }
 TOOLCHAIN_BASES = {
     "trixie": "docker.io/library/rust:1.98.1-trixie@sha256:a8a5f0a1e5fe7dfe1d352591e4a1c7dd2c08fd70475cae872cf3458ba0df0546",
@@ -87,7 +97,9 @@ readelf --wide --file-header --program-headers --version-info /diagnostic/abi-pr
 
 
 def _audit_probe(audit: str, port: LinuxPort) -> str:
-    for field, expected in (("Class", port.elf_class), ("Machine", port.elf_machine)):
+    # WHY: ELF machine IDs can be shared by big- and little-endian userspaces.
+    for field, expected in (("Class", port.elf_class), ("Machine", port.elf_machine),
+                            ("Data", f"2's complement, {port.byte_order} endian")):
         if re.search(rf"(?m)^\s*{field}:\s+{re.escape(expected)}\s*$", audit) is None:
             raise RuntimeError(f"Link probe lacks the expected ELF {field}: {expected}")
     if (f"[Requesting program interpreter: {port.interpreter}]" not in audit
@@ -174,7 +186,7 @@ def preflight_linux_port(layout, *, target: str, build_dependencies: bool) -> Pa
                     ]
                     # Core links SQLite and AWS-LC TLS. Include both native NAT crates explicitly.
                     run_owned_container(docker, ["--rm", "--user", user, *mounts, *environment, *dependency_environment,
-                                                 "--workdir", "/rust", image, "cargo", "test", "--locked", "--no-run",
+                                                 "--workdir", "/rust", image, "cargo", "+1.98.1", "test", "--locked", "--no-run",
                                                  "--lib", "--jobs", "2", "--target", target, "--target-dir", "/diagnostic/target",
                                                  "-p", "emulebb-core", "-p", "emulebb-miniupnpc", "-p", "emulebb-pcpnatpmp"],
                                         scratch / "dependencies.log", timeout=900)
@@ -194,7 +206,7 @@ def preflight_linux_port(layout, *, target: str, build_dependencies: bool) -> Pa
 
 def package_linux_port(layout, *, target: str, version: str, expected_source_sha: str) -> Path:
     """Build the exact GNU port and produce a standard package manifest and SPDX SBOM."""
-    port = PORTS[target]
+    port = PACKAGE_PORTS[target]
     rust = layout.emulebb_rust_repo_root.resolve()
     output = layout.output_root.resolve()
     if output.is_relative_to(layout.emule_workspace_root.resolve()):
