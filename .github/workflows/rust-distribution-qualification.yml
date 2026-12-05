@@ -25,6 +25,10 @@ on:
         description: Stage and exercise only the NAS Compose candidate on both native CPUs
         type: boolean
         default: false
+      arch_arm_only:
+        description: Exercise only the Arch Linux ARM64 package and stock-kernel guest
+        type: boolean
+        default: false
       openwrt_arm64_replay:
         description: Exercise the retained OpenWrt 25.12.6 ARM64 SDK package in its firmware guest
         type: boolean
@@ -46,6 +50,7 @@ permissions:
 env:
   RELEASE_REPOSITORY: emulebb/emulebb-rust
   BUILDER_SOURCE_DIR: .
+  ARCH_ARM_ROOTFS_SHA256: 42a4eeaa038994ffd31fa173256ef2f0ef511358eeb41b9ea1f8626391b9b319
   BASE_MANIFEST_SHA: ${{ inputs.base_candidate_manifest_sha256 }}
   MACOS_SMOKE_HARNESS_SHA: c9b3f413a18780e62d0f385d23d39d08528e509b
   MUSL_RECIPE_HARNESS_SHA: c9b3f413a18780e62d0f385d23d39d08528e509b
@@ -55,7 +60,7 @@ env:
 jobs:
   retained-linux-smoke:
     name: Retained Linux package smoke (${{ matrix.machine }})
-    if: ${{ github.repository == 'emulebb/emulebb-build' && github.event_name == 'workflow_dispatch' &&
+    if: ${{ !inputs.arch_arm_only && github.repository == 'emulebb/emulebb-build' && github.event_name == 'workflow_dispatch' &&
       inputs.retained_linux_smoke && !inputs.servercore_x64_baseline }}
     permissions:
       actions: read
@@ -158,7 +163,7 @@ jobs:
 
   servercore-x64-baseline:
     name: Stock Server Core x64 baseline for retained Windows ZIP
-    if: ${{ github.repository == 'emulebb/emulebb-build' && github.event_name == 'workflow_dispatch' && inputs.servercore_x64_baseline }}
+    if: ${{ !inputs.arch_arm_only && github.repository == 'emulebb/emulebb-build' && github.event_name == 'workflow_dispatch' && inputs.servercore_x64_baseline }}
     runs-on: windows-2025
     timeout-minutes: 25
     permissions:
@@ -184,7 +189,7 @@ jobs:
           if-no-files-found: error
 
   select-release:
-    if: ${{ !inputs.retained_linux_smoke && !inputs.servercore_x64_baseline }}
+    if: ${{ inputs.arch_arm_only || (!inputs.retained_linux_smoke && !inputs.servercore_x64_baseline) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     continue-on-error: ${{ inputs.base_candidate_artifact_id != '' }}
@@ -199,6 +204,15 @@ jobs:
       linux_input: ${{ steps.linux.outputs.artifact-id }}
       macos_input: ${{ steps.macos.outputs.artifact-id }}
     steps:
+      - name: Require exclusive Arch ARM64 diagnostic mode
+        if: ${{ inputs.arch_arm_only }}
+        env:
+          CONFLICTING_TARGETS: ${{ inputs.base_candidate_artifact_id != '' || inputs.nas_only || inputs.nas_image != '' ||
+            inputs.openwrt_arm64_replay || inputs.phase1_only || inputs.retained_linux_smoke || inputs.servercore_x64_baseline }}
+        run: |
+          test "$GITHUB_REPOSITORY" = emulebb/emulebb-build
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          test "$CONFLICTING_TARGETS" = false
       - name: Verify the caller's Builder authority
         env:
           BUILDER_REF: ${{ inputs.builder_ref }}
@@ -316,10 +330,7 @@ jobs:
         run: |
           test "$CONFLICTING_TARGETS" != true
           version="$REQUESTED_VERSION"
-          if [[ -z "$version" ]]; then
-            tag=$(gh release list --repo "$RELEASE_REPOSITORY" --limit 30 --json tagName,isDraft --jq '[.[] | select(.isDraft == false and (.tagName | startswith("rust-v")))] | first | .tagName')
-            version="${tag#rust-v}"
-          fi
+          test -n "$version" || { echo 'Select the exact published release version' >&2; exit 1; }
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-(beta|rc)\.[0-9]+)?(\.nightly\.[0-9]{8}\.g[0-9a-f]{7,40})?$ ]]
           tag="rust-v$version"
           producer="emulebb-rust-v$version-candidate-manifest.json"
@@ -338,9 +349,11 @@ jobs:
           [[ "$sums" =~ ^[0-9a-f]{64}$ ]]
           printf 'version=%s\nsource=%s\nchannel=%s\nsums_sha256=%s\n' \
             "$version" "$source" "$channel" "$sums" >> "$GITHUB_OUTPUT"
+          printf '### Retained distribution inputs\n\nRelease %s\n\nRust producer %s\n\nBuilder executor %s\n\nManifest %s\n' \
+            "$tag" "$source" "$GITHUB_SHA" "$digest" >> "$GITHUB_STEP_SUMMARY"
 
   windows-catalogs:
-    if: ${{ inputs.base_candidate_artifact_id == '' && !inputs.phase1_only && !inputs.nas_only && !inputs.openwrt_arm64_replay }}
+    if: ${{ !inputs.arch_arm_only && inputs.base_candidate_artifact_id == '' && !inputs.phase1_only && !inputs.nas_only && !inputs.openwrt_arm64_replay }}
     needs: select-release
     continue-on-error: ${{ inputs.builder_ref != '' }}
     runs-on: windows-latest
@@ -387,7 +400,7 @@ jobs:
           if-no-files-found: error
 
   fedora:
-    if: ${{ inputs.base_candidate_artifact_id == '' && !inputs.nas_only && !inputs.openwrt_arm64_replay }}
+    if: ${{ !inputs.arch_arm_only && inputs.base_candidate_artifact_id == '' && !inputs.nas_only && !inputs.openwrt_arm64_replay }}
     needs: select-release
     continue-on-error: ${{ inputs.builder_ref != '' }}
     env:
@@ -441,7 +454,7 @@ jobs:
           if-no-files-found: error
 
   deb:
-    if: ${{ inputs.base_candidate_artifact_id == '' && !inputs.nas_only && !inputs.openwrt_arm64_replay }}
+    if: ${{ !inputs.arch_arm_only && inputs.base_candidate_artifact_id == '' && !inputs.nas_only && !inputs.openwrt_arm64_replay }}
     needs: select-release
     continue-on-error: ${{ inputs.builder_ref != '' }}
     env:
@@ -531,7 +544,7 @@ jobs:
   openwrt-arm64-guest:
     needs: [select-release, recipes]
     if: >-
-      ${{ !cancelled() && !inputs.nas_only && needs.select-release.result == 'success' &&
+      ${{ !inputs.arch_arm_only && !cancelled() && !inputs.nas_only && needs.select-release.result == 'success' &&
           (inputs.base_candidate_artifact_id == '' || needs.select-release.outputs.linux_input != '') }}
     continue-on-error: ${{ inputs.builder_ref != '' }}
     runs-on: ubuntu-24.04-arm
@@ -703,7 +716,9 @@ jobs:
       matrix:
         # The official ARM64 SDK runs on an x86_64 host.
         include: >-
-          ${{ fromJSON(format('[{0}{1}]',
+          ${{ fromJSON(inputs.arch_arm_only &&
+          '[{"lane":"arch-arm","machine":"aarch64","runner":"ubuntu-24.04-arm","pattern":"*linux-arm64-musl.tar.zst*"}]' ||
+          format('[{0}{1}]',
           '{"lane":"arch","machine":"x86_64","runner":"ubuntu-24.04","pattern":"*linux-amd64-musl.tar.zst*"},
           {"lane":"arch-arm","machine":"aarch64","runner":"ubuntu-24.04-arm","pattern":"*linux-arm64-musl.tar.zst*"},
           {"lane":"alpine-x86_64","machine":"x86_64","runner":"ubuntu-24.04","pattern":"*linux-amd64-musl.tar.zst*"},
@@ -816,46 +831,52 @@ jobs:
             runuser -u packager -- makepkg --nodeps --noconfirm
             cp ./*.pkg.tar.zst "$candidate/emulebb-rust-v$RELEASE_VERSION-linux-$MACHINE-arch.pkg.tar.zst"
             { printf "%s\n" "$IMAGE"; pacman -Q pacman; } > "$candidate/build-environment.txt"'
+      - name: Restore the exact Arch Linux ARM rootfs
+        if: matrix.lane == 'arch-arm'
+        id: arm-rootfs-cache
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          key: arch-arm-rootfs-${{ env.ARCH_ARM_ROOTFS_SHA256 }}
+          path: |
+            ${{ runner.temp }}/native-recipe-guest/ArchLinuxARM-aarch64-latest.tar.gz
+            ${{ runner.temp }}/native-recipe-guest/ArchLinuxARM-aarch64-latest.tar.gz.sig
+            ${{ runner.temp }}/native-recipe-guest/archlinuxarm.gpg
       - name: Verify the original generic Arch Linux ARM rootfs
         if: matrix.lane == 'arch-arm'
         working-directory: candidate-harness
         env:
           EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
           EMULEBB_WORKSPACE_OUTPUT_ROOT: ${{ runner.temp }}/native-recipe-guest
+          ROOTFS_CACHE_HIT: ${{ steps.arm-rootfs-cache.outputs.cache-hit }}
         run: |
           root="$EMULEBB_WORKSPACE_OUTPUT_ROOT"
           mkdir -p "$root"
           asset=ArchLinuxARM-aarch64-latest.tar.gz
-          mirror=https://ca.us.mirror.archlinuxarm.org/os
-          ring=91e6b11698f8df66042d56aaa56fbe9c9263847d
-          curl --fail --location --proto '=https' --proto-redir '=https' --retry 2 \
-            --output "$root/archlinuxarm.gpg" \
-            "https://raw.githubusercontent.com/archlinuxarm/archlinuxarm-keyring/$ring/archlinuxarm.gpg"
-          curl --fail --location --proto '=https' --proto-redir '=https' --retry 2 \
-            --output "$root/$asset.sig" "$mirror/$asset.sig"
-          printf '%s  %s\n' \
-            50a08f82ce3cd524a552da4bfa37f3e04b2c9da468e2fce5783474b58a34c518 "$root/archlinuxarm.gpg" \
-            0157d8cd6261c85205931c766b754d6d56112b28800666fb64add1de192ebe11 "$root/$asset.sig" \
-            | sha256sum --check --strict
-          curl --fail --location --proto '=https' --proto-redir '=https' --retry 2 \
-            --output "$root/$asset.part" "$mirror/$asset"
+          if [[ "$ROOTFS_CACHE_HIT" != true ]]; then
+            mirror=https://ca.us.mirror.archlinuxarm.org/os
+            ring=91e6b11698f8df66042d56aaa56fbe9c9263847d
+            curl --fail --location --proto '=https' --proto-redir '=https' --retry 2 \
+              --output "$root/archlinuxarm.gpg" \
+              "https://raw.githubusercontent.com/archlinuxarm/archlinuxarm-keyring/$ring/archlinuxarm.gpg"
+            curl --fail --location --proto '=https' --proto-redir '=https' --retry 2 \
+              --output "$root/$asset.sig" "$mirror/$asset.sig"
+            curl --fail --location --proto '=https' --proto-redir '=https' --retry 2 \
+              --output "$root/$asset" "$mirror/$asset"
+          fi
+          test -f "$root/$asset" && test ! -L "$root/$asset"
+          printf '%s  %s\n' "$ARCH_ARM_ROOTFS_SHA256" "$root/$asset" | sha256sum --check --strict
           python -B -m emule_test_harness.arch_arm_guest_smoke \
-            --rootfs "$root/$asset.part" --signature "$root/$asset.sig" --keyring "$root/archlinuxarm.gpg" \
+            --rootfs "$root/$asset" --signature "$root/$asset.sig" --keyring "$root/archlinuxarm.gpg" \
             verify-rootfs > "$root/arch-arm-rootfs.json"
-          mv "$root/$asset.part" "$root/$asset"
-      - name: Retain the verified original Arch Linux ARM rootfs and proof
-        if: matrix.lane == 'arch-arm'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      - name: Cache the verified Arch Linux ARM rootfs
+        if: matrix.lane == 'arch-arm' && steps.arm-rootfs-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25
         with:
-          name: arch-arm-original-rootfs
-          overwrite: true
-          compression-level: 0
+          key: arch-arm-rootfs-${{ env.ARCH_ARM_ROOTFS_SHA256 }}
           path: |
             ${{ runner.temp }}/native-recipe-guest/ArchLinuxARM-aarch64-latest.tar.gz
             ${{ runner.temp }}/native-recipe-guest/ArchLinuxARM-aarch64-latest.tar.gz.sig
             ${{ runner.temp }}/native-recipe-guest/archlinuxarm.gpg
-            ${{ runner.temp }}/native-recipe-guest/arch-arm-rootfs.json
-          if-no-files-found: error
       - name: Build Arch Linux ARM package and freeze target smoke tools
         if: matrix.lane == 'arch-arm'
         env:
@@ -880,8 +901,9 @@ jobs:
               # Keep package signatures and download syscall filtering active.
               pacman --disable-sandbox-filesystem -Sy --noconfirm
               # Resolve one complete userspace upgrade against the same local
-              # package DB as the verified rootfs. Keep the original boot kernel.
-              pacman --disable-sandbox-filesystem -Su --print --quiet --noconfirm --needed \
+              # package DB as the verified rootfs. Include every explicit tool
+              # in the offline index, including tools already installed.
+              pacman --disable-sandbox-filesystem -Su --print --quiet --noconfirm \
                 --ignore linux-aarch64 --print-format "%l" python git binutils ca-certificates \
                 > /receipt/arm-dependencies.urls
               pacman --disable-sandbox-filesystem -Su --needed --noconfirm base-devel zstd ca-certificates
@@ -922,7 +944,11 @@ jobs:
             done
             test "$#" -gt 0
             repo-add emulebb-smoke.db.tar.gz "$@"
-            test -s emulebb-smoke.db.tar.gz'
+            test -s emulebb-smoke.db.tar.gz
+            printf "%s\n" "[options]" "Architecture = auto" "SigLevel = Required DatabaseOptional" \
+              "IgnorePkg = linux-aarch64" "[emulebb-smoke]" "Server = file:///packages" > /tmp/emulebb-offline-pacman.conf
+            pacman --disable-sandbox-filesystem --config /tmp/emulebb-offline-pacman.conf \
+              -Syu --print --quiet --needed --noconfirm python git binutils ca-certificates'
       - name: Build Alpine package on the native CPU
         if: startsWith(matrix.lane, 'alpine-')
         env:
@@ -1335,7 +1361,7 @@ jobs:
 
   macos-universal2:
     if: >-
-      ${{ !inputs.nas_only && !inputs.openwrt_arm64_replay &&
+      ${{ !inputs.arch_arm_only && !inputs.nas_only && !inputs.openwrt_arm64_replay &&
           (inputs.base_candidate_artifact_id == '' || needs.select-release.outputs.macos_input != '') }}
     needs: select-release
     continue-on-error: ${{ inputs.builder_ref != '' }}
@@ -1461,7 +1487,7 @@ jobs:
 
   macos-universal2-publication:
     needs: [select-release, macos-universal2, macos-universal2-native-smoke]
-    if: ${{ inputs.base_candidate_artifact_id != '' && needs.select-release.outputs.macos_input != '' }}
+    if: ${{ !inputs.arch_arm_only && inputs.base_candidate_artifact_id != '' && needs.select-release.outputs.macos_input != '' }}
     continue-on-error: true
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -1504,7 +1530,7 @@ jobs:
           if-no-files-found: error
 
   nas:
-    if: ${{ inputs.base_candidate_artifact_id == '' && !inputs.openwrt_arm64_replay }}
+    if: ${{ !inputs.arch_arm_only && inputs.base_candidate_artifact_id == '' && !inputs.openwrt_arm64_replay }}
     needs: select-release
     continue-on-error: ${{ inputs.builder_ref != '' }}
     runs-on: ubuntu-24.04

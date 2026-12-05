@@ -180,9 +180,14 @@ def check_workflow(workflow: dict, *, require_apk_admission: bool = False,
         dependencies = {
             **REQUIRED_DEPENDENCIES,
             "android-apk-admission": {"prepare", "android-apk-package"},
+        }
+        admission_steps = jobs.get("android-apk-admission", {}).get("steps", ())
+        if any("--peer-payload" in step.get("run", "") for step in admission_steps):
+            dependencies["android-apk-admission"].add("android-package")
+        dependencies.update({
             "android-apk-qualification": REQUIRED_DEPENDENCIES["android-apk-qualification"] | {"android-apk-admission"},
             "assemble-candidate": REQUIRED_DEPENDENCIES["assemble-candidate"] | {"android-apk-admission"},
-        }
+        })
     errors = []
     events = workflow.get("on", workflow.get(True, {}))
     authorities = workflow.get("env", {})

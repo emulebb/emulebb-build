@@ -8,7 +8,7 @@ on:
         required: true
         type: string
   push:
-    branches: [main, 'feature/**', 'fix/**', 'chore/**']
+    branches: [main]
     paths:
       - '.github/workflows/android-guest.yml'
       - 'emule_workspace/android_toolchain.py'
@@ -156,6 +156,12 @@ jobs:
             rust_sha="$trusted_sha"
           fi
           printf 'rust_sha=%s\n' "$rust_sha" >> "$GITHUB_OUTPUT"
+      - name: Record the Android TLS producer and executor
+        env:
+          PRODUCER_SHA: ${{ steps.rust-source.outputs.rust_sha }}
+        run: |
+          printf '### Android TLS guest proof\n\nRust producer %s\n\nBuilder executor %s\n' \
+            "$PRODUCER_SHA" "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
       - name: Checkout pinned product documentation
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

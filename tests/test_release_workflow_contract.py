@@ -1,6 +1,8 @@
+from pathlib import Path
 import shlex
 
 import pytest
+import yaml
 
 from emule_workspace.release_workflow_contract import (
     APK_PREFLIGHT_ARGUMENTS, APK_PREFLIGHT_CHECKOUTS, CHECKOUTS, RELEASE_PREFLIGHT_CHECKOUTS, RELEASE_PREFLIGHT_COMMAND,
@@ -183,3 +185,37 @@ def test_release_preflight_is_unconditional_and_consumes_the_effective_pins(apk_
     source["steps"].pop()
     with pytest.raises(RuntimeError, match="must run the exact release input gate"):
         check_workflow(workflow, require_release_preflight=True)
+
+def test_retained_distributions_are_manual_and_arch_replay_is_a_single_guest():
+    root = Path(__file__).resolve().parents[1] / ".github/workflows"
+    wrapper = yaml.safe_load((root / "rust-distribution-candidates.yml").read_text(encoding="utf-8"))
+    modes = wrapper[True]
+    assert set(modes) == {"workflow_dispatch"}
+    assert modes["workflow_dispatch"]["inputs"]["release_version"]["required"] is True
+    assert modes["workflow_dispatch"]["inputs"]["arch_arm_only"]["default"] is False
+    guest = yaml.safe_load((root / "android-guest.yml").read_text(encoding="utf-8"))
+    assert guest[True]["push"]["branches"] == ["main"]
+
+    worker = yaml.safe_load((root / "rust-distribution-qualification.yml").read_text(encoding="utf-8"))
+    jobs = worker["jobs"]
+    recipes = jobs["recipes"]
+    lane_selector = recipes["strategy"]["matrix"]["include"]
+    assert '"lane":"arch-arm"' in lane_selector.split("||", 1)[0]
+    for name in ("windows-catalogs", "fedora", "deb", "openwrt-arm64-guest", "macos-universal2", "nas"):
+        assert "!inputs.arch_arm_only" in jobs[name]["if"]
+
+    steps = recipes["steps"]
+    restore, verify, save = (next(step for step in steps if step.get("name") == title) for title in (
+        "Restore the exact Arch Linux ARM rootfs", "Verify the original generic Arch Linux ARM rootfs",
+        "Cache the verified Arch Linux ARM rootfs",
+    ))
+    assert steps.index(restore) < steps.index(verify) < steps.index(save)
+    assert restore["with"] == save["with"]
+    assert "ARCH_ARM_ROOTFS_SHA256" in restore["with"]["key"]
+    assert "sha256sum --check --strict" in verify["run"] and "verify-rootfs" in verify["run"]
+    assert not any(step.get("with", {}).get("name") == "arch-arm-original-rootfs" for step in steps)
+
+    build = next(step for step in steps if step.get("name") == "Build Arch Linux ARM package and freeze target smoke tools")
+    plan = next(line for line in build["run"].splitlines() if "-Su --print" in line)
+    assert "--needed" not in plan
+    assert "-Syu --print --quiet --needed --noconfirm python git binutils ca-certificates" in build["run"]
