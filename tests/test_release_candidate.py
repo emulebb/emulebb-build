@@ -271,7 +271,7 @@ def args(evidence):
     return {name: evidence[name] for name in ("release_dir", "archives_dir", "context", "archive_identity")}
 
 
-@pytest.mark.parametrize("failure", ["missing architecture", "wrong staged image"])
+@pytest.mark.parametrize("failure", [None, "missing architecture", "wrong staged image"])
 @pytest.mark.parametrize(("fedora_lanes", "failed_fedora"), [
     (("fedora",), None),
     (("fedora-x86_64", "fedora-aarch64"), "fedora-x86_64"),
@@ -340,11 +340,16 @@ def test_optional_distributions_publish_only_independently_qualified_lanes(
         assert selection[lane] == "admitted"
     if failed_fedora:
         assert selection[failed_fedora] != "admitted"
-    assert "proof" in selection["nas"]
+    expected_lanes = {*expected_fedora, "scoop"}
+    if failure is None:
+        assert selection["nas"] == "admitted"
+        expected_lanes.add("nas")
+    else:
+        assert "proof" in selection["nas"]
     path = candidate.write_candidate(**options)
     saved = candidate.verify_candidate(**options)
-    assert set(saved["optionalDistributions"]) == {*expected_fedora, "scoop"}
-    assert f"{STEM}-nas-compose.zip" not in {record["name"] for record in saved["artifacts"]}
+    assert set(saved["optionalDistributions"]) == expected_lanes
+    assert (f"{STEM}-nas-compose.zip" in {record["name"] for record in saved["artifacts"]}) == (failure is None)
     candidate.verify_public_candidate(release_dir=release_dir, context=context, verified_candidate_sha256=_sha256(path))
     assert f"  {STEM}-scoop.json\n" in (release_dir / "SHA256SUMS").read_text()
 

@@ -50,7 +50,8 @@ env:
   MACOS_SMOKE_HARNESS_SHA: c9b3f413a18780e62d0f385d23d39d08528e509b
   MUSL_RECIPE_HARNESS_SHA: c9b3f413a18780e62d0f385d23d39d08528e509b
   # Integration advances this pin to the reviewed ARM64 and x64 readiness harness revision.
-  P2P_SMOKE_HARNESS_SHA: 413979ce96d0b4187831fadc3a01b7b86f9b8559
+  ARCH_ARM_HARNESS_SHA: 905eb395237430127ddb59e09189de3fdc93c88f
+  P2P_SMOKE_HARNESS_SHA: 905eb395237430127ddb59e09189de3fdc93c88f
 jobs:
   retained-linux-smoke:
     name: Retained Linux package smoke (${{ matrix.machine }})
@@ -791,7 +792,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: emulebb/emulebb-build-tests
-          ref: ${{ env.MUSL_RECIPE_HARNESS_SHA }}
+          ref: ${{ matrix.lane == 'arch-arm' && env.ARCH_ARM_HARNESS_SHA || env.MUSL_RECIPE_HARNESS_SHA }}
           path: candidate-harness
           persist-credentials: false
       - name: Build Arch package on the native CPU
@@ -878,8 +879,12 @@ jobs:
               # The hosted OCI container cannot initialize nested Landlock.
               # Keep package signatures and download syscall filtering active.
               pacman --disable-sandbox-filesystem -Sy --noconfirm
-              pacman -Sp --needed --print-format "%l" python git binutils ca-certificates > /receipt/arm-dependencies.urls
-              pacman --disable-sandbox-filesystem -Syu --needed --noconfirm base-devel zstd ca-certificates
+              # Resolve one complete userspace upgrade against the same local
+              # package DB as the verified rootfs. Keep the original boot kernel.
+              pacman --disable-sandbox-filesystem -Su --print --quiet --noconfirm --needed \
+                --ignore linux-aarch64 --print-format "%l" python git binutils ca-certificates \
+                > /receipt/arm-dependencies.urls
+              pacman --disable-sandbox-filesystem -Su --needed --noconfirm base-devel zstd ca-certificates
               useradd -m packager
               mkdir /work
               set -- /candidates/musl-recipes-*/
@@ -905,6 +910,19 @@ jobs:
             curl --fail --location --proto '=https' --proto-redir '=https' --retry 2 \
               --output "$root/dependencies/$file.sig" "$url.sig"
           done < "$root/arm-dependencies.urls"
+          docker run --rm -v "$root/dependencies:/packages" "$image" sh -ec '
+            cd /packages
+            pacman-key --init
+            pacman-key --populate archlinuxarm
+            set --
+            for pkg in *.pkg.tar.xz *.pkg.tar.zst; do
+              [ -f "$pkg" ] || continue
+              pacman-key --verify "$pkg.sig"
+              set -- "$@" "$pkg"
+            done
+            test "$#" -gt 0
+            repo-add emulebb-smoke.db.tar.gz "$@"
+            test -s emulebb-smoke.db.tar.gz'
       - name: Build Alpine package on the native CPU
         if: startsWith(matrix.lane, 'alpine-')
         env:
@@ -1294,7 +1312,7 @@ jobs:
         if: ${{ inputs.base_candidate_artifact_id != '' && (startsWith(matrix.lane, 'arch') || startsWith(matrix.lane, 'alpine-')) }}
         env:
           DISTRIBUTION_LANE: ${{ matrix.lane }}
-          DISTRIBUTION_HARNESS_SHA: ${{ env.MUSL_RECIPE_HARNESS_SHA }}
+          DISTRIBUTION_HARNESS_SHA: ${{ matrix.lane == 'arch-arm' && env.ARCH_ARM_HARNESS_SHA || env.MUSL_RECIPE_HARNESS_SHA }}
           EXPECTED_SOURCE: ${{ needs.select-release.outputs.source }}
         run: |
           python -B -c 'import os; from pathlib import Path; from emule_workspace.release_candidate import stage_workflow_distribution as stage; env = os.environ; stage(Path(env["RUNNER_TEMP"]), env["DISTRIBUTION_LANE"], version=env["RELEASE_VERSION"], source=env["EXPECTED_SOURCE"], digest=env["BASE_MANIFEST_SHA"], harness_sha=env["DISTRIBUTION_HARNESS_SHA"])'

@@ -59,10 +59,11 @@ OPTIONAL_DISTRIBUTION_CHECKS = {
 OPTIONAL_DISTRIBUTION_SCHEMA = "emulebb.rust.optional-distribution/1"
 DISTRIBUTION_ARTIFACT_PREFIX = "emulebb-rust-qualified-distro-"
 _DISTRIBUTION_HARNESS = {
-    "openwrt": "413979ce96d0b4187831fadc3a01b7b86f9b8559",
-    "openwrt-arm64": "413979ce96d0b4187831fadc3a01b7b86f9b8559",
+    "openwrt": "905eb395237430127ddb59e09189de3fdc93c88f",
+    "openwrt-arm64": "905eb395237430127ddb59e09189de3fdc93c88f",
     "macos-universal2": "c9b3f413a18780e62d0f385d23d39d08528e509b",
     **dict.fromkeys(_MUSL_RECIPE_DISTRIBUTIONS, _MUSL_RECIPE_HARNESS),
+    "arch-arm": "905eb395237430127ddb59e09189de3fdc93c88f",
 }
 _NEW_DISTRIBUTIONS = frozenset(_DISTRIBUTION_HARNESS)
 _MUSL_RECIPE_GUEST_IMAGES = {

@@ -1007,6 +1007,8 @@ def probe_emulator_guest(layout, *, image: str, wsl_distro: str = "Ubuntu", tls_
                    "--apk-manifest-sha256", apk_inputs["manifestSha256"], "--apk-manifest-name", apk_inputs["manifestName"],
                    "--expected-cert-sha256", signer_sha256] if has_apk else []),
                 *(["--universal-api28"] if universal_api28 else []),
+                *(["--exercise-apk36-recovery"] if apk_payload is not None
+                  and apk_payload.get("diagnosticReplay", {}).get("exerciseApk36Recovery") is True else []),
                 *(["--apk-peer-manifest-sha256", apk_inputs["peerManifestSha256"], "--apk-rust-source", "/rust-source",
                    "--apk-soak-seconds", str(apk_inputs["soakSeconds"])] if has_apk and not older_basic else [])],
                 directory / "container.log", timeout=(1800 + apk_inputs["soakSeconds"]) if has_apk else 900 if tls_startup else 480)
