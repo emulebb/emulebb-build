@@ -245,10 +245,13 @@ def package_linux_port(layout, *, target: str, version: str, expected_source_sha
         ]
         try:
             image_id = _build_toolchain(docker, target, port, image, report / "toolchain.log")
-            run_owned_container(docker, [*command, image, "cargo", "fetch", "--locked", "--target", target],
+            # The image installs this exact toolchain. Select it explicitly so offline Cargo
+            # does not try to download the source checkout's optional lint or format components.
+            cargo = [image, "cargo", "+1.98.1"]
+            run_owned_container(docker, [*command, *cargo, "fetch", "--locked", "--target", target],
                                 report / "cargo-fetch.log", timeout=900)
             run_owned_container(
-                docker, ["--network", "none", *command, image, "cargo", "build", "--offline", "--locked",
+                docker, ["--network", "none", *command, *cargo, "build", "--offline", "--locked",
                          "--release", "--target", target, "--target-dir", "/port/target", "--jobs", "2",
                          "-p", "emulebb-daemon", "--bin", "emulebb-rust", "--bin", "emulebb-profile-init"],
                 report / "cargo-build.log", timeout=7200,
