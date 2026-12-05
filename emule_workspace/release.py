@@ -692,7 +692,9 @@ def _write_emulebb_rust_portable_archive(stage: Path, archive: Path) -> None:
             info = bundle.gettarinfo(str(path), path.relative_to(stage.parent).as_posix())
             info.uid = info.gid = info.mtime = 0
             info.uname = info.gname = ""
-            info.mode = 0o755 if path.is_dir() or path.name in {"emulebb-rust", "run-developer.sh"} else 0o644
+            info.mode = 0o755 if path.is_dir() or path.name in {
+                "emulebb-rust", "emulebb-profile-init", "run-developer.sh",
+            } else 0o644
             # WHY: --profile . also writes identities and metadata beside the
             # executable; private TOML mode alone cannot protect those files.
             if path == stage:

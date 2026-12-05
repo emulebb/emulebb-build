@@ -32,6 +32,7 @@ def test_portable_bundle_contains_ready_bootstrap_with_private_archive_mode(tmp_
     # metadata must still make the editable bootstrap acceptable to the daemon.
     settings.chmod(0o777)
     (stage / "emulebb-rust").write_bytes(b"synthetic binary")
+    (stage / "emulebb-profile-init").write_bytes(b"synthetic initializer")
     (stage / "webui").mkdir()
     (stage / "webui/index.html").write_text("synthetic WebUI", encoding="utf-8")
     archive = tmp_path / "bundle.tar.zst"
@@ -45,6 +46,7 @@ def test_portable_bundle_contains_ready_bootstrap_with_private_archive_mode(tmp_
         parsed = tomllib.loads(bundle.extractfile(entry).read().decode("utf-8"))
         assert parsed == {"rest": {"bind_addr": "127.0.0.1:20017", "api_key": "change_me_123change_me_123change_me_123"}}
         assert bundle.getmember("emulebb-rust/emulebb-rust").mode == 0o755
+        assert bundle.getmember("emulebb-rust/emulebb-profile-init").mode == 0o755
         assert bundle.getmember("emulebb-rust/webui/index.html").mode == 0o644
         assert "emulebb-rust/emulebb-rust-settings.example.toml" not in bundle.getnames()
 
