@@ -3,16 +3,18 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+import hashlib
 import json
 from pathlib import Path
 import re
 import shutil
 from tempfile import NamedTemporaryFile
+from zipfile import BadZipFile
 
 from .image_security import TRIVY_IMAGE, _material_commits, _verify_spdx_architecture
 from .linux_containers import validate_elf_audit
 from .platform_profiles import PLATFORM_PROFILES, package_layout as platform_package_layout
-from .release import _is_release_version, _sha256, _sha256sums_text
+from .release import _assert_emulebb_rust_package_contents, _is_release_version, _sha256, _sha256sums_text
 from .rust_images import IMAGE_VARIANTS, image_package_name, image_prefix, verified_smoke_platforms
 from . import android_package
 from .android_inputs import tool_inputs
@@ -112,11 +114,14 @@ def _same(value: object, expected: object, label: str) -> None:
         raise RuntimeError(f"{label} does not match the exact bound evidence")
 
 
-def _read(path: Path) -> dict:
+def _read(path: Path, *, expected_sha256: str | None = None) -> dict:
     try:
         if path.stat().st_size > 32 * 1024 * 1024:
             raise RuntimeError(f"Release JSON exceeds the evidence limit: {path.name}")
-        return _object(json.loads(path.read_text(encoding="utf-8")), path.name)
+        raw = path.read_bytes()
+        if expected_sha256 is not None and hashlib.sha256(raw).hexdigest() != expected_sha256:
+            raise RuntimeError(f"Release evidence SHA-256 differs from its trusted pin: {path.name}")
+        return _object(json.loads(raw.decode("utf-8")), path.name)
     except (OSError, UnicodeError, json.JSONDecodeError) as error:
         raise RuntimeError(f"Cannot read release evidence: {path.name}") from error
 
@@ -1075,12 +1080,15 @@ def _smoke_results(report: dict, name: str, platform: str, assets: tuple[str, ..
 def _validate_smoke_result(root: Path, result: dict, name: str, platform: str,
                            version: str, source_sha: str, metadata: dict) -> None:
     asset = result["asset"]
+    app_platform = "arm64" if "arm64" in platform else "x64"
+    if platform == "windows-x86":
+        app_platform = "x86"
     _fields(result, {
         "status": "passed", "assetSha256": metadata["sha256"],
         "packageManifestSha256": _sha256(root / (asset + ".manifest.json")),
         "sbomSha256": metadata["sbomSha256"], "sourceSha": source_sha,
         "appVersion": version, "appBuild": "release",
-        "appPlatform": "arm64" if "arm64" in platform else "x64",
+        "appPlatform": app_platform,
         "restStatus": True, "gracefulShutdown": True, "profile": "fresh-local-only",
     }, f"{name} {asset}")
     _positive(result.get("webuiAssets"), f"{name} WebUI asset count")
@@ -1115,6 +1123,66 @@ def verify_local_windows_package(root: Path, smoke: Path, *, version: str,
     result, = verify_local_native_packages(root, smoke, platform="windows-x64", version=version,
                                            source=source, channel=channel)
     return result
+
+
+def verify_windows_x86_package(root: Path, smoke: Path, *, version: str, source: dict[str, str],
+                               channel: str, package_sha256: str, manifest_sha256: str,
+                               smoke_sha256: str, workflow: dict[str, str] | None = None) -> dict:
+    """Check an exact x86 package with an independently retained Windows 10 client smoke.
+
+    ``workflow`` selects the exact hosted package producer when supplied. The
+    separate guest receipt always represents local execution and is pinned by
+    its own digest. This verification does not add a platform to a candidate.
+    """
+    if (not isinstance(version, str) or not _is_release_version(version)
+            or not isinstance(source, dict) or set(source) != SOURCE_NAMES
+            or any(not isinstance(value, str) or SHA.fullmatch(value) is None for value in source.values())
+            or not isinstance(channel, str) or channel not in {"beta", "candidate", "nightly"}
+            or any(not isinstance(value, str) or HASH.fullmatch(value) is None
+                   for value in (package_sha256, manifest_sha256, smoke_sha256))):
+        raise RuntimeError("Windows x86 verification requires exact version, channel, source and SHA-256 pins")
+
+    platform = "windows-x86"
+    asset = f"emulebb-rust-v{version}-{platform}.zip"
+    package = _local_native_file(root / asset)
+    _local_native_file(root / package_sbom(asset))
+    manifest = _local_native_file(root / (asset + ".manifest.json"))
+    metadata = _read(manifest, expected_sha256=manifest_sha256)
+    _fields(metadata, {"sha256": package_sha256, "target": "i686-pc-windows-msvc"}, asset)
+    if workflow is None:
+        _fields(metadata, {"origin": "local-development", "workflow": None}, asset)
+    else:
+        if not isinstance(workflow, dict):
+            raise RuntimeError("Hosted Windows x86 verification requires an exact package producer workflow")
+        context = CandidateContext(version, channel, source, workflow).checked()
+        _hosted(metadata, context, asset)
+        _same(metadata["workflow"], workflow, f"{asset} producer workflow")
+    materials = {name: value for name, value in source.items() if name != "emulebbBuildTests"}
+    _validate_package(root, asset, platform, version, materials, metadata)
+    try:
+        _assert_emulebb_rust_package_contents(package, "x86")
+    except (OSError, BadZipFile) as error:
+        raise RuntimeError("Windows x86 verification requires a valid package ZIP") from error
+
+    report = _read(_local_native_file(smoke), expected_sha256=smoke_sha256)
+    _fields(report, {"origin": "local-development", "workflow": None}, smoke.name)
+    result, = _smoke_results(report, smoke.name, platform, (asset,), source)
+    _fields(result, {"appChannel": channel, "appSourceRevision": source["emulebbRust"]}, smoke.name)
+    host = _object(report.get("windowsHost"), f"{smoke.name} Windows host")
+    expected_host = {"nativeMachine": 0x014C, "validatorProcessMachine": 0,
+                     "majorVersion": 10, "minorVersion": 0, "productType": 1}
+    build = host.get("build")
+    if set(host) != expected_host.keys() | {"build"} or type(build) is not int or not 10240 <= build < 22000:
+        raise RuntimeError("Windows x86 proof requires a native Windows 10 client build")
+    _fields(host, expected_host, "Native Windows 10 x86 client")
+    _validate_smoke_result(root, result, smoke.name, platform, version, source["emulebbRust"], metadata)
+    return {
+        "asset": asset, "sha256": package_sha256, "packageManifestSha256": manifest_sha256,
+        "sbomSha256": metadata["sbomSha256"], "smokeSha256": smoke_sha256,
+        "version": version, "channel": channel, "sourceSha": source["emulebbRust"],
+        "harnessSha": source["emulebbBuildTests"], "origin": metadata["origin"], "workflow": metadata["workflow"],
+        "runtimeOrigin": report["origin"], "runtimeExecution": report["runtimeExecution"], "windowsHost": host,
+    }
 
 
 def verify_local_native_packages(root: Path, smoke: Path, *, platform: str, version: str,

@@ -3,6 +3,8 @@ from copy import deepcopy
 from dataclasses import replace
 import json
 from pathlib import Path
+import struct
+from zipfile import ZipFile
 
 import pytest
 
@@ -678,6 +680,146 @@ def test_local_linux_release_platform_requires_both_deb_and_appimage_lifecycles(
     evidence["save"](smoke_name, smoke)
     with pytest.raises(RuntimeError, match="must cover exactly its expected assets"):
         verify()
+
+
+@pytest.fixture
+def windows_x86_evidence(evidence):
+    root = evidence["release_dir"]
+    source = evidence["context"].source
+    asset = f"{STEM}-windows-x86.zip"
+    manifest = asset + ".manifest.json"
+    sbom = candidate.package_sbom(asset)
+    smoke = f"{STEM}-package-smoke-windows-x86.json"
+
+    def write_zip(*, machine=0x014C, optional_magic=0x010B):
+        pe = bytearray(0x40 + 24 + 96)
+        pe[:2] = b"MZ"
+        struct.pack_into("<I", pe, 0x3C, 0x40)
+        struct.pack_into("<4sH", pe, 0x40, b"PE\0\0", machine)
+        struct.pack_into("<H", pe, 0x40 + 20, 96)
+        struct.pack_into("<H", pe, 0x40 + 24, optional_magic)
+        with ZipFile(root / asset, "w") as archive:
+            archive.writestr("emulebb-rust/emulebb-rust.exe", pe)
+            for name in ("webui/index.html", "emulebb-rust-settings.toml", "LICENSE", "README.md",
+                         "RELEASE-SCOPE.md", "SBOM.spdx.json"):
+                archive.writestr(f"emulebb-rust/{name}", f"synthetic {name}")
+
+    write_zip()
+    evidence["save"](sbom, {"spdxVersion": "SPDX-2.3"})
+    report = evidence["read"](f"{STEM}-package-smoke-windows-x64.json")
+    report.update(platform="windows-x86", origin="local-development", workflow=None, windowsHost={
+        "nativeMachine": 0x014C, "validatorProcessMachine": 0, "majorVersion": 10,
+        "minorVersion": 0, "build": 19044, "productType": 1,
+    })
+    result, = report["results"]
+    result.update(asset=asset, appPlatform="x86", appChannel="nightly", appSourceRevision=source["emulebbRust"],
+                  renderedWebui=False)
+    metadata = evidence["read"](f"{STEM}-windows-x64.zip.manifest.json")
+    metadata.update(asset=asset, target="i686-pc-windows-msvc", sbom=sbom, origin="local-development", workflow=None)
+
+    def persist():
+        metadata.update(sha256=_sha256(root / asset), sbomSha256=_sha256(root / sbom))
+        evidence["save"](manifest, metadata)
+        result.update(assetSha256=metadata["sha256"], packageManifestSha256=_sha256(root / manifest),
+                      sbomSha256=metadata["sbomSha256"])
+        evidence["save"](smoke, report)
+        return dict(package_sha256=metadata["sha256"], manifest_sha256=_sha256(root / manifest),
+                    smoke_sha256=_sha256(root / smoke))
+
+    def verify(*, pins=None, **overrides):
+        return candidate.verify_windows_x86_package(root, root / smoke, **{
+            "version": VERSION, "source": source, "channel": "nightly",
+            **(persist() if pins is None else pins), **overrides,
+        })
+
+    return dict(verify=verify, persist=persist, write_zip=write_zip, metadata=metadata, report=report, result=result,
+                root=root, asset=asset, sbom=sbom, manifest=manifest, smoke=smoke)
+
+
+def test_windows_x86_accepts_native_local_client_without_changing_public_inventory(windows_x86_evidence, evidence):
+    fixture = windows_x86_evidence
+    proof = fixture["verify"]()
+    assert proof["asset"] == fixture["asset"]
+    assert proof["windowsHost"] == fixture["report"]["windowsHost"]
+    assert proof["sha256"] == _sha256(fixture["root"] / fixture["asset"])
+    assert proof["packageManifestSha256"] == _sha256(fixture["root"] / fixture["manifest"])
+    assert proof["smokeSha256"] == _sha256(fixture["root"] / fixture["smoke"])
+    assert proof["harnessSha"] == evidence["context"].source["emulebbBuildTests"]
+    assert proof["origin"] == proof["runtimeOrigin"] == "local-development"
+    assert proof["workflow"] is None
+    assert "windows-x86" not in candidate.package_layout(evidence["context"])
+    assert "windows-x86" not in candidate.OPTIONAL_DISTRIBUTION_CHECKS
+
+
+def test_windows_x86_accepts_out_of_band_guest_receipt_for_exact_hosted_producer(windows_x86_evidence, evidence):
+    fixture = windows_x86_evidence
+    workflow = {**evidence["context"].workflow, "repository": "emulebb/emulebb-rust"}
+    fixture["metadata"].update(origin="github-actions", workflow=workflow)
+    proof = fixture["verify"](workflow=workflow)
+    assert proof["workflow"] == workflow
+    assert proof["origin"] == "github-actions" and proof["runtimeOrigin"] == "local-development"
+    with pytest.raises(RuntimeError, match="producer workflow"):
+        fixture["verify"](workflow={**workflow, "runAttempt": "3"})
+    with pytest.raises(RuntimeError, match="required release identity"):
+        fixture["verify"](workflow={**workflow, "runId": "999"})
+    with pytest.raises(RuntimeError, match="required release identity"):
+        fixture["verify"]()
+    fixture["report"].update(origin="github-actions", workflow=workflow)
+    with pytest.raises(RuntimeError, match="required release identity"):
+        fixture["verify"](workflow=workflow)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("nativeMachine", 0x8664), ("nativeMachine", 0xAA64), ("validatorProcessMachine", 0x014C),
+    ("validatorProcessMachine", False), ("build", 22000), ("build", "19044"),
+    ("build", 9600), ("majorVersion", 6), ("minorVersion", 1), ("productType", 3),
+])
+def test_windows_x86_rejects_wrong_guest_even_with_freshly_pinned_receipt(windows_x86_evidence, field, value):
+    fixture = windows_x86_evidence
+    fixture["report"]["windowsHost"][field] = value
+    with pytest.raises(RuntimeError, match="Windows 10"):
+        fixture["verify"]()
+
+
+@pytest.mark.parametrize("field,value", [("runtimeExecution", "emulated"), ("harnessSha", "a" * 40),
+                                         ("sourceSha", "a" * 40)])
+def test_windows_x86_rejects_wrong_runtime_or_validator_identity(windows_x86_evidence, field, value):
+    fixture = windows_x86_evidence
+    fixture["report"][field] = value
+    with pytest.raises(RuntimeError, match="required release identity"):
+        fixture["verify"]()
+
+
+@pytest.mark.parametrize("item", ["asset", "manifest", "sbom", "smoke"])
+def test_windows_x86_rejects_changed_exact_artifacts(windows_x86_evidence, item):
+    fixture = windows_x86_evidence
+    pins = fixture["persist"]()
+    path = fixture["root"] / fixture[item]
+    path.write_bytes(path.read_bytes() + b"\n")
+    with pytest.raises(RuntimeError, match="trusted pin|required release identity"):
+        fixture["verify"](pins=pins)
+
+
+@pytest.mark.parametrize("machine,magic,reason", [(0x8664, 0x010B, "PE architecture"),
+                                                  (0x014C, 0x020B, "PE32 optional header")])
+def test_windows_x86_rejects_an_aliased_non_pe32_executable(windows_x86_evidence, machine, magic, reason):
+    fixture = windows_x86_evidence
+    fixture["write_zip"](machine=machine, optional_magic=magic)
+    with pytest.raises(RuntimeError, match=reason):
+        fixture["verify"]()
+
+
+def test_windows_x86_requires_the_actual_release_channel_application_and_transfer(windows_x86_evidence):
+    fixture = windows_x86_evidence
+    with pytest.raises(RuntimeError, match="required release identity"):
+        fixture["verify"](channel="beta")
+    fixture["result"]["appPlatform"] = "x64"
+    with pytest.raises(RuntimeError, match="required release identity"):
+        fixture["verify"]()
+    fixture["result"]["appPlatform"] = "x86"
+    fixture["result"]["localDownload"]["delivery"]["deliveredSha256"] = "a" * 63 + "b"
+    with pytest.raises(RuntimeError, match="required release identity"):
+        fixture["verify"]()
 
 
 @pytest.mark.parametrize("name", [
