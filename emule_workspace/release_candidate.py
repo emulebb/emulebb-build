@@ -1125,6 +1125,43 @@ def verify_local_windows_package(root: Path, smoke: Path, *, version: str,
     return result
 
 
+def _verify_windows_x86_parallel_lifecycle(result: dict) -> None:
+    """Require the documented overlapping workload as well as the direct transfer."""
+    label = "Windows x86 parallel lifecycle"
+    parallel = _object(result.get("parallelDownloads"), label)
+    _fields(parallel, {
+        "status": "passed", "jobs": 16, "sourcePeers": 16, "payloadBytesEach": 4 * 1024**2,
+        "snapshotCounts": {"completed": 17, "unfinished": 0},
+        "auxiliarySourceExitCodes": [0] * 15,
+    }, label)
+    peak = _object(parallel.get("sampledPeaks"), label).get("chargedActive")
+    samples = parallel.get("resourceSamples")
+    if type(peak) is not int or peak < 2 or type(samples) is not int or samples < 17:
+        raise RuntimeError(f"{label} did not observe concurrent downloads")
+    _fields(_object(parallel.get("qualificationScope"), label), {"realPayload": True}, label)
+    deliveries = parallel.get("deliveries")
+    if not isinstance(deliveries, list) or len(deliveries) != 16:
+        raise RuntimeError(f"{label} must verify all sixteen delivered payloads")
+
+    job_ids = {result["localDownload"]["jobId"]}
+    file_hashes: set[str] = set()
+    for row in deliveries:
+        delivery = _object(row, label)
+        _fields(delivery, {
+            "state": "completed", "completedBytes": 4 * 1024**2, "deliveredPathWithinIncoming": True,
+            "sharedFileRegistered": True,
+        }, label)
+        job = delivery.get("id")
+        file_hash = delivery.get("hash")
+        digest = delivery.get("deliveredSha256")
+        if (not isinstance(job, str) or re.fullmatch(r"[1-9][0-9]{0,18}", job) is None or job in job_ids
+                or not isinstance(file_hash, str) or re.fullmatch(r"[a-f0-9]{32}", file_hash) is None
+                or file_hash in file_hashes or not isinstance(digest, str) or HASH.fullmatch(digest) is None):
+            raise RuntimeError(f"{label} requires distinct jobs with verified eD2K and SHA-256 hashes")
+        job_ids.add(job)
+        file_hashes.add(file_hash)
+
+
 def verify_windows_x86_package(root: Path, smoke: Path, *, version: str, source: dict[str, str],
                                channel: str, package_sha256: str, manifest_sha256: str,
                                smoke_sha256: str, workflow: dict[str, str] | None = None) -> dict:
@@ -1176,6 +1213,7 @@ def verify_windows_x86_package(root: Path, smoke: Path, *, version: str, source:
         raise RuntimeError("Windows x86 proof requires a native Windows 10 client build")
     _fields(host, expected_host, "Native Windows 10 x86 client")
     _validate_smoke_result(root, result, smoke.name, platform, version, source["emulebbRust"], metadata)
+    _verify_windows_x86_parallel_lifecycle(result)
     return {
         "asset": asset, "sha256": package_sha256, "packageManifestSha256": manifest_sha256,
         "sbomSha256": metadata["sbomSha256"], "smokeSha256": smoke_sha256,

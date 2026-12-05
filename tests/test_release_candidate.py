@@ -714,6 +714,16 @@ def windows_x86_evidence(evidence):
     result, = report["results"]
     result.update(asset=asset, appPlatform="x86", appChannel="nightly", appSourceRevision=source["emulebbRust"],
                   renderedWebui=False)
+    result["parallelDownloads"] = {
+        "status": "passed", "jobs": 16, "sourcePeers": 16, "payloadBytesEach": 4 * 1024**2,
+        "snapshotCounts": {"completed": 17, "unfinished": 0}, "auxiliarySourceExitCodes": [0] * 15,
+        "resourceSamples": 19, "sampledPeaks": {"chargedActive": 4}, "qualificationScope": {"realPayload": True},
+        "deliveries": [
+            {"id": str(index), "hash": f"{index:032x}", "deliveredSha256": f"{index:064x}", "state": "completed",
+             "completedBytes": 4 * 1024**2, "deliveredPathWithinIncoming": True, "sharedFileRegistered": True}
+            for index in range(100, 116)
+        ],
+    }
     metadata = evidence["read"](f"{STEM}-windows-x64.zip.manifest.json")
     metadata.update(asset=asset, target="i686-pc-windows-msvc", sbom=sbom, origin="local-development", workflow=None)
 
@@ -750,6 +760,27 @@ def test_windows_x86_accepts_native_local_client_without_changing_public_invento
     assert proof["workflow"] is None
     assert "windows-x86" not in candidate.package_layout(evidence["context"])
     assert "windows-x86" not in candidate.OPTIONAL_DISTRIBUTION_CHECKS
+
+
+@pytest.mark.parametrize("fault", ["omitted", "incomplete", "duplicate", "unverified", "nonconcurrent", "lost-history"])
+def test_windows_x86_requires_full_parallel_lifecycle_against_freshly_pinned_receipt(windows_x86_evidence, fault):
+    fixture = windows_x86_evidence
+    result = fixture["result"]
+    parallel = result["parallelDownloads"]
+    if fault == "omitted":
+        del result["parallelDownloads"]
+    elif fault == "incomplete":
+        parallel["deliveries"].pop()
+    elif fault == "duplicate":
+        parallel["deliveries"][1]["hash"] = parallel["deliveries"][0]["hash"]
+    elif fault == "unverified":
+        parallel["deliveries"][0]["sharedFileRegistered"] = False
+    elif fault == "nonconcurrent":
+        parallel["sampledPeaks"]["chargedActive"] = 1
+    else:
+        parallel["snapshotCounts"]["completed"] = 16
+    with pytest.raises(RuntimeError, match="Windows x86 parallel lifecycle"):
+        fixture["verify"]()
 
 
 def test_windows_x86_accepts_out_of_band_guest_receipt_for_exact_hosted_producer(windows_x86_evidence, evidence):
