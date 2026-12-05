@@ -18,9 +18,11 @@ ARG DEBIAN_SUITE=trixie
 RUN set -eu; \
     set --; \
     if [ "$DEBIAN_ARCH" = i386 ]; then set -- nasm libclang-dev; fi; \
+    if [ "$DEBIAN_SUITE" = forky ]; then set -- make g++; fi; \
     printf 'deb [check-valid-until=no signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] https://snapshot.debian.org/archive/debian/20261130T000000Z/ %s main\n' "$DEBIAN_SUITE" \
         > /tmp/emulebb-snapshot.list; \
-    apt-get -o Dir::Etc::sourcelist=/tmp/emulebb-snapshot.list -o Dir::Etc::sourceparts=- update; \
+    apt-get -o APT::Update::Error-Mode=any \
+        -o Dir::Etc::sourcelist=/tmp/emulebb-snapshot.list -o Dir::Etc::sourceparts=- update; \
     apt-get -o Dir::Etc::sourcelist=/tmp/emulebb-snapshot.list -o Dir::Etc::sourceparts=- \
         install -y --no-install-recommends "gcc-$GNU_TRIPLE" "libc6-dev-$DEBIAN_ARCH-cross" binutils cmake "$@"; \
     rm -rf /var/lib/apt/lists/* /tmp/emulebb-snapshot.list

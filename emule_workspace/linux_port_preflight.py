@@ -60,7 +60,7 @@ PORTS = {
 TOOLCHAIN_BASES = {
     "trixie": "docker.io/library/rust:1.98.1-trixie@sha256:a8a5f0a1e5fe7dfe1d352591e4a1c7dd2c08fd70475cae872cf3458ba0df0546",
     "bookworm": "docker.io/library/rust:1.98.1-bookworm@sha256:93ce27a88655056a51dbdd8f5f2d7ddc071c7b0070fb288a37b5a285fc83971e",
-    "forky": "docker.io/library/buildpack-deps:forky@sha256:339961d014ac643301a7310db5bbd37884eff3fd1fbe187336474374d4ed6f3b",
+    "forky": "docker.io/library/buildpack-deps:forky-curl@sha256:c38a09f3eded440f2196f21510de194e8806ae8d413041e2fae96d38749b7079",
 }
 DEBIAN_RELEASES = {"bookworm": "Debian 12", "trixie": "Debian 13", "forky": "Debian Forky (testing)"}
 RECIPE = Path(__file__).parent / "release_assets/linux-ports/Dockerfile"
@@ -127,8 +127,8 @@ def _build_toolchain(docker: LinuxDocker, target: str, port: LinuxPort, image: s
                "--build-arg", f"GNU_TRIPLE={port.gnu_triple}", "--build-arg", f"DEBIAN_ARCH={port.debian_architecture}",
                "--build-arg", f"DEBIAN_SUITE={port.suite}"]
     if port.suite == "forky":
-        # The official Rust image has no Forky variant. Keep its pinned compiler
-        # and let Forky supply the native GCC and glibc cross toolchain.
+        # Keep the Rust pin while installing the host and cross toolchains
+        # together from one signed snapshot into a host without preloaded headers.
         command.extend(("--build-arg", f"RUST_IMAGE={TOOLCHAIN_BASES['trixie']}",
                         "--build-arg", "TOOLCHAIN_STAGE=with-pinned-rust"))
     command.append(docker.path(RECIPE.parent))
