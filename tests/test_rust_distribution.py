@@ -92,6 +92,9 @@ def test_distribution_uses_only_selected_assembly(tmp_path, monkeypatch, version
         "source": {"emulebbRust": {"commit": source}}, "sbom": sbom.name,
         "sbomSha256": hashlib.sha256(sbom.read_bytes()).hexdigest(),
     }), encoding="utf-8")
+    debian_index = "sha256:" + "d" * 64
+    index_file = release_dir / f"{stem}-debian-multiarch.oci.digest"
+    index_file.write_text(debian_index + "\n", encoding="ascii")
     selected = release_dir / f"{stem}-candidate-manifest.json"
     selected.write_text(json.dumps({
         "formatVersion": CANDIDATE_FORMAT_VERSION, "releaseVersion": version,
@@ -101,8 +104,12 @@ def test_distribution_uses_only_selected_assembly(tmp_path, monkeypatch, version
              "sizeBytes": path.stat().st_size}
             for path in release_dir.iterdir()
         ],
-        "images": {"alpine": {"platforms": {"linux/amd64": {}, "linux/arm64": {}},
-                              "ociManifestDigest": "sha256:" + "b" * 64}},
+        "images": {
+            "alpine": {"platforms": {"linux/amd64": {}, "linux/arm64": {}},
+                       "ociManifestDigest": "sha256:" + "b" * 64},
+            "debian": {"platforms": {"linux/amd64": {}, "linux/arm64": {}},
+                       "ociManifestDigest": debian_index},
+        },
     }), encoding="utf-8")
     digest = hashlib.sha256(selected.read_bytes()).hexdigest()
     monkeypatch.setattr(release, "_assert_emulebb_rust_package_contents", lambda *_: None)
@@ -124,6 +131,37 @@ def test_distribution_uses_only_selected_assembly(tmp_path, monkeypatch, version
         assert compose["services"]["emulebb-rust"]["image"].endswith("@sha256:" + "b" * 64)
         overlay = yaml.safe_load(bundle.read("compose.read-only-share.yaml"))
         assert overlay["services"]["emulebb-rust"]["volumes"][0].endswith(":/shared:ro")
+
+    from emule_workspace import release_candidate
+
+    checkout = tmp_path / "rust"
+    source_dir = checkout / "packaging/docker"
+    source_dir.mkdir(parents=True)
+    (source_dir / "SETUP.md").write_bytes(b"Setup instructions\n")
+
+    def checked_checkout(path, revision, _label):
+        assert (path, revision) == (checkout, source)
+        return path
+
+    monkeypatch.setattr(release_candidate, "_checked_checkout", checked_checkout)
+    for lane, template, suffix in (
+        ("compose", "compose.example.yaml", "compose"),
+        ("gluetun", "compose.gluetun.example.yaml", "gluetun-compose"),
+    ):
+        (source_dir / template).write_bytes(b"services: {}\n")
+        staged = rust_distribution.prepare_release_distribution(
+            tmp_path, release_dir, digest, lane, None, rust_repo=checkout,
+        )
+        with zipfile.ZipFile(staged / f"{stem}-{suffix}.zip") as bundle:
+            assert set(bundle.namelist()) == {template, "SETUP.md", ".env"}
+            assert bundle.read(template) == (source_dir / template).read_bytes()
+            assert bundle.read(".env").decode() == f"EMULEBB_IMAGE=ghcr.io/emulebb/emulebb-rust@{debian_index}\n"
+
+    index_file.write_text("sha256:" + "e" * 64, encoding="ascii")
+    with pytest.raises(ValueError, match="Candidate inventory"):
+        rust_distribution.prepare_release_distribution(
+            tmp_path, release_dir, digest, "compose", None, rust_repo=checkout,
+        )
 
     def build_fixture(_tree, package, *, version, arch):
         assert arch == "x86_64"

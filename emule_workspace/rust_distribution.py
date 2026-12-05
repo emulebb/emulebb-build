@@ -662,6 +662,7 @@ def _aur_recipe(folder: Path, version: str, payloads: list[dict]) -> None:
 
 def prepare_release_distribution(
     output: Path, release_dir: Path, candidate_sha256: str, lane: str, architecture: str | None,
+    *, rust_repo: Path | None = None,
 ) -> Path:
     """Stage one optional lane from a verified Nightly or Beta 3 assembly."""
     from .release_candidate import CANDIDATE_FORMAT_VERSION
@@ -795,8 +796,35 @@ for rollback.
         (folder / "compose.yaml").unlink()
         (folder / "compose.read-only-share.yaml").unlink()
         (folder / "candidate.json").unlink()
+    elif lane in {"compose", "gluetun"} and architecture is None:
+        from .release_candidate import _checked_checkout
+
+        if rust_repo is None:
+            raise ValueError("Compose staging requires the exact Rust source checkout.")
+        checkout = _checked_checkout(rust_repo, source, "Compose source")
+        debian = candidate["images"]["debian"]
+        index_file = verified_member(f"{stem}-debian-multiarch.oci.digest")
+        index = index_file.read_text(encoding="ascii").strip()
+        if (not re.fullmatch(r"sha256:[0-9a-f]{64}", index) or index != debian["ociManifestDigest"]
+                or set(debian["platforms"]) != {"linux/amd64", "linux/arm64"}):
+            raise ValueError("Compose staging needs the verified Debian index for amd64 and arm64.")
+        source_dir = checkout / "packaging" / "docker"
+        template_name = "compose.example.yaml" if lane == "compose" else "compose.gluetun.example.yaml"
+        suffix = "compose" if lane == "compose" else "gluetun-compose"
+        image = f"ghcr.io/emulebb/emulebb-rust@{index}"
+        folder = _candidate_directory(output, version, lane)
+        with zipfile.ZipFile(folder / f"{stem}-{suffix}.zip", "x") as bundle:
+            for name, content in (
+                (template_name, (source_dir / template_name).read_bytes()),
+                ("SETUP.md", (source_dir / "SETUP.md").read_bytes()),
+                (".env", f"EMULEBB_IMAGE={image}\n".encode("ascii")),
+            ):
+                entry = zipfile.ZipInfo(name)
+                entry.create_system = 3
+                entry.external_attr = 0o100644 << 16
+                bundle.writestr(entry, content, compress_type=zipfile.ZIP_DEFLATED)
     else:
-        raise ValueError("Select homebrew, aur, scoop, nas, or fedora with its native architecture.")
+        raise ValueError("Select homebrew, aur, scoop, nas, compose, gluetun, or Fedora with its native architecture.")
 
     assets = [{"name": path.name, "sha256": _sha256(path), "sizeBytes": path.stat().st_size}
               for path in sorted(folder.iterdir())]

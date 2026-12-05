@@ -15,11 +15,11 @@ from .release_candidate import (
     DIGEST, HASH, PROOF_SUFFIXES, SHA, SOURCE_NAMES, _checked_checkout, _fields, _object, _read, _same,
     _sums, package_sbom, verify_local_native_packages,
 )
-from .rust_images import BUILDKIT_IMAGE, image_package_name, image_prefix, image_recipe, verified_smoke_platforms
+from .rust_images import BUILDKIT_IMAGE, IMAGE_VARIANTS, image_package_name, image_prefix, image_recipe, verified_smoke_platforms
 from .workstreams import _safe_path
 
 
-VARIANTS = ("ubuntu", "alpine")
+VARIANTS = IMAGE_VARIANTS
 ARCHITECTURES = ("amd64", "arm64")
 
 
@@ -166,7 +166,7 @@ def verify_local_release_oci(output: Path, native: dict, archives: dict[str, Pat
             or any(not isinstance(sha, str) or SHA.fullmatch(sha) is None for sha in source.values())):
         raise ValueError("Local OCI verification requires exact source material pins and release version")
     if set(archives) != set(VARIANTS) or set(reports) != {(variant, arch) for variant in VARIANTS for arch in ARCHITECTURES}:
-        raise RuntimeError("Local OCI verification requires Ubuntu and Alpine archives and both native CPU reports for each")
+        raise RuntimeError("Local OCI verification requires Debian and Alpine archives and both native CPU reports for each")
 
     output = output.resolve()
     rust = _checked_checkout(rust, source["emulebbRust"], "OCI Rust reader")

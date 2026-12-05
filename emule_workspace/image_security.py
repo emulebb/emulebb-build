@@ -21,11 +21,11 @@ from .git import git_output
 TRIVY_IMAGE = "docker.io/aquasec/trivy:0.75.0@sha256:af6acf9a6b85dfe389a1941505c0ce9efef52a4719635e1a962f022a3d855daa"
 
 
-def _verify_spdx_architecture(path: Path, architecture: str, variant: str = "ubuntu") -> None:
+def _verify_spdx_architecture(path: Path, architecture: str, variant: str = "debian") -> None:
     """Require the selected libc, package ecosystem and CPU in the OS inventory."""
     image_recipe(variant)
     document = json.loads(path.read_text(encoding="utf-8"))
-    libc, ecosystem, cpu = ("libc6", "deb", architecture) if variant == "ubuntu" else (
+    libc, ecosystem, cpu = ("libc6", "deb", architecture) if variant == "debian" else (
         "musl", "apk", {"amd64": "x86_64", "arm64": "aarch64"}[architecture])
     refs = [urlsplit(ref.get("referenceLocator", ""))
             for item in document.get("packages", []) if item.get("name") == libc
@@ -37,7 +37,7 @@ def _verify_spdx_architecture(path: Path, architecture: str, variant: str = "ubu
 
 
 def verify_platform_export(path: Path, *, architecture: str, expected_config: str,
-                           expected_source: str, expected_version: str, expected_variant: str = "ubuntu") -> None:
+                           expected_source: str, expected_version: str, expected_variant: str = "debian") -> None:
     """Bind a single-platform Docker export to the verified OCI image config."""
     with tarfile.open(path, "r:*") as archive:
         members = archive.getmembers()

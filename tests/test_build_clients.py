@@ -431,12 +431,19 @@ def test_stage_emulebb_rust_runtime_requires_built_executable(tmp_path: Path) ->
 
 
 def test_rust_client_target_maps_workspace_platforms() -> None:
+    assert build.rust_client_target("x86") == "i686-pc-windows-msvc"
     assert build.rust_client_target("x64") == "x86_64-pc-windows-msvc"
     assert build.rust_client_target("ARM64") == "aarch64-pc-windows-msvc"
     assert build.rust_client_target("x64", target_os="linux") == "x86_64-unknown-linux-gnu"
     assert build.rust_client_target("ARM64", target_os="linux") == "aarch64-unknown-linux-gnu"
     assert build.rust_client_target("x64", target_os="macos") == "x86_64-apple-darwin"
     assert build.rust_client_target("ARM64", target_os="macos") == "aarch64-apple-darwin"
+
+
+@pytest.mark.parametrize("target_os", ("linux", "macos"))
+def test_rust_client_target_rejects_x86_outside_windows(target_os: str) -> None:
+    with pytest.raises(RuntimeError, match=f"Unsupported eMuleBB Rust client target {target_os}/x86"):
+        build.rust_client_target("x86", target_os=target_os)
 
 
 def test_stage_emulebb_rust_linux_runtime_uses_extensionless_binary(tmp_path: Path) -> None:

@@ -46,7 +46,7 @@ from .layout import AppVariant, WorkspaceLayout
 from .msbuild import env_override, invoke_msbuild_project
 from .python_runtime import download_verified
 
-PE_MACHINES = {"x64": 0x8664, "ARM64": 0xAA64}
+PE_MACHINES = {"x64": 0x8664, "ARM64": 0xAA64, "x86": 0x014C}
 APPIMAGE_RUNTIME_CONFIG = Path(__file__).parent / "release_assets/appimage/type2-runtime.json"
 STARTUP_DIAGNOSTICS_BINARY_MARKERS = (
     b"emulebb-diagnostics-startup.trace.json",
@@ -212,8 +212,7 @@ def create_emulebb_rust_package(
 
     if workspace_options.configuration != "Release":
         raise RuntimeError("package emulebb-rust requires --config Release.")
-    if workspace_options.platform not in ("x64", "ARM64"):
-        raise RuntimeError("package emulebb-rust supports --platform x64 or ARM64.")
+    target = rust_client_target(workspace_options.platform, target_os=package_options.target_os)
     if os.environ.get("GITHUB_ACTIONS") == "true" and package_options.skip_build:
         raise RuntimeError("GitHub Rust packages require a fresh build; staged local binaries cannot be promoted")
     if not _is_release_version(package_options.release_version):
@@ -266,7 +265,6 @@ def create_emulebb_rust_package(
     if staging_root.exists():
         shutil.rmtree(staging_root)
     package_root.mkdir(parents=True, exist_ok=True)
-    target = rust_client_target(workspace_options.platform, target_os=package_options.target_os)
     staged_bin = staged_emulebb_rust_root(layout, target) / "bin"
     from .rust_runtime_stage import stage_root as registered_stage_root, verify_stage
     if registered_stage_root(layout, target) is not None:
@@ -1066,7 +1064,7 @@ def build_emulebb_rust_image_ci(
     assets_dir: Path,
     version: str,
     control_rust_root: Path | None = None,
-    variant: str = "ubuntu",
+    variant: str = "debian",
     use_ci_image_mirrors: bool = False,
 ) -> Path:
     """Build the verified candidate archive; GitHub owns all publication."""
@@ -1087,7 +1085,7 @@ def build_emulebb_rust_image_local(
     image: str,
     wsl_distro: str,
     architectures: tuple[str, ...] = ("amd64", "arm64"),
-    variant: str = "ubuntu",
+    variant: str = "debian",
 ) -> Path:
     """Build an inventoried local OCI archive through Linux or WSL Docker."""
     from .rust_images import build_image
@@ -1333,6 +1331,7 @@ def _build_emulebb_rust_manifest(
         "baseVersion": _emulebb_rust_workspace_version(rust_root),
         "tag": f"rust-v{package_options.release_version}",
         "platform": workspace_options.platform,
+        **({"target": rust_client_target("x86")} if workspace_options.platform == "x86" else {}),
         "configuration": workspace_options.configuration,
         "signed": False,
         "builtUtc": datetime.now(timezone.utc).isoformat(),
@@ -2601,8 +2600,7 @@ def _assert_emulebb_rust_package_contents(zip_path: Path, platform: str = "x64")
 def _assert_pe_machine(path: Path, platform: str) -> None:
     """Checks that one PE file matches the selected package platform."""
 
-    if _pe_machine(path.read_bytes(), str(path)) != PE_MACHINES[platform]:
-        raise RuntimeError(f"PE architecture mismatch for {path}: expected {platform}.")
+    _assert_pe_machine_bytes(path.read_bytes(), platform, str(path))
 
 
 def _assert_release_binary_diagnostics(path: Path, flavor: ReleasePackageFlavorSpec) -> None:
@@ -2703,6 +2701,16 @@ def _assert_pe_machine_bytes(payload: bytes, platform: str, label: str) -> None:
     expected = PE_MACHINES[platform]
     if machine != expected:
         raise RuntimeError(f"PE architecture mismatch for {label}: got 0x{machine:04X}, expected {platform}.")
+    if platform == "x86":
+        pe_offset = struct.unpack_from("<I", payload, 0x3C)[0]
+        optional_header = pe_offset + 24
+        if pe_offset < 0x40 or len(payload) < optional_header:
+            raise RuntimeError(f"Invalid PE32 optional header for {label}.")
+        optional_size = struct.unpack_from("<H", payload, pe_offset + 20)[0]
+        # PE32 has 96 fixed bytes before the variable data directories.
+        if (optional_size < 96 or len(payload) < optional_header + optional_size
+                or struct.unpack_from("<H", payload, optional_header)[0] != 0x10B):
+            raise RuntimeError(f"Invalid PE32 optional header for {label}.")
 
 
 def _pe_machine(payload: bytes, label: str) -> int:

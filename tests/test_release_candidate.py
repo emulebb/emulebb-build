@@ -24,7 +24,7 @@ PAYLOADS = {
 
 
 @pytest.fixture
-def evidence(tmp_path):
+def evidence(tmp_path, image_runtime_fields):
     root = tmp_path / "release"
     archives = tmp_path / "archives"
     root.mkdir()
@@ -113,12 +113,12 @@ def evidence(tmp_path):
         })
 
     identities_by_archive = {}
-    for variant in ("ubuntu", "alpine"):
+    for variant in ("debian", "alpine"):
         prefix = f"{STEM}-{variant}"
         archive_name = prefix + "-multiarch.oci.tar"
         archive = archives / archive_name
         archive.write_bytes(f"Synthetic {variant} OCI archive".encode("ascii"))
-        digest = "sha256:" + ("c" if variant == "ubuntu" else "d") * 64
+        digest = "sha256:" + ("c" if variant == "debian" else "d") * 64
         identities = {
             "linux/amd64": {"manifestDigest": "sha256:" + "1" * 64, "configDigest": "sha256:" + "2" * 64},
             "linux/arm64": {"manifestDigest": "sha256:" + "3" * 64, "configDigest": "sha256:" + "4" * 64},
@@ -126,7 +126,7 @@ def evidence(tmp_path):
         identities_by_archive[archive_name] = (digest, identities)
         inputs = []
         for arch in ("amd64", "arm64"):
-            asset = f"{STEM}-linux-{arch}" + (".deb" if variant == "ubuntu" else "-musl.tar.zst")
+            asset = f"{STEM}-linux-{arch}" + (".deb" if variant == "debian" else "-musl.tar.zst")
             package = packages[asset]
             inputs.append({
                 "asset": asset, "sha256": package["sha256"], "sbom": package["sbom"],
@@ -151,10 +151,11 @@ def evidence(tmp_path):
             identity = identities[f"linux/{arch}"]
             smoke_name = cpu_prefix + "-smoke.json"
             save(smoke_name, {
-                "schema": "emulebb.rust.image-smoke/4", "status": "passed",
+                "schema": "emulebb.rust.image-smoke/5", "status": "passed",
                 "image": common["image"], "archiveSha256": common["archiveSha256"],
                 "platforms": [{
-                    "platform": f"linux/{arch}", "imageManifestDigest": identity["manifestDigest"],
+                    "platform": f"linux/{arch}", **image_runtime_fields(variant, arch),
+                    "imageManifestDigest": identity["manifestDigest"],
                     "imageConfigDigest": identity["configDigest"],
                     "firstRunProfile": True, "webui": True, "uid": 1234, "gid": 1235,
                     "daemonUid": 1234, "daemonGid": 1235, "configOwner": "1234:1235",
@@ -167,7 +168,7 @@ def evidence(tmp_path):
                 }],
             })
             cpu_sbom = cpu_prefix + ".sbom.spdx.json"
-            ecosystem, libc, package_arch = ("deb", "libc6", arch) if variant == "ubuntu" else (
+            ecosystem, libc, package_arch = ("deb", "libc6", arch) if variant == "debian" else (
                 "apk", "musl", "x86_64" if arch == "amd64" else "aarch64"
             )
             save(cpu_sbom, {"spdxVersion": "SPDX-2.3", "packages": [{
@@ -593,7 +594,7 @@ def test_complete_candidate_covers_all_native_and_musl_cpus_and_both_images(evid
     assert saved["formatVersion"] == 5
     assert saved["platformProfile"] == "full"
     assert {item["platform"] for item in saved["packageSmoke"]} == set(PAYLOADS)
-    assert set(saved["images"]) == {"ubuntu", "alpine"}
+    assert set(saved["images"]) == {"debian", "alpine"}
     assert all(set(image["platforms"]) == {"linux/amd64", "linux/arm64"} for image in saved["images"].values())
     assert not any(item["name"].endswith(".oci.tar") for item in saved["artifacts"])
     assert path.name == f"{STEM}-candidate-manifest.json"
@@ -709,7 +710,7 @@ def test_scoped_candidate_requires_no_optional_files_but_keeps_both_oci_variants
     assert saved["platformProfile"] == "windows-linux"
     assert len(saved["artifacts"]) == 65
     assert {row["platform"] for row in saved["packageSmoke"]} == set(PAYLOADS) - {"macos-x64", "macos-arm64"}
-    assert set(saved["images"]) == {"ubuntu", "alpine"}
+    assert set(saved["images"]) == {"debian", "alpine"}
     assert all(set(image["platforms"]) == {"linux/amd64", "linux/arm64"} for image in saved["images"].values())
 
 
@@ -889,7 +890,7 @@ def test_each_image_requires_its_exact_native_cpu_proof(evidence, fault):
 
 def test_actual_archive_is_rehashed_on_every_verification(evidence):
     candidate.write_candidate(**args(evidence))
-    archive = evidence["archives_dir"] / f"{STEM}-ubuntu-multiarch.oci.tar"
+    archive = evidence["archives_dir"] / f"{STEM}-debian-multiarch.oci.tar"
     archive.write_bytes(b"Changed OCI archive with an unchanged declared digest")
     with pytest.raises(RuntimeError):
         candidate.verify_candidate(**args(evidence))

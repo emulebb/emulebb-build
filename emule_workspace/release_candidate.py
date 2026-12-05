@@ -13,7 +13,7 @@ from .image_security import TRIVY_IMAGE, _material_commits, _verify_spdx_archite
 from .linux_containers import validate_elf_audit
 from .platform_profiles import PLATFORM_PROFILES, package_layout as platform_package_layout
 from .release import _is_release_version, _sha256, _sha256sums_text
-from .rust_images import image_package_name, image_prefix, verified_smoke_platforms
+from .rust_images import IMAGE_VARIANTS, image_package_name, image_prefix, verified_smoke_platforms
 from . import android_package
 from .android_inputs import tool_inputs
 from .android_validation import MIN_API, PAGE_SIZE, TARGETS, SYSTEM_LIBRARIES, needed_libraries
@@ -42,13 +42,15 @@ _MUSL_RECIPE_HARNESS = "c9b3f413a18780e62d0f385d23d39d08528e509b"
 _FEDORA_ARCHITECTURES = {"x86_64": "amd64", "aarch64": "arm64"}
 _FEDORA_CHECKS = ("dnf-install", "authenticated-webui", "verified-transfer", "clean-shutdown", "remove-preserves-profile")
 _FEDORA_LANES = {f"fedora-{architecture}": architecture for architecture in _FEDORA_ARCHITECTURES}
-_SAME_RUN_CATALOGS = {"nas", "scoop"}
+_SAME_RUN_CATALOGS = {"nas", "scoop", "compose"}
 _SCOOP_NATIVE_CHECKS = ("install", "external-profile", "daemon-start", "authenticated-rest", "webui",
                         "graceful-stop", "remove-preserves-profile")
 OPTIONAL_DISTRIBUTION_CHECKS = {
     "fedora": _FEDORA_CHECKS,
     **dict.fromkeys(_FEDORA_LANES, _FEDORA_CHECKS),
     "nas": ("compose-start", "authenticated-webui", "non-root", "read-only-share", "verified-transfer", "persistent-restart"),
+    "compose": ("compose-start", "authenticated-webui", "non-root", "read-only-share", "tcp-ed2k", "udp-kad",
+                "verified-transfer", "persistent-restart", "persistent-replacement"),
     "scoop": ("install", "external-profile", "daemon-start", "update", "rollback", "remove-preserves-profile"),
     "openwrt": ("exact-firmware", "apk-install", "authenticated-webui", "lan-peers", "reboot", "remove-preserves-profile"),
     "openwrt-arm64": ("exact-firmware", "apk-install", "authenticated-webui", "lan-peers", "reboot", "remove-preserves-profile"),
@@ -63,7 +65,7 @@ _DISTRIBUTION_HARNESS = {
     "openwrt-arm64": "905eb395237430127ddb59e09189de3fdc93c88f",
     "macos-universal2": "c9b3f413a18780e62d0f385d23d39d08528e509b",
     **dict.fromkeys(_MUSL_RECIPE_DISTRIBUTIONS, _MUSL_RECIPE_HARNESS),
-    "arch-arm": "905eb395237430127ddb59e09189de3fdc93c88f",
+    "arch-arm": "93c6f4352472d66af114db770307e1168f4659af",
 }
 _NEW_DISTRIBUTIONS = frozenset(_DISTRIBUTION_HARNESS)
 _MUSL_RECIPE_GUEST_IMAGES = {
@@ -286,7 +288,7 @@ def public_names(context: CandidateContext) -> set[str]:
         names.add(f"{context.stem}-package-smoke-{platform}.json")
         for asset in assets:
             names.update((asset, asset + ".manifest.json", package_sbom(asset)))
-    for variant in ("ubuntu", "alpine"):
+    for variant in IMAGE_VARIANTS:
         names.update(image_public_names(context, variant))
     if context.channel == "nightly":
         for abi in TARGETS:
@@ -494,9 +496,10 @@ def _distribution_files(context: CandidateContext, lane: str) -> tuple[str, dict
         sidecars = {asset + ".manifest.json", *(_distribution_smoke_name(context, lane, arch) for arch in inputs)}
         if lane.startswith("alpine-"):
             sidecars.add(_alpine_key_name(arch))
-    elif lane == "nas":
-        inputs = {arch: (f"{image_prefix(context.version, 'alpine')}-multiarch.oci.digest",
-                         f"{stem}-nas-compose.zip") for arch in ("amd64", "arm64")}
+    elif lane in {"nas", "compose"}:
+        variant, suffix = ("debian", "compose") if lane == "compose" else ("alpine", "nas-compose")
+        inputs = {arch: (f"{image_prefix(context.version, variant)}-multiarch.oci.digest",
+                         f"{stem}-{suffix}.zip") for arch in ("amd64", "arm64")}
         sidecars = set()
     else:
         inputs = {arch: (f"{stem}-windows-{arch}.zip", f"{stem}-scoop.json")
@@ -787,7 +790,7 @@ def _distribution_evidence(root: Path, core: Path, context: CandidateContext, la
     data = _read(_regular_artifact(root, receipt))
     _hosted(data, context, f"{lane} distribution")
     catalog_base = data.get("baseCandidateManifestSha256")
-    same_run_catalog = lane in _SAME_RUN_CATALOGS and (
+    same_run_catalog = lane == "compose" or lane in _SAME_RUN_CATALOGS and (
         base_manifest_sha256 is not None or "baseCandidateManifestSha256" in data
     )
     required_checks = OPTIONAL_DISTRIBUTION_CHECKS[lane]
@@ -814,7 +817,7 @@ def _distribution_evidence(root: Path, core: Path, context: CandidateContext, la
         raise RuntimeError(f"{lane} distribution requires proof for its exact architecture inventory")
     for arch, (input_name, output_name) in inputs.items():
         input_path = _regular_artifact(core, input_name)
-        input_digest = input_path.read_text(encoding="ascii").strip() if lane == "nas" else _sha256(input_path)
+        input_digest = input_path.read_text(encoding="ascii").strip() if lane in {"nas", "compose"} else _sha256(input_path)
         _fields(_object(checks[arch], f"{lane}/{arch} proof"), {
             "status": "passed", "inputDigest": input_digest,
             "assetSha256": _sha256(_regular_artifact(root, output_name)),
@@ -826,10 +829,10 @@ def _distribution_evidence(root: Path, core: Path, context: CandidateContext, la
             _verify_musl_recipe_distribution(root, core, context, lane, input_name, output_name, harness_sha)
         elif lane in _NEW_DISTRIBUTIONS:
             _verify_new_distribution(root, core, context, lane, arch, input_name, output_name, harness_sha)
-    if same_run_catalog and lane == "nas":
+    if same_run_catalog and lane in {"nas", "compose"}:
         from .nas_distribution import verify_nas_distribution
 
-        verify_nas_distribution(root, core, context, base_manifest_sha256=catalog_base)
+        verify_nas_distribution(root, core, context, base_manifest_sha256=catalog_base, lane=lane)
     if same_run_catalog and lane == "scoop":
         from .scoop_distribution import verify_scoop_distribution
 
@@ -927,7 +930,7 @@ def admit_optional_distributions(release_dir: Path, proof_dir: Path, context: Ca
                 receipt, _, _ = _distribution_files(context, lane)
                 if (lane == "fedora" or lane in _FEDORA_LANES) and not (incoming / receipt).exists():
                     write_fedora_distribution_receipt(incoming, release_dir, context, lane=lane)
-                if lane in _NEW_DISTRIBUTIONS and base_manifest_sha256 is None:
+                if (lane in _NEW_DISTRIBUTIONS or lane == "compose") and base_manifest_sha256 is None:
                     raise RuntimeError("A separately verified base candidate digest is required")
                 _, names = _distribution_evidence(incoming, release_dir, context, lane,
                                                   base_manifest_sha256=base_manifest_sha256)
@@ -1158,7 +1161,7 @@ def _local_native_file(path: Path) -> Path:
 def _images(root: Path, archives: Path, context: CandidateContext,
             packages: dict[str, dict], archive_identity: ArchiveIdentity) -> dict:
     images = {}
-    for variant in ("ubuntu", "alpine"):
+    for variant in IMAGE_VARIANTS:
         prefix = image_prefix(context.version, variant)
         archive_name = f"{prefix}-multiarch.oci.tar"
         archive = archives / archive_name

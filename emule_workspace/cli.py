@@ -10,7 +10,7 @@ import subprocess
 import sys
 from collections.abc import Callable
 from dataclasses import replace
-from functools import wraps
+from functools import partial, wraps
 from pathlib import Path
 from typing import Any, TypeVar
 
@@ -112,11 +112,13 @@ TEST_RUN_VARIANT_HELP = f"{APP_VARIANT_HELP} Defaults to the workspace test-run 
 BASELINE_VARIANT_HELP = f"{APP_VARIANT_HELP} Defaults to the workspace baseline variant."
 
 
-def _common_options(function: F) -> F:
+def _common_options(function: F, *, allow_x86: bool = False) -> F:
+    platforms = ("x64", "ARM64", "x86") if allow_x86 else ("x64", "ARM64")
+
     @click.option("--workstream", default=None, help="Registered parent-coordinated source workstream.")
     @click.option("--workspace-name", default=None, help="Workspace name. Defaults to build manifest value.")
     @click.option("--config", "configuration", type=click.Choice(["Debug", "Release"]), default="Release", show_default=True)
-    @click.option("--platform", type=click.Choice(["x64", "ARM64"]), default="x64", show_default=True)
+    @click.option("--platform", type=click.Choice(platforms), default="x64", show_default=True)
     @click.option(
         "--build-output-mode",
         type=click.Choice(["Full", "Warnings", "ErrorsOnly"]),
@@ -959,6 +961,7 @@ def prepare_rust_android_apk_peer(*, abi: str, peer_artifacts: Path, release_ver
 @click.option("--apk-source-sha", required=True)
 @click.option("--expected-cert-sha256", required=True)
 @click.option("--report-dir", required=True, type=click.Path(path_type=Path, file_okay=False))
+@click.option("--universal-api28", is_flag=True, help="Select the signed universal Android 9 and newer APK.")
 @click.option("--execute", is_flag=True, help="Perform the bounded owned-installation runtime smoke.")
 @click.option("--reset-owned-profile", is_flag=True,
               help="Reset only the verified owned app using the supplied installation receipt.")
@@ -985,7 +988,7 @@ def prepare_rust_android_apk_peer(*, abi: str, peer_artifacts: Path, release_ver
 @_common_options
 def probe_rust_android_apk_device(*, adb: Path, serial: str, server_port: int, apk_payload: Path,
         apk_manifest_name: str, apk_manifest_sha256: str, apk_source_sha: str, expected_cert_sha256: str,
-        report_dir: Path, execute: bool, reset_owned_profile: bool, verify_fresh_defaults: bool,
+        report_dir: Path, execute: bool, universal_api28: bool, reset_owned_profile: bool, verify_fresh_defaults: bool,
         check_system_theme: bool, installation_receipt: Path | None,
         installation_receipt_sha256: str | None, dwell_seconds: int, render_webui: bool,
         configure_storage: bool, probe_local_listeners: bool, allow_owned_compatible_update: bool, compatibility_receipt: Path | None,
@@ -1031,7 +1034,8 @@ def probe_rust_android_apk_device(*, adb: Path, serial: str, server_port: int, a
         for name, value in values.items():
             if value is not None:
                 arguments.extend(("--" + name, str(value)))
-        arguments.extend(flag for flag, enabled in (("--execute", execute), ("--render-webui", render_webui),
+        arguments.extend(flag for flag, enabled in (("--execute", execute), ("--universal-api28", universal_api28),
+            ("--render-webui", render_webui),
             ("--reset-owned-profile", reset_owned_profile), ("--verify-fresh-defaults", verify_fresh_defaults),
             ("--check-system-theme", check_system_theme),
             ("--configure-storage", configure_storage), ("--probe-local-listeners", probe_local_listeners),
@@ -1775,7 +1779,7 @@ def build_tests(
 
 
 @build.command("clients")
-@_common_options
+@partial(_common_options, allow_x86=True)
 @click.option("--clean", is_flag=True, help="Clean selected client outputs before building.")
 @click.option("--diagnostics", is_flag=True, help="Build diagnostics-flavored clients when supported.")
 @click.option(
@@ -2654,7 +2658,7 @@ def package_release(
 
 
 @main.command("package-emulebb-rust")
-@_common_options
+@partial(_common_options, allow_x86=True)
 @click.option("--clean", is_flag=True, help="Clean selected Rust build/staging outputs before building.")
 @click.option(
     "--release-version",
@@ -2737,12 +2741,14 @@ def prepare_rust_nas_template(*, release_version: str, image: str, workspace_opt
 @main.command("prepare-rust-release-distribution")
 @click.option("--release-dir", required=True, type=click.Path(path_type=Path, exists=True, file_okay=False))
 @click.option("--candidate-sha256", required=True, help="Digest of the verified release candidate manifest.")
-@click.option("--lane", required=True, type=click.Choice(["scoop", "fedora", "nas", "homebrew", "aur"]))
+@click.option("--lane", required=True, type=click.Choice(["scoop", "fedora", "nas", "homebrew", "aur", "compose", "gluetun"]))
 @click.option("--architecture", type=click.Choice(["x86_64", "aarch64"]), help="Native Fedora architecture.")
+@click.option("--rust-repo", type=click.Path(path_type=Path, exists=True, file_okay=False),
+              help="Exact Rust checkout containing the Compose examples.")
 @_common_options
 def prepare_rust_release_distribution(
     *, release_dir: Path, candidate_sha256: str, lane: str, architecture: str | None,
-    workspace_options: WorkspaceOptions, layout,
+    rust_repo: Path | None, workspace_options: WorkspaceOptions, layout,
 ) -> None:
     """Prepare an optional distribution from a verified Nightly or Beta 3 assembly."""
     from .rust_distribution import prepare_release_distribution
@@ -2750,6 +2756,7 @@ def prepare_rust_release_distribution(
     def prepare(**kwargs):
         print(prepare_release_distribution(
             kwargs["layout"].output_root, release_dir, candidate_sha256, lane, architecture,
+            rust_repo=rust_repo,
         ))
 
     _locked("prepare-rust-release-distribution", prepare)(workspace_options=workspace_options, layout=layout)
@@ -2840,6 +2847,21 @@ def smoke_emulebb_rust_linux(*, archive: Path, libc: str, architecture: str, exp
                             expected_channel=expected_channel)
 
     _locked("smoke emulebb-rust linux", smoke)(workspace_options=workspace_options, layout=layout)
+
+
+@main.command("preflight-rust-linux-port")
+@_common_options
+@click.option("--target", type=click.Choice(["riscv64gc-unknown-linux-gnu", "armv7-unknown-linux-gnueabihf"]),
+              required=True)
+@click.option("--build-dependencies", is_flag=True, help="Also compile and link SQLite, TLS and NAT dependencies.")
+def preflight_rust_linux_port(*, target: str, build_dependencies: bool, workspace_options: WorkspaceOptions, layout) -> None:
+    """Probe the exact Rust target and Debian cross-linker without producing a release package."""
+    from .linux_port_preflight import preflight_linux_port
+
+    try:
+        click.echo(preflight_linux_port(layout, target=target, build_dependencies=build_dependencies))
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        raise click.ClickException(str(error)) from error
 
 
 @main.command("package-emulebb-rust-linux")
@@ -3083,7 +3105,7 @@ def smoke_emulebb_rust_image(*, archive: Path, image: str, architectures: tuple[
 
 @main.command("package-emulebb-rust-image-local")
 @_common_options
-@click.option("--variant", type=click.Choice(["ubuntu", "alpine"]), default="ubuntu", show_default=True)
+@click.option("--variant", type=click.Choice(["debian", "alpine"]), default="debian", show_default=True)
 @click.option("--release-version", required=True)
 @click.option("--assets-dir", type=click.Path(path_type=Path))
 @click.option("--image")
@@ -3138,11 +3160,13 @@ def package_emulebb_rust_image_local(
 )
 @click.option("--clean", is_flag=True, help="Clean selected Rust build/staging outputs before building.")
 @click.option("--target-os", type=click.Choice(["windows", "linux", "macos"]), required=True)
-@click.option("--platform", type=click.Choice(["x64", "ARM64"]), required=True)
+@click.option("--platform", type=click.Choice(["x64", "ARM64", "x86"]), required=True)
 def package_emulebb_rust_ci(*, release_version: str, clean: bool, target_os: str, platform: str,
                            prepared_image_receipt: Path | None = None) -> None:
     """Build Rust assets from fork checkouts on a clean native CI runner."""
 
+    if platform == "x86" and target_os != "windows":
+        raise click.ClickException("--platform x86 requires --target-os windows.")
     output_root_value = os.environ.get(WORKSPACE_OUTPUT_ROOT_ENV, "").strip()
     rust_repo_value = os.environ.get("EMULEBB_RUST_REPO", "").strip()
     tooling_repo_value = os.environ.get("EMULEBB_TOOLING_REPO", "").strip()
@@ -3248,10 +3272,10 @@ def assemble_emulebb_rust_release_ci(*, release_version: str, assets_dir: Path,
               type=(click.Choice(["arm64-v8a", "x86_64"]), click.Path(path_type=Path, exists=True, file_okay=False)),
               metavar="ABI DIRECTORY", help="Verify one native Android archive and compile/ELF proof per ABI.")
 @click.option("--oci-archive", "oci_archives", multiple=True,
-              type=(click.Choice(["ubuntu", "alpine"]), click.Path(path_type=Path, exists=True, dir_okay=False)),
+              type=(click.Choice(["debian", "alpine"]), click.Path(path_type=Path, exists=True, dir_okay=False)),
               metavar="VARIANT ARCHIVE", help="Verify an exact OCI release archive against its native package inputs.")
 @click.option("--oci-report", "oci_reports", multiple=True,
-              type=(click.Choice(["ubuntu", "alpine"]), click.Choice(["amd64", "arm64"]),
+              type=(click.Choice(["debian", "alpine"]), click.Choice(["amd64", "arm64"]),
                     click.Path(path_type=Path, exists=True, dir_okay=False)), metavar="VARIANT CPU REPORT",
               help="Verify the native security and lifecycle evidence for one OCI variant and CPU.")
 @click.option("--apk-manifest", type=click.Path(path_type=Path, exists=True, dir_okay=False),
@@ -3411,7 +3435,7 @@ def replay_rust_nightly(run_id: int, attempt: int, expected_candidate_sha256: st
 
 @main.command("package-emulebb-rust-image-ci")
 @click.option("--use-ci-image-mirrors", is_flag=True, help="Use exact-digest unpack-stage mirror; GHCR runtime bases stay unchanged.")
-@click.option("--variant", type=click.Choice(["ubuntu", "alpine"]), default="ubuntu", show_default=True)
+@click.option("--variant", type=click.Choice(["debian", "alpine"]), default="debian", show_default=True)
 @click.option("--release-version", required=True)
 @click.option("--assets-dir", type=click.Path(path_type=Path), required=True)
 @click.option("--control-rust-repo", type=click.Path(path_type=Path, exists=True, file_okay=False), required=True)

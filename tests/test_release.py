@@ -136,12 +136,15 @@ def test_emulebb_rust_version_rejects_nightly_from_another_beta(tmp_path: Path) 
         )
 
 
-def _pe_payload(machine: int) -> bytes:
-    payload = bytearray(128)
+def _pe_payload(machine: int, *, optional_magic: int = 0x20B) -> bytes:
+    optional_size = 224 if optional_magic == 0x10B else 240
+    payload = bytearray(0x58 + optional_size)
     payload[0:2] = b"MZ"
     struct.pack_into("<I", payload, 0x3C, 0x40)
     payload[0x40:0x44] = b"PE\0\0"
     struct.pack_into("<H", payload, 0x44, machine)
+    struct.pack_into("<H", payload, 0x54, optional_size)
+    struct.pack_into("<H", payload, 0x58, optional_magic)
     return bytes(payload)
 
 
@@ -231,7 +234,7 @@ def _make_rust_package_layout(tmp_path: Path) -> WorkspaceLayout:
     )
 
 
-def _stage_rust_package_inputs(layout: WorkspaceLayout) -> None:
+def _stage_rust_package_inputs(layout: WorkspaceLayout, *, staged_runtime: str = "emulebb-rust") -> None:
     rust_root = layout.emulebb_rust_repo_root
     assert rust_root is not None
     for repo in (
@@ -256,7 +259,7 @@ def _stage_rust_package_inputs(layout: WorkspaceLayout) -> None:
     scope = layout.tooling_repo_root / "docs" / "products" / "emulebb-rust" / "RELEASE-SCOPE.md"
     scope.parent.mkdir(parents=True, exist_ok=True)
     scope.write_text("# emulebb-rust Release Scope\n", encoding="utf-8", newline="\n")
-    staged_bin = layout.output_tools_root / "emulebb-rust" / "bin"
+    staged_bin = layout.output_tools_root / staged_runtime / "bin"
     (staged_bin / "webui").mkdir(parents=True, exist_ok=True)
     (staged_bin / "emulebb-rust.exe").write_bytes(_pe_payload(0x8664))
     (staged_bin / "emulebb-rust-ui.exe").write_bytes(_pe_payload(0x8664))
@@ -1121,18 +1124,23 @@ def test_release_package_contents_accept_full_bundle_and_hash_entries(tmp_path: 
     assert "eMuleBB/skins/emulebb-retro-teal.eMuleToolbar.kad02.bmp" in hashes
 
 
-@pytest.mark.parametrize(("platform", "machine"), (("x64", 0x8664), ("ARM64", 0xAA64)))
+@pytest.mark.parametrize(
+    ("platform", "machine", "optional_magic"),
+    (("x64", 0x8664, 0x20B), ("ARM64", 0xAA64, 0x20B), ("x86", 0x014C, 0x10B)),
+)
 def test_emulebb_rust_package_reuses_staged_regular_runtime(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     platform: str,
     machine: int,
+    optional_magic: int,
 ) -> None:
     monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
     layout = _make_rust_package_layout(tmp_path)
-    _stage_rust_package_inputs(layout)
-    staged_bin = layout.output_tools_root / "emulebb-rust" / "bin"
-    (staged_bin / "emulebb-rust.exe").write_bytes(_pe_payload(machine))
+    staged_runtime = "emulebb-rust-x86" if platform == "x86" else "emulebb-rust"
+    _stage_rust_package_inputs(layout, staged_runtime=staged_runtime)
+    staged_bin = layout.output_tools_root / staged_runtime / "bin"
+    (staged_bin / "emulebb-rust.exe").write_bytes(_pe_payload(machine, optional_magic=optional_magic))
     monkeypatch.setattr(release, "repo_status_lines", lambda _repo: ["## main...origin/main [ahead 1]"])
     monkeypatch.setattr(
         release,
@@ -1179,6 +1187,9 @@ def test_emulebb_rust_package_reuses_staged_regular_runtime(
     assert manifest["baseVersion"] == "0.1.0-beta.1"
     assert manifest["tag"] == "rust-v0.1.0-beta.1"
     assert manifest["asset"] == zip_path.name
+    assert manifest["platform"] == platform
+    if platform == "x86":
+        assert manifest["target"] == "i686-pc-windows-msvc"
     assert manifest["executable"] == "emulebb-rust/emulebb-rust.exe"
     assert manifest["webuiRoot"] == "emulebb-rust/webui"
     assert "emulebb-rust/webui/index.html" in manifest["perFileSha256"]
@@ -1190,6 +1201,16 @@ def test_emulebb_rust_package_reuses_staged_regular_runtime(
     assert "eMuleBB libpcpnatpmp fork" in package_names
     sums = sums_path.read_text(encoding="ascii").splitlines()
     assert [line.split("  ", 1)[1] for line in sums] == [zip_path.name, manifest_path.name, sbom_path.name]
+
+
+@pytest.mark.parametrize(("payload", "message"), (
+    (_pe_payload(0x8664), "PE architecture mismatch"),
+    (_pe_payload(0x014C), "Invalid PE32 optional header"),
+    (_pe_payload(0x014C, optional_magic=0x10B)[:0x59], "Invalid PE32 optional header"),
+))
+def test_windows_x86_package_rejects_incompatible_pe(payload: bytes, message: str) -> None:
+    with pytest.raises(RuntimeError, match=message):
+        release._assert_pe_machine_bytes(payload, "x86", "emulebb-rust.exe")
 
 
 def test_emulebb_rust_hosted_provenance_records_the_exact_workflow(monkeypatch, tmp_path):
@@ -1830,8 +1851,8 @@ def test_emulebb_rust_image_context_stages_only_verified_packages(
         assets_dir=assets,
         version="0.1.0-beta.1",
     )
-    assert archive == tmp_path / "output" / "artifacts" / "emulebb-rust-v0.1.0-beta.1-ubuntu-multiarch.oci.tar"
-    context = tmp_path / "output" / "packages" / "build" / "emulebb-rust-image-ubuntu"
+    assert archive == tmp_path / "output" / "artifacts" / "emulebb-rust-v0.1.0-beta.1-debian-multiarch.oci.tar"
+    context = tmp_path / "output" / "packages" / "build" / "emulebb-rust-image-debian"
     assert (context / "dist" / "emulebb-rust-v0.1.0-beta.1-linux-arm64.deb").read_bytes() == b"arm64"
     command = next(command for command in commands if command[:3] == ["docker", "buildx", "build"])
     assert "--push" not in command
@@ -1867,11 +1888,11 @@ def test_emulebb_rust_nightly_image_is_an_archive_without_channel_promotion(
 
     command = next(command for command in commands if command[:3] == ["docker", "buildx", "build"])
     assert command.count("--tag") == 1
-    assert f"ghcr.io/emulebb/emulebb-rust:{version}-ubuntu" in command
+    assert f"ghcr.io/emulebb/emulebb-rust:{version}-debian" in command
     assert "ghcr.io/emulebb/emulebb-rust:nightly" not in command
     assert "--push" not in command
     export = command[command.index("--output") + 1]
-    assert Path(export.removeprefix("type=oci,dest=")) == tmp_path / "output/artifacts" / f"emulebb-rust-v{version}-ubuntu-multiarch.oci.tar"
+    assert Path(export.removeprefix("type=oci,dest=")) == tmp_path / "output/artifacts" / f"emulebb-rust-v{version}-debian-multiarch.oci.tar"
 
 
 def test_emulebb_rust_local_image_archives_verified_amd64_asset(
@@ -1902,11 +1923,11 @@ def test_emulebb_rust_local_image_archives_verified_amd64_asset(
         architectures=("amd64",),
     )
 
-    assert image == tmp_path / "output/artifacts" / f"emulebb-rust-v{version}-ubuntu-amd64.oci.tar"
+    assert image == tmp_path / "output/artifacts" / f"emulebb-rust-v{version}-debian-amd64.oci.tar"
     command = next(command for command in commands if command[:3] == ["docker", "buildx", "build"])
     assert "linux/amd64" in command
     assert "--tag" in command and "--push" not in command
-    context = tmp_path / "output" / "packages" / "build" / "emulebb-rust-image-ubuntu"
+    context = tmp_path / "output" / "packages" / "build" / "emulebb-rust-image-debian"
     assert (context / "dist" / asset.name).read_bytes() == b"amd64"
 
 

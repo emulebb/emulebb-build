@@ -316,6 +316,7 @@ def physical_apk_arguments(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("flags", [
+    ["--universal-api28"],
     ["--reset-owned-profile", "--verify-fresh-defaults", "--check-system-theme"],
     ["--verify-fresh-defaults"], ["--check-system-theme"],
 ])
