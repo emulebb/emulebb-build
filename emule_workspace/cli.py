@@ -1144,7 +1144,8 @@ def provision_rust_android_signing(*, workspace_options, layout) -> None:
 @click.option("--expected-cert-sha256", help="Trusted public release certificate SHA-256; required for production.")
 @click.option("--version-code", required=True, type=click.IntRange(1, 2_100_000_000))
 @click.option("--debug", is_flag=True, help="Explicit local test APK; never publication evidence.")
-@click.option("--debug-abi", type=click.Choice(["arm64-v8a", "x86_64", "armeabi-v7a"]), help="Build one ABI for a debug APK.")
+@click.option("--debug-abi", type=click.Choice(["arm64-v8a", "x86_64", "armeabi-v7a", "x86"]),
+              help="Build one ABI for a debug APK. x86 selects the API 28 diagnostic lane.")
 @click.option("--tv-development", is_flag=True, help="Debug only: use API 28 and enable the ARMv7 JNI slice.")
 @click.option("--universal-api28", is_flag=True, help="Production only: use API 28 and all three JNI slices.")
 @click.option("--cargo-jobs", type=click.IntRange(min=1), help="Limit Cargo jobs for this APK build.")
@@ -1180,7 +1181,7 @@ def package_rust_android_apk(*, release_version: str, expected_source_sha: str,
 @click.option("--manifest-sha256", required=True)
 @click.option("--source-sha", required=True)
 @click.option("--certificate-sha256", required=True)
-@click.option("--abi", required=True, type=click.Choice(["arm64-v8a", "x86_64", "armeabi-v7a"]))
+@click.option("--abi", required=True, type=click.Choice(["arm64-v8a", "x86_64", "armeabi-v7a", "x86"]))
 @click.option("--min-sdk", type=click.Choice([28, 31]), default=31)
 @click.option("--universal-tv", is_flag=True)
 @click.option("--report", required=True, type=click.Path(path_type=Path, dir_okay=False))
@@ -1201,12 +1202,15 @@ def smoke_rust_android_debug_apk(*, workspace_options, layout, min_sdk: int, uni
 @main.command("test-rust-android-debug-apk")
 @click.option("--manifest", required=True, type=click.Path(path_type=Path, exists=True, dir_okay=False))
 @click.option("--sdk-root", type=click.Path(path_type=Path, exists=True, file_okay=False))
-@click.option("--image", type=click.Choice(["min", "apk37"]), default="apk37")
+@click.option("--user-home", type=click.Path(path_type=Path, exists=True, file_okay=False),
+              help="Isolated emulator home under the workspace output root.")
+@click.option("--avd", help="Select a provisioned AVD from the isolated emulator home.")
+@click.option("--image", type=click.Choice(["min", "apk37", "x86-28"]), default="apk37")
 @click.option("--universal-tv", is_flag=True)
 @_common_options
 def test_rust_android_debug_apk(*, workspace_options, layout, manifest: Path, sdk_root: Path | None,
-                               image: str, universal_tv: bool) -> None:
-    """Boot the local x86_64 Windows emulator and test a retained debug APK."""
+                               user_home: Path | None, avd: str | None, image: str, universal_tv: bool) -> None:
+    """Boot a local Windows emulator and test a retained debug APK."""
     from uuid import uuid4
     from .android_debug_smoke import boot_and_smoke
 
@@ -1214,11 +1218,11 @@ def test_rust_android_debug_apk(*, workspace_options, layout, manifest: Path, sd
         selected = kwargs["layout"]
         output = selected.output_root.resolve()
         sdk = (sdk_root or output / "tools/android-windows-smoke").resolve()
-        user_home = sdk / "user"
+        emulator_home = (user_home or sdk / "user").resolve()
         report = output / "reports/android-debug-apk-smoke" / uuid4().hex / "smoke.json"
-        print(boot_and_smoke(selected.tests_repo_root, output=output, sdk=sdk, user_home=user_home,
-                             avd_home=user_home / "avd", manifest=manifest.absolute(), report=report,
-                             image=image, universal_tv=universal_tv))
+        print(boot_and_smoke(selected.tests_repo_root, output=output, sdk=sdk, user_home=emulator_home,
+                             avd_home=emulator_home / "avd", manifest=manifest.absolute(), report=report,
+                             image=image, universal_tv=universal_tv, avd=avd))
 
     _locked("test-rust-android-debug-apk", smoke)(workspace_options=workspace_options, layout=layout)
 

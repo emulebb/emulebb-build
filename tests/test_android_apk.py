@@ -163,6 +163,14 @@ def test_authoring_and_retained_signing_modes_cannot_be_mixed(debug, retained, a
             retained_signing=retained, author_gradle_verification=author)
 
 
+@pytest.mark.parametrize("debug,tv", [(False, False), (True, True)])
+def test_x86_diagnostic_requires_its_own_debug_mode(debug, tv):
+    with pytest.raises(ValueError):
+        apk.package_apk(SimpleNamespace(), release_version="0.1.0-beta.2.nightly.20261113.gaaaaaaa",
+                        channel="nightly", expected_source_sha="a" * 40, version_code=1, debug=debug,
+                        tv_development=tv, debug_abi="x86")
+
+
 def test_retained_passwords_are_scoped_to_signer_child(tmp_path, monkeypatch):
     scratch = _signing(tmp_path, monkeypatch)
     selected = {name: os.environ[name] for name in apk.SIGNING_ENV}

@@ -15,9 +15,11 @@ from .android_inputs import tool_inputs
 from .android_package import identity
 from .android_apk_notices import (audit_packaged_notices, notice_inventory, spdx_components,
                                  stage_runtime_notices, stage_source_notices)
+from .android_toolchain import APK_TOOLCHAIN_IMAGE, APK_X86_TOOLCHAIN_IMAGE
 from .android_toolchain import prepare_apk_toolchain as prepare_toolchain
 from .android_validation import (
-    ARMV7_ABI, ARMV7_RUST_TARGET, MIN_API, TARGETS, _runtime_dependencies, audit_android_elf, compiler_environment,
+    ARMV7_ABI, ARMV7_RUST_TARGET, MIN_API, TARGETS, X86_ABI, X86_RUST_TARGET,
+    _runtime_dependencies, audit_android_elf, compiler_environment,
 )
 from .linux_containers import LinuxDocker, _builder_user, run_owned_container
 
@@ -226,14 +228,19 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
         raise ValueError("TV development requires a debug APK")
     if universal_api28 and debug:
         raise ValueError("The API 28 production contract requires a release APK")
+    x86_diagnostic = debug_abi == X86_ABI
+    if x86_diagnostic and tv_development:
+        raise ValueError("The x86 diagnostic APK is a separate API 28 debug build mode")
     expanded_abis = tv_development or universal_api28
     targets = {abi: target for abi, (target, _machine) in TARGETS.items()}
     if expanded_abis:
         targets[ARMV7_ABI] = ARMV7_RUST_TARGET
+    if x86_diagnostic:
+        targets[X86_ABI] = X86_RUST_TARGET
     if debug_abi is not None and (not debug or debug_abi not in targets or kotlin_only or lint_only):
         raise ValueError("Select one supported ABI only for a debug APK build")
     abis = tuple(targets) if debug_abi is None else (debug_abi,)
-    min_sdk = MIN_API if expanded_abis else MIN_SDK
+    min_sdk = MIN_API if expanded_abis or x86_diagnostic else MIN_SDK
     selected_signing, retained_certificate = None, None
     if retained_signing:
         from .android_signing import retained_signing_inputs
@@ -251,7 +258,7 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
         raise RuntimeError("APK source differs from the requested revision")
     if not release_version.startswith(release._emulebb_rust_workspace_version(rust) + ".nightly."):
         raise RuntimeError("APK version differs from its Cargo source version")
-    prepare_toolchain(layout, wsl_distro=wsl_distro)
+    prepare_toolchain(layout, wsl_distro=wsl_distro, x86_diagnostic=x86_diagnostic)
     run_id = uuid4().hex
     scratch = output / "tmp/android-apk" / run_id
     report_root = output / "reports/android-apk" / run_id
@@ -307,7 +314,7 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
                     "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
                     "--tmpfs", "/tmp:rw,exec,nosuid,nodev,size=512m,mode=1777", *mounts, *_container_environment(env),
                     "--workdir", "/source"]
-            image = "local/emulebb-android-apk-toolchain:reviewed"
+            image = APK_X86_TOOLCHAIN_IMAGE if x86_diagnostic else APK_TOOLCHAIN_IMAGE
             def execute(label, command, *, extra=(), network="none", capture=False):
                 result = run_owned_container(docker, [*base, *extra, "--network", network, image, *command],
                     report_root / (label + ".log"), timeout=3600, capture=capture)
@@ -330,6 +337,7 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
                         "-PemulebbRuntimeVariant=" + ("debug" if debug else "release"),
                         *(["-PemulebbTvDevelopment=true"] if tv_development else []),
                         *(["-PemulebbUniversalApi28=true"] if universal_api28 else []),
+                        *(["-PemulebbX86Diagnostic=true"] if x86_diagnostic else []),
                         "-PemulebbVersionName=" + release_version, "-PemulebbVersionCode=" + str(version_code),
                         ":app:" + task], network="bridge")
                 finally:

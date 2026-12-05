@@ -355,7 +355,11 @@ def _fetch_inputs(inputs: dict, cache_name: str, schema: str) -> Path:
     return receipt
 
 
-def prepare_apk_toolchain(layout, *, wsl_distro: str = "Ubuntu") -> Path:
+APK_TOOLCHAIN_IMAGE = "local/emulebb-android-apk-toolchain:reviewed"
+APK_X86_TOOLCHAIN_IMAGE = "local/emulebb-android-apk-toolchain:x86-diagnostic"
+
+
+def prepare_apk_toolchain(layout, *, wsl_distro: str = "Ubuntu", x86_diagnostic: bool = False) -> Path:
     """Layer SDKmanager's registered metadata/licenses without changing CLI tools."""
     from .linux_containers import LinuxDocker, _builder_user, run_owned_container
     prepare_toolchain(layout, wsl_distro=wsl_distro)
@@ -364,12 +368,13 @@ def prepare_apk_toolchain(layout, *, wsl_distro: str = "Ubuntu") -> Path:
     report = layout.output_root.resolve() / "reports/android-apk-toolchain" / uuid4().hex / "toolchain-probe.json"
     report.parent.mkdir(parents=True)
     log = report.with_suffix(".log")
-    image = "local/emulebb-android-apk-toolchain:reviewed"
+    image = APK_X86_TOOLCHAIN_IMAGE if x86_diagnostic else APK_TOOLCHAIN_IMAGE
+    stage = ("--target", "x86-diagnostic") if x86_diagnostic else ()
     with LinuxDocker(wsl_distro) as docker:
         context = docker.path(root)
         docker.run("build", "--platform", "linux/amd64", "--build-context", f"android-inputs={docker.path(cache)}",
             "--file", context + "/emule_workspace/release_assets/android/Dockerfile.apk",
-            "--tag", image, context, timeout=1800)
+            *stage, "--tag", image, context, timeout=1800)
         user = _builder_user(docker)
         if user.split(":")[0] == "0":
             raise RuntimeError("Run APK tool validation as a non-root Linux/WSL operator")
