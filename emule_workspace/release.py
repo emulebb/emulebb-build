@@ -708,6 +708,35 @@ def _write_emulebb_rust_portable_archive(stage: Path, archive: Path) -> None:
                 bundle.addfile(info)
 
 
+def _stage_emulebb_rust_linux_portable(
+    layout: WorkspaceLayout, *, rust_root: Path, stage: Path, executable: Path,
+    webui: Path, version: str, architecture: str, libc: str,
+) -> None:
+    """Stage the shared Linux portable archive layout."""
+    if not (webui / "index.html").is_file():
+        raise RuntimeError("Linux portable packaging requires built WebUI assets")
+    stage.mkdir(parents=True)
+    shutil.copy2(executable, stage / "emulebb-rust")
+    shutil.copy2(executable.with_name("emulebb-profile-init"), stage / "emulebb-profile-init")
+    shutil.copytree(webui, stage / "webui")
+    shutil.copy2(rust_root / "LICENSE", stage / "LICENSE")
+    _stage_emulebb_rust_bootstrap(rust_root, stage)
+    miniupnp, pcpnatpmp = _emulebb_rust_native_source_roots(layout)
+    notices = stage / "licenses"
+    notices.mkdir()
+    shutil.copy2(miniupnp / "miniupnpc/LICENSE", notices / "MiniUPnPc-LICENSE")
+    shutil.copy2(pcpnatpmp / "COPYING", notices / "libpcpnatpmp-COPYING")
+    shutil.copy2(layout.tooling_repo_root / "docs/products/emulebb-rust/RELEASE-SCOPE.md", stage / "RELEASE-SCOPE.md")
+    (stage / "README.txt").write_text(
+        f"eMuleBB Rust {version}, Linux {architecture} {libc}.\n"
+        "Run ./emulebb-rust: its executable directory is the default profile, independent of the shell working directory.\n"
+        "Use --profile <writable-directory> to select another profile; relative paths use the shell working directory.\n"
+        "Open http://127.0.0.1:20017/ and enter change_me_123change_me_123change_me_123.\n"
+        "Replace the shared starter key before exposing the API outside this computer.\n"
+        "The adjacent webui directory is required.\n"
+        "Linux kernel and CPU requirements still apply; TLS requires system CA certificates.\n", encoding="utf-8")
+
+
 def _stage_emulebb_rust_linux_tree(
     *,
     destination: Path,

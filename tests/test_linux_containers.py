@@ -14,6 +14,38 @@ from emule_workspace.linux_containers import run_owned_container
 from emule_workspace.linux_containers import _package_gnu_deb
 from emule_workspace.linux_containers import linux_test_plan, linux_quality_plan
 from emule_workspace import linux_containers
+from emule_workspace import linux_port_preflight
+
+
+def test_gnu_i686_toolchain_pins_bookworm_base_suite_and_target(tmp_path, monkeypatch):
+    docker = SimpleNamespace(prefix=[], path=lambda path: path.as_posix(),
+                             run=lambda *args, **kwargs: SimpleNamespace(
+                                 stdout="amd64" if args[0] == "version" else "sha256:image"))
+    commands = []
+    monkeypatch.setattr(linux_port_preflight.subprocess, "run",
+                        lambda command, **kwargs: commands.append(command))
+    target = "i686-unknown-linux-gnu"
+    port = linux_port_preflight.PORTS[target]
+    assert linux_port_preflight._build_toolchain(
+        docker, target, port, "owned-port", tmp_path / "docker.log") == "sha256:image"
+    command, = commands
+    assert f"BASE_IMAGE={linux_port_preflight.TOOLCHAIN_BASES['bookworm']}" in command
+    assert {"DEBIAN_SUITE=bookworm", "DEBIAN_ARCH=i386", f"RUST_TARGET={target}"} <= set(command)
+
+
+@pytest.mark.parametrize("minimum", ["2.34", "2.38"])
+def test_gnu_i686_elf_audit_enforces_bookworm_glibc_baseline(minimum):
+    port = linux_port_preflight.PORTS["i686-unknown-linux-gnu"]
+    audit = (
+        "  Class: ELF32\n  Machine: Intel 80386\n"
+        "      [Requesting program interpreter: /lib/ld-linux.so.2]\n"
+        f"  Name: GLIBC_2.3\n  Name: GLIBC_{minimum}\n"
+    )
+    if minimum == "2.38":
+        with pytest.raises(RuntimeError, match="above the selected 2.36 baseline"):
+            linux_port_preflight._audit_probe(audit, port)
+    else:
+        assert linux_port_preflight._audit_probe(audit, port) == minimum
 
 
 @pytest.mark.parametrize("proof_ok,cleanup_ok", [(True, True), (False, True), (True, False)])

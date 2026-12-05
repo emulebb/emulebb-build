@@ -52,6 +52,7 @@ from .campaign_scenario_runner import invoke_campaign_scenario
 from .evidence import build_heavy_evidence_index, print_heavy_evidence_index, write_heavy_evidence_index
 from .config import WORKSPACE_OUTPUT_ROOT_ENV
 from .layout import build_ci_layout, load_layout
+from .linux_port_preflight import PORTS as GNU_LINUX_PORTS
 from .local_hammer_campaign import invoke_local_hammer_campaign
 from .local_package_install import install_local_package
 from .locks import WORKSPACE_LOCK_TOKEN_ENV, WorkspaceLock
@@ -2855,8 +2856,7 @@ def smoke_emulebb_rust_linux(*, archive: Path, libc: str, architecture: str, exp
 
 @main.command("preflight-rust-linux-port")
 @_common_options
-@click.option("--target", type=click.Choice(["riscv64gc-unknown-linux-gnu", "armv7-unknown-linux-gnueabihf"]),
-              required=True)
+@click.option("--target", type=click.Choice(tuple(GNU_LINUX_PORTS)), required=True)
 @click.option("--build-dependencies", is_flag=True, help="Also compile and link SQLite, TLS and NAT dependencies.")
 def preflight_rust_linux_port(*, target: str, build_dependencies: bool, workspace_options: WorkspaceOptions, layout) -> None:
     """Probe the exact Rust target and Debian cross-linker without producing a release package."""
@@ -2866,6 +2866,25 @@ def preflight_rust_linux_port(*, target: str, build_dependencies: bool, workspac
         click.echo(preflight_linux_port(layout, target=target, build_dependencies=build_dependencies))
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         raise click.ClickException(str(error)) from error
+
+
+@main.command("package-rust-linux-port")
+@_common_options
+@click.option("--target", type=click.Choice(tuple(GNU_LINUX_PORTS)), required=True)
+@click.option("--release-version", required=True)
+@click.option("--expected-source-sha", required=True, help="Independently selected full Rust source commit.")
+def package_rust_linux_port(*, target: str, release_version: str, expected_source_sha: str,
+                           workspace_options: WorkspaceOptions, layout) -> None:
+    """Build an exact GNU portable archive for the selected Linux port."""
+    from .linux_port_preflight import package_linux_port
+
+    try:
+        path = _locked("package Rust Linux port", lambda **kwargs: package_linux_port(
+            kwargs["layout"], target=target, version=release_version, expected_source_sha=expected_source_sha,
+        ))(workspace_options=workspace_options, layout=layout)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        raise click.ClickException(str(error)) from error
+    click.echo(path)
 
 
 @main.command("package-emulebb-rust-linux")
