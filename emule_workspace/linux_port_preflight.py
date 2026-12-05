@@ -142,6 +142,7 @@ def preflight_linux_port(layout, *, target: str, build_dependencies: bool) -> Pa
                     dependency_environment = [
                         "--env", f"CARGO_TARGET_{names.upper()}_LINKER={compiler}",
                         "--env", f"CC_{names}={compiler}", "--env", f"AR_{names}={port.gnu_triple}-ar",
+                        "--env", "CARGO_PROFILE_TEST_DEBUG=0",
                         "--env", "CARGO_HOME=/diagnostic/cargo-home", "--env", "HOME=/diagnostic",
                         "--env", "MINIUPNP_ROOT=/native/miniupnp", "--env", "PCPNATPMP_ROOT=/native/pcpnatpmp",
                     ]
