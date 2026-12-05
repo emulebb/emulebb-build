@@ -736,9 +736,10 @@ def windows_x86_evidence(evidence):
                 root=root, asset=asset, sbom=sbom, manifest=manifest, smoke=smoke)
 
 
-def test_windows_x86_accepts_native_local_client_without_changing_public_inventory(windows_x86_evidence, evidence):
+def test_windows_x86_accepts_native_local_client_without_changing_public_inventory(windows_x86_evidence, evidence, capsys):
     fixture = windows_x86_evidence
     proof = fixture["verify"]()
+    assert capsys.readouterr().out == ""
     assert proof["asset"] == fixture["asset"]
     assert proof["windowsHost"] == fixture["report"]["windowsHost"]
     assert proof["sha256"] == _sha256(fixture["root"] / fixture["asset"])

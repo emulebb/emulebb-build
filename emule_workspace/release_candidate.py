@@ -1160,7 +1160,7 @@ def verify_windows_x86_package(root: Path, smoke: Path, *, version: str, source:
     materials = {name: value for name, value in source.items() if name != "emulebbBuildTests"}
     _validate_package(root, asset, platform, version, materials, metadata)
     try:
-        _assert_emulebb_rust_package_contents(package, "x86")
+        _assert_emulebb_rust_package_contents(package, "x86", announce=False)
     except (OSError, BadZipFile) as error:
         raise RuntimeError("Windows x86 verification requires a valid package ZIP") from error
 

@@ -2556,7 +2556,7 @@ def _assert_release_package_contents(
     print(f"Package content check: {zip_path} ({len(entry_names)} entries, {len(language_dlls)} language DLLs)")
 
 
-def _assert_emulebb_rust_package_contents(zip_path: Path, platform: str = "x64") -> None:
+def _assert_emulebb_rust_package_contents(zip_path: Path, platform: str = "x64", *, announce: bool = True) -> None:
     """Checks the Rust package for required runtime files and forbidden UI artifacts."""
 
     with zipfile.ZipFile(zip_path, "r") as archive:
@@ -2592,7 +2592,8 @@ def _assert_emulebb_rust_package_contents(zip_path: Path, platform: str = "x64")
             platform,
             f"{EMULEBB_RUST_PACKAGE_ROOT_NAME}/emulebb-rust.exe",
         )
-    print(f"eMuleBB Rust package content check: {zip_path} ({len(entry_names)} entries)")
+    if announce:
+        print(f"eMuleBB Rust package content check: {zip_path} ({len(entry_names)} entries)")
 
 
 
