@@ -3401,6 +3401,39 @@ def verify_rust_release_inputs(*, rust_sha: str, receipt: Path, require_windows_
     click.echo("Local release receipt matches the selected inputs")
 
 
+@main.command("verify-rust-windows-x86-package")
+@click.option("--release-dir", required=True, type=click.Path(path_type=Path, exists=True, file_okay=False))
+@click.option("--smoke-report", required=True, type=click.Path(path_type=Path, exists=True, dir_okay=False))
+@click.option("--release-version", required=True)
+@click.option("--channel", type=click.Choice(["nightly", "beta", "candidate"]), default="nightly", show_default=True)
+@click.option("--source-pins", required=True, type=click.Path(path_type=Path, exists=True, dir_okay=False),
+              help="JSON object of independently selected source and validator revisions.")
+@click.option("--producer-workflow", type=click.Path(path_type=Path, exists=True, dir_okay=False),
+              help="Independently selected GitHub producer workflow JSON. Omit for a local package.")
+@click.option("--package-sha256", required=True)
+@click.option("--manifest-sha256", required=True)
+@click.option("--smoke-sha256", required=True)
+def verify_rust_windows_x86_package(*, release_dir: Path, smoke_report: Path, release_version: str, channel: str,
+                                    source_pins: Path, producer_workflow: Path | None, package_sha256: str,
+                                    manifest_sha256: str, smoke_sha256: str) -> None:
+    """Verify a Windows x86 candidate and its native Windows 10 guest proof."""
+    from .release_candidate import verify_windows_x86_package
+
+    try:
+        source = json.loads(source_pins.read_text(encoding="utf-8"))
+        workflow = json.loads(producer_workflow.read_text(encoding="utf-8")) if producer_workflow else None
+        if not isinstance(source, dict) or (producer_workflow and not isinstance(workflow, dict)):
+            raise ValueError("Source pins and supplied producer workflow must be JSON objects")
+        evidence = verify_windows_x86_package(
+            release_dir, smoke_report, version=release_version, source=source, channel=channel,
+            package_sha256=package_sha256, manifest_sha256=manifest_sha256,
+            smoke_sha256=smoke_sha256, workflow=workflow,
+        )
+    except (OSError, ValueError, RuntimeError) as error:
+        raise click.ClickException(str(error)) from error
+    click.echo(json.dumps(evidence, indent=2))
+
+
 @main.command("create-release-pr")
 @_common_options
 @click.option("--repository", required=True, help="Repository in the registered Rust release workstream.")
