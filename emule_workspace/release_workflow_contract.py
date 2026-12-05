@@ -44,6 +44,12 @@ APK_PREFLIGHT_ARGUMENTS = [
     "--validator-repo", ".ci/emulebb-release-validator", "--validator-sha", "$EMULEBB_RELEASE_VALIDATOR_REF",
 ]
 NATIVE = {**NATIVE_CODE, ".ci/emulebb-build": PRODUCER, ".ci/emulebb-tooling": TOOLING}
+WINDOWS_X86_CANDIDATE_JOB = "optional-windows-x86-package"
+WINDOWS_X86_CANDIDATE_CONDITION = (
+    "!inputs.android_api28_candidate && inputs.channel == 'nightly' && "
+    "needs.prepare.outputs.platform_profile == 'full' && "
+    "(inputs.publish || inputs.rehearse_optional_distributions)"
+)
 SMOKE = {".ci/emulebb-build-tests": HARNESS, ".ci/emulebb-tooling": TOOLING}
 APK = {**NATIVE, ".ci/emulebb-build": APK_BUILDER}
 PUBLICATION = {
@@ -191,6 +197,18 @@ def check_workflow(workflow: dict, *, require_apk_admission: bool = False,
     errors = []
     events = workflow.get("on", workflow.get(True, {}))
     authorities = workflow.get("env", {})
+    x86_candidate = jobs.get(WINDOWS_X86_CANDIDATE_JOB)
+    x86_producer = authorities.get(VALIDATOR[1])
+    if x86_candidate is not None:
+        checkouts = {**checkouts, WINDOWS_X86_CANDIDATE_JOB: NATIVE}
+        dependencies = {**dependencies, WINDOWS_X86_CANDIDATE_JOB: {"prepare", "verify-source"}}
+        matrix = {"include": [{"os": "windows", "arch": "x86", "slug": "windows-x86", "runner": "windows-2025"}]}
+        if (not re.fullmatch(r"[0-9a-f]{40}", str(x86_producer))
+                or x86_candidate.get("env", {}).get(PRODUCER[1]) != x86_producer
+                or x86_candidate.get("env", {}).get("NATIVE_PAYLOAD_PREFIX") != "emulebb-rust-port-candidate"
+                or x86_candidate.get("strategy", {}).get("matrix") != matrix
+                or _condition(x86_candidate) != WINDOWS_X86_CANDIDATE_CONDITION):
+            errors.append(f"{WINDOWS_X86_CANDIDATE_JOB}: require the pinned distribution producer and isolated Windows x86 candidate")
     sealed = "seal-distributions" in jobs
     production_api28 = authorities.get("EMULEBB_APK_UNIVERSAL_API28") == PRODUCTION_API28
     api28 = "android_api28_candidate" in ((events.get("workflow_call") or {}).get("inputs") or {})
@@ -282,6 +300,10 @@ def check_workflow(workflow: dict, *, require_apk_admission: bool = False,
         for path in sorted(set(expected) - found):
             errors.append(f"{name}: missing {path} support checkout")
         shadowed = pin_names.intersection(chain(job.get("env", ()), *(step.get("env", ()) for step in steps)))
+        if (name == WINDOWS_X86_CANDIDATE_JOB and job.get("env", {}).get(PRODUCER[1]) == x86_producer
+                and re.fullmatch(r"[0-9a-f]{40}", str(x86_producer))
+                and not any(PRODUCER[1] in step.get("env", {}) for step in steps)):
+            shadowed.discard(PRODUCER[1])
         if shadowed:
             errors.append(f"{name}: shadows release pins {', '.join(sorted(shadowed))}")
 

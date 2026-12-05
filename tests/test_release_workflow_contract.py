@@ -1,3 +1,4 @@
+from copy import deepcopy
 from pathlib import Path
 import shlex
 
@@ -7,7 +8,7 @@ import yaml
 from emule_workspace.release_workflow_contract import (
     APK_PREFLIGHT_ARGUMENTS, APK_PREFLIGHT_CHECKOUTS, CHECKOUTS, RELEASE_PREFLIGHT_CHECKOUTS, RELEASE_PREFLIGHT_COMMAND,
     RELEASE_BASE_INPUTS, REQUIRED_DEPENDENCIES, _check_distribution_jobs, check_nightly,
-    check_workflow,
+    WINDOWS_X86_CANDIDATE_CONDITION, WINDOWS_X86_CANDIDATE_JOB, check_workflow,
 )
 
 
@@ -46,6 +47,33 @@ def test_workflow_cross_checks_effective_artifact_roles_and_gates():
     assert "missing dependencies android-apk-package" in str(error.value)
     assert "expected every Android API" in str(error.value)
     assert "publish-native: publication condition" in str(error.value)
+
+
+@pytest.mark.parametrize("mutation", ["none", "wrong-producer", "step-shadow", "wrong-namespace"])
+def test_windows_x86_candidate_keeps_its_producer_and_artifact_scope(mutation):
+    workflow = draft_release()
+    validator = "b" * 40
+    workflow["env"] = {"EMULEBB_BUILD_REF": "a" * 40, "EMULEBB_RELEASE_VALIDATOR_REF": validator}
+    jobs = workflow["jobs"]
+    candidate = deepcopy(jobs["native-package"])
+    candidate["if"] = WINDOWS_X86_CANDIDATE_CONDITION
+    candidate["strategy"] = {"matrix": {"include": [
+        {"os": "windows", "arch": "x86", "slug": "windows-x86", "runner": "windows-2025"},
+    ]}}
+    candidate["env"] = {"EMULEBB_BUILD_REF": validator, "NATIVE_PAYLOAD_PREFIX": "emulebb-rust-port-candidate"}
+    jobs[WINDOWS_X86_CANDIDATE_JOB] = candidate
+    if mutation == "wrong-producer":
+        candidate["env"]["EMULEBB_BUILD_REF"] = "c" * 40
+    elif mutation == "step-shadow":
+        candidate["steps"][0]["env"] = {"EMULEBB_BUILD_REF": "c" * 40}
+    elif mutation == "wrong-namespace":
+        candidate["env"]["NATIVE_PAYLOAD_PREFIX"] = "emulebb-rust-native-payload"
+
+    if mutation == "none":
+        check_workflow(workflow)
+    else:
+        with pytest.raises(RuntimeError, match=WINDOWS_X86_CANDIDATE_JOB):
+            check_workflow(workflow)
 
 
 def test_nightly_requires_distribution_uses_and_checkout_to_advance_together():
