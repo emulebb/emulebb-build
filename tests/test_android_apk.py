@@ -49,6 +49,16 @@ def test_public_apk_names_cannot_escape_output():
             apk.public_names(value)
 
 
+def test_x86_diagnostic_apk_and_sidecars_use_explicit_basename():
+    version = "0.1.0-beta.2.nightly.20261113.gabcdef0"
+    stem = f"emulebb-rust-v{version}-android-x86-debug"
+    assert apk._apk_names(version, x86_diagnostic=True) == {
+        "apk": stem + ".apk", "manifest": stem + ".apk.manifest.json",
+        "sbom": stem + ".sbom.spdx.json", "proof": stem + "-apk-lifecycle.json",
+    }
+    assert apk._apk_names(version, x86_diagnostic=False) == apk.public_names(version)
+
+
 @pytest.mark.parametrize("change", [None, "name", "versionName", "versionCode", "minSdkVersion", "native-code"])
 def test_packaged_manifest_is_verified_against_release(change):
     text = ("package: name='org.emulebb.android' versionName='0.1.0' versionCode='1'\n"

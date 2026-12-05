@@ -70,9 +70,14 @@ def probe_gradle(layout, *, wsl_distro: str = "Ubuntu") -> Path:
 
 def public_names(version: str) -> dict[str, str]:
     """Keep every published APK sidecar unambiguous beside daemon archives."""
+    return _apk_names(version)
+
+
+def _apk_names(version: str, *, x86_diagnostic: bool = False) -> dict[str, str]:
     if not release._is_release_version(version):
         raise ValueError("APK version must be a valid distribution version")
-    stem = f"emulebb-rust-v{version}-android-universal"
+    variant = "x86-debug" if x86_diagnostic else "universal"
+    stem = f"emulebb-rust-v{version}-android-{variant}"
     return {"apk": stem + ".apk", "manifest": stem + ".apk.manifest.json",
             "sbom": stem + ".sbom.spdx.json", "proof": stem + "-apk-lifecycle.json"}
 
@@ -424,7 +429,7 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
                 report.update(status="passed", scope="unsigned-reproduction-input",
                               unsignedSha256=release._sha256(candidate), versionCode=version_code)
                 return candidate
-            names = public_names(release_version)
+            names = _apk_names(release_version, x86_diagnostic=x86_diagnostic)
             signed = root / names["apk"]
             if signed.is_symlink():
                 raise RuntimeError("APK output cannot replace a symlink")
