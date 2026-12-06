@@ -211,6 +211,20 @@ class LinuxDocker:
             capture_output=capture, timeout=timeout,
         )
 
+    def require_arm64_execution(self) -> str:
+        """Run an actual ARM64 binary on this Docker kernel."""
+        try:
+            machine = self.run("run", "--rm", "--network", "none", "--platform", "linux/arm64",
+                               ALPINE_IMAGE, "uname", "-m", capture=True, timeout=180).stdout.strip()
+        except subprocess.CalledProcessError as error:
+            raise RuntimeError(
+                "Docker could not execute the ARM64 probe. If emulation is missing, "
+                "run linux-containers --setup-arm64 and retry."
+            ) from error
+        if machine != "aarch64":
+            raise RuntimeError(f"ARM64 execution probe returned {machine!r}")
+        return machine
+
     def preflight(self, output: Path, *, setup_arm64: bool = False) -> dict:
         """@brief Verify both Linux architectures; optionally register pinned ARM64 QEMU."""
         versions = json.loads(self.run("version", "--format", "{{json .}}", capture=True, timeout=30).stdout)
@@ -224,11 +238,7 @@ class LinuxDocker:
         missing = {"linux/amd64", "linux/arm64"} - set(platforms)
         if missing:
             raise RuntimeError(f"Docker builder lacks {sorted(missing)}; run linux-containers --setup-arm64")
-        # WHY: advertised targets alone do not prove an ARM64 executable runs.
-        machine = self.run("run", "--rm", "--network", "none", "--platform", "linux/arm64",
-                           ALPINE_IMAGE, "uname", "-m", capture=True, timeout=180).stdout.strip()
-        if machine != "aarch64":
-            raise RuntimeError(f"ARM64 execution probe returned {machine!r}")
+        machine = self.require_arm64_execution()
         report = {"docker": versions["Server"]["Version"], "host_arch": versions["Server"]["Arch"],
                   "platforms": platforms, "arm64_execution": machine, "binfmt_image": BINFMT_IMAGE,
                   "alpine_image": ALPINE_IMAGE, "rust_images": RUST_IMAGES}
@@ -1218,6 +1228,8 @@ def _build_linux_artifacts(layout, docker: LinuxDocker, *, libc: str, architectu
         raise RuntimeError("Profile scratch proof requires native GNU AMD64")
     hosted_environment = _hosted_linux_environment(architecture, engine_arch)
     base, build_arch, cross = build_configuration(libc, architecture, engine_arch, use_ci_image_mirrors=use_ci_image_mirrors)
+    if cross:
+        docker.require_arm64_execution()
     test_plan = linux_test_plan(test_scope, cross=cross, rust_root=rust)
     if persistence_qualification:
         test_plan.append(("persistence-qualification-tests", [

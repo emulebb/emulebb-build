@@ -906,6 +906,35 @@ def test_preflight_requires_available_and_executable_arm64(tmp_path, monkeypatch
     assert not (tmp_path / "reports/linux-containers/preflight.json").exists()
 
 
+def test_linux_cross_package_checks_arm64_execution_before_build(tmp_path, monkeypatch):
+    from emule_workspace import release
+
+    rust = tmp_path / "workspace/rust"
+    rust.mkdir(parents=True)
+    (rust / "Cargo.toml").write_text('[workspace.package]\nversion = "0.1.0-beta.2"\n')
+    (rust / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.98.1"\n')
+    layout = SimpleNamespace(emulebb_rust_repo_root=rust, emule_workspace_root=rust.parent,
+                             output_root=tmp_path / "output")
+    monkeypatch.setattr(release, "_emulebb_rust_package_provenance", lambda *args: {
+        "source": {"emulebbRust": {"commit": "a" * 40}}})
+    calls = []
+
+    def run(*args, **kwargs):
+        calls.append(args)
+        if args[0] == "version":
+            return SimpleNamespace(stdout="amd64")
+        assert args[:6] == ("run", "--rm", "--network", "none", "--platform", "linux/arm64")
+        raise subprocess.CalledProcessError(126, args, stderr="exec format error")
+
+    docker = LinuxDocker()
+    monkeypatch.setattr(docker, "run", run)
+    with pytest.raises(RuntimeError, match="linux-containers --setup-arm64"):
+        linux_containers._build_linux_artifacts(layout, docker, libc="gnu", architecture="arm64",
+                                               webui_dist=None, release_version=None, test_scope="portable")
+    assert [call[0] for call in calls] == ["version", "run"]
+    assert not layout.output_root.exists()
+
+
 def test_setup_registers_only_pinned_arm64_and_retains_proof(tmp_path, monkeypatch):
     docker = LinuxDocker()
     commands = []
