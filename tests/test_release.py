@@ -1228,6 +1228,40 @@ def test_emulebb_rust_hosted_provenance_records_the_exact_workflow(monkeypatch, 
                                       "runAttempt": "2", "workflowSha": "b" * 40}
 
 
+def test_windows_nightly_passes_exact_identity_to_native_build(monkeypatch, tmp_path):
+    layout = _make_rust_package_layout(tmp_path)
+    _stage_rust_package_inputs(layout, staged_runtime="emulebb-rust-x86")
+    options = WorkspaceOptions(
+        workspace_root=layout.emule_workspace_root,
+        output_root=layout.output_root,
+        configuration="Release",
+        platform="x86",
+    )
+    source = "a" * 40
+    monkeypatch.setattr(release, "_emulebb_rust_package_provenance",
+                        lambda *_args, **_kwargs: {"source": {"emulebbRust": {"commit": source}}})
+    seen = []
+
+    def capture_build(_session, **kwargs):
+        seen.append(kwargs["release_environment"])
+        raise RuntimeError("captured native build environment")
+
+    monkeypatch.setattr(release, "build_emulebb_rust_client", capture_build)
+    version = "0.1.0-beta.1.nightly.20261206.gaaaaaaaa"
+    with pytest.raises(RuntimeError, match="captured native build environment"):
+        release.create_emulebb_rust_package(layout, options, EmulebbRustPackageOptions(release_version=version))
+    assert seen == [{
+        "EMULEBB_RELEASE_VERSION": version,
+        "EMULEBB_RELEASE_CHANNEL": "nightly",
+        "EMULEBB_SOURCE_REVISION": source,
+    }]
+    with pytest.raises(RuntimeError, match="version does not identify"):
+        release.create_emulebb_rust_package(
+            layout, options, EmulebbRustPackageOptions(release_version="0.1.0-beta.1.nightly.20261206.gbbbbbbbb")
+        )
+    assert len(seen) == 1
+
+
 def test_emulebb_rust_hosted_package_cannot_promote_a_staged_binary(monkeypatch, tmp_path):
     layout = _make_rust_package_layout(tmp_path)
     monkeypatch.setenv("GITHUB_ACTIONS", "true")

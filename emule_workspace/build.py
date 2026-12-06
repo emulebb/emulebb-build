@@ -683,6 +683,7 @@ def build_emulebb_rust_client(
     clean: bool,
     diagnostics: bool = False,
     target_os: str = "windows",
+    release_environment: dict[str, str] | None = None,
 ) -> None:
     """Builds and stages the headless Rust eMuleBB client under the output root."""
     from .rust_runtime_stage import discard_stage, prepare_stage, stage_root
@@ -696,7 +697,8 @@ def build_emulebb_rust_client(
                                         flavor="diagnostics" if diagnostics else "regular")
     try:
         _build_emulebb_rust_client(session, clean=clean, diagnostics=diagnostics,
-                                  target_os=target_os, runtime_description=description)
+                                  target_os=target_os, runtime_description=description,
+                                  release_environment=release_environment)
     finally:
         if description is not None:
             discard_stage(session.layout, description)
@@ -704,7 +706,7 @@ def build_emulebb_rust_client(
 
 def _build_emulebb_rust_client(
     session: BuildSession, *, clean: bool, diagnostics: bool, target_os: str,
-    runtime_description: dict | None,
+    runtime_description: dict | None, release_environment: dict[str, str] | None,
 ) -> None:
     """Produce the selected native flavor and WebUI before publishing its bundle."""
 
@@ -772,6 +774,8 @@ def _build_emulebb_rust_client(
         command = [cargo_command, *cargo_arguments]
     env = subprocess_os_environ()
     env.update({name: str(value) for name, value in session.layout.subprocess_environment().items()})
+    if release_environment:
+        env.update(release_environment)
     from .rust_source_cache import ensure_rust_source_cache
     if use_wsl:
         def cache_cargo(arguments):

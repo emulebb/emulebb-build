@@ -227,6 +227,16 @@ def create_emulebb_rust_package(
         **({"prepared_image_receipt": package_options.prepared_image_receipt} if package_options.prepared_image_receipt else {}))
 
     if not package_options.skip_build:
+        release_environment = None
+        if package_options.target_os == "windows" and ".nightly." in package_options.release_version:
+            source = provenance["source"]["emulebbRust"]["commit"]
+            if not source.startswith(package_options.release_version.rsplit(".g", 1)[-1]):
+                raise RuntimeError("Windows Nightly version does not identify the current Rust source")
+            release_environment = {
+                "EMULEBB_RELEASE_VERSION": package_options.release_version,
+                "EMULEBB_RELEASE_CHANNEL": "nightly",
+                "EMULEBB_SOURCE_REVISION": source,
+            }
         session = BuildSession(
             layout=layout,
             options=workspace_options,
@@ -240,6 +250,7 @@ def create_emulebb_rust_package(
                 clean=package_options.clean,
                 diagnostics=False,
                 target_os=package_options.target_os,
+                release_environment=release_environment,
             )
         finally:
             session.write_recap()
