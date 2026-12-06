@@ -247,3 +247,10 @@ def test_retained_distributions_are_manual_and_arch_replay_is_a_single_guest():
     plan = next(line for line in build["run"].splitlines() if "-Su --print" in line)
     assert "--needed" not in plan
     assert "-Syu --print --quiet --needed --noconfirm python git binutils ca-certificates" in build["run"]
+    assert "python-psutil python-yaml python-jsonschema" in build["run"]
+    assert "repo-add --include-sigs" in build["run"]
+    guest = next(step for step in steps if step.get("name") == "Exercise the exact Arch or Alpine package in a full-system guest")
+    assert '--rust-repo "$GITHUB_WORKSPACE/candidate-arch-rust"' in guest["run"]
+    assert '--openapi-contract "$contract" --openapi-sha256 "$contract_sha"' in guest["run"]
+    tooling = next(step for step in steps if step.get("name") == "Checkout the Arch ARM fixture contract at the package Tooling source")
+    assert tooling["with"]["ref"] == "${{ steps.musl-source.outputs.tooling }}"

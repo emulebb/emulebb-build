@@ -376,8 +376,9 @@ _MUSL_PACKAGE_RECIPE = """package() {
 """
 
 
-def prepare_musl_recipes(output: Path, release_dir: Path, version: str, arch: str) -> Path:
-    """Stage Arch, Alpine and OpenWrt recipes for a checksum-bound static Linux payload."""
+def prepare_musl_recipes(output: Path, release_dir: Path, version: str, arch: str, *,
+                         arch_only: bool = False) -> Path:
+    """Stage checksum-bound static Linux recipes, or only the Arch PKGBUILD."""
     from .release import _is_release_version
 
     if not _is_release_version(version):
@@ -404,6 +405,8 @@ depends=('ca-certificates')
 options=('!strip')
 """ + common + _MUSL_PACKAGE_RECIPE
     (folder / "PKGBUILD").write_text(arch_recipe, encoding="utf-8", newline="\n")
+    if arch_only:
+        return folder
     base, _, suffix = version.partition("-")
     beta = re.fullmatch(r"(beta|rc)\.(\d+)(?:\.nightly\.(\d{8})\.g[0-9a-f]+)?", suffix)
     if suffix and beta is None:

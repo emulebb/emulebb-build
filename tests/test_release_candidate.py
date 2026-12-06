@@ -551,7 +551,12 @@ def test_musl_recipe_requires_full_system_package_manifest_and_matching_alpine_k
         },
     }
     if lane == "arch-arm":
+        result, = report["packageSmoke"]["results"]
+        base_smoke = evidence["read"](f"{STEM}-package-smoke-linux-x64-musl.json")
+        result.update(uninstallPreservedProfiles=17, localDownload=base_smoke["results"][0]["localDownload"],
+                      parallelDownloads=_parallel_package_report())
         report.update({
+            "openapiSha256": "4" * 64,
             "rootfs": {"signatureSha256": "0157d8cd6261c85205931c766b754d6d56112b28800666fb64add1de192ebe11",
                        "signer": "68B3537F39A313B3E574D06777193F152BDBE6A6", "sha256": "2" * 64},
             "stockKernelSha256": "3" * 64,
@@ -580,6 +585,12 @@ def test_musl_recipe_requires_full_system_package_manifest_and_matching_alpine_k
         with pytest.raises(RuntimeError, match="identity or proof"):
             candidate.write_qualified_distribution(tmp_path / "changed-key", root, **options)
         key.write_bytes(b"exact guest-installed public key")
+    if lane == "arch-arm":
+        full_lifecycle = result.pop("parallelDownloads")
+        proof.write_text(json.dumps(report), encoding="utf-8")
+        with pytest.raises(RuntimeError, match="parallel lifecycle"):
+            candidate.write_qualified_distribution(tmp_path / "basic-only-arm64", root, **options)
+        result["parallelDownloads"] = full_lifecycle
     proof.write_text(json.dumps(report["packageSmoke"]), encoding="utf-8")
     with pytest.raises(RuntimeError, match="identity or proof"):
         candidate.write_qualified_distribution(tmp_path / "container-only", root, **options)
@@ -682,6 +693,19 @@ def test_local_linux_release_platform_requires_both_deb_and_appimage_lifecycles(
         verify()
 
 
+def _parallel_package_report():
+    return {
+        "status": "passed", "jobs": 16, "sourcePeers": 16, "payloadBytesEach": 4 * 1024**2,
+        "snapshotCounts": {"completed": 17, "unfinished": 0}, "auxiliarySourceExitCodes": [0] * 15,
+        "resourceSamples": 19, "sampledPeaks": {"chargedActive": 4}, "qualificationScope": {"realPayload": True},
+        "deliveries": [
+            {"id": str(index), "hash": f"{index:032x}", "deliveredSha256": f"{index:064x}", "state": "completed",
+             "completedBytes": 4 * 1024**2, "deliveredPathWithinIncoming": True, "sharedFileRegistered": True}
+            for index in range(100, 116)
+        ],
+    }
+
+
 @pytest.fixture
 def windows_x86_evidence(evidence):
     root = evidence["release_dir"]
@@ -714,16 +738,7 @@ def windows_x86_evidence(evidence):
     result, = report["results"]
     result.update(asset=asset, appPlatform="x86", appChannel="nightly", appSourceRevision=source["emulebbRust"],
                   renderedWebui=False)
-    result["parallelDownloads"] = {
-        "status": "passed", "jobs": 16, "sourcePeers": 16, "payloadBytesEach": 4 * 1024**2,
-        "snapshotCounts": {"completed": 17, "unfinished": 0}, "auxiliarySourceExitCodes": [0] * 15,
-        "resourceSamples": 19, "sampledPeaks": {"chargedActive": 4}, "qualificationScope": {"realPayload": True},
-        "deliveries": [
-            {"id": str(index), "hash": f"{index:032x}", "deliveredSha256": f"{index:064x}", "state": "completed",
-             "completedBytes": 4 * 1024**2, "deliveredPathWithinIncoming": True, "sharedFileRegistered": True}
-            for index in range(100, 116)
-        ],
-    }
+    result["parallelDownloads"] = _parallel_package_report()
     metadata = evidence["read"](f"{STEM}-windows-x64.zip.manifest.json")
     metadata.update(asset=asset, target="i686-pc-windows-msvc", sbom=sbom, origin="local-development", workflow=None)
 

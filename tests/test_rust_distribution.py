@@ -334,6 +334,13 @@ def test_musl_recipe_candidate_preserves_installed_file_identity(tmp_path, lane,
     assert f"PKG_HASH:={hashlib.sha256(archive.read_bytes()).hexdigest()}" in makefile
     assert 'exec /usr/lib/emulebb-rust/emulebb-rust "$$$$@"' in makefile
     assert "chmod 0755 $(1)/usr/bin/emulebb-rust" in makefile
+    if lane == "arch":
+        source_manifest = json.loads(upstream.read_text(encoding="utf-8"))
+        source_manifest["workflow"] = None
+        upstream.write_text(json.dumps(source_manifest), encoding="utf-8")
+        staged = rust_distribution.prepare_musl_recipes(tmp_path, tmp_path, VERSION, machine, arch_only=True)
+        assert {path.name for path in staged.iterdir()} == {"PKGBUILD"}
+        assert (staged / "PKGBUILD").read_bytes() == recipe.read_bytes()
     candidate = folder / f"emulebb-rust-v{VERSION}-linux-{machine}-{suffix}"
     candidate.write_bytes(b"native-package")
     manifest_path = rust_distribution.record_musl_recipe_package(candidate, tmp_path, VERSION, machine, lane)

@@ -55,7 +55,7 @@ env:
   MACOS_SMOKE_HARNESS_SHA: c9b3f413a18780e62d0f385d23d39d08528e509b
   MUSL_RECIPE_HARNESS_SHA: c9b3f413a18780e62d0f385d23d39d08528e509b
   # Integration advances this pin to the reviewed ARM64 and x64 readiness harness revision.
-  ARCH_ARM_HARNESS_SHA: 93c6f4352472d66af114db770307e1168f4659af
+  ARCH_ARM_HARNESS_SHA: 6f3a55575bba8bee3f14d0ae152d2ceeec9a92f1
   P2P_SMOKE_HARNESS_SHA: 905eb395237430127ddb59e09189de3fdc93c88f
 jobs:
   retained-linux-smoke:
@@ -728,7 +728,7 @@ jobs:
           inputs.base_candidate_artifact_id == '' &&
           ',{"lane":"fdroid","runner":"ubuntu-24.04","pattern":"*android-universal.apk*"}' || '')) }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: ${{ matrix.lane == 'arch-arm' && 55 || matrix.lane == 'fdroid' && 25 || 40 }}
+    timeout-minutes: ${{ matrix.lane == 'arch-arm' && 80 || matrix.lane == 'fdroid' && 25 || 40 }}
     steps:
       - *local-builder
       - *rust-builder
@@ -769,11 +769,13 @@ jobs:
           args = (root, root / "distribution-input", os.environ["RELEASE_VERSION"])
           lane = os.environ["LANE"]
           print(prepare_fdroid_candidate(*args) if lane == "fdroid" else
-                prepare_musl_recipes(*args, os.environ["MACHINE"]))
+                prepare_musl_recipes(*args, os.environ["MACHINE"], arch_only=lane in {"arch", "arch-arm"}))
           PY
       - name: Resolve the exact musl source and SBOM
+        id: musl-source
         if: startsWith(matrix.lane, 'arch') || startsWith(matrix.lane, 'alpine-') || startsWith(matrix.lane, 'openwrt')
         env:
+          LANE: ${{ matrix.lane }}
           GH_TOKEN: ${{ github.token }}
           EXPECTED_SOURCE: ${{ needs.select-release.outputs.source }}
           EXPECTED_CHANNEL: ${{ needs.select-release.outputs.channel }}
@@ -802,6 +804,10 @@ jobs:
           )
           test "$(jq -er '.source.emulebbRust.commit' "$manifest")" = "$EXPECTED_SOURCE"
           test "$(jq -er '.channel' "$manifest")" = "$EXPECTED_CHANNEL"
+          if [[ "$LANE" == arch-arm ]]; then
+            tooling=$(jq -er '.source.emulebbTooling.commit | select(test("^[0-9a-f]{40}$"))' "$manifest")
+            printf 'tooling=%s\n' "$tooling" >> "$GITHUB_OUTPUT"
+          fi
       - name: Checkout pinned installed-package harness
         if: startsWith(matrix.lane, 'arch') || startsWith(matrix.lane, 'alpine-')
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -809,6 +815,22 @@ jobs:
           repository: emulebb/emulebb-build-tests
           ref: ${{ matrix.lane == 'arch-arm' && env.ARCH_ARM_HARNESS_SHA || env.MUSL_RECIPE_HARNESS_SHA }}
           path: candidate-harness
+          persist-credentials: false
+      - name: Checkout the Arch ARM transfer fixture at the package source
+        if: matrix.lane == 'arch-arm'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ${{ env.RELEASE_REPOSITORY }}
+          ref: ${{ needs.select-release.outputs.source }}
+          path: candidate-arch-rust
+          persist-credentials: false
+      - name: Checkout the Arch ARM fixture contract at the package Tooling source
+        if: matrix.lane == 'arch-arm'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: emulebb/emulebb-tooling
+          ref: ${{ steps.musl-source.outputs.tooling }}
+          path: candidate-arch-tooling
           persist-credentials: false
       - name: Build Arch package on the native CPU
         if: matrix.lane == 'arch'
@@ -904,7 +926,7 @@ jobs:
               # package DB as the verified rootfs. Include every explicit tool
               # in the offline index, including tools already installed.
               pacman --disable-sandbox-filesystem -Su --print --quiet --noconfirm \
-                --ignore linux-aarch64 --print-format "%l" python git binutils ca-certificates \
+                --ignore linux-aarch64 --print-format "%l" python git binutils ca-certificates python-psutil python-yaml python-jsonschema \
                 > /receipt/arm-dependencies.urls
               pacman --disable-sandbox-filesystem -Su --needed --noconfirm base-devel zstd ca-certificates
               useradd -m packager
@@ -943,12 +965,12 @@ jobs:
               set -- "$@" "$pkg"
             done
             test "$#" -gt 0
-            repo-add emulebb-smoke.db.tar.gz "$@"
+            repo-add --include-sigs emulebb-smoke.db.tar.gz "$@"
             test -s emulebb-smoke.db.tar.gz
             printf "%s\n" "[options]" "Architecture = auto" "SigLevel = Required DatabaseOptional" \
               "IgnorePkg = linux-aarch64" "[emulebb-smoke]" "Server = file:///packages" > /tmp/emulebb-offline-pacman.conf
             pacman --disable-sandbox-filesystem --config /tmp/emulebb-offline-pacman.conf \
-              -Syu --print --quiet --needed --noconfirm python git binutils ca-certificates'
+              -Syu --print --quiet --needed --noconfirm python git binutils ca-certificates python-psutil python-yaml python-jsonschema'
       - name: Build Alpine package on the native CPU
         if: startsWith(matrix.lane, 'alpine-')
         env:
@@ -1326,9 +1348,13 @@ jobs:
           elif [[ "$LANE" == arch-arm ]]; then
             asset="$root/ArchLinuxARM-aarch64-latest.tar.gz"
             cp "$root/arch-arm-rootfs.json" "$root/arm-dependencies.urls" "$EMULEBB_WORKSPACE_OUTPUT_ROOT/"
+            contract="$GITHUB_WORKSPACE/candidate-arch-tooling/docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml"
+            contract_sha=$(sha256sum "$contract" | cut -d ' ' -f 1)
             python -B -m emule_test_harness.arch_arm_guest_smoke \
               --rootfs "$asset" --signature "$asset.sig" --keyring "$root/archlinuxarm.gpg" \
-              smoke "${common[@]}" --accel "$ACCEL"
+              smoke "${common[@]}" --accel "$ACCEL" \
+              --rust-repo "$GITHUB_WORKSPACE/candidate-arch-rust" \
+              --openapi-contract "$contract" --openapi-sha256 "$contract_sha"
           else
             python -B -m emule_test_harness.alpine_guest_smoke "${common[@]}" \
               --arch "$MACHINE" --accel "$ACCEL" --image "$root/alpine-virt-3.24.4-$MACHINE.iso" \

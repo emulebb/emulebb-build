@@ -73,7 +73,7 @@ _DISTRIBUTION_HARNESS = {
     "openwrt-arm64": "905eb395237430127ddb59e09189de3fdc93c88f",
     "macos-universal2": "c9b3f413a18780e62d0f385d23d39d08528e509b",
     **dict.fromkeys(_MUSL_RECIPE_DISTRIBUTIONS, _MUSL_RECIPE_HARNESS),
-    "arch-arm": "93c6f4352472d66af114db770307e1168f4659af",
+    "arch-arm": "6f3a55575bba8bee3f14d0ae152d2ceeec9a92f1",
 }
 _NEW_DISTRIBUTIONS = frozenset(_DISTRIBUTION_HARNESS)
 _MUSL_RECIPE_GUEST_IMAGES = {
@@ -741,8 +741,18 @@ def _verify_musl_recipe_distribution(root: Path, core: Path, context: CandidateC
                      "sbomSha256": sbom_digest, "sourceSha": source, "status": "passed",
                      "appVersion": context.version, "appChannel": context.channel, "appSourceRevision": source,
                      "appBuild": "release", "appPlatform": cpu, "packageManager": "apk" if recipe == "alpine" else "pacman",
-                     "unauthenticatedStatus": 401, "restStatus": True, "gracefulShutdown": True,
-                     "uninstallPreservedProfiles": 1}, name)
+                     "unauthenticatedStatus": 401, "restStatus": True, "gracefulShutdown": True}, name)
+    profiles = result.get("uninstallPreservedProfiles")
+    if lane == "arch-arm":
+        contract_digest = proof.get("openapiSha256")
+        if not isinstance(contract_digest, str) or HASH.fullmatch(contract_digest) is None:
+            raise RuntimeError(f"{name} is missing its Arch fixture contract digest")
+        if type(profiles) is not int or profiles < 17:
+            raise RuntimeError(f"{name} requires the leecher and all 16 seeder profiles preserved across uninstall")
+        _transfer(result.get("localDownload"), name)
+        _verify_parallel_package_lifecycle(result, f"{name} parallel lifecycle")
+    else:
+        _fields(result, {"uninstallPreservedProfiles": 1}, name)
     audit = _object(result.get("installedPackageAudit"), name)
     _fields(audit, {"distribution": distribution, "cpu": arch, "dynamicLibraries": []}, name)
     if recipe == "alpine":
@@ -1142,9 +1152,8 @@ def verify_local_windows_package(root: Path, smoke: Path, *, version: str,
     return result
 
 
-def _verify_windows_x86_parallel_lifecycle(result: dict) -> None:
+def _verify_parallel_package_lifecycle(result: dict, label: str) -> None:
     """Require the documented overlapping workload as well as the direct transfer."""
-    label = "Windows x86 parallel lifecycle"
     parallel = _object(result.get("parallelDownloads"), label)
     _fields(parallel, {
         "status": "passed", "jobs": 16, "sourcePeers": 16, "payloadBytesEach": 4 * 1024**2,
@@ -1230,7 +1239,7 @@ def verify_windows_x86_package(root: Path, smoke: Path, *, version: str, source:
         raise RuntimeError("Windows x86 proof requires a native Windows 10 client build")
     _fields(host, expected_host, "Native Windows 10 x86 client")
     _validate_smoke_result(root, result, smoke.name, platform, version, source["emulebbRust"], metadata)
-    _verify_windows_x86_parallel_lifecycle(result)
+    _verify_parallel_package_lifecycle(result, "Windows x86 parallel lifecycle")
     return {
         "asset": asset, "sha256": package_sha256, "packageManifestSha256": manifest_sha256,
         "sbomSha256": metadata["sbomSha256"], "smokeSha256": smoke_sha256,
