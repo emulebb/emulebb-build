@@ -87,12 +87,15 @@ def _identity(core: Path, context: CandidateContext, variant: str = "alpine") ->
             "ociManifestDigest": index_digest, "platforms": platforms}
 
 
-def _base_inputs(core: Path, args: argparse.Namespace, variant: str = "alpine") -> tuple[CandidateContext, dict]:
-    origin = _emulebb_rust_artifact_origin()
-    if origin["origin"] != "github-actions":
-        raise RuntimeError("NAS candidate staging requires its hosted Nightly run")
+def _base_inputs(core: Path, args: argparse.Namespace, variant: str = "alpine", *,
+                 workflow: dict | None = None) -> tuple[CandidateContext, dict]:
+    if workflow is None:
+        origin = _emulebb_rust_artifact_origin()
+        if origin["origin"] != "github-actions":
+            raise RuntimeError("NAS candidate staging requires its hosted Nightly run")
+        workflow = origin["workflow"]
     context, data = _base_distribution_context(
-        core, args.version, args.source, args.base_digest, origin["workflow"]
+        core, args.version, args.source, args.base_digest, workflow
     )
     if context.workflow["repository"] != "emulebb/emulebb-rust":
         raise RuntimeError("NAS candidates require the trusted Rust release repository")
@@ -312,6 +315,73 @@ def _registry():
         _command("docker", "container", "rm", "--force", "--volumes", container)
 
 
+def _checked_archive(inputs: Path, archives: Path, harness: Path, identity: dict) -> Path:
+    archive = _regular_artifact(archives, identity["archive"])
+    if _sha256(archive) != identity["archiveSha256"]:
+        raise RuntimeError("Same-run OCI archive differs from the base candidate")
+    manifest = archive.name + ".manifest.json"
+    _same(_record(_regular_artifact(archives, manifest)), _record(_regular_artifact(inputs / "core", manifest)),
+          "Same-run OCI archive manifest")
+    identities = runpy.run_path(str(harness / "scripts/smoke-rust-container.py"))["oci_platform_identities"]
+    _same(identities(archive), identity["platforms"], "OCI archive platform identities")
+    return archive
+
+
+def _mirror(address: str, archive: Path, index: str) -> str:
+    target = f"{address}/{MIRROR_REPOSITORY}"
+    client = ("regctl", "--host", f"reg={address},tls=disabled", "image")
+    _command(*client, "import", f"{target}:admitted", str(archive), timeout=300)
+    _same(_command(*client, "digest", f"{target}:admitted"), index, "Mirrored OCI index")
+    return f"{target}@{index}"
+
+
+def provider(inputs: Path, archives: Path, harness: Path, arch: str, proof: Path,
+             private_root: Path, private_report: Path, args: argparse.Namespace) -> None:
+    """Run the private provider check against independently selected hosted input bytes."""
+    core = inputs / "core"
+    manifest = _regular_artifact(core, f"emulebb-rust-v{args.version}-candidate-manifest.json")
+    _same(_sha256(manifest), args.base_digest, "Independently selected base candidate")
+    workflow = _object(_read(manifest).get("workflow"), "Base candidate workflow")
+    context, identity = _base_inputs(core, args, "debian", workflow=workflow)
+    harness = _checked_checkout(harness, args.harness_sha, label="Gluetun provider Harness")
+    archive = _checked_archive(inputs, archives, harness, identity)
+    bundle = _regular_artifact(inputs, f"{context.stem}-gluetun-compose.zip")
+    index = identity["ociManifestDigest"]
+    templates = _compose_zip(bundle, context.version, f"{PUBLIC_REPOSITORY}@{index}", "gluetun")
+    authority = _regular_artifact(inputs, f"gluetun-provider-authority-{arch}.json")
+    expected = _provider_authority(context, identity, bundle, templates, args.base_digest, f"linux/{arch}")
+    _same(_read(authority), expected, "Staged Gluetun provider authority")
+    for target in (proof, private_report, private_report.with_suffix(".log"),
+                   private_report.with_suffix(".off-tunnel.pcap")):
+        if target.exists() or target.is_symlink():
+            raise RuntimeError("Gluetun provider proof and private evidence require fresh output paths")
+    private_report = private_report.resolve()
+    proof = proof.resolve()
+    private_log = private_report.with_suffix(".log")
+    if proof in {private_report, private_log, private_report.with_suffix(".off-tunnel.pcap")}:
+        raise ValueError("The public Gluetun receipt must be separate from private evidence")
+    proof.parent.mkdir(parents=True, exist_ok=True)
+    private_report.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="gluetun-provider-", dir=private_report.parent) as directory:
+        scratch = Path(directory)
+        template = scratch / DEBIAN_TEMPLATES["gluetun"]
+        template.write_bytes(templates[template.name])
+        staged_proof = scratch / "provider.json"
+        with private_log.open("xb") as log, _registry() as address:
+            image = _mirror(address, archive, index)
+            subprocess.run([
+                sys.executable, "-B", str(harness / "scripts/smoke-rust-gluetun.py"),
+                "--archive", str(archive), "--compose", str(template), "--private-root", str(private_root.resolve()),
+                "--report", str(private_report), "--image", image, "--expected-gluetun-image", expected["gluetunImage"],
+                "--compose-dns", expected["dnsEndpoint"], "--release-proof-authority", str(authority),
+                "--public-proof", str(staged_proof),
+            ], stdout=log, stderr=subprocess.STDOUT, env={**os.environ, "EMULEBB_WEBUI_BIND": "127.0.0.1"},
+                check=True, timeout=3600)
+        _verify_provider(staged_proof, context, identity, bundle, templates, args.base_digest)
+        with proof.open("xb") as target:
+            target.write(staged_proof.read_bytes())
+
+
 def native(inputs: Path, archives: Path, harness: Path, arch: str, report: Path,
            args: argparse.Namespace, lane: str = "nas") -> None:
     """Import the exact admitted archive and run the persisted native Compose lifecycle."""
@@ -319,15 +389,8 @@ def native(inputs: Path, archives: Path, harness: Path, arch: str, report: Path,
     context, identity = _base_inputs(inputs / "core", args, variant)
     harness = _checked_checkout(harness, args.harness_sha, label="NAS lifecycle Harness")
     platform = f"linux/{arch}"
-    archive = _regular_artifact(archives, identity["archive"])
-    if _sha256(archive) != identity["archiveSha256"]:
-        raise RuntimeError(f"Same-run {variant} OCI archive differs from the base candidate")
-    manifest = archive.name + ".manifest.json"
-    _same(_record(_regular_artifact(archives, manifest)), _record(_regular_artifact(inputs / "core", manifest)),
-          f"Same-run {variant} archive manifest")
+    archive = _checked_archive(inputs, archives, harness, identity)
     script = harness / "scripts/smoke-rust-container.py"
-    identities = runpy.run_path(str(script))["oci_platform_identities"]
-    _same(identities(archive), identity["platforms"], f"{variant} archive platform identities")
     index = identity["ociManifestDigest"]
     public = f"{PUBLIC_REPOSITORY}@{index}"
     bundle = _regular_artifact(inputs, f"{context.stem}-{BUNDLE_SUFFIXES[lane]}.zip")
@@ -337,25 +400,22 @@ def native(inputs: Path, archives: Path, harness: Path, arch: str, report: Path,
         for name, data in templates.items():
             (root / name).write_bytes(data)
         with _registry() as address:
-            target = f"{address}/{MIRROR_REPOSITORY}"
-            client = ("regctl", "--host", f"reg={address},tls=disabled", "image")
-            _command(*client, "import", f"{target}:admitted", str(archive), timeout=300)
-            _same(_command(*client, "digest", f"{target}:admitted"), index, f"Mirrored {variant} OCI index")
+            target = _mirror(address, archive, index)
             if lane == "gluetun":
                 script = harness / "scripts/smoke-rust-gluetun-controlled.py"
                 options = [
-                    "--bundle", str(bundle), "--test-image", f"{target}@{index}",
+                    "--bundle", str(bundle), "--test-image", target,
                     "--expected-source-sha", args.source,
                 ]
             elif lane == "compose":
                 options = [
-                    "--plain-compose", str(bundle), "--plain-test-image", f"{target}@{index}",
+                    "--plain-compose", str(bundle), "--plain-test-image", target,
                     "--plain-expected-source-sha", args.source,
                 ]
             else:
                 options = [
                     "--nas-compose", str(root / TEMPLATES[0]), "--nas-share", str(root / TEMPLATES[1]),
-                    "--nas-test-image", f"{target}@{index}", "--nas-expected-source-sha", args.source,
+                    "--nas-test-image", target, "--nas-expected-source-sha", args.source,
                 ]
             subprocess.run([
                 sys.executable, "-B", str(script), *options, "--image", public,
@@ -415,7 +475,7 @@ def seal(inputs: Path, reports: Path, destination: Path, args: argparse.Namespac
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("stage", "native", "seal"))
+    parser.add_argument("mode", choices=("stage", "native", "provider", "seal"))
     parser.add_argument("--lane", choices=tuple(BUNDLE_SUFFIXES), default="nas")
     parser.add_argument("--rust-repo", type=Path)
     parser.add_argument("--inputs", type=Path, required=True)
@@ -424,6 +484,8 @@ def main() -> int:
     parser.add_argument("--reports", type=Path)
     parser.add_argument("--provider-proof", type=Path,
                         help="Trusted sanitized real-provider receipt required to seal Gluetun.")
+    parser.add_argument("--private-root", type=Path, help="Private OpenVPN fixture for provider mode.")
+    parser.add_argument("--private-report", type=Path, help="Private report and log location for provider mode.")
     parser.add_argument("--harness", type=Path)
     parser.add_argument("--arch", choices=ARCHITECTURES)
     parser.add_argument("--version", default=os.environ.get("RELEASE_VERSION"), required="RELEASE_VERSION" not in os.environ)
@@ -438,6 +500,12 @@ def main() -> int:
         if not (args.archives and args.harness and args.arch):
             parser.error("Native NAS qualification requires --archives, --harness, and --arch")
         native(args.inputs, args.archives, args.harness, args.arch, args.output, args, args.lane)
+    elif args.mode == "provider":
+        if args.lane != "gluetun" or not all((args.archives, args.harness, args.arch,
+                                              args.private_root, args.private_report)):
+            parser.error("Provider mode requires Gluetun, --archives, --harness, --arch, --private-root and --private-report")
+        provider(args.inputs, args.archives, args.harness, args.arch, args.output,
+                 args.private_root, args.private_report, args)
     else:
         if not args.reports:
             parser.error("NAS sealing requires --reports")

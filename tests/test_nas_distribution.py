@@ -1,8 +1,10 @@
 """NAS publication requires the original Compose bundle and both exact native proofs."""
 
 from argparse import Namespace
+from contextlib import contextmanager
 import hashlib
 import json
+from pathlib import Path
 from zipfile import ZipFile
 
 import pytest
@@ -241,3 +243,67 @@ def test_gluetun_publication_requires_controlled_and_sanitized_provider_proofs(g
                                          base_manifest_sha256=args.base_digest)
     assert included == {path.name for path in output.iterdir()}
     assert len(included) == 5
+
+
+@pytest.mark.parametrize("fault", [None, "foreign-base", "wrong-authority", "registry-cleanup", "private-field",
+                                    "existing-private-evidence"])
+def test_local_provider_handoff_releases_only_verified_receipt(gluetun_inputs, tmp_path, monkeypatch, fault):
+    args, context, inputs, _ = gluetun_inputs
+    monkeypatch.delenv("GITHUB_ACTIONS")
+    bundle = inputs / f"{context.stem}-gluetun-compose.zip"
+    proof = tmp_path / "public" / "provider.json"
+    private_report = tmp_path / "private" / "raw.json"
+    archives = tmp_path / "archives"
+    archive = archives / "exact.tar"
+    mirror = "127.0.0.1:32779/emulebb/emulebb-rust@sha256:" + "3" * 64
+    seen = []
+    if fault == "foreign-base":
+        args.base_digest = "0" * 64
+    if fault == "wrong-authority":
+        authority_file = inputs / "gluetun-provider-authority-amd64.json"
+        authority = json.loads(authority_file.read_bytes())
+        save(authority_file, {**authority, "dnsEndpoint": "1.1.1.1:53"})
+    if fault == "existing-private-evidence":
+        private_report.parent.mkdir()
+        private_report.write_text("existing receipt", encoding="utf-8")
+    monkeypatch.setattr(nas, "_checked_checkout", lambda checkout, *_args, **_kw: checkout)
+    monkeypatch.setattr(nas, "_checked_archive", lambda *_: archive)
+    monkeypatch.setattr(nas, "_mirror", lambda *_: mirror)
+
+    @contextmanager
+    def registry():
+        yield "127.0.0.1:32779"
+        assert not proof.exists()
+        if fault == "registry-cleanup":
+            raise RuntimeError("registry teardown failed")
+
+    def run(command, **options):
+        seen.append(command)
+        values = dict(zip(command[3::2], command[4::2], strict=True))
+        assert values["--archive"] == str(archive)
+        assert values["--image"] == mirror
+        assert values["--compose-dns"] == "9.9.9.9:53"
+        assert Path(values["--report"]) == private_report
+        with ZipFile(bundle) as zipped:
+            assert Path(values["--compose"]).read_bytes() == zipped.read("compose.gluetun.example.yaml")
+        assert Path(options["stdout"].name) == private_report.with_suffix(".log")
+        assert options["env"]["EMULEBB_WEBUI_BIND"] == "127.0.0.1"
+        result = json.loads(args.provider_proof.read_bytes())
+        if fault == "private-field":
+            result["privatePath"] = "private"
+        save(Path(values["--public-proof"]), result)
+
+    monkeypatch.setattr(nas, "_registry", registry)
+    monkeypatch.setattr(nas.subprocess, "run", run)
+    options = (inputs, archives, tmp_path / "harness", "amd64", proof, tmp_path / "private-vpn", private_report, args)
+    if fault:
+        with pytest.raises(RuntimeError):
+            nas.provider(*options)
+        assert not proof.exists()
+        assert bool(seen) == (fault in {"private-field", "registry-cleanup"})
+        if fault == "existing-private-evidence":
+            assert private_report.read_text(encoding="utf-8") == "existing receipt"
+    else:
+        nas.provider(*options)
+        assert len(seen) == 1
+        assert proof.read_bytes() == args.provider_proof.read_bytes()
