@@ -280,7 +280,7 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
     for directory in (scratch, report_root, root):
         if directory.is_symlink() or not directory.resolve().is_relative_to(output):
             raise RuntimeError("APK output must stay within the inherited output root")
-        directory.mkdir(parents=True, exist_ok=True)
+        directory.mkdir(parents=True, exist_ok=directory != scratch)
     report = {"schema": "emulebb.android.apk-build/1", "status": "failed",
               "source": provenance["source"], "runtimeExecution": "not-run", "checks": []}
     from .rust_source_cache import container_cargo_jobs
@@ -298,12 +298,15 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
             user = _builder_user(docker)
             if user.split(":")[0] == "0":
                 raise RuntimeError("APK production requires a non-root operator")
-            owner = "uid-" + user.replace(":", "-gid-")
-            target = _safe_path(output, output / "builds/rust" / ("target-android-apk-" + owner))
-            home = _safe_path(output, output / "cache/android-apk-home" / owner)
-            cargo_home = _safe_path(output, output / "cache/cargo-android-apk" / owner)
+            if reproducibility_input:
+                target, home, cargo_home = (scratch / name for name in ("target", "home", "cargo-home"))
+            else:
+                owner = "uid-" + user.replace(":", "-gid-")
+                target = _safe_path(output, output / "builds/rust" / ("target-android-apk-" + owner))
+                home = _safe_path(output, output / "cache/android-apk-home" / owner)
+                cargo_home = _safe_path(output, output / "cache/cargo-android-apk" / owner)
             for directory in (target, home, cargo_home):
-                directory.mkdir(parents=True, exist_ok=True)
+                directory.mkdir(parents=True, exist_ok=not reproducibility_input)
             mini, pcp = release._emulebb_rust_native_source_roots(layout)
             # WHY: Keep writable host caches partitioned by owner without
             # embedding that owner's paths in compiled Android libraries.
@@ -325,6 +328,11 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
                     "--tmpfs", "/tmp:rw,exec,nosuid,nodev,size=512m,mode=1777", *mounts, *_container_environment(env),
                     "--workdir", "/source"]
             image = APK_X86_TOOLCHAIN_IMAGE if x86_diagnostic else APK_TOOLCHAIN_IMAGE
+            if reproducibility_input:
+                report["reproducibility"] = {
+                    "toolchainImage": image, "cargoTarget": "fresh", "cargoHome": "fresh",
+                    "gradleUserHome": "fresh", "gradleBuildCache": "disabled",
+                }
             def execute(label, command, *, extra=(), network="none", capture=False):
                 result = run_owned_container(docker, [*base, *extra, "--network", network, image, *command],
                     report_root / (label + ".log"), timeout=3600, capture=capture)
@@ -340,6 +348,7 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
                 try:
                     execute(label, ["gradle", "--no-daemon", "--console=plain", "--project-dir", path(project),
                         "--project-cache-dir", "/apk-home/gradle-project-cache", *verification,
+                        *(["--no-build-cache"] if reproducibility_input else []),
                         "-PandroidBuildRoot=" + path(scratch / "gradle-build"),
                         "-PemulebbNativeDir=" + path(native), "-PemulebbWebuiDir=" + path(webui),
                         "-PemulebbNoticesDir=" + path(notices),
@@ -387,19 +396,22 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
                 report.update(status="passed", scope="gradle-lint", applicationQualification="not-run")
                 return report_root / "build.json"
             execute("fetch-locked", ["cargo", "fetch", "--locked", "--manifest-path", "/source/Cargo.toml"], network="bridge")
-            from .rust_source_cache import ensure_rust_source_cache
-            invocation = 0
-            def cache_cargo(arguments):
-                nonlocal invocation
-                invocation += 1
-                return run_owned_container(docker, [*base, image, "cargo", *arguments],
-                    report_root / f"source-cache-{invocation}.log", timeout=120, capture=True)
-            ensure_rust_source_cache(layout, target=target, runner=cache_cargo,
-                execution_source="/source", execution_target=env["CARGO_TARGET_DIR"],
-                native_roots=(mini, pcp), execution_identity={
-                    "image": image, "inputs": tool_inputs(),
-                    "cargoHome": env["CARGO_HOME"], "targetDirectory": env["CARGO_TARGET_DIR"],
-                })
+            if not reproducibility_input:
+                # The fence only invalidates reused workspace artifacts. The
+                # reproduction target is created empty inside this run's scratch.
+                from .rust_source_cache import ensure_rust_source_cache
+                invocation = 0
+                def cache_cargo(arguments):
+                    nonlocal invocation
+                    invocation += 1
+                    return run_owned_container(docker, [*base, image, "cargo", *arguments],
+                        report_root / f"source-cache-{invocation}.log", timeout=120, capture=True)
+                ensure_rust_source_cache(layout, target=target, runner=cache_cargo,
+                    execution_source="/source", execution_target=env["CARGO_TARGET_DIR"],
+                    native_roots=(mini, pcp), execution_identity={
+                        "image": image, "inputs": tool_inputs(),
+                        "cargoHome": env["CARGO_HOME"], "targetDirectory": env["CARGO_TARGET_DIR"],
+                    })
             report["native"] = {}
             for abi in abis:
                 triple = targets[abi]

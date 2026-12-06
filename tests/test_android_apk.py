@@ -251,12 +251,16 @@ def test_bad_keystore_and_alias_fail_before_signing(tmp_path):
 
 
 @pytest.mark.parametrize("scope,fail_task", [("kotlin", None), ("kotlin", "compileDebugKotlin"),
-                                           ("lint", None), ("lint", "lintDebug")])
+                                           ("lint", None), ("lint", "lintDebug"),
+                                           ("reproduction", "compileReleaseKotlin")])
 @pytest.mark.parametrize("user", ["1000:1000", "1001:1001"])
 def test_gradle_preflight_never_compiles_native_or_claims_an_apk(tmp_path, monkeypatch, scope, fail_task, user):
     rust, output = tmp_path / "rust", tmp_path / "output"
     (rust / "android").mkdir(parents=True)
     (rust / "android/build.gradle.kts").write_text("synthetic staged Gradle source")
+    (rust / "android/gradle").mkdir()
+    (rust / "android/gradle/verification-metadata.xml").write_text("synthetic verification metadata")
+    reproduction = scope == "reproduction"
     license_text = "Synthetic License\nCopyright Synthetic Authors\n" + "redistribution permitted " * 4
     (rust / "LICENSE").write_text(license_text)
     mini, pcp = tmp_path / "mini", tmp_path / "pcp"
@@ -297,14 +301,25 @@ def test_gradle_preflight_never_compiles_native_or_claims_an_apk(tmp_path, monke
         owner = "uid-" + user.replace(":", "-gid-")
         assert {"HOME=/apk-home", "CARGO_HOME=/apk-cargo-home", "CARGO_TARGET_DIR=/apk-cargo-target",
                 "GRADLE_USER_HOME=/apk-home/gradle"} <= set(arguments)
-        assert {
-            f"type=bind,source={output / 'cache/android-apk-home' / owner},target=/apk-home",
-            f"type=bind,source={output / 'cache/cargo-android-apk' / owner},target=/apk-cargo-home",
-            f"type=bind,source={output / 'builds/rust' / ('target-android-apk-' + owner)},target=/apk-cargo-target",
-        } <= set(arguments)
+        if reproduction:
+            scratch = next((output / "tmp/android-apk").iterdir())
+            assert {
+                f"type=bind,source={scratch / 'home'},target=/apk-home",
+                f"type=bind,source={scratch / 'cargo-home'},target=/apk-cargo-home",
+                f"type=bind,source={scratch / 'target'},target=/apk-cargo-target",
+                "--dependency-verification", "--no-build-cache",
+            } <= set(arguments)
+            assert all(not list((scratch / name).iterdir()) for name in ("home", "cargo-home", "target"))
+        else:
+            assert {
+                f"type=bind,source={output / 'cache/android-apk-home' / owner},target=/apk-home",
+                f"type=bind,source={output / 'cache/cargo-android-apk' / owner},target=/apk-cargo-home",
+                f"type=bind,source={output / 'builds/rust' / ('target-android-apk-' + owner)},target=/apk-cargo-target",
+            } <= set(arguments)
+            assert "--no-build-cache" not in arguments
         assert arguments[arguments.index("--project-cache-dir") + 1] == "/apk-home/gradle-project-cache"
         task = arguments[-1].removeprefix(":app:")
-        assert task in {"compileDebugKotlin", "lintDebug", "emulebbRuntimeInventory"}
+        assert task in {"compileDebugKotlin", "lintDebug", "emulebbRuntimeInventory", "compileReleaseKotlin"}
         if task == "lintDebug":
             build_root = Path(next(argument.split("=", 1)[1] for argument in arguments
                                    if argument.startswith("-PandroidBuildRoot=")))
@@ -317,8 +332,9 @@ def test_gradle_preflight_never_compiles_native_or_claims_an_apk(tmp_path, monke
     monkeypatch.setattr(apk, "run_owned_container", execute)
     layout = SimpleNamespace(output_root=output, emulebb_rust_repo_root=rust)
     parameters = dict(release_version=version, channel="nightly", expected_source_sha=source,
-                      version_code=1, debug=True, author_gradle_verification=True,
-                      kotlin_only=scope == "kotlin", lint_only=scope == "lint")
+                      version_code=1, debug=not reproduction, author_gradle_verification=not reproduction,
+                      kotlin_only=scope == "kotlin", lint_only=scope == "lint",
+                      reproducibility_input=reproduction)
     if fail_task:
         with pytest.raises(RuntimeError, match="Gradle"):
             apk.package_apk(layout, **parameters)
@@ -331,5 +347,12 @@ def test_gradle_preflight_never_compiles_native_or_claims_an_apk(tmp_path, monke
     if scope == "lint":
         retained = list((output / "reports").rglob("lint-results-debug.xml"))
         assert len(retained) == 1 and retained[0].read_text() == '<issues format="6"/>'
-    assert len(calls) == (1 if scope == "kotlin" else 3)
+    if reproduction:
+        report = json.loads(next((output / "reports/android-apk").glob("*/build.json")).read_text())
+        assert report["reproducibility"] == {
+            "toolchainImage": apk.APK_TOOLCHAIN_IMAGE, "cargoTarget": "fresh", "cargoHome": "fresh",
+            "gradleUserHome": "fresh", "gradleBuildCache": "disabled",
+        }
+        assert not list((output / "tmp/android-apk").iterdir())
+    assert len(calls) == (3 if scope == "lint" else 1)
     assert not list(output.rglob("*.apk"))
