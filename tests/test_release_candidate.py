@@ -759,7 +759,134 @@ def test_windows_x86_accepts_native_local_client_without_changing_public_invento
     assert proof["origin"] == proof["runtimeOrigin"] == "local-development"
     assert proof["workflow"] is None
     assert "windows-x86" not in candidate.package_layout(evidence["context"])
-    assert "windows-x86" not in candidate.OPTIONAL_DISTRIBUTION_CHECKS
+    assert fixture["asset"] not in candidate.public_names(evidence["context"])
+
+
+@pytest.fixture
+def windows_x86_seal_inputs(windows_x86_evidence, evidence, tmp_path):
+    fixture = windows_x86_evidence
+    context = replace(evidence["context"], channel="nightly", release_validator_build_sha="8" * 40)
+    fixture["metadata"].update(origin="github-actions", workflow={**context.workflow, "runAttempt": "1"},
+                               source={**fixture["metadata"]["source"],
+                                       "emulebbBuild": {"commit": context.release_validator_build_sha}})
+    fixture["persist"]()
+    core = fixture["root"]
+    package = tmp_path / "hosted-package"
+    package.mkdir()
+    for name in ("asset", "manifest", "sbom", "smoke"):
+        (core / fixture[name]).rename(package / fixture[name])
+    existing = {path.name for path in core.iterdir()}
+    nightly = candidate.public_names(context)
+    for name in existing - nightly:
+        (core / name).unlink()
+    for name in nightly - existing:
+        (core / name).write_text("Synthetic nightly member", encoding="ascii")
+    evidence["refresh_root"]()
+    manifest = candidate.candidate_path(core, context)
+    manifest.write_text(json.dumps({
+        "formatVersion": candidate.CANDIDATE_FORMAT_VERSION, "releaseVersion": VERSION,
+        "channel": "nightly", "platformProfile": "full", "source": context.source,
+        "workflow": context.workflow,
+    }), encoding="utf-8")
+    bundle = tmp_path / "incoming" / (candidate.DISTRIBUTION_ARTIFACT_PREFIX + "windows-x86")
+    options = {"version": VERSION, "source": context.source["emulebbRust"], "digest": _sha256(manifest),
+               "workflow": context.workflow, "validator_build_sha": context.release_validator_build_sha}
+    return core, manifest, package, package / fixture["smoke"], bundle, options, context
+
+
+def test_windows_x86_seal_admits_exact_native_proof_and_publishes_checksum_inventory(windows_x86_seal_inputs):
+    core, manifest, package, smoke, bundle, options, context = windows_x86_seal_inputs
+    receipt = candidate.write_qualified_windows_x86(bundle, core, package, smoke, **options)
+    manifest.unlink()
+    result = candidate.admit_optional_distributions(core, bundle.parent, context,
+                                                    base_manifest_sha256=options["digest"])
+    assert result["windows-x86"] == "admitted"
+    admitted, new_names = candidate._included_distributions(core, context)
+    assert admitted["windows-x86"]["receipt"] == receipt.name
+    assert len(new_names) == 5
+    assert (core / f"{STEM}-windows-x86.zip").read_bytes() == (package / f"{STEM}-windows-x86.zip").read_bytes()
+    candidate._sums(core, "SHA256SUMS", (candidate.public_names(context) | new_names) - {"SHA256SUMS"})
+
+
+@pytest.mark.parametrize("fault,match", [
+    ("other-run", "required release identity"),
+    ("wrong-builder", "source"),
+    ("wow64", "Windows 10"),
+    ("mismatched-base", "trusted digest"),
+    ("different-package", "required release identity"),
+])
+def test_windows_x86_stage_rejects_current_release_contamination(windows_x86_seal_inputs, fault, match):
+    core, _, package, smoke, bundle, options, _ = windows_x86_seal_inputs
+    manifest = package / f"{STEM}-windows-x86.zip.manifest.json"
+    metadata = json.loads(manifest.read_text(encoding="utf-8"))
+    report = json.loads(smoke.read_text(encoding="utf-8"))
+    if fault == "other-run":
+        metadata["workflow"]["runId"] = "999"
+    elif fault == "wrong-builder":
+        metadata["source"]["emulebbBuild"]["commit"] = "9" * 40
+    elif fault == "wow64":
+        report["windowsHost"]["nativeMachine"] = 0x8664
+    elif fault == "mismatched-base":
+        options["digest"] = "f" * 64
+    else:
+        with (package / f"{STEM}-windows-x86.zip").open("ab") as target:
+            target.write(b"changed")
+    manifest.write_text(json.dumps(metadata), encoding="utf-8")
+    report["results"][0]["packageManifestSha256"] = _sha256(manifest)
+    smoke.write_text(json.dumps(report), encoding="utf-8")
+    with pytest.raises(RuntimeError, match=match):
+        candidate.write_qualified_windows_x86(bundle, core, package, smoke, **options)
+    assert not bundle.exists()
+
+
+def test_windows_x86_seal_revalidates_the_guest_after_bundle_staging(windows_x86_seal_inputs):
+    core, manifest, package, smoke, bundle, options, context = windows_x86_seal_inputs
+    receipt = candidate.write_qualified_windows_x86(bundle, core, package, smoke, **options)
+    manifest.unlink()
+    staged_smoke = bundle / f"{STEM}-distribution-windows-x86-x86-smoke.json"
+    report = json.loads(staged_smoke.read_text(encoding="utf-8"))
+    report["windowsHost"]["nativeMachine"] = 0x8664
+    staged_smoke.write_text(json.dumps(report), encoding="utf-8")
+    data = json.loads(receipt.read_text(encoding="utf-8"))
+    data["artifacts"] = candidate._records(bundle, {item["name"] for item in data["artifacts"]})
+    receipt.write_text(json.dumps(data), encoding="utf-8")
+    result = candidate.admit_optional_distributions(core, bundle.parent, context, base_manifest_sha256=options["digest"])
+    assert "Windows 10" in result["windows-x86"]
+    assert not (core / f"{STEM}-windows-x86.zip").exists()
+
+
+def test_windows_x86_staging_cli_requires_the_workflow_context(windows_x86_seal_inputs):
+    from click.testing import CliRunner
+    from emule_workspace.cli import main
+
+    core, _, package, smoke, bundle, options, context = windows_x86_seal_inputs
+    arguments = ["stage-rust-windows-x86-distribution-ci", "--base-release-dir", str(core),
+                 "--base-manifest-sha256", options["digest"], "--package-dir", str(package),
+                 "--smoke-report", str(smoke), "--qualified-dir", str(bundle.parent),
+                 "--release-version", options["version"], "--source-sha", options["source"],
+                 "--validator-build-sha", options["validator_build_sha"]]
+    runner = CliRunner()
+    result = runner.invoke(main, arguments, env={"GITHUB_ACTIONS": "false"})
+    assert result.exit_code != 0 and "requires the current GitHub Actions run" in result.output
+    assert not bundle.exists()
+    result = runner.invoke(main, arguments, env={
+        "GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY": context.workflow["repository"],
+        "GITHUB_RUN_ID": context.workflow["runId"], "GITHUB_RUN_ATTEMPT": context.workflow["runAttempt"],
+        "GITHUB_WORKFLOW_SHA": context.workflow["workflowSha"],
+    })
+    assert result.exit_code == 0, result.output
+    assert Path(result.output.strip()).is_file()
+
+
+def test_windows_x86_seal_requires_independently_bound_base_digest(windows_x86_seal_inputs):
+    core, manifest, package, smoke, bundle, options, context = windows_x86_seal_inputs
+    candidate.write_qualified_windows_x86(bundle, core, package, smoke, **options)
+    manifest.unlink()
+    for base_digest in (None, "a" * 64):
+        result = candidate.admit_optional_distributions(core, bundle.parent, context,
+                                                        base_manifest_sha256=base_digest)
+        assert "base candidate" in result["windows-x86"]
+        assert not (core / f"{STEM}-windows-x86.zip").exists()
 
 
 @pytest.mark.parametrize("fault", ["omitted", "incomplete", "duplicate", "unverified", "nonconcurrent", "lost-history"])

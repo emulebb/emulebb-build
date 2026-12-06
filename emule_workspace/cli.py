@@ -3457,6 +3457,36 @@ def verify_rust_windows_x86_package(*, release_dir: Path, smoke_report: Path, re
     click.echo(json.dumps(evidence, indent=2))
 
 
+@main.command("stage-rust-windows-x86-distribution-ci")
+@click.option("--base-release-dir", required=True, type=click.Path(path_type=Path, exists=True, file_okay=False))
+@click.option("--base-manifest-sha256", required=True)
+@click.option("--package-dir", required=True, type=click.Path(path_type=Path, exists=True, file_okay=False))
+@click.option("--smoke-report", required=True, type=click.Path(path_type=Path, exists=True, dir_okay=False))
+@click.option("--qualified-dir", required=True, type=click.Path(path_type=Path, file_okay=False))
+@click.option("--release-version", required=True)
+@click.option("--source-sha", required=True)
+@click.option("--validator-build-sha", required=True)
+def stage_rust_windows_x86_distribution_ci(*, base_release_dir: Path, base_manifest_sha256: str,
+                                           package_dir: Path, smoke_report: Path, qualified_dir: Path,
+                                           release_version: str, source_sha: str, validator_build_sha: str) -> None:
+    """Qualify the current Actions run's Windows x86 package with a native guest receipt."""
+    from .release import _emulebb_rust_artifact_origin
+    from .release_candidate import DISTRIBUTION_ARTIFACT_PREFIX, write_qualified_windows_x86
+
+    try:
+        origin = _emulebb_rust_artifact_origin()
+        if origin["origin"] != "github-actions":
+            raise RuntimeError("Windows x86 Nightly staging requires the current GitHub Actions run")
+        path = write_qualified_windows_x86(
+            qualified_dir / (DISTRIBUTION_ARTIFACT_PREFIX + "windows-x86"),
+            base_release_dir, package_dir, smoke_report, version=release_version, source=source_sha,
+            digest=base_manifest_sha256, workflow=origin["workflow"], validator_build_sha=validator_build_sha,
+        )
+    except (OSError, ValueError, RuntimeError) as error:
+        raise click.ClickException(str(error)) from error
+    click.echo(path)
+
+
 @main.command("create-release-pr")
 @_common_options
 @click.option("--repository", required=True, help="Repository in the registered Rust release workstream.")

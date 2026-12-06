@@ -8,6 +8,7 @@ from zipfile import ZipFile
 import pytest
 
 from emule_workspace import nas_distribution as nas
+from emule_workspace import release_candidate as candidate
 from emule_workspace.release import _sha256
 from emule_workspace.release_candidate import CANDIDATE_FORMAT_VERSION, SOURCE_NAMES, _distribution_evidence, _records
 
@@ -139,3 +140,104 @@ def test_nas_native_rejects_substituted_archive_before_starting_registry(nas_inp
     monkeypatch.setattr(nas, "_registry", lambda: pytest.fail("Unchecked archive reached the registry"))
     with pytest.raises(RuntimeError, match="archive differs"):
         nas.native(inputs, archives, tmp_path, "arm64", tmp_path / "report.json", args)
+
+
+@pytest.fixture
+def gluetun_inputs(nas_inputs, tmp_path, monkeypatch):
+    args, context, nas_stage, reports = nas_inputs
+    old_core = nas_stage / "core"
+    core = tmp_path / "debian-base"
+    core.mkdir()
+    digest, metadata, security = nas._oci_members(args.version, "debian")
+    alpine_digest, *alpine_sidecars = nas._oci_members(args.version)
+    (core / digest).write_bytes((old_core / alpine_digest).read_bytes())
+    for name, original in zip((metadata, security), alpine_sidecars, strict=True):
+        document = json.loads((old_core / original).read_text(encoding="utf-8"))
+        document.update(variant="debian", archive=metadata.removesuffix(".manifest.json"))
+        save(core / name, document)
+    base_name = f"{context.stem}-candidate-manifest.json"
+    base = json.loads((old_core / base_name).read_text(encoding="utf-8"))
+    identity = {**base["images"]["alpine"], "archive": metadata.removesuffix(".manifest.json")}
+    base.update(images={"debian": identity}, artifacts=_records(core, {digest, metadata, security}))
+    save(core / base_name, base)
+    args.base_digest = _sha256(core / base_name)
+    args.rust_repo = tmp_path / "synthetic-rust"
+    source = args.rust_repo / "packaging/docker"
+    source.mkdir(parents=True)
+    (source / nas.DEBIAN_TEMPLATES["gluetun"]).write_text("services: {}\n", encoding="utf-8")
+    (source / "SETUP.md").write_text("Synthetic setup\n", encoding="utf-8")
+    monkeypatch.setattr(candidate, "_checked_checkout", lambda path, *_args, **_kwargs: path)
+    inputs = tmp_path / "gluetun-inputs"
+    nas.stage(core, inputs, args, "gluetun")
+    bundle = inputs / f"{context.stem}-gluetun-compose.zip"
+    image = f"{nas.PUBLIC_REPOSITORY}@{identity['ociManifestDigest']}"
+    templates = nas._compose_zip(bundle, args.version, image, "gluetun")
+    for arch in nas.ARCHITECTURES:
+        platform = f"linux/{arch}"
+        directory = reports / f"emulebb-rust-gluetun-native-{arch}"
+        directory.mkdir()
+        filename = f"{context.stem}-distribution-gluetun-{arch}-smoke.json"
+        old = reports / f"emulebb-rust-nas-native-{arch}" / f"{context.stem}-distribution-nas-{arch}-smoke.json"
+        proof = json.loads(old.read_text(encoding="utf-8"))
+        proof.update({
+            "schema": "emulebb.rust.gluetun-controlled-smoke/1", "gluetunImage": nas.GLUETUN_IMAGE,
+            "compatibilityOnly": False, "freshProfileSettings": True,
+            "baseCandidateManifestSha256": args.base_digest, "bundleSha256": _sha256(bundle),
+            "composeSha256": {name: hashlib.sha256(data).hexdigest() for name, data in templates.items()},
+            "appVersion": context.version, "appSourceRevision": args.source, "appBuild": "release",
+            "appPlatform": "x64" if arch == "amd64" else "arm64", "authenticatedStatus": 200,
+            "webui": True, "serviceHealthGate": True, "tunnelTraffic": True,
+            "tunnelIsolation": True, "tunnelRecovery": True,
+        })
+        save(directory / filename, proof)
+        selected = json.loads((inputs / f"gluetun-provider-authority-{arch}.json").read_text(encoding="utf-8"))
+        assert selected == {
+            "schema": "emulebb.rust.gluetun-provider-authority/1", "releaseVersion": context.version,
+            "provider": "hide.me", "transport": "openvpn", "dnsEndpoint": "9.9.9.9:53",
+            "sourceSha": args.source, "platform": platform, "image": image, "gluetunImage": nas.GLUETUN_IMAGE,
+            "imageConfigDigest": identity["platforms"][platform]["configDigest"],
+            "baseCandidateManifestSha256": args.base_digest, "bundleSha256": _sha256(bundle),
+            "archiveSha256": identity["archiveSha256"],
+            "composeSha256": hashlib.sha256(templates["compose.gluetun.example.yaml"]).hexdigest(),
+        }
+    authority = json.loads((inputs / "gluetun-provider-authority-amd64.json").read_text(encoding="utf-8"))
+    provider = tmp_path / "sanitized-provider.json"
+    save(provider, {**authority, "schema": "emulebb.rust.gluetun-provider-smoke/1", "status": "passed",
+                    "offTunnelPacketCount": 0, "checks": {"authenticatedRestAndWebui": True, "freshProfileDns": True,
+                    "routedTraffic": True, "tunnelIsolation": True, "tunnelRecovery": True, "cleanTeardown": True}})
+    args.provider_proof = provider
+    return args, context, inputs, reports
+
+
+@pytest.mark.parametrize("fault", [None, "missing-provider", "wrong-dns", "private-field", "wrong-base",
+                                    "wrong-config", "off-tunnel-traffic", "missing-arm64", "foreign-run"])
+def test_gluetun_publication_requires_controlled_and_sanitized_provider_proofs(gluetun_inputs, tmp_path, fault):
+    args, context, inputs, reports = gluetun_inputs
+    provider = json.loads(args.provider_proof.read_text(encoding="utf-8"))
+    arm64 = reports / "emulebb-rust-gluetun-native-arm64" / f"{context.stem}-distribution-gluetun-arm64-smoke.json"
+    if fault == "missing-arm64":
+        arm64.unlink()
+    elif fault == "foreign-run":
+        foreign = json.loads(arm64.read_text(encoding="utf-8"))
+        foreign["workflow"]["runId"] = "435"
+        save(arm64, foreign)
+    elif fault == "missing-provider":
+        args.provider_proof = None
+    else:
+        change = {
+            "wrong-dns": {"dnsEndpoint": "1.1.1.1:53"}, "private-field": {"endpoint": "private"},
+            "wrong-base": {"baseCandidateManifestSha256": "f" * 64},
+            "wrong-config": {"imageConfigDigest": "sha256:" + "e" * 64},
+            "off-tunnel-traffic": {"offTunnelPacketCount": 1},
+        }.get(fault, {})
+        save(args.provider_proof, {**provider, **change})
+    output = tmp_path / "qualified-gluetun"
+    if fault:
+        with pytest.raises(RuntimeError):
+            nas.seal(inputs, reports, output, args, "gluetun")
+        return
+    nas.seal(inputs, reports, output, args, "gluetun")
+    _, included = _distribution_evidence(output, inputs / "core", context, "gluetun",
+                                         base_manifest_sha256=args.base_digest)
+    assert included == {path.name for path in output.iterdir()}
+    assert len(included) == 5

@@ -39,6 +39,12 @@ TEMPLATES = ("compose.yaml", "compose.read-only-share.yaml")
 DEBIAN_TEMPLATES = {"compose": "compose.example.yaml", "gluetun": "compose.gluetun.example.yaml"}
 BUNDLE_SUFFIXES = {"nas": "nas-compose", "compose": "compose", "gluetun": "gluetun-compose"}
 GLUETUN_IMAGE = "qmcgaw/gluetun:v3.41.3@sha256:fa19cc76b2af13d57a8d3dc3066f2ada061b1c761b8aecf989b3877c0486e027"
+GLUETUN_PROVIDER_AUTHORITY = "emulebb.rust.gluetun-provider-authority/1"
+GLUETUN_PROVIDER_PROOF = "emulebb.rust.gluetun-provider-smoke/1"
+GLUETUN_PROVIDER_CHECKS = (
+    "authenticatedRestAndWebui", "freshProfileDns", "routedTraffic",
+    "tunnelIsolation", "tunnelRecovery", "cleanTeardown",
+)
 
 
 def _oci_members(version: str, variant: str = "alpine") -> tuple[str, str, str]:
@@ -200,6 +206,33 @@ def _verify_native(root: Path, context: CandidateContext, arch: str, identity: d
         raise RuntimeError(f"{name} requires both restart and replacement")
 
 
+def _provider_authority(context: CandidateContext, identity: dict, bundle: Path, templates: dict[str, bytes],
+                        base_digest: str, platform: str) -> dict:
+    return {
+        "schema": GLUETUN_PROVIDER_AUTHORITY, "provider": "hide.me", "transport": "openvpn",
+        "releaseVersion": context.version, "sourceSha": context.source["emulebbRust"], "platform": platform,
+        "baseCandidateManifestSha256": base_digest, "bundleSha256": _sha256(bundle),
+        "archiveSha256": identity["archiveSha256"],
+        "composeSha256": hashlib.sha256(templates[DEBIAN_TEMPLATES["gluetun"]]).hexdigest(),
+        "image": f"{PUBLIC_REPOSITORY}@{identity['ociManifestDigest']}",
+        "imageConfigDigest": identity["platforms"][platform]["configDigest"],
+        "gluetunImage": GLUETUN_IMAGE, "dnsEndpoint": "9.9.9.9:53",
+    }
+
+
+def _verify_provider(path: Path, context: CandidateContext, identity: dict, bundle: Path,
+                     templates: dict[str, bytes], base_digest: str) -> None:
+    report = _read(_regular_artifact(path.parent, path.name))
+    platform = report.get("platform")
+    if not isinstance(platform, str) or platform not in identity["platforms"]:
+        raise RuntimeError("Gluetun provider receipt requires a qualified Debian CPU and OCI config")
+    expected = _provider_authority(context, identity, bundle, templates, base_digest, platform)
+    expected.update(schema=GLUETUN_PROVIDER_PROOF, status="passed", offTunnelPacketCount=0,
+                    checks=dict.fromkeys(GLUETUN_PROVIDER_CHECKS, True))
+    # Exact allowlist equality keeps private paths, endpoints, packet data and logs out of release assets.
+    _same(report, expected, "Sanitized Gluetun provider receipt")
+
+
 def verify_nas_distribution(root: Path, core: Path, context: CandidateContext, *,
                             base_manifest_sha256: str | None = None, lane: str = "nas") -> None:
     """Verify public Compose bytes and their exact native lifecycle and mirror receipts."""
@@ -214,12 +247,15 @@ def verify_nas_distribution(root: Path, core: Path, context: CandidateContext, *
     templates = _compose_zip(bundle, context.version, image, lane)
     for arch in ARCHITECTURES:
         _verify_native(root, context, arch, identity, bundle, templates, base_digest, lane)
+    if lane == "gluetun":
+        _verify_provider(root / f"{context.stem}-distribution-gluetun-provider-smoke.json",
+                         context, identity, bundle, templates, base_digest)
 
 
 def stage(base: Path, destination: Path, args: argparse.Namespace, lane: str = "nas") -> None:
     """Copy only exact base identity files and the public bundle into the job inputs."""
     variant = "debian" if lane in DEBIAN_TEMPLATES else "alpine"
-    context, _ = _base_inputs(base, args, variant)
+    context, identity = _base_inputs(base, args, variant)
     destination.mkdir()
     core = destination / "core"
     core.mkdir()
@@ -232,6 +268,14 @@ def stage(base: Path, destination: Path, args: argparse.Namespace, lane: str = "
         )
         name = f"{context.stem}-{BUNDLE_SUFFIXES[lane]}.zip"
         shutil.copyfile(_regular_artifact(package, name), destination / name)
+    if lane == "gluetun":
+        bundle = destination / name
+        image = f"{PUBLIC_REPOSITORY}@{identity['ociManifestDigest']}"
+        templates = _compose_zip(bundle, context.version, image, lane)
+        for arch in ARCHITECTURES:
+            data = _provider_authority(context, identity, bundle, templates, args.base_digest, f"linux/{arch}")
+            (destination / f"gluetun-provider-authority-{arch}.json").write_text(
+                json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
 def _command(*arguments: str, timeout: int = 120) -> str:
@@ -331,17 +375,27 @@ def native(inputs: Path, archives: Path, harness: Path, arch: str, report: Path,
 
 def seal(inputs: Path, reports: Path, destination: Path, args: argparse.Namespace, lane: str = "nas") -> None:
     """Retain the ZIP and both exact native receipts in one public admission envelope."""
-    if lane == "gluetun":
+    provider = getattr(args, "provider_proof", None)
+    if lane == "gluetun" and provider is None:
         raise RuntimeError("Gluetun sealing requires a separately admitted provider receipt")
-    variant = "debian" if lane == "compose" else "alpine"
+    variant = "debian" if lane in DEBIAN_TEMPLATES else "alpine"
     context, identity = _base_inputs(inputs / "core", args, variant)
-    destination.mkdir(parents=True)
     bundle = f"{context.stem}-{BUNDLE_SUFFIXES[lane]}.zip"
+    if lane == "gluetun":
+        image = f"{PUBLIC_REPOSITORY}@{identity['ociManifestDigest']}"
+        path = _regular_artifact(inputs, bundle)
+        templates = _compose_zip(path, context.version, image, lane)
+        _verify_provider(provider, context, identity, path, templates, args.base_digest)
+    destination.mkdir(parents=True)
     shutil.copyfile(_regular_artifact(inputs, bundle), destination / bundle)
     names = {bundle}
     for arch in ARCHITECTURES:
         name = f"{context.stem}-distribution-{lane}-{arch}-smoke.json"
         shutil.copyfile(_regular_artifact(reports / f"emulebb-rust-{lane}-native-{arch}", name), destination / name)
+        names.add(name)
+    if lane == "gluetun":
+        name = f"{context.stem}-distribution-gluetun-provider-smoke.json"
+        shutil.copyfile(_regular_artifact(provider.parent, provider.name), destination / name)
         names.add(name)
     envelope = {
         "schema": OPTIONAL_DISTRIBUTION_SCHEMA, "lane": lane, "version": context.version,
@@ -368,6 +422,8 @@ def main() -> int:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--archives", type=Path)
     parser.add_argument("--reports", type=Path)
+    parser.add_argument("--provider-proof", type=Path,
+                        help="Trusted sanitized real-provider receipt required to seal Gluetun.")
     parser.add_argument("--harness", type=Path)
     parser.add_argument("--arch", choices=ARCHITECTURES)
     parser.add_argument("--version", default=os.environ.get("RELEASE_VERSION"), required="RELEASE_VERSION" not in os.environ)
