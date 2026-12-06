@@ -53,7 +53,7 @@ from .evidence import build_heavy_evidence_index, print_heavy_evidence_index, wr
 from .config import WORKSPACE_OUTPUT_ROOT_ENV
 from .layout import build_ci_layout, load_layout
 from .linux_port_preflight import PORTS as GNU_LINUX_PORTS
-from .linux_port_preflight import PACKAGE_PORTS as GNU_LINUX_PACKAGE_PORTS
+from .linux_port_preflight import PORTS as GNU_LINUX_PACKAGE_PORTS
 from .local_hammer_campaign import invoke_local_hammer_campaign
 from .local_package_install import install_local_package
 from .locks import WORKSPACE_LOCK_TOKEN_ENV, WorkspaceLock

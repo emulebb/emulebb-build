@@ -56,25 +56,28 @@ def test_gnu_i686_elf_audit_enforces_bookworm_glibc_baseline(minimum):
         assert linux_port_preflight._audit_probe(audit, port) == minimum
 
 
-@pytest.mark.parametrize(("target", "machine", "order", "interpreter"), [
-    ("powerpc64le-unknown-linux-gnu", "PowerPC64", "little", "/lib64/ld64.so.2"),
-    ("s390x-unknown-linux-gnu", "IBM S/390", "big", "/lib/ld64.so.1"),
-    ("loongarch64-unknown-linux-gnu", "LoongArch", "little", "/lib64/ld-linux-loongarch-lp64d.so.1"),
+@pytest.mark.parametrize(("target", "machine", "order", "interpreter", "abi"), [
+    ("powerpc64le-unknown-linux-gnu", "PowerPC64", "little", "/lib64/ld64.so.2", "0x2, abiv2"),
+    ("s390x-unknown-linux-gnu", "IBM S/390", "big", "/lib/ld64.so.1", "0x0"),
+    ("loongarch64-unknown-linux-gnu", "LoongArch", "little", "/lib64/ld-linux-loongarch-lp64d.so.1",
+     "0x43, DOUBLE-FLOAT, OBJ-v1"),
 ])
-def test_screening_port_audit_checks_byte_order_and_loader(target, machine, order, interpreter):
+def test_gnu_port_audit_checks_byte_order_loader_and_abi(target, machine, order, interpreter, abi):
     port = linux_port_preflight.PORTS[target]
     audit = (
-        f"  Class: ELF64\n  Machine: {machine}\n  Data: 2's complement, {order} endian\n"
+        f"  Class: ELF64\n  Machine: {machine}\n  Data: 2's complement, {order} endian\n  Flags: {abi}\n"
         f"      [Requesting program interpreter: {interpreter}]\n"
         "  Name: GLIBC_2.34\n"
     )
-    assert target not in linux_port_preflight.PACKAGE_PORTS
     assert linux_port_preflight._audit_probe(audit, port) == "2.34"
     opposite = "big" if order == "little" else "little"
     with pytest.raises(RuntimeError, match="expected ELF Data"):
         linux_port_preflight._audit_probe(audit.replace(f"{order} endian", f"{opposite} endian"), port)
     with pytest.raises(RuntimeError, match="wrong GNU loader"):
         linux_port_preflight._audit_probe(audit.replace(interpreter, "/lib/unexpected.so"), port)
+    if port.abi_flag:
+        with pytest.raises(RuntimeError, match="ABI flags"):
+            linux_port_preflight._audit_probe(audit.replace(abi, "0x0"), port)
 
 
 @pytest.mark.parametrize("proof_ok,cleanup_ok", [(True, True), (False, True), (True, False)])

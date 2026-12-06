@@ -29,12 +29,12 @@ class LinuxPort:
     elf_class: str
     elf_machine: str
     interpreter: str
-    float_abi: str | None
+    abi_flag: str | None
     qemu_machine: str
     byte_order: str = "little"
 
 
-PACKAGE_PORTS = {
+PORTS = {
     "riscv64gc-unknown-linux-gnu": LinuxPort(
         "riscv64", "riscv64-linux-gnu", "riscv64", "trixie", "ELF64", "RISC-V",
         "/lib/ld-linux-riscv64-lp64d.so.1", "double-float ABI", "qemu-system-riscv64 -M virt"),
@@ -44,18 +44,15 @@ PACKAGE_PORTS = {
     "i686-unknown-linux-gnu": LinuxPort(
         "i686", "i686-linux-gnu", "i386", "bookworm", "ELF32", "Intel 80386",
         "/lib/ld-linux.so.2", None, "qemu-system-i386 -M pc"),
-}
-PORTS = {
-    **PACKAGE_PORTS,
     "powerpc64le-unknown-linux-gnu": LinuxPort(
         "ppc64le", "powerpc64le-linux-gnu", "ppc64el", "trixie", "ELF64", "PowerPC64",
-        "/lib64/ld64.so.2", None, "qemu-system-ppc64 -M pseries"),
+        "/lib64/ld64.so.2", "abiv2", "qemu-system-ppc64 -M pseries"),
     "s390x-unknown-linux-gnu": LinuxPort(
         "s390x", "s390x-linux-gnu", "s390x", "trixie", "ELF64", "IBM S/390",
         "/lib/ld64.so.1", None, "qemu-system-s390x -M s390-ccw-virtio", byte_order="big"),
     "loongarch64-unknown-linux-gnu": LinuxPort(
         "loong64", "loongarch64-linux-gnu", "loong64", "forky", "ELF64", "LoongArch",
-        "/lib64/ld-linux-loongarch-lp64d.so.1", None, "qemu-system-loongarch64 -M virt -cpu la464"),
+        "/lib64/ld-linux-loongarch-lp64d.so.1", "DOUBLE-FLOAT", "qemu-system-loongarch64 -M virt -cpu la464"),
 }
 TOOLCHAIN_BASES = {
     "trixie": "docker.io/library/rust:1.98.1-trixie@sha256:a8a5f0a1e5fe7dfe1d352591e4a1c7dd2c08fd70475cae872cf3458ba0df0546",
@@ -108,8 +105,8 @@ def _audit_probe(audit: str, port: LinuxPort) -> str:
         if re.search(rf"(?m)^\s*{field}:\s+{re.escape(expected)}\s*$", audit) is None:
             raise RuntimeError(f"Link probe lacks the expected ELF {field}: {expected}")
     if (f"[Requesting program interpreter: {port.interpreter}]" not in audit
-            or port.float_abi is not None and port.float_abi not in audit):
-        raise RuntimeError("Link probe has the wrong GNU loader or floating-point ABI")
+            or port.abi_flag is not None and port.abi_flag not in audit):
+        raise RuntimeError("Link probe has the wrong GNU loader or ABI flags")
     glibc_versions = re.findall(r"\bName: GLIBC_(\d+\.\d+(?:\.\d+)?)\b", audit)
     if not glibc_versions:
         raise RuntimeError("GNU link probe lacks glibc symbol requirements")
@@ -218,7 +215,7 @@ def preflight_linux_port(layout, *, target: str, build_dependencies: bool) -> Pa
 
 def package_linux_port(layout, *, target: str, version: str, expected_source_sha: str) -> Path:
     """Build the exact GNU port and produce a standard package manifest and SPDX SBOM."""
-    port = PACKAGE_PORTS[target]
+    port = PORTS[target]
     rust = layout.emulebb_rust_repo_root.resolve()
     output = layout.output_root.resolve()
     if output.is_relative_to(layout.emule_workspace_root.resolve()):
