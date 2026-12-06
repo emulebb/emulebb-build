@@ -1,10 +1,19 @@
 """Validate a read-only qualification plan."""
 
+import hashlib
+import json
 from types import SimpleNamespace
 
 import pytest
 
 from emule_workspace import workstream_readiness as plan
+from emule_workspace.build import (
+    ED2K_SERVER_BINARY,
+    ED2K_SERVER_FORK_URL,
+    ED2K_SERVER_LINUX_TARGET,
+    ED2K_SERVER_MANAGED_BUILD,
+    ED2K_SERVER_UPSTREAM_URL,
+)
 
 
 OPTIONS = SimpleNamespace(workspace_name="workspace", configuration="Release", platform="x64")
@@ -26,13 +35,63 @@ def test_queue_budget_and_missing_runtime_are_separate():
 def test_native_queue_requires_inherited_lan_input(monkeypatch):
     monkeypatch.delenv(plan.LAN_IP_ENV, raising=False)
     monkeypatch.delenv(plan.X_LOCAL_IP_ENV, raising=False)
-    result, = plan._queue([("native-sx2", 15)], "fix-one", OPTIONS, 420, {"regular"}, [])
+    result, = plan._queue([("native-sx2", 15)], "fix-one", OPTIONS, 420, {"diagnostics"}, [])
     assert not result["ready"] and "explicit LAN input" in result["blockers"][0]
     monkeypatch.setenv(plan.X_LOCAL_IP_ENV, "192.168.1.100")
     monkeypatch.setattr(plan, "query_ipv4_candidates",
                         lambda: [{"ip_address": "192.168.1.100", "address_state": "4"}])
-    result, = plan._queue([("native-sx2", 15)], "fix-one", OPTIONS, 420, {"regular"}, [])
+    result, = plan._queue([("native-sx2", 15)], "fix-one", OPTIONS, 420, {"diagnostics"}, [])
     assert result["ready"]
+
+def test_native_sx2_waits_for_diagnostics_and_current_managed_server(tmp_path, monkeypatch):
+    monkeypatch.setattr(plan, "_lan_problem", lambda **kwargs: None)
+    server = tmp_path / "tools" / "ed2k-server" / ED2K_SERVER_BINARY
+    tasks = plan.parse_queue(("stage-ed2k-server=10", "stage-diagnostics=15", "native-sx2=15"))
+    staged, _, sx2 = plan._queue(tasks, "fix-one", OPTIONS, 420, {"regular"}, [], server=server,
+                                 server_problem="Stale server receipt.", uses_managed_server_stage=True)
+    assert staged["ready"] and staged["command"][4:6] == ["build", "ed2k-server"]
+    assert sx2["blockers"] == [
+        "Wait for the earlier eD2K server staging task to pass.",
+        "Wait for the earlier diagnostics staging task to pass.",
+    ]
+    server_argument = sx2["command"].index("--ed2k-server-exe")
+    assert sx2["command"][server_argument + 1] == str(server)
+    *_, external = plan._queue(tasks, "fix-one", OPTIONS, 420, {"diagnostics"}, [], server=server,
+                               server_problem="Stale server receipt.")
+    assert external["blockers"] == ["Stale server receipt."]
+
+
+def test_managed_server_preview_checks_recorded_revisions_and_digest(tmp_path, monkeypatch):
+    layout = SimpleNamespace(output_root=tmp_path / "output", ed2k_server_repo_root=tmp_path / "source")
+    server = layout.output_root / "ed2k-server" / ED2K_SERVER_BINARY
+    server.parent.mkdir(parents=True)
+    server.write_bytes(b"staged-server")
+    fork, upstream = "a" * 40, "b" * 40
+    queries = {
+        ("rev-parse", "--verify", "refs/remotes/origin/HEAD^{commit}"): fork,
+        ("rev-parse", "--verify", "refs/remotes/upstream/HEAD^{commit}"): upstream,
+        ("merge-base", "--is-ancestor", upstream, fork): "",
+    }
+    monkeypatch.setattr(plan, "git", lambda path, *args: queries[args])
+    receipt = {
+        "schema": ED2K_SERVER_MANAGED_BUILD,
+        "sourceUrl": ED2K_SERVER_FORK_URL,
+        "sourceRevision": "c" * 40,
+        "upstreamUrl": ED2K_SERVER_UPSTREAM_URL,
+        "upstreamTip": upstream,
+        "target": ED2K_SERVER_LINUX_TARGET,
+        "binary": ED2K_SERVER_BINARY,
+        "builderRevision": "d" * 40,
+        "sha256": hashlib.sha256(server.read_bytes()).hexdigest(),
+    }
+    receipt_path = server.parent.parent / "build-receipt.json"
+    receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+    assert "does not match current sources" in plan._server_problem(layout, server)
+    receipt["sourceRevision"] = fork
+    receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+    assert plan._server_problem(layout, server) is None
+    server.write_bytes(b"different")
+    assert "binary digest differs" in plan._server_problem(layout, server)
 
 
 def test_readiness_reports_dirty_companion_without_changing_worktrees(tmp_path, monkeypatch):

@@ -20,6 +20,7 @@ from .workstreams import CORE_REPOSITORY_FIELDS, apply_workstream_layout, resolv
 
 _NATIVE_MATRIX = ("test", "live-e2e", "--suite", "multi-client-p2p-matrix", "--test-network", "lan")
 _NATIVE_BROWSE = ("test", "rust-native-peer-browse")
+_MATRIX_TASKS = {"native-lan", "native-sx2"}
 RESOURCE_TASKS = {
     f"resource-{tier}-{policy}": (library_files, policy, tier == "larger")
     for tier, library_files, policies in (
@@ -33,9 +34,10 @@ TASKS = {
     "stage-regular": (("build", "clients", "--client", "emulebb-rust"), None),
     "stage-diagnostics": (("build", "clients", "--client", "emulebb-rust", "--diagnostics"), None),
     "stage-amule": (("build", "clients", "--client", "amule"), None),
+    "stage-ed2k-server": (("build", "ed2k-server"), None),
     "rest-openapi": (("test", "rust-rest-openapi"), "regular"),
-    "native-lan": (_NATIVE_MATRIX, "regular"),
-    "native-sx2": ((*_NATIVE_MATRIX, "--multi-client-native-sx2", "both"), "regular"),
+    "native-lan": (_NATIVE_MATRIX, "diagnostics"),
+    "native-sx2": ((*_NATIVE_MATRIX, "--multi-client-native-sx2", "both"), "diagnostics"),
     "native-browse": (_NATIVE_BROWSE, "diagnostics"),
     "native-browse-automatic": ((*_NATIVE_BROWSE, "--automatic"), "diagnostics"),
     "native-browse-disconnected": ((*_NATIVE_BROWSE, "--disconnected"), "diagnostics"),
@@ -96,28 +98,30 @@ def _lan_problem(*, require_x_local_ip: bool = False) -> str | None:
 def _queue(tasks: list[tuple[str, int]], workstream: str, options, minutes: int,
            available: set[str], blockers: list[str], *, amule_problem: str | None = None,
            server: Path | None = None, archive: Path | None = None,
-           server_problem: str | None = None, archive_problem: str | None = None) -> list[dict]:
+           server_problem: str | None = None, archive_problem: str | None = None,
+           uses_managed_server_stage: bool = False) -> list[dict]:
     """Preview dependencies and the time budget without invoking a campaign."""
     queue = []
     elapsed = 0
     staged_in_plan = set()
-    lan_problem = _lan_problem() if any(task in {"native-lan", "native-sx2"} for task, _ in tasks) else None
+    lan_problem = _lan_problem() if any(task in _MATRIX_TASKS for task, _ in tasks) else None
     browse_lan_problem = (_lan_problem(require_x_local_ip=True)
                           if any(task.startswith("native-browse") for task, _ in tasks) else None)
     for task, estimate in tasks:
         command, required = TASKS[task]
         elapsed += estimate
         reasons = list(blockers)
-        if task in {"native-lan", "native-sx2"} and lan_problem:
+        if task in _MATRIX_TASKS and lan_problem:
             reasons.append(lan_problem)
         if task.startswith("native-") and amule_problem:
             reasons.append("Wait for the earlier aMule staging task to pass."
                            if "amule" in staged_in_plan else amule_problem)
-        if task.startswith("native-browse"):
-            if browse_lan_problem:
-                reasons.append(browse_lan_problem)
+        if task.startswith("native-browse") and browse_lan_problem:
+            reasons.append(browse_lan_problem)
+        if task.startswith("native-"):
             if server_problem:
-                reasons.append(server_problem)
+                reasons.append("Wait for the earlier eD2K server staging task to pass."
+                               if uses_managed_server_stage and "ed2k-server" in staged_in_plan else server_problem)
             if server is not None:
                 command = (*command, "--ed2k-server-exe", str(server))
         if task in RESOURCE_TASKS:
@@ -160,12 +164,24 @@ def _amule_stage_problem(layout) -> str | None:
     return "Stage aMule for the locally recorded official upstream revision."
 
 
-def _server_problem(output: Path, server: Path | None) -> str | None:
-    if server is None:
-        return "Supply --ed2k-server-exe for a staged managed server with its build receipt."
-    if (not server.is_relative_to(output.resolve()) or server.name != "ed2k-server" or server.parent.name != "bin"
-            or not server.is_file() or not (server.parent.parent / "build-receipt.json").is_file()):
+def _server_problem(layout, server: Path) -> str | None:
+    from .build import verify_managed_ed2k_server
+
+    output = layout.output_root.resolve()
+    receipt = (server.parent.parent / "build-receipt.json").resolve()
+    if not server.is_relative_to(output) or not receipt.is_relative_to(output):
         return "Select a staged managed ed2k-server under OUTPUT with a build receipt."
+    repo = layout.ed2k_server_repo_root
+    try:
+        fork_revision = git(repo, "rev-parse", "--verify", "refs/remotes/origin/HEAD^{commit}")
+        upstream_tip = git(repo, "rev-parse", "--verify", "refs/remotes/upstream/HEAD^{commit}")
+        git(repo, "merge-base", "--is-ancestor", upstream_tip, fork_revision)
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        return "The locally recorded eD2K fork and upstream revisions could not be verified."
+    try:
+        verify_managed_ed2k_server(server, fork_revision=fork_revision, upstream_tip=upstream_tip)
+    except (OSError, RuntimeError, ValueError) as error:
+        return str(error)
     return None
 
 
@@ -215,10 +231,16 @@ def readiness(layout, options, workstream_id: str, tasks: list[tuple[str, int]],
     runtime = inspect_stage(selected, target=target)
     available = {name for name, item in runtime["files"].items() if item}
     amule_problem = _amule_stage_problem(selected) if any(task.startswith("native-") for task, _ in tasks) else None
-    server = server.resolve() if server is not None else None
+    uses_managed_server_stage = False
+    server_problem = None
+    if any(task.startswith("native-") for task, _ in tasks):
+        from .build import ED2K_SERVER_BINARY, staged_ed2k_server_root
+
+        managed_stage = (staged_ed2k_server_root(selected) / ED2K_SERVER_BINARY).resolve()
+        server = server.resolve() if server is not None else managed_stage
+        uses_managed_server_stage = server == managed_stage
+        server_problem = _server_problem(selected, server)
     archive = archive.resolve() if archive is not None else None
-    server_problem = (_server_problem(selected.output_root, server)
-                      if any(task.startswith("native-browse") for task, _ in tasks) else None)
     archive_problem = (_archive_problem(selected, archive, dirty_sources=bool(blockers))
                        if any(task in RESOURCE_TASKS for task, _ in tasks) else None)
     lock = _lock_status(selected, options)
@@ -235,7 +257,8 @@ def readiness(layout, options, workstream_id: str, tasks: list[tuple[str, int]],
         "blockers": blockers,
         "queue": _queue(tasks, workstream_id, options, minutes, available, blockers,
                         amule_problem=amule_problem, server=server, server_problem=server_problem,
-                        archive=archive, archive_problem=archive_problem),
+                        archive=archive, archive_problem=archive_problem,
+                        uses_managed_server_stage=uses_managed_server_stage),
         "proofScope": "Local preview. The launch owners revalidate native clients, managed server and resource inputs.",
         "deliveryTools": {name: tool.report() for name, tool in tools.items()},
     }
