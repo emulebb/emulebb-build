@@ -196,9 +196,12 @@ def _sign(docker, *, base: list[str], image: str, scratch: Path, output: Path,
         forwarding = [argument for name in passwords for argument in ("--env", name)]
         tools = "/opt/android-tools/sdk/build-tools/" + tool_inputs()["assets"]["build-tools"]["version"]
         path = lambda item: "/output/" + item.relative_to(output).as_posix()
+        # WHY: Supported Android versions start at API 28. Preserve the audited ZIP layout
+        # and omit JAR signing entries so apksigcopier can reproduce the release signature.
         run_owned_container(docker, [*base, *mount, *forwarding, "--network", "none", image,
             tools + "/apksigner", "sign", "--ks", "/signing/release.keystore", "--ks-key-alias", alias,
             "--ks-pass", "env:" + passwords[0], "--key-pass", "env:" + passwords[1],
+            "--v1-signing-enabled", "false", "--alignment-preserved", "true",
             "--out", path(signed), path(unsigned)], report_root / "sign.log", timeout=120,
             environment=child)
         text = run_owned_container(docker, [*base, "--network", "none", image,

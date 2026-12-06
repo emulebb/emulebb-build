@@ -233,6 +233,8 @@ def test_signing_uses_env_references_and_always_removes_copied_key(tmp_path, mon
         assert "synthetic-key-secret" not in " ".join(arguments)
         if "sign" in arguments:
             assert "env:EMULEBB_ANDROID_KEYSTORE_PASSWORD" in arguments
+            assert arguments[arguments.index("--v1-signing-enabled") + 1] == "false"
+            assert arguments[arguments.index("--alignment-preserved") + 1] == "true"
             assert options["environment"]["EMULEBB_ANDROID_KEY_PASSWORD"] == "synthetic-key-secret"
         else:
             assert "environment" not in options
