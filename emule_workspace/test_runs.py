@@ -47,6 +47,7 @@ from .network_context import (
     validate_lan_ip,
 )
 from .process import find_tool, get_python_invocation, run_native
+from .rust_affected import affected_rust_packages
 from .rust_source_cache import ensure_rust_source_cache
 
 MATERIALIZED_ARR_SERVICE_WAIT_SECONDS = 120.0
@@ -1405,26 +1406,25 @@ def invoke_rust_release_package(
 def invoke_rust_unit_tests(
     layout: WorkspaceLayout, *, package: str | None = None, refresh_workspace_lock: bool = False,
     features: tuple[str, ...] = (), test_filter: str | None = None, nocapture: bool = False,
+    affected_since: str | None = None,
 ) -> None:
     """Run Rust tests with per-run scratch, preserving it only for diagnosis."""
     from uuid import uuid4
     from .storage import remove_storage_tree
     from .workstreams import _safe_path
 
-    args = ["cargo", "test", "--locked"]
-    if package:
-        args.extend(["-p", package])
-    else:
-        args.append("--workspace")
+    if affected_since is not None and (package is not None or refresh_workspace_lock):
+        raise ValueError("--affected-since cannot be combined with --package or --refresh-workspace-lock.")
+    extra_args = []
     if features:
-        args.append("--features=" + ",".join(features))
+        extra_args.append("--features=" + ",".join(features))
     if test_filter is not None or nocapture:
-        args.append("--")
+        extra_args.append("--")
         if nocapture:
-            args.append("--nocapture")
+            extra_args.append("--nocapture")
         if test_filter is not None:
             # Keep the filter literal and outside Cargo/libtest option parsing.
-            args.extend(["--", test_filter])
+            extra_args.extend(["--", test_filter])
     marker = None
     try:
         environment = dict(_workspace_env(layout))
@@ -1439,6 +1439,11 @@ def invoke_rust_unit_tests(
         environment.update(
             EMULEBB_RUST_TEST_SCRATCH=str(scratch), TEMP=str(scratch), TMP=str(scratch), TMPDIR=str(scratch),
         )
+        packages = (package,) if package else None
+        if affected_since is not None:
+            packages = affected_rust_packages(
+                layout.emulebb_rust_repo_root, affected_since, environment, features=features,
+            )
         if refresh_workspace_lock:
             # WHY: explicit authoring may add workspace crates or registry
             # dependencies. Workspace-only resolution retains unrelated pins;
@@ -1449,13 +1454,16 @@ def invoke_rust_unit_tests(
                 cwd=layout.emulebb_rust_repo_root,
                 env=environment,
             )
-        ensure_rust_source_cache(layout, prefetch=True)
-        run_native(
-            args,
-            label="eMuleBB Rust tests",
-            cwd=layout.emulebb_rust_repo_root,
-            env=environment,
-        )
+        if packages != ():
+            args = ["cargo", "test", "--locked"]
+            args.extend([argument for name in packages for argument in ("-p", name)] if packages else ["--workspace"])
+            ensure_rust_source_cache(layout, prefetch=True)
+            run_native(
+                [*args, *extra_args],
+                label="eMuleBB Rust tests",
+                cwd=layout.emulebb_rust_repo_root,
+                env=environment,
+            )
     except BaseException:
         if marker is not None:
             try:
