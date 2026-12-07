@@ -14,14 +14,14 @@ from .git import git_output
 from .linux_containers import LinuxDocker
 
 BUILDKIT_IMAGE = "docker.io/moby/buildkit:v0.34.2@sha256:c5f8862f52499773af85bc07695b2379ef08e8002352b0df2c4864c91d78dabe"
-IMAGE_VARIANTS = ("ubuntu", "alpine")
+IMAGE_VARIANTS = ("debian", "alpine")
 
 
 def image_recipe(variant: str) -> str:
     """Return the fixed recipe for a supported runtime/libc variant."""
     if variant not in IMAGE_VARIANTS:
-        raise ValueError("Expected ubuntu or alpine image variant")
-    return "Dockerfile" if variant == "ubuntu" else "Dockerfile.alpine"
+        raise ValueError("Expected debian or alpine image variant")
+    return "Dockerfile" if variant == "debian" else "Dockerfile.alpine"
 
 
 def image_prefix(version: str, variant: str) -> str:
@@ -33,12 +33,12 @@ def image_prefix(version: str, variant: str) -> str:
 def image_package_name(version: str, architecture: str, variant: str) -> str:
     """Select GNU DEBs or static musl archives for the requested runtime."""
     image_recipe(variant)
-    suffix = ".deb" if variant == "ubuntu" else "-musl.tar.zst"
+    suffix = ".deb" if variant == "debian" else "-musl.tar.zst"
     return f"emulebb-rust-v{version}-linux-{architecture}{suffix}"
 
 
 def verified_packages(rust_root: Path, assets: Path, version: str, architectures: tuple[str, ...],
-                      variant: str = "ubuntu") -> list[dict]:
+                      variant: str = "debian", *, package_builder_sha: str | None = None) -> list[dict]:
     """Require exact, clean source and matching payload/SBOM bytes for every CPU."""
     from .release import _sha256, _emulebb_rust_artifact_origin, _assert_emulebb_rust_hosted_artifact
 
@@ -48,6 +48,8 @@ def verified_packages(rust_root: Path, assets: Path, version: str, architectures
         raise RuntimeError("Image builds require a clean current Rust source checkout")
     source_sha = git_output(rust_root, "rev-parse", "HEAD").strip()
     hosted = _emulebb_rust_artifact_origin()["origin"] == "github-actions"
+    if hosted and (not isinstance(package_builder_sha, str) or re.fullmatch(r"[0-9a-f]{40}", package_builder_sha) is None):
+        raise RuntimeError("Hosted image builds require an explicit full package Builder revision")
     inputs = []
     for arch in architectures:
         name = image_package_name(version, arch, variant)
@@ -67,7 +69,7 @@ def verified_packages(rust_root: Path, assets: Path, version: str, architectures
             raise RuntimeError("Alpine image inputs require the matching static musl target")
         if hosted:
             _assert_emulebb_rust_hosted_artifact(data)
-            if data.get("source", {}).get("emulebbBuild", {}).get("commit") != git_output(Path(__file__).resolve().parents[1], "rev-parse", "HEAD").strip():
+            if data.get("source", {}).get("emulebbBuild", {}).get("commit") != package_builder_sha:
                 raise RuntimeError("Hosted image inputs must use the pinned current package builder")
         elif data.get("origin") != "local-development" or data.get("workflow") is not None:
             raise RuntimeError("Local image inputs require explicit local-development provenance")
@@ -98,7 +100,8 @@ def archive_digest(rust_root: Path, archive: Path, *, control_rust_root: Path | 
 
 def build_image(*, rust_root: Path, output_root: Path, assets_dir: Path, version: str, image: str,
                 architectures: tuple[str, ...] = ("amd64", "arm64"), wsl_distro: str = "Ubuntu",
-                control_rust_root: Path | None = None, variant: str = "ubuntu", use_ci_image_mirrors: bool = False) -> Path:
+                control_rust_root: Path | None = None, variant: str = "debian", use_ci_image_mirrors: bool = False,
+                package_builder_sha: str | None = None) -> Path:
     """Build an inventoried archive with fresh OS packages and an owned builder."""
     from .release import _is_release_version, _sha256, _emulebb_rust_artifact_origin
 
@@ -116,7 +119,8 @@ def build_image(*, rust_root: Path, output_root: Path, assets_dir: Path, version
     builder_sha = git_output(builder_root, "rev-parse", "HEAD").strip()
     builder_config = Path(__file__).parent / "release_assets/rust_images/buildkitd.toml"
     recipe = image_recipe(variant)
-    inputs = verified_packages(rust_root, assets_dir, version, architectures, variant)
+    inputs = verified_packages(rust_root, assets_dir, version, architectures, variant,
+                               package_builder_sha=package_builder_sha)
     context = output_root / "packages/build" / f"emulebb-rust-image-{variant}"
     if not context.resolve().is_relative_to(output_root):
         raise RuntimeError("Image context must remain below the operator output root")
@@ -179,7 +183,8 @@ def build_image(*, rust_root: Path, output_root: Path, assets_dir: Path, version
                 raise RuntimeError("Image builder returned without producing the candidate archive")
             # Recheck source and package bytes after the build; a clean HEAD move
             # or changed payload must not inherit the initial input identity.
-            if verified_packages(rust_root, assets_dir, version, architectures, variant) != inputs:
+            if verified_packages(rust_root, assets_dir, version, architectures, variant,
+                                 package_builder_sha=package_builder_sha) != inputs:
                 raise RuntimeError("Image package inputs changed during production")
             if (git_output(builder_root, "status", "--porcelain").strip()
                     or git_output(builder_root, "rev-parse", "HEAD").strip() != builder_sha):
@@ -225,7 +230,7 @@ def remove_smoke_resources(docker: LinuxDocker, owner: str) -> None:
             docker.run(*remove, *listing, capture=True, timeout=60)
 
 
-def collect_linux_packages(layout, *, version: str, architectures: tuple[str, ...], variant: str = "ubuntu") -> Path:
+def collect_linux_packages(layout, *, version: str, architectures: tuple[str, ...], variant: str = "debian") -> Path:
     """Collect verified local GNU or musl inputs for the selected image CPUs."""
     from .release import _is_release_version
 
@@ -238,7 +243,7 @@ def collect_linux_packages(layout, *, version: str, architectures: tuple[str, ..
     destination = root / f"image-inputs-{variant}"
     if not destination.resolve().is_relative_to(layout.output_root.resolve()):
         raise RuntimeError("Image inputs must remain below the operator output root")
-    libc = "gnu" if variant == "ubuntu" else "musl"
+    libc = "gnu" if variant == "debian" else "musl"
     verified = [(root / f"{libc}-{arch}", verified_packages(layout.emulebb_rust_repo_root, root / f"{libc}-{arch}", version, (arch,), variant))
                 for arch in architectures]
     destination.mkdir(parents=True, exist_ok=True)
@@ -252,7 +257,11 @@ def collect_linux_packages(layout, *, version: str, architectures: tuple[str, ..
 def verified_smoke_platforms(result: dict, *, manifest: dict, architectures: tuple[str, ...]) -> dict[str, dict]:
     """Require complete fresh lifecycle proof for the exact image and CPU set."""
     items = result.get("platforms")
-    if (result.get("schema") != "emulebb.rust.image-smoke/4" or result.get("status") != "passed"
+    variant = manifest["variant"]
+    schemas = {"emulebb.rust.image-smoke/5"}
+    if variant == "alpine":
+        schemas.add("emulebb.rust.image-smoke/4")
+    if (result.get("schema") not in schemas or result.get("status") != "passed"
             or result.get("image") != manifest["image"] or result.get("archiveSha256") != manifest["archiveSha256"]
             or not architectures or not isinstance(items, list) or not all(isinstance(item, dict) for item in items)
             or sorted(item.get("platform", "") for item in items) != sorted(f"linux/{arch}" for arch in architectures)):
@@ -265,12 +274,47 @@ def verified_smoke_platforms(result: dict, *, manifest: dict, architectures: tup
               "appVersion": manifest["version"], "appBuild": "release", "gracefulShutdown": True,
               "networkIsolation": "internal-bridge", "dns": "loopback-only"}
     for item in items:
-        expected = {**common, "appPlatform": "x64" if item["platform"] == "linux/amd64" else "arm64"}
+        arch = item["platform"].removeprefix("linux/")
+        expected = {**common, "appPlatform": "x64" if arch == "amd64" else "arm64"}
+        if result["schema"] == "emulebb.rust.image-smoke/5":
+            expected.update(imageVariant=variant, osPackageArchitecture=arch if variant == "debian" else
+                            {"amd64": "x86_64", "arm64": "aarch64"}[arch])
+        if variant == "debian":
+            expected["exposedPorts"] = ["20017/tcp", "20019/tcp", "20020/udp"]
         if (any(type(item.get(key)) is not type(value) or item[key] != value for key, value in expected.items())
                 or any(not isinstance(item.get(key), str) or re.fullmatch(r"sha256:[0-9a-f]{64}", item[key]) is None
                        for key in ("imageManifestDigest", "imageConfigDigest"))):
             raise RuntimeError("Fresh image smoke evidence is missing the running release, authentication or isolation contract")
+        if variant == "debian":
+            _verify_debian_runtime(item.get("debianRuntime"), arch)
     return {item["platform"]: item for item in items}
+
+
+def _verify_debian_runtime(runtime: object, architecture: str) -> None:
+    def glibc_version(value: object) -> tuple[int, ...]:
+        if not isinstance(value, str) or re.fullmatch(r"2\.[0-9]{1,2}(?:\.[0-9]{1,3})?", value) is None:
+            raise RuntimeError("Debian image smoke requires a numeric glibc version")
+        return tuple(map(int, value.split(".")))
+
+    if (not isinstance(runtime, dict) or runtime.get("distribution") != "debian" or runtime.get("versionId") != 13
+            or type(runtime.get("caCertificates")) is not int or runtime["caCertificates"] < 1
+            or not isinstance(runtime.get("caCertificatesSha256"), str)
+            or re.fullmatch(r"[0-9a-f]{64}", runtime["caCertificatesSha256"]) is None):
+        raise RuntimeError("Debian image smoke requires the Debian 13 CA trust store")
+    glibc = glibc_version(runtime.get("glibc"))
+    binaries = runtime.get("binaries")
+    if (glibc < (2, 41) or not isinstance(binaries, dict)
+            or binaries.keys() != {"emulebb-rust", "emulebb-profile-init"}):
+        raise RuntimeError("Debian image smoke requires the daemon and profile initializer on Debian 13 glibc")
+    machine = {"amd64": "Advanced Micro Devices X86-64", "arm64": "AArch64"}[architecture]
+    for proof in binaries.values():
+        if (not isinstance(proof, dict) or proof.get("elfMachine") != machine
+                or glibc_version(proof.get("minimumGlibc")) > glibc
+                or not isinstance(proof.get("linkedLibraries"), list) or "libc.so.6" not in proof["linkedLibraries"]
+                or any(not isinstance(name, str) or re.fullmatch(r"[A-Za-z0-9_.+-]+", name) is None
+                       for name in proof["linkedLibraries"])
+                or proof["linkedLibraries"] != sorted(set(proof["linkedLibraries"]))):
+            raise RuntimeError("Debian image smoke has inconsistent GNU ELF, glibc or library evidence")
 
 
 def smoke_image(layout, *, archive: Path, image: str, architectures: tuple[str, ...], wsl_distro: str = "Ubuntu") -> Path:

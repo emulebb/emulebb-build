@@ -412,12 +412,12 @@ def test_oci_receipt_requires_native_inventory_and_rechecks_the_retained_paths(t
     sha = "a" * 40
     native = {"releaseDirs": {"linux-x64": "native"}, "version": "1.2.3", "platforms": {}}
     native_dir = tmp_path / "native"
-    archive = tmp_path / "ubuntu.oci.tar"
-    proof = tmp_path / "ubuntu-amd64-security.json"
+    archive = tmp_path / "debian.oci.tar"
+    proof = tmp_path / "debian-amd64-security.json"
     archive.write_bytes(b"retained image")
     proof.write_bytes(b"retained smoke")
-    archives = (("ubuntu", archive),)
-    reports = (("ubuntu", "amd64", proof),)
+    archives = (("debian", archive),)
+    reports = (("debian", "amd64", proof),)
     monkeypatch.setattr(local, "_git", lambda *args: b"b" * 40)
     monkeypatch.setattr(local, "_check_inputs", lambda *args: {})
 
@@ -427,7 +427,7 @@ def test_oci_receipt_requires_native_inventory_and_rechecks_the_retained_paths(t
 
     def verify_oci(workspace, output, source, inputs, evidence, images, validations):
         assert (output, source, evidence, images, validations) == (tmp_path, sha, native, archives, reports)
-        return {"images": {"ubuntu": {"archive": archive.name, "archiveSha256": local._file_sha256(archive),
+        return {"images": {"debian": {"archive": archive.name, "archiveSha256": local._file_sha256(archive),
                 "reports": {"amd64": {"path": proof.name, "sha256": local._file_sha256(proof)}}}}}
 
     monkeypatch.setattr(local, "qualify_native_release_packages", verify_native)

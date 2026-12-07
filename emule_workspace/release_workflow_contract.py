@@ -13,6 +13,7 @@ NATIVE_CODE = {
     ".ci/emulebb-libpcpnatpmp": ("emulebb-libpcpnatpmp", "PCPNATPMP_REF"),
 }
 PRODUCER = ("emulebb-build", "EMULEBB_BUILD_REF")
+OCI_PRODUCER = ("emulebb-build", "EMULEBB_OCI_BUILD_REF")
 VALIDATOR = ("emulebb-build", "EMULEBB_RELEASE_VALIDATOR_REF")
 APK_BUILDER = ("emulebb-build", "EMULEBB_APK_BUILD_REF")
 HARNESS = ("emulebb-build-tests", "EMULEBB_BUILD_TESTS_REF")
@@ -44,6 +45,12 @@ APK_PREFLIGHT_ARGUMENTS = [
     "--validator-repo", ".ci/emulebb-release-validator", "--validator-sha", "$EMULEBB_RELEASE_VALIDATOR_REF",
 ]
 NATIVE = {**NATIVE_CODE, ".ci/emulebb-build": PRODUCER, ".ci/emulebb-tooling": TOOLING}
+WINDOWS_X86_CANDIDATE_JOB = "optional-windows-x86-package"
+WINDOWS_X86_CANDIDATE_CONDITION = (
+    "!inputs.android_api28_candidate && inputs.channel == 'nightly' && "
+    "needs.prepare.outputs.platform_profile == 'full' && "
+    "(inputs.publish || inputs.rehearse_optional_distributions)"
+)
 SMOKE = {".ci/emulebb-build-tests": HARNESS, ".ci/emulebb-tooling": TOOLING}
 APK = {**NATIVE, ".ci/emulebb-build": APK_BUILDER}
 PUBLICATION = {
@@ -114,27 +121,41 @@ def _condition(job: dict) -> str:
     return " ".join(job.get("if", "").strip().removeprefix("${{").removesuffix("}}").split())
 
 
-def _check_distribution_jobs(jobs: dict, validator: str | None, harness: str | None, errors: list[str]) -> None:
+def _check_distribution_jobs(jobs: dict, validator: str | None, harness: str | None, errors: list[str],
+                             *, split_oci: bool = False) -> None:
     producers = {
-        "optional-distributions": "rust-distribution-qualification",
-        "optional-nas": "rust-nas-candidate",
-        "optional-scoop": "release-scoop",
+        "optional-distributions": ("rust-distribution-qualification", None),
+        "optional-nas": ("rust-nas-candidate", None),
+        "optional-scoop": ("release-scoop", None),
     }
-    for name, workflow in producers.items():
+    if split_oci:
+        producers.update({
+            "optional-compose": ("rust-nas-candidate", "compose"),
+            "gluetun-controlled": ("rust-nas-candidate", "gluetun"),
+        })
+    for name, (workflow, distribution) in producers.items():
         job = jobs.get(name, {})
-        arguments = {**RELEASE_BASE_INPUTS, "builder_ref": validator}
+        # Split releases intentionally pin each reusable workflow independently
+        # of the validator. Its checkout must still use the same immutable SHA.
+        builder_ref = job.get("with", {}).get("builder_ref") if split_oci else validator
+        arguments = {**RELEASE_BASE_INPUTS, "builder_ref": builder_ref}
+        if distribution is not None:
+            arguments["distribution"] = distribution
         if name != "optional-distributions":
             arguments["harness_ref"] = harness
-        if (job.get("uses") != f"emulebb/emulebb-build/.github/workflows/{workflow}.yml@{validator}"
+        if (not re.fullmatch(r"[0-9a-f]{40}", str(builder_ref))
+                or job.get("uses") != f"emulebb/emulebb-build/.github/workflows/{workflow}.yml@{builder_ref}"
                 or job.get("with") != arguments or job.get("permissions") != {"actions": "read", "contents": "read"}
                 or set(job.get("needs", ())) != {"prepare", "assemble-candidate"}
                 or _condition(job) != ("!cancelled() && needs.assemble-candidate.result == 'success' && "
                                        "inputs.channel == 'nightly' && (inputs.publish || inputs.rehearse_optional_distributions)")):
             errors.append(f"{name}: require the trusted workflow and exact same-run base candidate")
     seal = jobs.get("seal-distributions", {})
+    gluetun = "needs.gluetun-controlled.result == 'success' && " if split_oci else ""
     if _condition(seal) != (f"!cancelled() && {_BASE_READY} && "
+                            f"{gluetun}"
                             "(inputs.rehearse_optional_distributions || (inputs.channel == 'nightly' && inputs.publish))"):
-        errors.append("seal-distributions: require successful base assembly and an eligible run")
+        errors.append("seal-distributions: require successful base assembly and applicable recovery on an eligible run")
     if seal.get("permissions") != {"actions": "read", "contents": "read"}:
         errors.append("seal-distributions: must be read-only")
 
@@ -180,12 +201,32 @@ def check_workflow(workflow: dict, *, require_apk_admission: bool = False,
         dependencies = {
             **REQUIRED_DEPENDENCIES,
             "android-apk-admission": {"prepare", "android-apk-package"},
+        }
+        admission_steps = jobs.get("android-apk-admission", {}).get("steps", ())
+        if any("--peer-payload" in step.get("run", "") for step in admission_steps):
+            dependencies["android-apk-admission"].add("android-package")
+        dependencies.update({
             "android-apk-qualification": REQUIRED_DEPENDENCIES["android-apk-qualification"] | {"android-apk-admission"},
             "assemble-candidate": REQUIRED_DEPENDENCIES["assemble-candidate"] | {"android-apk-admission"},
-        }
+        })
     errors = []
     events = workflow.get("on", workflow.get(True, {}))
     authorities = workflow.get("env", {})
+    split_oci = OCI_PRODUCER[1] in authorities
+    x86_candidate = jobs.get(WINDOWS_X86_CANDIDATE_JOB)
+    x86_producer = authorities.get(VALIDATOR[1])
+    if x86_candidate is not None:
+        if split_oci:
+            x86_producer = x86_candidate.get("env", {}).get(PRODUCER[1])
+        checkouts = {**checkouts, WINDOWS_X86_CANDIDATE_JOB: NATIVE}
+        dependencies = {**dependencies, WINDOWS_X86_CANDIDATE_JOB: {"prepare", "verify-source"}}
+        matrix = {"include": [{"os": "windows", "arch": "x86", "slug": "windows-x86", "runner": "windows-2025"}]}
+        if (not re.fullmatch(r"[0-9a-f]{40}", str(x86_producer))
+                or x86_candidate.get("env", {}).get(PRODUCER[1]) != x86_producer
+                or x86_candidate.get("env", {}).get("NATIVE_PAYLOAD_PREFIX") != "emulebb-rust-port-candidate"
+                or x86_candidate.get("strategy", {}).get("matrix") != matrix
+                or _condition(x86_candidate) != WINDOWS_X86_CANDIDATE_CONDITION):
+            errors.append(f"{WINDOWS_X86_CANDIDATE_JOB}: require the pinned distribution producer and isolated Windows x86 candidate")
     sealed = "seal-distributions" in jobs
     production_api28 = authorities.get("EMULEBB_APK_UNIVERSAL_API28") == PRODUCTION_API28
     api28 = "android_api28_candidate" in ((events.get("workflow_call") or {}).get("inputs") or {})
@@ -207,15 +248,29 @@ def check_workflow(workflow: dict, *, require_apk_admission: bool = False,
            for event in ("workflow_dispatch", "workflow_call")):
         assembly["optional-release-reader"] = OPTIONAL_READER
     checkouts = {**checkouts, "assemble-candidate": assembly}
+    if split_oci:
+        if not re.fullmatch(r"[0-9a-f]{40}", str(authorities[OCI_PRODUCER[1]])):
+            errors.append(f"release: expected immutable {OCI_PRODUCER[1]}")
+        for name in ("image-candidate", "image-native-validation"):
+            checkouts[name] = {**checkouts[name], ".ci/emulebb-build": OCI_PRODUCER}
+        for name in ("assemble-candidate", "publish-image", "publish-native"):
+            roles = dict(checkouts[name])
+            del roles["emulebb-image-build"]
+            roles["emulebb-native-build"] = PRODUCER
+            if name == "assemble-candidate":
+                roles["emulebb-oci-build"] = OCI_PRODUCER
+            checkouts[name] = roles
     if sealed:
         if not production_api28:
             errors.append("Sealed Nightly requires the production Android API 28 authority")
-        checkouts["seal-distributions"] = SEALED_CHECKOUTS
+        checkouts["seal-distributions"] = (checkouts["publish-image"] if split_oci else SEALED_CHECKOUTS)
+        required_lanes = {"optional-compose", "gluetun-controlled"} if split_oci else set()
         dependencies = {**dependencies,
                         "seal-distributions": {"prepare", "assemble-candidate", "optional-distributions",
-                                               "optional-fedora", "optional-nas", "optional-scoop"},
+                                               "optional-fedora", "optional-nas", "optional-scoop"} | required_lanes,
                         "publish-image": dependencies["publish-image"] | {"seal-distributions"}}
-        _check_distribution_jobs(jobs, authorities.get(VALIDATOR[1]), authorities.get(HARNESS[1]), errors)
+        _check_distribution_jobs(jobs, authorities.get(VALIDATOR[1]), authorities.get(HARNESS[1]), errors,
+                                 split_oci=split_oci)
     pin_names = {pin for roles in checkouts.values() for _, pin in roles.values()}
     for path in ASSEMBLY_CONDITIONS:
         if path not in assembly:
@@ -277,6 +332,10 @@ def check_workflow(workflow: dict, *, require_apk_admission: bool = False,
         for path in sorted(set(expected) - found):
             errors.append(f"{name}: missing {path} support checkout")
         shadowed = pin_names.intersection(chain(job.get("env", ()), *(step.get("env", ()) for step in steps)))
+        if (name == WINDOWS_X86_CANDIDATE_JOB and job.get("env", {}).get(PRODUCER[1]) == x86_producer
+                and re.fullmatch(r"[0-9a-f]{40}", str(x86_producer))
+                and not any(PRODUCER[1] in step.get("env", {}) for step in steps)):
+            shadowed.discard(PRODUCER[1])
         if shadowed:
             errors.append(f"{name}: shadows release pins {', '.join(sorted(shadowed))}")
 

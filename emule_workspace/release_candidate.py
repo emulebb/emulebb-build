@@ -3,17 +3,19 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+import hashlib
 import json
 from pathlib import Path
 import re
 import shutil
-from tempfile import NamedTemporaryFile
+from tempfile import NamedTemporaryFile, TemporaryDirectory
+from zipfile import BadZipFile
 
 from .image_security import TRIVY_IMAGE, _material_commits, _verify_spdx_architecture
 from .linux_containers import validate_elf_audit
 from .platform_profiles import PLATFORM_PROFILES, package_layout as platform_package_layout
-from .release import _is_release_version, _sha256, _sha256sums_text
-from .rust_images import image_package_name, image_prefix, verified_smoke_platforms
+from .release import _assert_emulebb_rust_package_contents, _is_release_version, _sha256, _sha256sums_text
+from .rust_images import IMAGE_VARIANTS, image_package_name, image_prefix, verified_smoke_platforms
 from . import android_package
 from .android_inputs import tool_inputs
 from .android_validation import MIN_API, PAGE_SIZE, TARGETS, SYSTEM_LIBRARIES, needed_libraries
@@ -42,14 +44,22 @@ _MUSL_RECIPE_HARNESS = "c9b3f413a18780e62d0f385d23d39d08528e509b"
 _FEDORA_ARCHITECTURES = {"x86_64": "amd64", "aarch64": "arm64"}
 _FEDORA_CHECKS = ("dnf-install", "authenticated-webui", "verified-transfer", "clean-shutdown", "remove-preserves-profile")
 _FEDORA_LANES = {f"fedora-{architecture}": architecture for architecture in _FEDORA_ARCHITECTURES}
-_SAME_RUN_CATALOGS = {"nas", "scoop"}
+_SAME_RUN_CATALOGS = {"nas", "scoop", "compose", "gluetun"}
 _SCOOP_NATIVE_CHECKS = ("install", "external-profile", "daemon-start", "authenticated-rest", "webui",
                         "graceful-stop", "remove-preserves-profile")
+_WINDOWS_X86_LANE = "windows-x86"
+_WINDOWS_X86_CHECKS = ("native-windows-10-x86", "authenticated-rest", "packaged-webui",
+                       "verified-transfer", "persistent-restart", "verified-parallel-transfers", "clean-shutdown")
 OPTIONAL_DISTRIBUTION_CHECKS = {
     "fedora": _FEDORA_CHECKS,
     **dict.fromkeys(_FEDORA_LANES, _FEDORA_CHECKS),
     "nas": ("compose-start", "authenticated-webui", "non-root", "read-only-share", "verified-transfer", "persistent-restart"),
+    "compose": ("compose-start", "authenticated-webui", "non-root", "read-only-share", "tcp-ed2k", "udp-kad",
+                "verified-transfer", "persistent-restart", "persistent-replacement"),
+    "gluetun": ("controlled-openvpn", "fresh-profile-dns", "authenticated-webui", "routed-traffic",
+                "tunnel-isolation", "tunnel-recovery", "real-provider"),
     "scoop": ("install", "external-profile", "daemon-start", "update", "rollback", "remove-preserves-profile"),
+    _WINDOWS_X86_LANE: _WINDOWS_X86_CHECKS,
     "openwrt": ("exact-firmware", "apk-install", "authenticated-webui", "lan-peers", "reboot", "remove-preserves-profile"),
     "openwrt-arm64": ("exact-firmware", "apk-install", "authenticated-webui", "lan-peers", "reboot", "remove-preserves-profile"),
     "macos-universal2": ("native-slice", "installed-app", "authenticated-webui", "clean-shutdown"),
@@ -59,10 +69,11 @@ OPTIONAL_DISTRIBUTION_CHECKS = {
 OPTIONAL_DISTRIBUTION_SCHEMA = "emulebb.rust.optional-distribution/1"
 DISTRIBUTION_ARTIFACT_PREFIX = "emulebb-rust-qualified-distro-"
 _DISTRIBUTION_HARNESS = {
-    "openwrt": "413979ce96d0b4187831fadc3a01b7b86f9b8559",
-    "openwrt-arm64": "413979ce96d0b4187831fadc3a01b7b86f9b8559",
+    "openwrt": "905eb395237430127ddb59e09189de3fdc93c88f",
+    "openwrt-arm64": "905eb395237430127ddb59e09189de3fdc93c88f",
     "macos-universal2": "c9b3f413a18780e62d0f385d23d39d08528e509b",
     **dict.fromkeys(_MUSL_RECIPE_DISTRIBUTIONS, _MUSL_RECIPE_HARNESS),
+    "arch-arm": "6f3a55575bba8bee3f14d0ae152d2ceeec9a92f1",
 }
 _NEW_DISTRIBUTIONS = frozenset(_DISTRIBUTION_HARNESS)
 _MUSL_RECIPE_GUEST_IMAGES = {
@@ -109,11 +120,14 @@ def _same(value: object, expected: object, label: str) -> None:
         raise RuntimeError(f"{label} does not match the exact bound evidence")
 
 
-def _read(path: Path) -> dict:
+def _read(path: Path, *, expected_sha256: str | None = None) -> dict:
     try:
         if path.stat().st_size > 32 * 1024 * 1024:
             raise RuntimeError(f"Release JSON exceeds the evidence limit: {path.name}")
-        return _object(json.loads(path.read_text(encoding="utf-8")), path.name)
+        raw = path.read_bytes()
+        if expected_sha256 is not None and hashlib.sha256(raw).hexdigest() != expected_sha256:
+            raise RuntimeError(f"Release evidence SHA-256 differs from its trusted pin: {path.name}")
+        return _object(json.loads(raw.decode("utf-8")), path.name)
     except (OSError, UnicodeError, json.JSONDecodeError) as error:
         raise RuntimeError(f"Cannot read release evidence: {path.name}") from error
 
@@ -150,6 +164,7 @@ class CandidateContext:
     apk_version_code: int | None = None
     producer_build_root: Path | None = None
     apk_universal_api28: bool = False
+    oci_builder_sha: str | None = None
 
     def checked(self) -> CandidateContext:
         if not isinstance(self.version, str) or not _is_release_version(self.version):
@@ -177,6 +192,8 @@ class CandidateContext:
         if self.release_validator_build_sha is not None and (
                 not isinstance(self.release_validator_build_sha, str) or SHA.fullmatch(self.release_validator_build_sha) is None):
             raise RuntimeError("Candidate reader requires an explicit full Build revision")
+        if self.oci_builder_sha is not None:
+            self.require_oci_builder_sha()
         if type(self.apk_universal_api28) is not bool:
             raise RuntimeError("APK API 28 selection must be explicit caller input")
         if self.apk_sources is None:
@@ -194,6 +211,11 @@ class CandidateContext:
                     or type(self.apk_version_code) is not int or not 1 <= self.apk_version_code <= 2_100_000_000):
                 raise RuntimeError("APK selection requires nightly/full scope, trusted signer, reader and Harness checkout")
         return self
+
+    def require_oci_builder_sha(self) -> str:
+        if not isinstance(self.oci_builder_sha, str) or SHA.fullmatch(self.oci_builder_sha) is None:
+            raise RuntimeError("Release candidate requires an explicit full OCI Builder revision")
+        return self.oci_builder_sha
 
     @property
     def stem(self) -> str:
@@ -214,6 +236,8 @@ def _authority_record(context: CandidateContext) -> dict:
     result = {}
     if context.release_validator_build_sha is not None:
         result["releaseValidatorBuild"] = context.release_validator_build_sha
+    if context.oci_builder_sha is not None:
+        result["ociBuilder"] = context.oci_builder_sha
     if context.apk_sources is not None:
         result.update(apkSources=context.apk_sources.record(), apkSignerSha256=context.apk_signer_sha256,
                       apkVersionCode=context.apk_version_code)
@@ -285,7 +309,7 @@ def public_names(context: CandidateContext) -> set[str]:
         names.add(f"{context.stem}-package-smoke-{platform}.json")
         for asset in assets:
             names.update((asset, asset + ".manifest.json", package_sbom(asset)))
-    for variant in ("ubuntu", "alpine"):
+    for variant in IMAGE_VARIANTS:
         names.update(image_public_names(context, variant))
     if context.channel == "nightly":
         for abi in TARGETS:
@@ -477,6 +501,10 @@ def _distribution_files(context: CandidateContext, lane: str) -> tuple[str, dict
         sidecars = {asset + suffix for _, asset in inputs.values()
                     for suffix in (".manifest.json", ".sbom.spdx.json")}
         sidecars.update(f"{stem}-distribution-fedora-{arch}-smoke.json" for arch in inputs)
+    elif lane == _WINDOWS_X86_LANE:
+        asset = f"{stem}-windows-x86.zip"
+        inputs = {"x86": (asset, asset)}
+        sidecars = {asset + ".manifest.json", package_sbom(asset), _distribution_smoke_name(context, lane, "x86")}
     elif lane in _NEW_DISTRIBUTIONS:
         if lane == "macos-universal2":
             asset = f"{stem}-macos-universal2.dmg"
@@ -493,10 +521,12 @@ def _distribution_files(context: CandidateContext, lane: str) -> tuple[str, dict
         sidecars = {asset + ".manifest.json", *(_distribution_smoke_name(context, lane, arch) for arch in inputs)}
         if lane.startswith("alpine-"):
             sidecars.add(_alpine_key_name(arch))
-    elif lane == "nas":
-        inputs = {arch: (f"{image_prefix(context.version, 'alpine')}-multiarch.oci.digest",
-                         f"{stem}-nas-compose.zip") for arch in ("amd64", "arm64")}
-        sidecars = set()
+    elif lane in {"nas", "compose", "gluetun"}:
+        variant = "alpine" if lane == "nas" else "debian"
+        suffix = {"nas": "nas-compose", "compose": "compose", "gluetun": "gluetun-compose"}[lane]
+        inputs = {arch: (f"{image_prefix(context.version, variant)}-multiarch.oci.digest",
+                         f"{stem}-{suffix}.zip") for arch in ("amd64", "arm64")}
+        sidecars = {f"{stem}-distribution-gluetun-provider-smoke.json"} if lane == "gluetun" else set()
     else:
         inputs = {arch: (f"{stem}-windows-{arch}.zip", f"{stem}-scoop.json")
                   for arch in ("x64", "arm64")}
@@ -721,8 +751,18 @@ def _verify_musl_recipe_distribution(root: Path, core: Path, context: CandidateC
                      "sbomSha256": sbom_digest, "sourceSha": source, "status": "passed",
                      "appVersion": context.version, "appChannel": context.channel, "appSourceRevision": source,
                      "appBuild": "release", "appPlatform": cpu, "packageManager": "apk" if recipe == "alpine" else "pacman",
-                     "unauthenticatedStatus": 401, "restStatus": True, "gracefulShutdown": True,
-                     "uninstallPreservedProfiles": 1}, name)
+                     "unauthenticatedStatus": 401, "restStatus": True, "gracefulShutdown": True}, name)
+    profiles = result.get("uninstallPreservedProfiles")
+    if lane == "arch-arm":
+        contract_digest = proof.get("openapiSha256")
+        if not isinstance(contract_digest, str) or HASH.fullmatch(contract_digest) is None:
+            raise RuntimeError(f"{name} is missing its Arch fixture contract digest")
+        if type(profiles) is not int or profiles < 17:
+            raise RuntimeError(f"{name} requires the leecher and all 16 seeder profiles preserved across uninstall")
+        _transfer(result.get("localDownload"), name)
+        _verify_parallel_package_lifecycle(result, f"{name} parallel lifecycle")
+    else:
+        _fields(result, {"uninstallPreservedProfiles": 1}, name)
     audit = _object(result.get("installedPackageAudit"), name)
     _fields(audit, {"distribution": distribution, "cpu": arch, "dynamicLibraries": []}, name)
     if recipe == "alpine":
@@ -785,8 +825,11 @@ def _distribution_evidence(root: Path, core: Path, context: CandidateContext, la
     receipt, inputs, files = _distribution_files(context, lane)
     data = _read(_regular_artifact(root, receipt))
     _hosted(data, context, f"{lane} distribution")
+    if lane == _WINDOWS_X86_LANE:
+        return _windows_x86_distribution_evidence(
+            root, context, data, receipt, files, base_manifest_sha256=base_manifest_sha256)
     catalog_base = data.get("baseCandidateManifestSha256")
-    same_run_catalog = lane in _SAME_RUN_CATALOGS and (
+    same_run_catalog = lane in {"compose", "gluetun"} or lane in _SAME_RUN_CATALOGS and (
         base_manifest_sha256 is not None or "baseCandidateManifestSha256" in data
     )
     required_checks = OPTIONAL_DISTRIBUTION_CHECKS[lane]
@@ -813,7 +856,8 @@ def _distribution_evidence(root: Path, core: Path, context: CandidateContext, la
         raise RuntimeError(f"{lane} distribution requires proof for its exact architecture inventory")
     for arch, (input_name, output_name) in inputs.items():
         input_path = _regular_artifact(core, input_name)
-        input_digest = input_path.read_text(encoding="ascii").strip() if lane == "nas" else _sha256(input_path)
+        input_digest = (input_path.read_text(encoding="ascii").strip()
+                        if lane in {"nas", "compose", "gluetun"} else _sha256(input_path))
         _fields(_object(checks[arch], f"{lane}/{arch} proof"), {
             "status": "passed", "inputDigest": input_digest,
             "assetSha256": _sha256(_regular_artifact(root, output_name)),
@@ -825,10 +869,10 @@ def _distribution_evidence(root: Path, core: Path, context: CandidateContext, la
             _verify_musl_recipe_distribution(root, core, context, lane, input_name, output_name, harness_sha)
         elif lane in _NEW_DISTRIBUTIONS:
             _verify_new_distribution(root, core, context, lane, arch, input_name, output_name, harness_sha)
-    if same_run_catalog and lane == "nas":
+    if same_run_catalog and lane in {"nas", "compose", "gluetun"}:
         from .nas_distribution import verify_nas_distribution
 
-        verify_nas_distribution(root, core, context, base_manifest_sha256=catalog_base)
+        verify_nas_distribution(root, core, context, base_manifest_sha256=catalog_base, lane=lane)
     if same_run_catalog and lane == "scoop":
         from .scoop_distribution import verify_scoop_distribution
 
@@ -914,7 +958,8 @@ def admit_optional_distributions(release_dir: Path, proof_dir: Path, context: Ca
         for lane in OPTIONAL_DISTRIBUTION_CHECKS:
             same_run_catalog = lane in _SAME_RUN_CATALOGS and base_manifest_sha256 is not None
             prefix = "emulebb-rust-qualified-" if lane in _FEDORA_LANES else (
-                DISTRIBUTION_ARTIFACT_PREFIX if lane in _NEW_DISTRIBUTIONS or same_run_catalog else ""
+                DISTRIBUTION_ARTIFACT_PREFIX if lane in _NEW_DISTRIBUTIONS or lane == _WINDOWS_X86_LANE
+                or same_run_catalog else ""
             )
             incoming = proof_dir / (prefix + lane)
             if not incoming.exists():
@@ -926,7 +971,8 @@ def admit_optional_distributions(release_dir: Path, proof_dir: Path, context: Ca
                 receipt, _, _ = _distribution_files(context, lane)
                 if (lane == "fedora" or lane in _FEDORA_LANES) and not (incoming / receipt).exists():
                     write_fedora_distribution_receipt(incoming, release_dir, context, lane=lane)
-                if lane in _NEW_DISTRIBUTIONS and base_manifest_sha256 is None:
+                if (lane in _NEW_DISTRIBUTIONS or lane in {"compose", "gluetun", _WINDOWS_X86_LANE}
+                        ) and base_manifest_sha256 is None:
                     raise RuntimeError("A separately verified base candidate digest is required")
                 _, names = _distribution_evidence(incoming, release_dir, context, lane,
                                                   base_manifest_sha256=base_manifest_sha256)
@@ -1071,12 +1117,15 @@ def _smoke_results(report: dict, name: str, platform: str, assets: tuple[str, ..
 def _validate_smoke_result(root: Path, result: dict, name: str, platform: str,
                            version: str, source_sha: str, metadata: dict) -> None:
     asset = result["asset"]
+    app_platform = "arm64" if "arm64" in platform else "x64"
+    if platform == "windows-x86":
+        app_platform = "x86"
     _fields(result, {
         "status": "passed", "assetSha256": metadata["sha256"],
         "packageManifestSha256": _sha256(root / (asset + ".manifest.json")),
         "sbomSha256": metadata["sbomSha256"], "sourceSha": source_sha,
         "appVersion": version, "appBuild": "release",
-        "appPlatform": "arm64" if "arm64" in platform else "x64",
+        "appPlatform": app_platform,
         "restStatus": True, "gracefulShutdown": True, "profile": "fresh-local-only",
     }, f"{name} {asset}")
     _positive(result.get("webuiAssets"), f"{name} WebUI asset count")
@@ -1111,6 +1160,174 @@ def verify_local_windows_package(root: Path, smoke: Path, *, version: str,
     result, = verify_local_native_packages(root, smoke, platform="windows-x64", version=version,
                                            source=source, channel=channel)
     return result
+
+
+def _verify_parallel_package_lifecycle(result: dict, label: str) -> None:
+    """Require the documented overlapping workload as well as the direct transfer."""
+    parallel = _object(result.get("parallelDownloads"), label)
+    _fields(parallel, {
+        "status": "passed", "jobs": 16, "sourcePeers": 16, "payloadBytesEach": 4 * 1024**2,
+        "snapshotCounts": {"completed": 17, "unfinished": 0},
+        "auxiliarySourceExitCodes": [0] * 15,
+    }, label)
+    peak = _object(parallel.get("sampledPeaks"), label).get("chargedActive")
+    samples = parallel.get("resourceSamples")
+    if type(peak) is not int or peak < 2 or type(samples) is not int or samples < 17:
+        raise RuntimeError(f"{label} did not observe concurrent downloads")
+    _fields(_object(parallel.get("qualificationScope"), label), {"realPayload": True}, label)
+    deliveries = parallel.get("deliveries")
+    if not isinstance(deliveries, list) or len(deliveries) != 16:
+        raise RuntimeError(f"{label} must verify all sixteen delivered payloads")
+
+    job_ids = {result["localDownload"]["jobId"]}
+    file_hashes: set[str] = set()
+    for row in deliveries:
+        delivery = _object(row, label)
+        _fields(delivery, {
+            "state": "completed", "completedBytes": 4 * 1024**2, "deliveredPathWithinIncoming": True,
+            "sharedFileRegistered": True,
+        }, label)
+        job = delivery.get("id")
+        file_hash = delivery.get("hash")
+        digest = delivery.get("deliveredSha256")
+        if (not isinstance(job, str) or re.fullmatch(r"[1-9][0-9]{0,18}", job) is None or job in job_ids
+                or not isinstance(file_hash, str) or re.fullmatch(r"[a-f0-9]{32}", file_hash) is None
+                or file_hash in file_hashes or not isinstance(digest, str) or HASH.fullmatch(digest) is None):
+            raise RuntimeError(f"{label} requires distinct jobs with verified eD2K and SHA-256 hashes")
+        job_ids.add(job)
+        file_hashes.add(file_hash)
+
+
+def verify_windows_x86_package(root: Path, smoke: Path, *, version: str, source: dict[str, str],
+                               channel: str, package_sha256: str, manifest_sha256: str,
+                               smoke_sha256: str, workflow: dict[str, str] | None = None) -> dict:
+    """Check an exact x86 package with an independently retained Windows 10 client smoke.
+
+    ``workflow`` selects the exact hosted package producer when supplied. The
+    separate guest receipt always represents local execution and is pinned by
+    its own digest. This verification does not add a platform to a candidate.
+    """
+    if (not isinstance(version, str) or not _is_release_version(version)
+            or not isinstance(source, dict) or set(source) != SOURCE_NAMES
+            or any(not isinstance(value, str) or SHA.fullmatch(value) is None for value in source.values())
+            or not isinstance(channel, str) or channel not in {"beta", "candidate", "nightly"}
+            or any(not isinstance(value, str) or HASH.fullmatch(value) is None
+                   for value in (package_sha256, manifest_sha256, smoke_sha256))):
+        raise RuntimeError("Windows x86 verification requires exact version, channel, source and SHA-256 pins")
+
+    platform = "windows-x86"
+    asset = f"emulebb-rust-v{version}-{platform}.zip"
+    package = _local_native_file(root / asset)
+    _local_native_file(root / package_sbom(asset))
+    manifest = _local_native_file(root / (asset + ".manifest.json"))
+    metadata = _read(manifest, expected_sha256=manifest_sha256)
+    _fields(metadata, {"sha256": package_sha256, "target": "i686-pc-windows-msvc"}, asset)
+    if workflow is None:
+        _fields(metadata, {"origin": "local-development", "workflow": None}, asset)
+    else:
+        if not isinstance(workflow, dict):
+            raise RuntimeError("Hosted Windows x86 verification requires an exact package producer workflow")
+        context = CandidateContext(version, channel, source, workflow).checked()
+        _hosted(metadata, context, asset)
+        _same(metadata["workflow"], workflow, f"{asset} producer workflow")
+    materials = {name: value for name, value in source.items() if name != "emulebbBuildTests"}
+    _validate_package(root, asset, platform, version, materials, metadata)
+    try:
+        _assert_emulebb_rust_package_contents(package, "x86", announce=False)
+    except (OSError, BadZipFile) as error:
+        raise RuntimeError("Windows x86 verification requires a valid package ZIP") from error
+
+    report = _read(_local_native_file(smoke), expected_sha256=smoke_sha256)
+    _fields(report, {"origin": "local-development", "workflow": None}, smoke.name)
+    result, = _smoke_results(report, smoke.name, platform, (asset,), source)
+    _fields(result, {"appChannel": channel, "appSourceRevision": source["emulebbRust"]}, smoke.name)
+    host = _object(report.get("windowsHost"), f"{smoke.name} Windows host")
+    expected_host = {"nativeMachine": 0x014C, "validatorProcessMachine": 0,
+                     "majorVersion": 10, "minorVersion": 0, "productType": 1}
+    build = host.get("build")
+    if set(host) != expected_host.keys() | {"build"} or type(build) is not int or not 10240 <= build < 22000:
+        raise RuntimeError("Windows x86 proof requires a native Windows 10 client build")
+    _fields(host, expected_host, "Native Windows 10 x86 client")
+    _validate_smoke_result(root, result, smoke.name, platform, version, source["emulebbRust"], metadata)
+    _verify_parallel_package_lifecycle(result, "Windows x86 parallel lifecycle")
+    return {
+        "asset": asset, "sha256": package_sha256, "packageManifestSha256": manifest_sha256,
+        "sbomSha256": metadata["sbomSha256"], "smokeSha256": smoke_sha256,
+        "version": version, "channel": channel, "sourceSha": source["emulebbRust"],
+        "harnessSha": source["emulebbBuildTests"], "origin": metadata["origin"], "workflow": metadata["workflow"],
+        "runtimeOrigin": report["origin"], "runtimeExecution": report["runtimeExecution"], "windowsHost": host,
+    }
+
+
+def _windows_x86_payload_proof(root: Path, context: CandidateContext) -> dict:
+    producer = context.release_validator_build_sha
+    if context.channel != "nightly" or context.platform_profile != "full" or producer is None:
+        raise RuntimeError("Windows x86 distribution requires full Nightly scope and the exact validator Builder pin")
+    asset = f"{context.stem}-windows-x86.zip"
+    smoke = _regular_artifact(root, _distribution_smoke_name(context, _WINDOWS_X86_LANE, "x86"))
+    manifest = _regular_artifact(root, asset + ".manifest.json")
+    metadata = _read(manifest)
+    _hosted(metadata, context, "Windows x86 package producer")
+    # The optional x86 build uses the release validator Builder revision.
+    source = {**context.source, "emulebbBuild": producer}
+    return verify_windows_x86_package(
+        root, smoke, version=context.version, source=source, channel=context.channel,
+        package_sha256=_sha256(_regular_artifact(root, asset)), manifest_sha256=_sha256(manifest),
+        smoke_sha256=_sha256(smoke), workflow=metadata["workflow"],
+    )
+
+
+def _windows_x86_distribution_evidence(root: Path, context: CandidateContext, data: dict,
+                                       receipt: str, files: set[str], *,
+                                       base_manifest_sha256: str | None) -> tuple[dict, set[str]]:
+    digest = data.get("baseCandidateManifestSha256")
+    if (not isinstance(digest, str) or HASH.fullmatch(digest) is None or
+            base_manifest_sha256 is not None and digest != base_manifest_sha256):
+        raise RuntimeError("Windows x86 distribution does not match the exact base candidate")
+    _fields(data, {
+        "schema": OPTIONAL_DISTRIBUTION_SCHEMA, "lane": _WINDOWS_X86_LANE, "version": context.version,
+        "sourceSha": context.source["emulebbRust"], "harnessSha": context.source["emulebbBuildTests"],
+    }, "Windows x86 distribution")
+    proof = _windows_x86_payload_proof(root, context)
+    expected = {
+        "status": "passed", "inputDigest": proof["sha256"], "assetSha256": proof["sha256"],
+        "checks": list(_WINDOWS_X86_CHECKS), "runtimeExecution": "native",
+    }
+    _same(data.get("platforms"), {"x86": expected}, "Windows x86 native platform proof")
+    records = [_record(_regular_artifact(root, name)) for name in sorted(files)]
+    _same(data.get("artifacts"), records, "Windows x86 distribution artifact inventory")
+    return {"receipt": receipt, "artifacts": records}, files | {receipt}
+
+
+def write_qualified_windows_x86(destination: Path, core: Path, package: Path, smoke: Path, *,
+                                version: str, source: str, digest: str, workflow: dict[str, str],
+                                validator_build_sha: str) -> Path:
+    """Stage same-run hosted Windows x86 bytes with the independently executed guest proof."""
+    base, _ = _base_distribution_context(core, version, source, digest, workflow)
+    context = replace(base, release_validator_build_sha=validator_build_sha).checked()
+    receipt, _, files = _distribution_files(context, _WINDOWS_X86_LANE)
+    smoke_name = _distribution_smoke_name(context, _WINDOWS_X86_LANE, "x86")
+    if destination.exists() or destination.is_symlink():
+        raise RuntimeError("Windows x86 qualified output must be new")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=destination.parent, prefix=".qualify-windows-x86-") as temporary:
+        staged = Path(temporary) / "bundle"
+        staged.mkdir()
+        for name in files - {smoke_name}:
+            shutil.copyfile(_regular_artifact(package, name), staged / name)
+        shutil.copyfile(_local_native_file(smoke), staged / smoke_name)
+        proof = _windows_x86_payload_proof(staged, context)
+        (staged / receipt).write_text(json.dumps({
+            "schema": OPTIONAL_DISTRIBUTION_SCHEMA, "lane": _WINDOWS_X86_LANE, "version": version,
+            "sourceSha": source, "harnessSha": context.source["emulebbBuildTests"],
+            "origin": "github-actions", "workflow": workflow, "baseCandidateManifestSha256": digest,
+            "platforms": {"x86": {"status": "passed", "inputDigest": proof["sha256"], "assetSha256": proof["sha256"],
+                                  "checks": list(_WINDOWS_X86_CHECKS), "runtimeExecution": "native"}},
+            "artifacts": _records(staged, files),
+        }, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        _inventory(staged, files | {receipt})
+        staged.rename(destination)
+    return destination / receipt
 
 
 def verify_local_native_packages(root: Path, smoke: Path, *, platform: str, version: str,
@@ -1156,8 +1373,9 @@ def _local_native_file(path: Path) -> Path:
 
 def _images(root: Path, archives: Path, context: CandidateContext,
             packages: dict[str, dict], archive_identity: ArchiveIdentity) -> dict:
+    oci_builder_sha = context.require_oci_builder_sha()
     images = {}
-    for variant in ("ubuntu", "alpine"):
+    for variant in IMAGE_VARIANTS:
         prefix = image_prefix(context.version, variant)
         archive_name = f"{prefix}-multiarch.oci.tar"
         archive = archives / archive_name
@@ -1182,7 +1400,7 @@ def _images(root: Path, archives: Path, context: CandidateContext,
             "version": context.version, "variant": variant,
             "image": f"ghcr.io/emulebb/emulebb-rust:{context.version}-{variant}",
             "sourceSha": context.source["emulebbRust"], "sourceDirty": False,
-            "builderSha": context.source["emulebbBuild"], "archiveSha256": archive_hash,
+            "builderSha": oci_builder_sha, "archiveSha256": archive_hash,
             "ociManifestDigest": digest,
         }
         _fields(metadata, {"schema": "emulebb.rust.image/2", **common,
@@ -1209,7 +1427,7 @@ def _images(root: Path, archives: Path, context: CandidateContext,
         summary_name = f"{prefix}-image-security.json"
         summary = _read(root / summary_name)
         assembly_attempt = _hosted(summary, context, summary_name)
-        proof_common = {**common, "validatorSha": context.source["emulebbBuild"],
+        proof_common = {**common, "validatorSha": oci_builder_sha,
                         "harnessSha": context.source["emulebbBuildTests"]}
         _fields(summary, {"schema": "emulebb.rust.image-security-set/1", "status": "passed",
                           "archive": archive_name, **proof_common}, summary_name)
@@ -1309,6 +1527,7 @@ def _original_context(saved: dict, context: CandidateContext) -> CandidateContex
     _fields(saved, {"formatVersion": CANDIDATE_FORMAT_VERSION, "releaseVersion": context.version,
                     "channel": context.channel, "platformProfile": context.platform_profile}, "Saved candidate")
     _same(saved.get("source"), context.source, "Saved candidate source")
+    _same(saved.get("ociBuilder"), context.require_oci_builder_sha(), "Saved candidate ociBuilder")
     for key in ("releaseValidatorBuild", "apkSources", "apkSignerSha256", "apkVersionCode"):
         _same(saved.get(key), _authority_record(context).get(key), "Saved candidate " + key)
     workflow = _object(saved.get("workflow"), "Saved candidate workflow")

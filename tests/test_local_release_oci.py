@@ -45,7 +45,7 @@ def _write_archive(path, identities, *, extra=None, attestation_config=b"{}"):
 
 
 @pytest.fixture
-def candidate(tmp_path, monkeypatch):
+def candidate(tmp_path, monkeypatch, image_runtime_fields):
     output = tmp_path / "out"
     rust, harness = tmp_path / "rust", tmp_path / "harness"
     source = {name: f"{index:040x}" for index, name in enumerate(sorted(local.SOURCE_NAMES), 1)}
@@ -113,7 +113,7 @@ def candidate(tmp_path, monkeypatch):
         archive = archives[variant] = output / f"{prefix}-multiarch.oci.tar"
         digest = archive_digests[archive] = _write_archive(archive, identities)
         archive_sha = _sha256(archive)
-        archive.with_suffix(".digest").write_bytes((digest + ("\r\n" if variant == "ubuntu" else "\n")).encode("ascii"))
+        archive.with_suffix(".digest").write_bytes((digest + ("\r\n" if variant == "debian" else "\n")).encode("ascii"))
         manifest = archive.with_name(archive.name + ".manifest.json")
         common = {"variant": variant, "image": f"local/emulebb-rust:{version}-{variant}", "version": version,
                   "sourceSha": source["emulebbRust"], "sourceDirty": False, "builderSha": source["emulebbBuild"],
@@ -129,14 +129,14 @@ def candidate(tmp_path, monkeypatch):
             identity = identities[platform]
             pinned = {"platform": platform, "imageManifestDigest": identity["manifestDigest"], "imageConfigDigest": identity["configDigest"]}
             smoke, sbom, vulnerabilities = (root / (cpu + suffix) for suffix in ("-smoke.json", ".sbom.spdx.json", ".vulnerabilities.txt"))
-            _save(smoke, {"schema": "emulebb.rust.image-smoke/4", "status": "passed", "image": common["image"],
-                          "archiveSha256": archive_sha, "platforms": [{**pinned, "firstRunProfile": True, "webui": True,
+            _save(smoke, {"schema": "emulebb.rust.image-smoke/5", "status": "passed", "image": common["image"],
+                          "archiveSha256": archive_sha, "platforms": [{**pinned, **image_runtime_fields(variant, arch), "firstRunProfile": True, "webui": True,
                           "uid": 1234, "gid": 1235, "daemonUid": 1234, "daemonGid": 1235, "configOwner": "1234:1235",
                           "incomingOwner": "1234:1235", "tempOwner": "1234:1235", "networkFixture": "saved-eth0-interface-before-s6",
                           "publishedPorts": 0, "restAuthentication": True, "authenticatedStatus": 200, "unauthenticatedStatus": 401,
                           "appVersion": version, "appBuild": "release", "appPlatform": "x64" if arch == "amd64" else "arm64",
                           "gracefulShutdown": True, "networkIsolation": "internal-bridge", "dns": "loopback-only"}]})
-            ecosystem, libc, cpu_name = ("deb", "libc6", arch) if variant == "ubuntu" else (
+            ecosystem, libc, cpu_name = ("deb", "libc6", arch) if variant == "debian" else (
                 "apk", "musl", "x86_64" if arch == "amd64" else "aarch64",
             )
             _save(sbom, {"spdxVersion": "SPDX-2.3", "packages": [{"name": libc, "externalRefs": [

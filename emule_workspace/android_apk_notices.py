@@ -29,7 +29,8 @@ def stage_source_license(source: Path, destination: Path) -> None:
     lower = content.lower()
     if len(content) < 64 or b"copyright" not in lower or not any(word in lower for word in (b"license", b"redistribution")):
         raise RuntimeError("Android source notice is not complete license text: " + destination.name)
-    destination.write_bytes(content)
+    # Git on Windows can check out upstream license text with CRLF.
+    destination.write_bytes(content.replace(b"\r\n", b"\n"))
 
 
 def stage_source_notices(rust: Path, mini: Path, pcp: Path, destination: Path) -> None:

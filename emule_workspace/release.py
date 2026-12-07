@@ -46,7 +46,7 @@ from .layout import AppVariant, WorkspaceLayout
 from .msbuild import env_override, invoke_msbuild_project
 from .python_runtime import download_verified
 
-PE_MACHINES = {"x64": 0x8664, "ARM64": 0xAA64}
+PE_MACHINES = {"x64": 0x8664, "ARM64": 0xAA64, "x86": 0x014C}
 APPIMAGE_RUNTIME_CONFIG = Path(__file__).parent / "release_assets/appimage/type2-runtime.json"
 STARTUP_DIAGNOSTICS_BINARY_MARKERS = (
     b"emulebb-diagnostics-startup.trace.json",
@@ -212,8 +212,7 @@ def create_emulebb_rust_package(
 
     if workspace_options.configuration != "Release":
         raise RuntimeError("package emulebb-rust requires --config Release.")
-    if workspace_options.platform not in ("x64", "ARM64"):
-        raise RuntimeError("package emulebb-rust supports --platform x64 or ARM64.")
+    target = rust_client_target(workspace_options.platform, target_os=package_options.target_os)
     if os.environ.get("GITHUB_ACTIONS") == "true" and package_options.skip_build:
         raise RuntimeError("GitHub Rust packages require a fresh build; staged local binaries cannot be promoted")
     if not _is_release_version(package_options.release_version):
@@ -228,6 +227,16 @@ def create_emulebb_rust_package(
         **({"prepared_image_receipt": package_options.prepared_image_receipt} if package_options.prepared_image_receipt else {}))
 
     if not package_options.skip_build:
+        release_environment = None
+        if package_options.target_os == "windows" and ".nightly." in package_options.release_version:
+            source = provenance["source"]["emulebbRust"]["commit"]
+            if not source.startswith(package_options.release_version.rsplit(".g", 1)[-1]):
+                raise RuntimeError("Windows Nightly version does not identify the current Rust source")
+            release_environment = {
+                "EMULEBB_RELEASE_VERSION": package_options.release_version,
+                "EMULEBB_RELEASE_CHANNEL": "nightly",
+                "EMULEBB_SOURCE_REVISION": source,
+            }
         session = BuildSession(
             layout=layout,
             options=workspace_options,
@@ -241,6 +250,7 @@ def create_emulebb_rust_package(
                 clean=package_options.clean,
                 diagnostics=False,
                 target_os=package_options.target_os,
+                release_environment=release_environment,
             )
         finally:
             session.write_recap()
@@ -266,7 +276,6 @@ def create_emulebb_rust_package(
     if staging_root.exists():
         shutil.rmtree(staging_root)
     package_root.mkdir(parents=True, exist_ok=True)
-    target = rust_client_target(workspace_options.platform, target_os=package_options.target_os)
     staged_bin = staged_emulebb_rust_root(layout, target) / "bin"
     from .rust_runtime_stage import stage_root as registered_stage_root, verify_stage
     if registered_stage_root(layout, target) is not None:
@@ -694,7 +703,9 @@ def _write_emulebb_rust_portable_archive(stage: Path, archive: Path) -> None:
             info = bundle.gettarinfo(str(path), path.relative_to(stage.parent).as_posix())
             info.uid = info.gid = info.mtime = 0
             info.uname = info.gname = ""
-            info.mode = 0o755 if path.is_dir() or path.name in {"emulebb-rust", "run-developer.sh"} else 0o644
+            info.mode = 0o755 if path.is_dir() or path.name in {
+                "emulebb-rust", "emulebb-profile-init", "run-developer.sh",
+            } else 0o644
             # WHY: --profile . also writes identities and metadata beside the
             # executable; private TOML mode alone cannot protect those files.
             if path == stage:
@@ -706,6 +717,35 @@ def _write_emulebb_rust_portable_archive(stage: Path, archive: Path) -> None:
                     bundle.addfile(info, source)
             else:
                 bundle.addfile(info)
+
+
+def _stage_emulebb_rust_linux_portable(
+    layout: WorkspaceLayout, *, rust_root: Path, stage: Path, executable: Path,
+    webui: Path, version: str, architecture: str, libc: str,
+) -> None:
+    """Stage the shared Linux portable archive layout."""
+    if not (webui / "index.html").is_file():
+        raise RuntimeError("Linux portable packaging requires built WebUI assets")
+    stage.mkdir(parents=True)
+    shutil.copy2(executable, stage / "emulebb-rust")
+    shutil.copy2(executable.with_name("emulebb-profile-init"), stage / "emulebb-profile-init")
+    shutil.copytree(webui, stage / "webui")
+    shutil.copy2(rust_root / "LICENSE", stage / "LICENSE")
+    _stage_emulebb_rust_bootstrap(rust_root, stage)
+    miniupnp, pcpnatpmp = _emulebb_rust_native_source_roots(layout)
+    notices = stage / "licenses"
+    notices.mkdir()
+    shutil.copy2(miniupnp / "miniupnpc/LICENSE", notices / "MiniUPnPc-LICENSE")
+    shutil.copy2(pcpnatpmp / "COPYING", notices / "libpcpnatpmp-COPYING")
+    shutil.copy2(layout.tooling_repo_root / "docs/products/emulebb-rust/RELEASE-SCOPE.md", stage / "RELEASE-SCOPE.md")
+    (stage / "README.txt").write_text(
+        f"eMuleBB Rust {version}, Linux {architecture} {libc}.\n"
+        "Run ./emulebb-rust: its executable directory is the default profile, independent of the shell working directory.\n"
+        "Use --profile <writable-directory> to select another profile; relative paths use the shell working directory.\n"
+        "Open http://127.0.0.1:20017/ and enter change_me_123change_me_123change_me_123.\n"
+        "Replace the shared starter key before exposing the API outside this computer.\n"
+        "The adjacent webui directory is required.\n"
+        "Linux kernel and CPU requirements still apply; TLS requires system CA certificates.\n", encoding="utf-8")
 
 
 def _stage_emulebb_rust_linux_tree(
@@ -1065,8 +1105,9 @@ def build_emulebb_rust_image_ci(
     output_root: Path,
     assets_dir: Path,
     version: str,
+    package_builder_sha: str,
     control_rust_root: Path | None = None,
-    variant: str = "ubuntu",
+    variant: str = "debian",
     use_ci_image_mirrors: bool = False,
 ) -> Path:
     """Build the verified candidate archive; GitHub owns all publication."""
@@ -1074,7 +1115,7 @@ def build_emulebb_rust_image_ci(
 
     return build_image(rust_root=rust_root, output_root=output_root, assets_dir=assets_dir,
                        version=version, image=f"ghcr.io/emulebb/emulebb-rust:{version}-{variant}",
-                       control_rust_root=control_rust_root, variant=variant,
+                       control_rust_root=control_rust_root, variant=variant, package_builder_sha=package_builder_sha,
                        **({"use_ci_image_mirrors": True} if use_ci_image_mirrors else {}))
 
 
@@ -1087,7 +1128,7 @@ def build_emulebb_rust_image_local(
     image: str,
     wsl_distro: str,
     architectures: tuple[str, ...] = ("amd64", "arm64"),
-    variant: str = "ubuntu",
+    variant: str = "debian",
 ) -> Path:
     """Build an inventoried local OCI archive through Linux or WSL Docker."""
     from .rust_images import build_image
@@ -1333,6 +1374,7 @@ def _build_emulebb_rust_manifest(
         "baseVersion": _emulebb_rust_workspace_version(rust_root),
         "tag": f"rust-v{package_options.release_version}",
         "platform": workspace_options.platform,
+        **({"target": rust_client_target("x86")} if workspace_options.platform == "x86" else {}),
         "configuration": workspace_options.configuration,
         "signed": False,
         "builtUtc": datetime.now(timezone.utc).isoformat(),
@@ -2557,7 +2599,7 @@ def _assert_release_package_contents(
     print(f"Package content check: {zip_path} ({len(entry_names)} entries, {len(language_dlls)} language DLLs)")
 
 
-def _assert_emulebb_rust_package_contents(zip_path: Path, platform: str = "x64") -> None:
+def _assert_emulebb_rust_package_contents(zip_path: Path, platform: str = "x64", *, announce: bool = True) -> None:
     """Checks the Rust package for required runtime files and forbidden UI artifacts."""
 
     with zipfile.ZipFile(zip_path, "r") as archive:
@@ -2593,7 +2635,8 @@ def _assert_emulebb_rust_package_contents(zip_path: Path, platform: str = "x64")
             platform,
             f"{EMULEBB_RUST_PACKAGE_ROOT_NAME}/emulebb-rust.exe",
         )
-    print(f"eMuleBB Rust package content check: {zip_path} ({len(entry_names)} entries)")
+    if announce:
+        print(f"eMuleBB Rust package content check: {zip_path} ({len(entry_names)} entries)")
 
 
 
@@ -2601,8 +2644,7 @@ def _assert_emulebb_rust_package_contents(zip_path: Path, platform: str = "x64")
 def _assert_pe_machine(path: Path, platform: str) -> None:
     """Checks that one PE file matches the selected package platform."""
 
-    if _pe_machine(path.read_bytes(), str(path)) != PE_MACHINES[platform]:
-        raise RuntimeError(f"PE architecture mismatch for {path}: expected {platform}.")
+    _assert_pe_machine_bytes(path.read_bytes(), platform, str(path))
 
 
 def _assert_release_binary_diagnostics(path: Path, flavor: ReleasePackageFlavorSpec) -> None:
@@ -2703,6 +2745,16 @@ def _assert_pe_machine_bytes(payload: bytes, platform: str, label: str) -> None:
     expected = PE_MACHINES[platform]
     if machine != expected:
         raise RuntimeError(f"PE architecture mismatch for {label}: got 0x{machine:04X}, expected {platform}.")
+    if platform == "x86":
+        pe_offset = struct.unpack_from("<I", payload, 0x3C)[0]
+        optional_header = pe_offset + 24
+        if pe_offset < 0x40 or len(payload) < optional_header:
+            raise RuntimeError(f"Invalid PE32 optional header for {label}.")
+        optional_size = struct.unpack_from("<H", payload, pe_offset + 20)[0]
+        # PE32 has 96 fixed bytes before the variable data directories.
+        if (optional_size < 96 or len(payload) < optional_header + optional_size
+                or struct.unpack_from("<H", payload, optional_header)[0] != 0x10B):
+            raise RuntimeError(f"Invalid PE32 optional header for {label}.")
 
 
 def _pe_machine(payload: bytes, label: str) -> int:

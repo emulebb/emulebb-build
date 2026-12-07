@@ -88,7 +88,7 @@ def test_managed_debug_smoke_rejects_changed_manifest_before_boot(tmp_path):
 
 @pytest.mark.parametrize("image,min_sdk,api,page_size,universal_tv", [
     ("apk37", 31, 37, 16384, False), ("min", 28, 28, 4096, False), ("min", 28, 28, 4096, True),
-    ("tv36", 28, 36, 4096, True),
+    ("tv36", 28, 36, 4096, True), ("x86-28", 28, 28, 4096, False),
 ])
 def test_managed_debug_smoke_selects_reviewed_emulator_and_manifest(
     tmp_path, monkeypatch, image, min_sdk, api, page_size, universal_tv,
@@ -97,10 +97,12 @@ def test_managed_debug_smoke_selects_reviewed_emulator_and_manifest(
     import json
     from emule_workspace import android_debug_smoke as smoke
 
+    x86_diagnostic = image == "x86-28"
+    abi = "x86" if x86_diagnostic else "x86_64"
     manifest = tmp_path / "apk.manifest.json"
     manifest.write_text(json.dumps({"buildIdentity": {"sourceRevision": "a" * 40},
                                     "signerSha256": "b" * 64, "debug": True, "minSdk": min_sdk,
-                                    "abis": ["arm64-v8a", "x86_64", "armeabi-v7a"] if universal_tv else ["x86_64"]}),
+                                    "abis": ["arm64-v8a", "x86_64", "armeabi-v7a"] if universal_tv else [abi]}),
                         encoding="utf-8")
     report = tmp_path / "reports/smoke.json"
     facts = {"api": api, "pageSizeBytes": page_size, "systemImageFingerprint": "system/image",
@@ -109,16 +111,18 @@ def test_managed_debug_smoke_selects_reviewed_emulator_and_manifest(
     @contextmanager
     def owned(**options):
         assert (options["avd"], options["expected_api"], options["expected_page_size"]) == (
-            "emulebb-smoke-x64", api, page_size,
+            "emulebb-smoke-x86" if x86_diagnostic else "emulebb-smoke-x64", api, page_size,
         )
         assert (options["parse_auxv"] is not None) == (api < 31)
+        if api < 31:
+            assert options["parse_auxv"](b"auxv") == page_size
         assert options["directory"] == report.parent
         options["directory"].mkdir()
         yield smoke.OwnedEmulator(tmp_path / "adb", "emulator-5580", 49153, {}, facts)
 
     def run(harness, *, environment, **inputs):
         assert environment == {}
-        assert (inputs["abi"], inputs["serial"], inputs["server_port"]) == ("x86_64", "emulator-5580", 49153)
+        assert (inputs["abi"], inputs["serial"], inputs["server_port"]) == (abi, "emulator-5580", 49153)
         assert inputs["manifest"] == manifest and inputs["report"] == report
         assert inputs.get("min_sdk", 31) == min_sdk
         assert inputs.get("universal_tv", False) is universal_tv
@@ -131,7 +135,10 @@ def test_managed_debug_smoke_selects_reviewed_emulator_and_manifest(
     def read_guest_properties(path):
         assert api < 31
         assert str(path).endswith("android_guest_properties.py")
-        return {"page_size_from_auxv": lambda _data: page_size}
+        def page_size_from_auxv(_data, *, word_bytes=8):
+            assert word_bytes == (4 if x86_diagnostic else 8)
+            return page_size
+        return {"page_size_from_auxv": page_size_from_auxv}
     monkeypatch.setattr(smoke, "run_path", read_guest_properties)
     assert smoke.boot_and_smoke(tmp_path / "harness", output=tmp_path, sdk=tmp_path / "sdk",
                                 user_home=tmp_path / "user", avd_home=tmp_path / "user/avd",
@@ -316,6 +323,7 @@ def physical_apk_arguments(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("flags", [
+    ["--universal-api28"],
     ["--reset-owned-profile", "--verify-fresh-defaults", "--check-system-theme"],
     ["--verify-fresh-defaults"], ["--check-system-theme"],
 ])
@@ -526,7 +534,8 @@ def test_image_packaging_rejects_direct_publication_options() -> None:
 def test_ci_image_packaging_rejects_local_artifact_production(tmp_path, monkeypatch):
     monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
     result = CliRunner().invoke(cli.main, ["package-emulebb-rust-image-ci", "--release-version", "0.1.0-beta.2",
-                                          "--assets-dir", str(tmp_path), "--control-rust-repo", str(tmp_path)])
+                                          "--assets-dir", str(tmp_path), "--control-rust-repo", str(tmp_path),
+                                          "--package-builder-sha", "a" * 40])
     assert result.exit_code != 0 and "requires GitHub Actions" in result.output
 
 
@@ -1165,6 +1174,7 @@ def test_rust_webui_help_exposes_stateful_playwright_gate() -> None:
 
     assert result.exit_code == 0
     assert "stateful Playwright" in result.output
+    assert "--unit-only" in result.output
 
 
 def _workstream_cli_fixture(tmp_path, monkeypatch):

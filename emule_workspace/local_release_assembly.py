@@ -12,7 +12,7 @@ from . import android_apk, android_package
 from .platform_profiles import package_layout
 from .release import _sha256
 from .release_candidate import HASH, PROOF_SUFFIXES, package_sbom
-from .rust_images import image_prefix
+from .rust_images import IMAGE_VARIANTS, image_prefix
 from .workstreams import _safe_path
 
 
@@ -96,8 +96,8 @@ def collect_candidate_artifacts(output: Path, *, version: str, native: dict, she
         name = f"{stem}-android-apk-api{report['api']}-runtime.json"
         include(name, Path(report["path"]), report["sha256"])
 
-    if oci["images"].keys() != {"ubuntu", "alpine"}:
-        raise RuntimeError("Local assembly requires Ubuntu and Alpine OCI variants")
+    if oci["images"].keys() != set(IMAGE_VARIANTS):
+        raise RuntimeError("Local assembly requires Debian and Alpine OCI variants")
     for variant, image in oci["images"].items():
         prefix = image_prefix(version, variant)
         archive = f"{prefix}-multiarch.oci.tar"

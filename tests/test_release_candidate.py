@@ -3,6 +3,8 @@ from copy import deepcopy
 from dataclasses import replace
 import json
 from pathlib import Path
+import struct
+from zipfile import ZipFile
 
 import pytest
 
@@ -24,7 +26,7 @@ PAYLOADS = {
 
 
 @pytest.fixture
-def evidence(tmp_path):
+def evidence(tmp_path, image_runtime_fields):
     root = tmp_path / "release"
     archives = tmp_path / "archives"
     root.mkdir()
@@ -37,7 +39,7 @@ def evidence(tmp_path):
     workflow = {"repository": "example/project", "runId": "101",
                 "runAttempt": "1", "workflowSha": "7" * 40}
     context = candidate.CandidateContext(VERSION, "candidate", source,
-                                         {**workflow, "runAttempt": "2"})
+                                         {**workflow, "runAttempt": "2"}, oci_builder_sha="8" * 40)
 
     def save(name, value):
         (root / name).write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
@@ -113,12 +115,12 @@ def evidence(tmp_path):
         })
 
     identities_by_archive = {}
-    for variant in ("ubuntu", "alpine"):
+    for variant in ("debian", "alpine"):
         prefix = f"{STEM}-{variant}"
         archive_name = prefix + "-multiarch.oci.tar"
         archive = archives / archive_name
         archive.write_bytes(f"Synthetic {variant} OCI archive".encode("ascii"))
-        digest = "sha256:" + ("c" if variant == "ubuntu" else "d") * 64
+        digest = "sha256:" + ("c" if variant == "debian" else "d") * 64
         identities = {
             "linux/amd64": {"manifestDigest": "sha256:" + "1" * 64, "configDigest": "sha256:" + "2" * 64},
             "linux/arm64": {"manifestDigest": "sha256:" + "3" * 64, "configDigest": "sha256:" + "4" * 64},
@@ -126,7 +128,7 @@ def evidence(tmp_path):
         identities_by_archive[archive_name] = (digest, identities)
         inputs = []
         for arch in ("amd64", "arm64"):
-            asset = f"{STEM}-linux-{arch}" + (".deb" if variant == "ubuntu" else "-musl.tar.zst")
+            asset = f"{STEM}-linux-{arch}" + (".deb" if variant == "debian" else "-musl.tar.zst")
             package = packages[asset]
             inputs.append({
                 "asset": asset, "sha256": package["sha256"], "sbom": package["sbom"],
@@ -137,7 +139,7 @@ def evidence(tmp_path):
             "version": VERSION, "variant": variant,
             "image": f"ghcr.io/emulebb/emulebb-rust:{VERSION}-{variant}",
             "sourceSha": source["emulebbRust"], "sourceDirty": False,
-            "builderSha": source["emulebbBuild"], "archiveSha256": _sha256(archive),
+            "builderSha": context.oci_builder_sha, "archiveSha256": _sha256(archive),
             "ociManifestDigest": digest,
         }
         metadata = save(archive_name + ".manifest.json", {
@@ -151,10 +153,11 @@ def evidence(tmp_path):
             identity = identities[f"linux/{arch}"]
             smoke_name = cpu_prefix + "-smoke.json"
             save(smoke_name, {
-                "schema": "emulebb.rust.image-smoke/4", "status": "passed",
+                "schema": "emulebb.rust.image-smoke/5", "status": "passed",
                 "image": common["image"], "archiveSha256": common["archiveSha256"],
                 "platforms": [{
-                    "platform": f"linux/{arch}", "imageManifestDigest": identity["manifestDigest"],
+                    "platform": f"linux/{arch}", **image_runtime_fields(variant, arch),
+                    "imageManifestDigest": identity["manifestDigest"],
                     "imageConfigDigest": identity["configDigest"],
                     "firstRunProfile": True, "webui": True, "uid": 1234, "gid": 1235,
                     "daemonUid": 1234, "daemonGid": 1235, "configOwner": "1234:1235",
@@ -167,7 +170,7 @@ def evidence(tmp_path):
                 }],
             })
             cpu_sbom = cpu_prefix + ".sbom.spdx.json"
-            ecosystem, libc, package_arch = ("deb", "libc6", arch) if variant == "ubuntu" else (
+            ecosystem, libc, package_arch = ("deb", "libc6", arch) if variant == "debian" else (
                 "apk", "musl", "x86_64" if arch == "amd64" else "aarch64"
             )
             save(cpu_sbom, {"spdxVersion": "SPDX-2.3", "packages": [{
@@ -181,7 +184,7 @@ def evidence(tmp_path):
             report = {
                 "schema": "emulebb.rust.image-security/2", "status": "passed", **common,
                 "origin": "github-actions", "workflow": workflow, "producerWorkflow": workflow,
-                "validatorSha": source["emulebbBuild"], "harnessSha": source["emulebbBuildTests"],
+                "validatorSha": context.oci_builder_sha, "harnessSha": source["emulebbBuildTests"],
                 "imageManifestSha256": _sha256(root / (archive_name + ".manifest.json")),
                 "dockerfileSha256": metadata["dockerfileSha256"], "scannerImage": candidate.TRIVY_IMAGE,
                 "inputs": inputs, "smoke": smoke_name, "smokeSha256": _sha256(root / smoke_name),
@@ -208,7 +211,7 @@ def evidence(tmp_path):
         save(summary_name, {
             "schema": "emulebb.rust.image-security-set/1", "status": "passed", **common,
             "origin": "github-actions", "workflow": workflow, "archive": archive_name,
-            "validatorSha": source["emulebbBuild"], "harnessSha": source["emulebbBuildTests"],
+            "validatorSha": context.oci_builder_sha, "harnessSha": source["emulebbBuildTests"],
             "inputs": inputs, "nativeEvidence": proofs, "artifacts": records(retained),
         })
         sums(prefix + "-image-security-SHA256SUMS", retained | {summary_name})
@@ -271,7 +274,7 @@ def args(evidence):
     return {name: evidence[name] for name in ("release_dir", "archives_dir", "context", "archive_identity")}
 
 
-@pytest.mark.parametrize("failure", ["missing architecture", "wrong staged image"])
+@pytest.mark.parametrize("failure", [None, "missing architecture", "wrong staged image"])
 @pytest.mark.parametrize(("fedora_lanes", "failed_fedora"), [
     (("fedora",), None),
     (("fedora-x86_64", "fedora-aarch64"), "fedora-x86_64"),
@@ -340,11 +343,16 @@ def test_optional_distributions_publish_only_independently_qualified_lanes(
         assert selection[lane] == "admitted"
     if failed_fedora:
         assert selection[failed_fedora] != "admitted"
-    assert "proof" in selection["nas"]
+    expected_lanes = {*expected_fedora, "scoop"}
+    if failure is None:
+        assert selection["nas"] == "admitted"
+        expected_lanes.add("nas")
+    else:
+        assert "proof" in selection["nas"]
     path = candidate.write_candidate(**options)
     saved = candidate.verify_candidate(**options)
-    assert set(saved["optionalDistributions"]) == {*expected_fedora, "scoop"}
-    assert f"{STEM}-nas-compose.zip" not in {record["name"] for record in saved["artifacts"]}
+    assert set(saved["optionalDistributions"]) == expected_lanes
+    assert (f"{STEM}-nas-compose.zip" in {record["name"] for record in saved["artifacts"]}) == (failure is None)
     candidate.verify_public_candidate(release_dir=release_dir, context=context, verified_candidate_sha256=_sha256(path))
     assert f"  {STEM}-scoop.json\n" in (release_dir / "SHA256SUMS").read_text()
 
@@ -543,7 +551,12 @@ def test_musl_recipe_requires_full_system_package_manifest_and_matching_alpine_k
         },
     }
     if lane == "arch-arm":
+        result, = report["packageSmoke"]["results"]
+        base_smoke = evidence["read"](f"{STEM}-package-smoke-linux-x64-musl.json")
+        result.update(uninstallPreservedProfiles=17, localDownload=base_smoke["results"][0]["localDownload"],
+                      parallelDownloads=_parallel_package_report())
         report.update({
+            "openapiSha256": "4" * 64,
             "rootfs": {"signatureSha256": "0157d8cd6261c85205931c766b754d6d56112b28800666fb64add1de192ebe11",
                        "signer": "68B3537F39A313B3E574D06777193F152BDBE6A6", "sha256": "2" * 64},
             "stockKernelSha256": "3" * 64,
@@ -572,6 +585,12 @@ def test_musl_recipe_requires_full_system_package_manifest_and_matching_alpine_k
         with pytest.raises(RuntimeError, match="identity or proof"):
             candidate.write_qualified_distribution(tmp_path / "changed-key", root, **options)
         key.write_bytes(b"exact guest-installed public key")
+    if lane == "arch-arm":
+        full_lifecycle = result.pop("parallelDownloads")
+        proof.write_text(json.dumps(report), encoding="utf-8")
+        with pytest.raises(RuntimeError, match="parallel lifecycle"):
+            candidate.write_qualified_distribution(tmp_path / "basic-only-arm64", root, **options)
+        result["parallelDownloads"] = full_lifecycle
     proof.write_text(json.dumps(report["packageSmoke"]), encoding="utf-8")
     with pytest.raises(RuntimeError, match="identity or proof"):
         candidate.write_qualified_distribution(tmp_path / "container-only", root, **options)
@@ -587,8 +606,10 @@ def test_complete_candidate_covers_all_native_and_musl_cpus_and_both_images(evid
     assert len(saved["artifacts"]) == 73
     assert saved["formatVersion"] == 5
     assert saved["platformProfile"] == "full"
+    assert saved["ociBuilder"] == "8" * 40
+    assert saved["source"]["emulebbBuild"] == "2" * 40
     assert {item["platform"] for item in saved["packageSmoke"]} == set(PAYLOADS)
-    assert set(saved["images"]) == {"ubuntu", "alpine"}
+    assert set(saved["images"]) == {"debian", "alpine"}
     assert all(set(image["platforms"]) == {"linux/amd64", "linux/arm64"} for image in saved["images"].values())
     assert not any(item["name"].endswith(".oci.tar") for item in saved["artifacts"])
     assert path.name == f"{STEM}-candidate-manifest.json"
@@ -674,6 +695,309 @@ def test_local_linux_release_platform_requires_both_deb_and_appimage_lifecycles(
         verify()
 
 
+def _parallel_package_report():
+    return {
+        "status": "passed", "jobs": 16, "sourcePeers": 16, "payloadBytesEach": 4 * 1024**2,
+        "snapshotCounts": {"completed": 17, "unfinished": 0}, "auxiliarySourceExitCodes": [0] * 15,
+        "resourceSamples": 19, "sampledPeaks": {"chargedActive": 4}, "qualificationScope": {"realPayload": True},
+        "deliveries": [
+            {"id": str(index), "hash": f"{index:032x}", "deliveredSha256": f"{index:064x}", "state": "completed",
+             "completedBytes": 4 * 1024**2, "deliveredPathWithinIncoming": True, "sharedFileRegistered": True}
+            for index in range(100, 116)
+        ],
+    }
+
+
+@pytest.fixture
+def windows_x86_evidence(evidence):
+    root = evidence["release_dir"]
+    source = evidence["context"].source
+    asset = f"{STEM}-windows-x86.zip"
+    manifest = asset + ".manifest.json"
+    sbom = candidate.package_sbom(asset)
+    smoke = f"{STEM}-package-smoke-windows-x86.json"
+
+    def write_zip(*, machine=0x014C, optional_magic=0x010B):
+        pe = bytearray(0x40 + 24 + 96)
+        pe[:2] = b"MZ"
+        struct.pack_into("<I", pe, 0x3C, 0x40)
+        struct.pack_into("<4sH", pe, 0x40, b"PE\0\0", machine)
+        struct.pack_into("<H", pe, 0x40 + 20, 96)
+        struct.pack_into("<H", pe, 0x40 + 24, optional_magic)
+        with ZipFile(root / asset, "w") as archive:
+            archive.writestr("emulebb-rust/emulebb-rust.exe", pe)
+            for name in ("webui/index.html", "emulebb-rust-settings.toml", "LICENSE", "README.md",
+                         "RELEASE-SCOPE.md", "SBOM.spdx.json"):
+                archive.writestr(f"emulebb-rust/{name}", f"synthetic {name}")
+
+    write_zip()
+    evidence["save"](sbom, {"spdxVersion": "SPDX-2.3"})
+    report = evidence["read"](f"{STEM}-package-smoke-windows-x64.json")
+    report.update(platform="windows-x86", origin="local-development", workflow=None, windowsHost={
+        "nativeMachine": 0x014C, "validatorProcessMachine": 0, "majorVersion": 10,
+        "minorVersion": 0, "build": 19044, "productType": 1,
+    })
+    result, = report["results"]
+    result.update(asset=asset, appPlatform="x86", appChannel="nightly", appSourceRevision=source["emulebbRust"],
+                  renderedWebui=False)
+    result["parallelDownloads"] = _parallel_package_report()
+    metadata = evidence["read"](f"{STEM}-windows-x64.zip.manifest.json")
+    metadata.update(asset=asset, target="i686-pc-windows-msvc", sbom=sbom, origin="local-development", workflow=None)
+
+    def persist():
+        metadata.update(sha256=_sha256(root / asset), sbomSha256=_sha256(root / sbom))
+        evidence["save"](manifest, metadata)
+        result.update(assetSha256=metadata["sha256"], packageManifestSha256=_sha256(root / manifest),
+                      sbomSha256=metadata["sbomSha256"])
+        evidence["save"](smoke, report)
+        return dict(package_sha256=metadata["sha256"], manifest_sha256=_sha256(root / manifest),
+                    smoke_sha256=_sha256(root / smoke))
+
+    def verify(*, pins=None, **overrides):
+        return candidate.verify_windows_x86_package(root, root / smoke, **{
+            "version": VERSION, "source": source, "channel": "nightly",
+            **(persist() if pins is None else pins), **overrides,
+        })
+
+    return dict(verify=verify, persist=persist, write_zip=write_zip, metadata=metadata, report=report, result=result,
+                root=root, asset=asset, sbom=sbom, manifest=manifest, smoke=smoke)
+
+
+def test_windows_x86_accepts_native_local_client_without_changing_public_inventory(windows_x86_evidence, evidence, capsys):
+    fixture = windows_x86_evidence
+    proof = fixture["verify"]()
+    assert capsys.readouterr().out == ""
+    assert proof["asset"] == fixture["asset"]
+    assert proof["windowsHost"] == fixture["report"]["windowsHost"]
+    assert proof["sha256"] == _sha256(fixture["root"] / fixture["asset"])
+    assert proof["packageManifestSha256"] == _sha256(fixture["root"] / fixture["manifest"])
+    assert proof["smokeSha256"] == _sha256(fixture["root"] / fixture["smoke"])
+    assert proof["harnessSha"] == evidence["context"].source["emulebbBuildTests"]
+    assert proof["origin"] == proof["runtimeOrigin"] == "local-development"
+    assert proof["workflow"] is None
+    assert "windows-x86" not in candidate.package_layout(evidence["context"])
+    assert fixture["asset"] not in candidate.public_names(evidence["context"])
+
+
+@pytest.fixture
+def windows_x86_seal_inputs(windows_x86_evidence, evidence, tmp_path):
+    fixture = windows_x86_evidence
+    context = replace(evidence["context"], channel="nightly", release_validator_build_sha="8" * 40)
+    fixture["metadata"].update(origin="github-actions", workflow={**context.workflow, "runAttempt": "1"},
+                               source={**fixture["metadata"]["source"],
+                                       "emulebbBuild": {"commit": context.release_validator_build_sha}})
+    fixture["persist"]()
+    core = fixture["root"]
+    package = tmp_path / "hosted-package"
+    package.mkdir()
+    for name in ("asset", "manifest", "sbom", "smoke"):
+        (core / fixture[name]).rename(package / fixture[name])
+    existing = {path.name for path in core.iterdir()}
+    nightly = candidate.public_names(context)
+    for name in existing - nightly:
+        (core / name).unlink()
+    for name in nightly - existing:
+        (core / name).write_text("Synthetic nightly member", encoding="ascii")
+    evidence["refresh_root"]()
+    manifest = candidate.candidate_path(core, context)
+    manifest.write_text(json.dumps({
+        "formatVersion": candidate.CANDIDATE_FORMAT_VERSION, "releaseVersion": VERSION,
+        "channel": "nightly", "platformProfile": "full", "source": context.source,
+        "workflow": context.workflow,
+    }), encoding="utf-8")
+    bundle = tmp_path / "incoming" / (candidate.DISTRIBUTION_ARTIFACT_PREFIX + "windows-x86")
+    options = {"version": VERSION, "source": context.source["emulebbRust"], "digest": _sha256(manifest),
+               "workflow": context.workflow, "validator_build_sha": context.release_validator_build_sha}
+    return core, manifest, package, package / fixture["smoke"], bundle, options, context
+
+
+def test_windows_x86_seal_admits_exact_native_proof_and_publishes_checksum_inventory(windows_x86_seal_inputs):
+    core, manifest, package, smoke, bundle, options, context = windows_x86_seal_inputs
+    receipt = candidate.write_qualified_windows_x86(bundle, core, package, smoke, **options)
+    manifest.unlink()
+    result = candidate.admit_optional_distributions(core, bundle.parent, context,
+                                                    base_manifest_sha256=options["digest"])
+    assert result["windows-x86"] == "admitted"
+    admitted, new_names = candidate._included_distributions(core, context)
+    assert admitted["windows-x86"]["receipt"] == receipt.name
+    assert len(new_names) == 5
+    assert (core / f"{STEM}-windows-x86.zip").read_bytes() == (package / f"{STEM}-windows-x86.zip").read_bytes()
+    candidate._sums(core, "SHA256SUMS", (candidate.public_names(context) | new_names) - {"SHA256SUMS"})
+
+
+@pytest.mark.parametrize("fault,match", [
+    ("other-run", "required release identity"),
+    ("wrong-builder", "source"),
+    ("wow64", "Windows 10"),
+    ("mismatched-base", "trusted digest"),
+    ("different-package", "required release identity"),
+])
+def test_windows_x86_stage_rejects_current_release_contamination(windows_x86_seal_inputs, fault, match):
+    core, _, package, smoke, bundle, options, _ = windows_x86_seal_inputs
+    manifest = package / f"{STEM}-windows-x86.zip.manifest.json"
+    metadata = json.loads(manifest.read_text(encoding="utf-8"))
+    report = json.loads(smoke.read_text(encoding="utf-8"))
+    if fault == "other-run":
+        metadata["workflow"]["runId"] = "999"
+    elif fault == "wrong-builder":
+        metadata["source"]["emulebbBuild"]["commit"] = "9" * 40
+    elif fault == "wow64":
+        report["windowsHost"]["nativeMachine"] = 0x8664
+    elif fault == "mismatched-base":
+        options["digest"] = "f" * 64
+    else:
+        with (package / f"{STEM}-windows-x86.zip").open("ab") as target:
+            target.write(b"changed")
+    manifest.write_text(json.dumps(metadata), encoding="utf-8")
+    report["results"][0]["packageManifestSha256"] = _sha256(manifest)
+    smoke.write_text(json.dumps(report), encoding="utf-8")
+    with pytest.raises(RuntimeError, match=match):
+        candidate.write_qualified_windows_x86(bundle, core, package, smoke, **options)
+    assert not bundle.exists()
+
+
+def test_windows_x86_seal_revalidates_the_guest_after_bundle_staging(windows_x86_seal_inputs):
+    core, manifest, package, smoke, bundle, options, context = windows_x86_seal_inputs
+    receipt = candidate.write_qualified_windows_x86(bundle, core, package, smoke, **options)
+    manifest.unlink()
+    staged_smoke = bundle / f"{STEM}-distribution-windows-x86-x86-smoke.json"
+    report = json.loads(staged_smoke.read_text(encoding="utf-8"))
+    report["windowsHost"]["nativeMachine"] = 0x8664
+    staged_smoke.write_text(json.dumps(report), encoding="utf-8")
+    data = json.loads(receipt.read_text(encoding="utf-8"))
+    data["artifacts"] = candidate._records(bundle, {item["name"] for item in data["artifacts"]})
+    receipt.write_text(json.dumps(data), encoding="utf-8")
+    result = candidate.admit_optional_distributions(core, bundle.parent, context, base_manifest_sha256=options["digest"])
+    assert "Windows 10" in result["windows-x86"]
+    assert not (core / f"{STEM}-windows-x86.zip").exists()
+
+
+def test_windows_x86_staging_cli_requires_the_workflow_context(windows_x86_seal_inputs):
+    from click.testing import CliRunner
+    from emule_workspace.cli import main
+
+    core, _, package, smoke, bundle, options, context = windows_x86_seal_inputs
+    arguments = ["stage-rust-windows-x86-distribution-ci", "--base-release-dir", str(core),
+                 "--base-manifest-sha256", options["digest"], "--package-dir", str(package),
+                 "--smoke-report", str(smoke), "--qualified-dir", str(bundle.parent),
+                 "--release-version", options["version"], "--source-sha", options["source"],
+                 "--validator-build-sha", options["validator_build_sha"]]
+    runner = CliRunner()
+    result = runner.invoke(main, arguments, env={"GITHUB_ACTIONS": "false"})
+    assert result.exit_code != 0 and "requires the current GitHub Actions run" in result.output
+    assert not bundle.exists()
+    result = runner.invoke(main, arguments, env={
+        "GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY": context.workflow["repository"],
+        "GITHUB_RUN_ID": context.workflow["runId"], "GITHUB_RUN_ATTEMPT": context.workflow["runAttempt"],
+        "GITHUB_WORKFLOW_SHA": context.workflow["workflowSha"],
+    })
+    assert result.exit_code == 0, result.output
+    assert Path(result.output.strip()).is_file()
+
+
+def test_windows_x86_seal_requires_independently_bound_base_digest(windows_x86_seal_inputs):
+    core, manifest, package, smoke, bundle, options, context = windows_x86_seal_inputs
+    candidate.write_qualified_windows_x86(bundle, core, package, smoke, **options)
+    manifest.unlink()
+    for base_digest in (None, "a" * 64):
+        result = candidate.admit_optional_distributions(core, bundle.parent, context,
+                                                        base_manifest_sha256=base_digest)
+        assert "base candidate" in result["windows-x86"]
+        assert not (core / f"{STEM}-windows-x86.zip").exists()
+
+
+@pytest.mark.parametrize("fault", ["omitted", "incomplete", "duplicate", "unverified", "nonconcurrent", "lost-history"])
+def test_windows_x86_requires_full_parallel_lifecycle_against_freshly_pinned_receipt(windows_x86_evidence, fault):
+    fixture = windows_x86_evidence
+    result = fixture["result"]
+    parallel = result["parallelDownloads"]
+    if fault == "omitted":
+        del result["parallelDownloads"]
+    elif fault == "incomplete":
+        parallel["deliveries"].pop()
+    elif fault == "duplicate":
+        parallel["deliveries"][1]["hash"] = parallel["deliveries"][0]["hash"]
+    elif fault == "unverified":
+        parallel["deliveries"][0]["sharedFileRegistered"] = False
+    elif fault == "nonconcurrent":
+        parallel["sampledPeaks"]["chargedActive"] = 1
+    else:
+        parallel["snapshotCounts"]["completed"] = 16
+    with pytest.raises(RuntimeError, match="Windows x86 parallel lifecycle"):
+        fixture["verify"]()
+
+
+def test_windows_x86_accepts_out_of_band_guest_receipt_for_exact_hosted_producer(windows_x86_evidence, evidence):
+    fixture = windows_x86_evidence
+    workflow = {**evidence["context"].workflow, "repository": "emulebb/emulebb-rust"}
+    fixture["metadata"].update(origin="github-actions", workflow=workflow)
+    proof = fixture["verify"](workflow=workflow)
+    assert proof["workflow"] == workflow
+    assert proof["origin"] == "github-actions" and proof["runtimeOrigin"] == "local-development"
+    with pytest.raises(RuntimeError, match="producer workflow"):
+        fixture["verify"](workflow={**workflow, "runAttempt": "3"})
+    with pytest.raises(RuntimeError, match="required release identity"):
+        fixture["verify"](workflow={**workflow, "runId": "999"})
+    with pytest.raises(RuntimeError, match="required release identity"):
+        fixture["verify"]()
+    fixture["report"].update(origin="github-actions", workflow=workflow)
+    with pytest.raises(RuntimeError, match="required release identity"):
+        fixture["verify"](workflow=workflow)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("nativeMachine", 0x8664), ("nativeMachine", 0xAA64), ("validatorProcessMachine", 0x014C),
+    ("validatorProcessMachine", False), ("build", 22000), ("build", "19044"),
+    ("build", 9600), ("majorVersion", 6), ("minorVersion", 1), ("productType", 3),
+])
+def test_windows_x86_rejects_wrong_guest_even_with_freshly_pinned_receipt(windows_x86_evidence, field, value):
+    fixture = windows_x86_evidence
+    fixture["report"]["windowsHost"][field] = value
+    with pytest.raises(RuntimeError, match="Windows 10"):
+        fixture["verify"]()
+
+
+@pytest.mark.parametrize("field,value", [("runtimeExecution", "emulated"), ("harnessSha", "a" * 40),
+                                         ("sourceSha", "a" * 40)])
+def test_windows_x86_rejects_wrong_runtime_or_validator_identity(windows_x86_evidence, field, value):
+    fixture = windows_x86_evidence
+    fixture["report"][field] = value
+    with pytest.raises(RuntimeError, match="required release identity"):
+        fixture["verify"]()
+
+
+@pytest.mark.parametrize("item", ["asset", "manifest", "sbom", "smoke"])
+def test_windows_x86_rejects_changed_exact_artifacts(windows_x86_evidence, item):
+    fixture = windows_x86_evidence
+    pins = fixture["persist"]()
+    path = fixture["root"] / fixture[item]
+    path.write_bytes(path.read_bytes() + b"\n")
+    with pytest.raises(RuntimeError, match="trusted pin|required release identity"):
+        fixture["verify"](pins=pins)
+
+
+@pytest.mark.parametrize("machine,magic,reason", [(0x8664, 0x010B, "PE architecture"),
+                                                  (0x014C, 0x020B, "PE32 optional header")])
+def test_windows_x86_rejects_an_aliased_non_pe32_executable(windows_x86_evidence, machine, magic, reason):
+    fixture = windows_x86_evidence
+    fixture["write_zip"](machine=machine, optional_magic=magic)
+    with pytest.raises(RuntimeError, match=reason):
+        fixture["verify"]()
+
+
+def test_windows_x86_requires_the_actual_release_channel_application_and_transfer(windows_x86_evidence):
+    fixture = windows_x86_evidence
+    with pytest.raises(RuntimeError, match="required release identity"):
+        fixture["verify"](channel="beta")
+    fixture["result"]["appPlatform"] = "x64"
+    with pytest.raises(RuntimeError, match="required release identity"):
+        fixture["verify"]()
+    fixture["result"]["appPlatform"] = "x86"
+    fixture["result"]["localDownload"]["delivery"]["deliveredSha256"] = "a" * 63 + "b"
+    with pytest.raises(RuntimeError, match="required release identity"):
+        fixture["verify"]()
+
+
 @pytest.mark.parametrize("name", [
     f"{STEM}-linux-arm64-musl.tar.zst",
     f"{STEM}-package-smoke-macos-arm64.json",
@@ -704,7 +1028,7 @@ def test_scoped_candidate_requires_no_optional_files_but_keeps_both_oci_variants
     assert saved["platformProfile"] == "windows-linux"
     assert len(saved["artifacts"]) == 65
     assert {row["platform"] for row in saved["packageSmoke"]} == set(PAYLOADS) - {"macos-x64", "macos-arm64"}
-    assert set(saved["images"]) == {"ubuntu", "alpine"}
+    assert set(saved["images"]) == {"debian", "alpine"}
     assert all(set(image["platforms"]) == {"linux/amd64", "linux/arm64"} for image in saved["images"].values())
 
 
@@ -862,7 +1186,8 @@ def test_musl_requires_native_full_workspace_and_static_binary(evidence, fault):
         candidate.write_candidate(**args(evidence))
 
 
-@pytest.mark.parametrize("fault", ["qemu", "wrong-config", "wrong-source", "local-origin", "future-attempt"])
+@pytest.mark.parametrize("fault", ["qemu", "wrong-config", "wrong-source", "wrong-oci-builder",
+                                  "wrong-oci-validator", "local-origin", "future-attempt"])
 def test_each_image_requires_its_exact_native_cpu_proof(evidence, fault):
     name = f"{STEM}-alpine-image-arm64-security.json"
     data = evidence["read"](name)
@@ -872,6 +1197,10 @@ def test_each_image_requires_its_exact_native_cpu_proof(evidence, fault):
         data["platforms"][0]["imageConfigDigest"] = "sha256:" + "f" * 64
     elif fault == "wrong-source":
         data["sourceSha"] = "9" * 40
+    elif fault == "wrong-oci-builder":
+        data["builderSha"] = evidence["context"].source["emulebbBuild"]
+    elif fault == "wrong-oci-validator":
+        data["validatorSha"] = evidence["context"].source["emulebbBuild"]
     elif fault == "local-origin":
         data["origin"] = "local-development"
     elif fault == "future-attempt":
@@ -882,9 +1211,21 @@ def test_each_image_requires_its_exact_native_cpu_proof(evidence, fault):
         candidate.write_candidate(**args(evidence))
 
 
+def test_candidate_rejects_using_native_builder_for_oci_authority(evidence):
+    context = replace(evidence["context"], oci_builder_sha=evidence["context"].source["emulebbBuild"])
+    with pytest.raises(RuntimeError, match="debian does not match the required release identity"):
+        candidate.write_candidate(**{**args(evidence), "context": context})
+
+    path = candidate.write_candidate(**args(evidence))
+    with pytest.raises(RuntimeError, match="ociBuilder"):
+        candidate.verify_public_candidate(
+            release_dir=evidence["release_dir"], context=context, verified_candidate_sha256=_sha256(path),
+        )
+
+
 def test_actual_archive_is_rehashed_on_every_verification(evidence):
     candidate.write_candidate(**args(evidence))
-    archive = evidence["archives_dir"] / f"{STEM}-ubuntu-multiarch.oci.tar"
+    archive = evidence["archives_dir"] / f"{STEM}-debian-multiarch.oci.tar"
     archive.write_bytes(b"Changed OCI archive with an unchanged declared digest")
     with pytest.raises(RuntimeError):
         candidate.verify_candidate(**args(evidence))
@@ -940,7 +1281,8 @@ def test_symlink_cannot_replace_an_allowed_public_file(evidence, tmp_path):
         candidate.write_candidate(**args(evidence))
 
 
-@pytest.mark.parametrize("fault", ["missing-harness", "mutable-builder", "mutable-workflow", "zero-attempt"])
+@pytest.mark.parametrize("fault", ["missing-harness", "mutable-builder", "mutable-workflow", "zero-attempt",
+                                  "missing-oci", "mutable-oci"])
 def test_expected_context_must_pin_every_source_and_the_workflow(evidence, fault):
     source = dict(evidence["context"].source)
     workflow = dict(evidence["context"].workflow)
@@ -950,9 +1292,11 @@ def test_expected_context_must_pin_every_source_and_the_workflow(evidence, fault
         source["emulebbBuild"] = "main"
     elif fault == "mutable-workflow":
         workflow["workflowSha"] = "main"
-    else:
+    elif fault == "zero-attempt":
         workflow["runAttempt"] = "0"
     context = replace(evidence["context"], source=source, workflow=workflow)
+    if fault in {"missing-oci", "mutable-oci"}:
+        context = replace(context, oci_builder_sha=None if fault == "missing-oci" else "main")
     with pytest.raises(RuntimeError):
         candidate.write_candidate(**{**args(evidence), "context": context})
 

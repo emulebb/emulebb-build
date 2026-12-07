@@ -56,7 +56,7 @@ def evidence(tmp_path):
                            for api in range(31, 38)]}
 
     oci = {"version": version, "images": {}}
-    for variant in ("alpine", "ubuntu"):
+    for variant in ("alpine", "debian"):
         root = f"oci/{variant}"
         prefix = image_prefix(version, variant)
         archive = record(root, f"{prefix}-multiarch.oci.tar")
@@ -109,7 +109,7 @@ def test_unpublished_notes_bind_every_local_artifact(tmp_path, evidence):
 
     def renderer(payload, _layout, manifest, *, local_asset_urls):
         assert payload["publicationEligible"] is False and payload["workflow"] is None
-        assert "archiveName" in payload["images"]["ubuntu"]
+        assert "archiveName" in payload["images"]["debian"]
         assert local_asset_urls[manifest] == manifest
         return "\n".join(f"[{name}]({url})" for name, url in local_asset_urls.items())
 
@@ -140,8 +140,8 @@ def test_inventory_rejects_incomplete_or_changed_evidence(tmp_path, evidence, pr
     elif problem == "wrong-apk":
         evidence["runtime"]["apkSha256"] = "0" * 64
     elif problem == "missing-cpu":
-        del evidence["oci"]["images"]["ubuntu"]["reports"]["arm64"]
+        del evidence["oci"]["images"]["debian"]["reports"]["arm64"]
     else:
-        evidence["oci"]["images"]["ubuntu"]["reports"]["arm64"]["artifacts"].pop()
+        evidence["oci"]["images"]["debian"]["reports"]["arm64"]["artifacts"].pop()
     with pytest.raises(RuntimeError, match=message):
         assembly.collect_candidate_artifacts(tmp_path, **evidence)

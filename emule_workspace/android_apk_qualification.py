@@ -197,6 +197,9 @@ def diagnose(layout, *, producer_run_id: str, producer_source_sha: str, manifest
              image: str, signer_sha256: str, build_ref: str, harness_ref: str) -> Path:
     """Replay verified old bytes under new diagnostics; never create publication evidence."""
     from .android_toolchain import probe_emulator_guest
+    exercise_recovery = image == "apk36-recovery"
+    if exercise_recovery:
+        image = "apk36"
     if (re.fullmatch(r"[1-9][0-9]*", producer_run_id) is None
             or re.fullmatch(r"[0-9a-f]{40}", producer_source_sha) is None
             or re.fullmatch(r"[0-9a-f]{64}", manifest_sha256) is None
@@ -296,7 +299,8 @@ def diagnose(layout, *, producer_run_id: str, producer_source_sha: str, manifest
         "legacyPackageMetadata": legacy_metadata,
         "diagnosticReplay": {"producerWorkflow": original_workflow, "producerSources": original.apk_materials,
             "executorWorkflow": executor.workflow, "executorSources": {"build": build_ref, "harness": harness_ref},
-            "artifacts": authority, "publicationEligible": False}, "metadata": metadata,
+            "artifacts": authority, "publicationEligible": False,
+            "exerciseApk36Recovery": exercise_recovery}, "metadata": metadata,
         "payload": payload.resolve(), "manifestName": names["manifest"], "manifestSha256": manifest_sha256,
         "peer": peer, "peerManifestSha256": release._sha256(peer / "manifest.json"), "soakSeconds": 0,
         "provenance": provenance})

@@ -11,7 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from .network_context import TestNetwork, VpnTestNetwork
 
 BuildConfiguration = Literal["Debug", "Release"]
-BuildPlatform = Literal["x64", "ARM64"]
+BuildPlatform = Literal["x64", "ARM64", "x86"]
 BuildOutputMode = Literal["Full", "Warnings", "ErrorsOnly"]
 PackageFlavor = Literal["standard", "diagnostics"]
 ClientBuildTarget = Literal["amule", "emulebb-rust"]

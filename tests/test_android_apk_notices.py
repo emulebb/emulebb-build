@@ -178,10 +178,10 @@ def test_source_notice_uses_real_miniupnp_root_instead_of_windows_symlink_placeh
         "Redistribution and use in source and binary forms, with or without modification, are permitted.\n"
         "THIS SOFTWARE IS PROVIDED AS IS WITHOUT WARRANTY.\n")
     assert "license" not in bsd_notice.lower()
-    (pcp / "COPYING").write_text(bsd_notice)
+    (pcp / "COPYING").write_bytes(bsd_notice.encode().replace(b"\n", b"\r\n"))
     notices.stage_source_notices(rust, mini, pcp, target)
     assert (target / "MiniUPnPc-LICENSE").read_text() == text
-    assert (target / "libpcpnatpmp-COPYING").read_text() == bsd_notice
+    assert (target / "libpcpnatpmp-COPYING").read_bytes() == bsd_notice.encode()
     (mini / "LICENSE").write_text("../LICENSE")
     with pytest.raises(RuntimeError, match="complete license"):
         notices.stage_source_notices(rust, mini, pcp, target)

@@ -616,6 +616,7 @@ def staged_ed2k_server_root(layout: WorkspaceLayout) -> Path:
 
 RUST_CLIENT_TARGETS = {
     "windows": {
+        "x86": "i686-pc-windows-msvc",
         "x64": "x86_64-pc-windows-msvc",
         "ARM64": "aarch64-pc-windows-msvc",
     },
@@ -682,6 +683,7 @@ def build_emulebb_rust_client(
     clean: bool,
     diagnostics: bool = False,
     target_os: str = "windows",
+    release_environment: dict[str, str] | None = None,
 ) -> None:
     """Builds and stages the headless Rust eMuleBB client under the output root."""
     from .rust_runtime_stage import discard_stage, prepare_stage, stage_root
@@ -695,7 +697,8 @@ def build_emulebb_rust_client(
                                         flavor="diagnostics" if diagnostics else "regular")
     try:
         _build_emulebb_rust_client(session, clean=clean, diagnostics=diagnostics,
-                                  target_os=target_os, runtime_description=description)
+                                  target_os=target_os, runtime_description=description,
+                                  release_environment=release_environment)
     finally:
         if description is not None:
             discard_stage(session.layout, description)
@@ -703,7 +706,7 @@ def build_emulebb_rust_client(
 
 def _build_emulebb_rust_client(
     session: BuildSession, *, clean: bool, diagnostics: bool, target_os: str,
-    runtime_description: dict | None,
+    runtime_description: dict | None, release_environment: dict[str, str] | None,
 ) -> None:
     """Produce the selected native flavor and WebUI before publishing its bundle."""
 
@@ -717,9 +720,11 @@ def _build_emulebb_rust_client(
     cargo_path = None if use_wsl else find_tool(("cargo.exe", "cargo"))
     if not use_wsl and cargo_path is None:
         raise RuntimeError("build clients --client emulebb-rust requires Rust cargo on PATH.")
+    if target_os == "windows" and session.options.platform == "x86" and find_tool(("nasm.exe", "nasm")) is None:
+        raise RuntimeError("Building eMuleBB Rust for Windows x86 requires NASM on PATH for AWS-LC.")
     if clean and runtime_description is None:
         from .rust_runtime_stage import remove_empty_canonical_runtime
-        remove_empty_canonical_runtime(staged_emulebb_rust_root(session.layout))
+        remove_empty_canonical_runtime(staged_emulebb_rust_root(session.layout, target))
 
     flavor = "diagnostics" if diagnostics else "release"
     # The diagnostics flavor is a distinct bin target (emulebb-rust-diagnostics)
@@ -769,6 +774,8 @@ def _build_emulebb_rust_client(
         command = [cargo_command, *cargo_arguments]
     env = subprocess_os_environ()
     env.update({name: str(value) for name, value in session.layout.subprocess_environment().items()})
+    if release_environment:
+        env.update(release_environment)
     from .rust_source_cache import ensure_rust_source_cache
     if use_wsl:
         def cache_cargo(arguments):
@@ -813,7 +820,7 @@ def _build_emulebb_rust_client(
         )
         if use_wsl:
             remove_tree_if_present(session.layout.output_rust_target_root / target)
-        build_emulebb_rust_webui(session, repo_root, runtime_description=runtime_description)
+        build_emulebb_rust_webui(session, repo_root, target=target, runtime_description=runtime_description)
         if runtime_description is not None:
             from .rust_runtime_stage import publish_stage
             publish_stage(session.layout, runtime_description)
@@ -845,13 +852,15 @@ def _rust_runtime_bin_dir(layout: WorkspaceLayout, description: dict | None, *, 
         return pending_bin_dir(layout, description)
     if stage_root(layout, target) is not None:
         raise RuntimeError("Registered runtime writes require an unpublished owned bundle")
-    return layout.output_tools_root / "emulebb-rust" / "bin"
+    return _unregistered_rust_runtime_root(layout, target) / "bin"
 
 
-def build_emulebb_rust_webui(session: BuildSession, repo_root: Path, *, runtime_description: dict | None = None) -> None:
+def build_emulebb_rust_webui(
+    session: BuildSession, repo_root: Path, *, target: str | None = None, runtime_description: dict | None = None,
+) -> None:
     """Builds and stages the embedded Rust WebUI bundle beside the staged daemon."""
 
-    staged_bin = _rust_runtime_bin_dir(session.layout, runtime_description)
+    staged_bin = _rust_runtime_bin_dir(session.layout, runtime_description, target=target)
     webui_root = repo_root / "webui"
     if not (webui_root / "package.json").is_file():
         raise RuntimeError(f"eMuleBB Rust WebUI package.json was not found: {webui_root / 'package.json'}")
@@ -1026,7 +1035,13 @@ def staged_emulebb_rust_root(layout: WorkspaceLayout, target: str | None = None)
     selected = stage_root(layout, target)
     if selected is not None:
         return selected
-    return layout.output_tools_root / "emulebb-rust"
+    return _unregistered_rust_runtime_root(layout, target)
+
+
+def _unregistered_rust_runtime_root(layout: WorkspaceLayout, target: str | None) -> Path:
+    # Keep the new x86 stage from replacing the traditional canonical runtime.
+    name = "emulebb-rust-x86" if target == RUST_CLIENT_TARGETS["windows"]["x86"] else "emulebb-rust"
+    return layout.output_tools_root / name
 
 
 def stage_emulebb_rust_runtime(
