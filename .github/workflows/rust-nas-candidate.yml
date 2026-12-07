@@ -48,7 +48,7 @@ jobs:
     name: Stage exact ${{ inputs.distribution }} inputs
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    continue-on-error: true
+    continue-on-error: ${{ inputs.distribution != 'gluetun' }}
     outputs:
       input_id: ${{ steps.retain.outputs.artifact-id }}
       archive_id: ${{ steps.artifacts.outputs.archive_id }}
@@ -131,7 +131,7 @@ jobs:
             arch: arm64
     runs-on: ${{ matrix.runner }}
     timeout-minutes: ${{ inputs.distribution == 'gluetun' && 35 || 25 }}
-    continue-on-error: true
+    continue-on-error: ${{ inputs.distribution != 'gluetun' }}
     env:
       NAS_ARCH: ${{ matrix.arch }}
     steps:
@@ -195,6 +195,41 @@ jobs:
       - name: Summarize native NAS qualification failure
         if: ${{ failure() }}
         run: printf 'NAS Compose did not qualify on %s. See the failed step and any native diagnostics.\n' "$NAS_ARCH" >> "$GITHUB_STEP_SUMMARY"
+
+  require-controlled-gluetun:
+    name: Require both native Gluetun recovery receipts
+    needs: [stage, native]
+    if: ${{ !cancelled() && inputs.distribution == 'gluetun' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require successful staging and the complete native matrix
+        env:
+          STAGE_RESULT: ${{ needs.stage.result }}
+          NATIVE_RESULT: ${{ needs.native.result }}
+        run: |
+          if [[ "$STAGE_RESULT" != success || "$NATIVE_RESULT" != success ]]; then
+            echo "::error::Both native Gluetun recovery jobs must pass before Nightly sealing."
+            exit 1
+          fi
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: emulebb-rust-gluetun-native-*
+          merge-multiple: false
+          path: ${{ runner.temp }}/gluetun-proofs
+      - name: Require both verified reports from this candidate
+        run: |
+          for arch in amd64 arm64; do
+            proof="$RUNNER_TEMP/gluetun-proofs/emulebb-rust-gluetun-native-$arch/emulebb-rust-v$RELEASE_VERSION-distribution-gluetun-$arch-smoke.json"
+            jq -e --arg arch "$arch" --arg version "$RELEASE_VERSION" --arg source "$BASE_SOURCE" \
+              --arg harness "$HARNESS_REF" --arg digest "$BASE_MANIFEST_SHA" '
+              .schema == "emulebb.rust.gluetun-controlled-matrix/1" and .status == "passed"
+              and .runtimeExecution == "native" and .platform == ("linux/" + $arch)
+              and .releaseVersion == $version and .sourceSha == $source
+              and .harnessSha == $harness and .baseCandidateManifestSha256 == $digest
+              and (.guardModes | keys == ["block", "off"])
+              and (.guardModes | all(.[]; .status == "passed"))' "$proof" >/dev/null
+          done
 
   collect:
     name: Seal both native ${{ inputs.distribution }} receipts

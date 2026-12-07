@@ -125,13 +125,20 @@ def _check_distribution_jobs(jobs: dict, validator: str | None, harness: str | N
         "optional-distributions": "rust-distribution-qualification",
         "optional-nas": "rust-nas-candidate",
         "optional-scoop": "release-scoop",
+        "gluetun-controlled": "rust-nas-candidate",
     }
     for name, workflow in producers.items():
         job = jobs.get(name, {})
-        arguments = {**RELEASE_BASE_INPUTS, "builder_ref": validator}
+        builder_ref = validator
+        if name == "gluetun-controlled":
+            builder_ref = job.get("with", {}).get("builder_ref")
+        arguments = {**RELEASE_BASE_INPUTS, "builder_ref": builder_ref}
+        if name == "gluetun-controlled":
+            arguments["distribution"] = "gluetun"
         if name != "optional-distributions":
             arguments["harness_ref"] = harness
-        if (job.get("uses") != f"emulebb/emulebb-build/.github/workflows/{workflow}.yml@{validator}"
+        if (not re.fullmatch(r"[0-9a-f]{40}", str(builder_ref))
+                or job.get("uses") != f"emulebb/emulebb-build/.github/workflows/{workflow}.yml@{builder_ref}"
                 or job.get("with") != arguments or job.get("permissions") != {"actions": "read", "contents": "read"}
                 or set(job.get("needs", ())) != {"prepare", "assemble-candidate"}
                 or _condition(job) != ("!cancelled() && needs.assemble-candidate.result == 'success' && "
@@ -139,8 +146,9 @@ def _check_distribution_jobs(jobs: dict, validator: str | None, harness: str | N
             errors.append(f"{name}: require the trusted workflow and exact same-run base candidate")
     seal = jobs.get("seal-distributions", {})
     if _condition(seal) != (f"!cancelled() && {_BASE_READY} && "
+                            "needs.gluetun-controlled.result == 'success' && "
                             "(inputs.rehearse_optional_distributions || (inputs.channel == 'nightly' && inputs.publish))"):
-        errors.append("seal-distributions: require successful base assembly and an eligible run")
+        errors.append("seal-distributions: require successful base assembly and Gluetun recovery on an eligible run")
     if seal.get("permissions") != {"actions": "read", "contents": "read"}:
         errors.append("seal-distributions: must be read-only")
 
@@ -236,7 +244,7 @@ def check_workflow(workflow: dict, *, require_apk_admission: bool = False,
         checkouts["seal-distributions"] = SEALED_CHECKOUTS
         dependencies = {**dependencies,
                         "seal-distributions": {"prepare", "assemble-candidate", "optional-distributions",
-                                               "optional-fedora", "optional-nas", "optional-scoop"},
+                                               "optional-fedora", "optional-nas", "optional-scoop", "gluetun-controlled"},
                         "publish-image": dependencies["publish-image"] | {"seal-distributions"}}
         _check_distribution_jobs(jobs, authorities.get(VALIDATOR[1]), authorities.get(HARNESS[1]), errors)
     pin_names = {pin for roles in checkouts.values() for _, pin in roles.values()}

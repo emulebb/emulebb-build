@@ -111,6 +111,7 @@ def test_catalog_workflows_require_same_run_base_and_read_only_permissions():
         "permissions": {"actions": "read", "contents": "read"},
         "if": "${{ !cancelled() && needs.prepare.result == 'success' && "
               "needs.assemble-candidate.result == 'success' && "
+              "needs.gluetun-controlled.result == 'success' && "
               "(inputs.rehearse_optional_distributions || (inputs.channel == 'nightly' && inputs.publish)) }}",
     }}
     for suffix, workflow in (("distributions", "rust-distribution-qualification"),
@@ -125,6 +126,10 @@ def test_catalog_workflows_require_same_run_base_and_read_only_permissions():
         }
         if suffix != "distributions":
             job["with"]["harness_ref"] = harness
+    jobs["gluetun-controlled"] = {
+        **jobs["optional-nas"],
+        "with": {**jobs["optional-nas"]["with"], "distribution": "gluetun"},
+    }
     errors = []
     _check_distribution_jobs(jobs, validator, harness, errors)
     assert errors == []
@@ -134,6 +139,31 @@ def test_catalog_workflows_require_same_run_base_and_read_only_permissions():
     assert len(errors) == 2
     assert errors[0].startswith("optional-nas:")
     assert errors[1].startswith("optional-scoop:")
+    jobs["seal-distributions"]["if"] = jobs["seal-distributions"]["if"].replace(
+        "needs.gluetun-controlled.result == 'success' && ", "")
+    errors = []
+    _check_distribution_jobs(jobs, validator, harness, errors)
+    assert any(error.startswith("seal-distributions:") for error in errors)
+
+
+def test_gluetun_recovery_requires_both_same_run_native_reports():
+    workflow_path = Path(__file__).resolve().parents[1] / ".github/workflows/rust-nas-candidate.yml"
+    jobs = yaml.safe_load(workflow_path.read_text(encoding="utf-8"))["jobs"]
+    for name in ("stage", "native"):
+        assert jobs[name]["continue-on-error"] == "${{ inputs.distribution != 'gluetun' }}"
+    assert {entry["arch"] for entry in jobs["native"]["strategy"]["matrix"]["include"]} == {"amd64", "arm64"}
+    gate = jobs["require-controlled-gluetun"]
+    assert gate["needs"] == ["stage", "native"]
+    assert gate["if"] == "${{ !cancelled() && inputs.distribution == 'gluetun' }}"
+    assert not gate.get("continue-on-error")
+    assert gate["steps"][0]["env"] == {
+        "STAGE_RESULT": "${{ needs.stage.result }}",
+        "NATIVE_RESULT": "${{ needs.native.result }}",
+    }
+    assert gate["steps"][1]["with"]["pattern"] == "emulebb-rust-gluetun-native-*"
+    assert jobs["collect"]["if"] == (
+        "${{ !cancelled() && inputs.distribution != 'gluetun' && needs.stage.outputs.input_id != '' }}"
+    )
 
 
 def test_candidate_assembly_requires_the_declared_conditional_readers():
