@@ -197,10 +197,12 @@ def gluetun_inputs(nas_inputs, tmp_path, monkeypatch):
                 "tunnelIsolation": True, "tunnelRecovery": True, "manualDisconnectPreserved": True,
                 "kadColdRestoreFromSqlite": True, "kadClearedContactsPreserved": True,
                 "tunnelResets": [
-                    {"beforeIfindex": before, "afterIfindex": before + 1, "ipv4Changed": True,
+                    {"beforeIfindex": before, "afterIfindex": before + 1,
+                     "beforeIpv4": f"10.77.0.{240 + position}", "afterIpv4": f"10.77.0.{241 + position}",
+                     "ipv4Changed": True,
                      "authenticatedRestContinuous": True, "sameDaemon": True, "ed2kHighId": True,
                      "kadExchange": True, "tcpNatPmp": True, "udpNatPmp": True, "offTunnelPeerDnsPackets": 0}
-                    for before in (10, 11)
+                    for position, before in enumerate((10, 11))
                 ],
             }
             for mode in nas.GLUETUN_GUARD_MODES
@@ -228,7 +230,8 @@ def gluetun_inputs(nas_inputs, tmp_path, monkeypatch):
 @pytest.mark.parametrize("fault", [None, "missing-provider", "wrong-dns", "private-field", "wrong-base",
                                     "wrong-config", "off-tunnel-traffic", "missing-arm64", "foreign-run",
                                     "legacy-controlled", "missing-guard-mode", "wrong-guard-image", "same-ifindex",
-                                    "discontinuous-ifindex", "physical-leak", "no-tcp-lease", "no-kad-restore"])
+                                    "discontinuous-ifindex", "same-ipv4", "discontinuous-ipv4",
+                                    "physical-leak", "no-tcp-lease", "no-kad-restore"])
 def test_gluetun_publication_requires_controlled_and_sanitized_provider_proofs(gluetun_inputs, tmp_path, fault):
     args, context, inputs, reports = gluetun_inputs
     provider = json.loads(args.provider_proof.read_text(encoding="utf-8"))
@@ -240,7 +243,8 @@ def test_gluetun_publication_requires_controlled_and_sanitized_provider_proofs(g
         foreign["workflow"]["runId"] = "435"
         save(arm64, foreign)
     elif fault in {"legacy-controlled", "missing-guard-mode", "wrong-guard-image", "same-ifindex",
-                   "discontinuous-ifindex", "physical-leak", "no-tcp-lease", "no-kad-restore"}:
+                   "discontinuous-ifindex", "same-ipv4", "discontinuous-ipv4", "physical-leak",
+                   "no-tcp-lease", "no-kad-restore"}:
         controlled = json.loads(arm64.read_text(encoding="utf-8"))
         block = controlled["guardModes"]["block"]
         if fault == "legacy-controlled":
@@ -254,6 +258,10 @@ def test_gluetun_publication_requires_controlled_and_sanitized_provider_proofs(g
             block["tunnelResets"][0]["afterIfindex"] = 10
         elif fault == "discontinuous-ifindex":
             block["tunnelResets"][1]["beforeIfindex"] = 9
+        elif fault == "same-ipv4":
+            block["tunnelResets"][0]["afterIpv4"] = "10.77.0.240"
+        elif fault == "discontinuous-ipv4":
+            block["tunnelResets"][1]["beforeIpv4"] = "10.77.0.239"
         elif fault == "physical-leak":
             block["tunnelResets"][0]["offTunnelPeerDnsPackets"] = 1
         elif fault == "no-tcp-lease":

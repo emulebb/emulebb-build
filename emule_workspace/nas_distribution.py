@@ -6,6 +6,7 @@ import argparse
 from contextlib import contextmanager
 import hashlib
 import http.client
+from ipaddress import IPv4Address
 import json
 import os
 from pathlib import Path
@@ -237,14 +238,21 @@ def _verify_gluetun_guard_modes(receipt: dict, context: CandidateContext, arch: 
             reset = _object(entry, reset_label)
             before = _positive(reset.get("beforeIfindex"), reset_label)
             after = _positive(reset.get("afterIfindex"), reset_label)
-            if before == after or (previous is not None and previous != before):
+            try:
+                before_ip = IPv4Address(str(reset.get("beforeIpv4")))
+                after_ip = IPv4Address(str(reset.get("afterIpv4")))
+            except ValueError as exc:
+                raise RuntimeError(f"{reset_label} requires both tunnel IPv4 addresses") from exc
+            if before == after or (previous is not None and previous[0] != before):
                 raise RuntimeError(f"{reset_label} requires a new, consecutive tunnel interface index")
+            if before_ip == after_ip or (previous is not None and previous[1] != before_ip):
+                raise RuntimeError(f"{reset_label} requires a new, consecutive tunnel IPv4 address")
             _fields(reset, {
                 "ipv4Changed": True, "authenticatedRestContinuous": True, "sameDaemon": True,
                 "ed2kHighId": True, "kadExchange": True, "tcpNatPmp": True, "udpNatPmp": True,
                 "offTunnelPeerDnsPackets": 0,
             }, reset_label)
-            previous = after
+            previous = (after, after_ip)
 
 
 def _provider_authority(context: CandidateContext, identity: dict, bundle: Path, templates: dict[str, bytes],

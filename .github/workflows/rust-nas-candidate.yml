@@ -130,7 +130,7 @@ jobs:
           - runner: ubuntu-24.04-arm
             arch: arm64
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 25
+    timeout-minutes: ${{ inputs.distribution == 'gluetun' && 35 || 25 }}
     continue-on-error: true
     env:
       NAS_ARCH: ${{ matrix.arch }}
