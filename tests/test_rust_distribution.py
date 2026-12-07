@@ -277,8 +277,8 @@ def test_catalog_stages_exact_deterministic_recipes(tmp_path, catalog_assembly, 
     else:
         recipe = artifacts[0]["PKGBUILD"].decode()
         srcinfo = artifacts[0][".SRCINFO"].decode()
-        assert "https://emulebb.org/" in recipe
-        assert "\turl = https://emulebb.org/" in srcinfo
+        assert "url=https://emulebb.org/" in recipe.splitlines()
+        assert "\turl = https://emulebb.org/" in srcinfo.splitlines()
         for payload in receipt["payloads"]:
             cpu = payload["architecture"]
             assert f"source_{cpu}=({payload['url']})" in recipe
