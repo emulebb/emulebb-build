@@ -3534,15 +3534,17 @@ def replay_rust_nightly(run_id: int, attempt: int, expected_candidate_sha256: st
 @click.option("--release-version", required=True)
 @click.option("--assets-dir", type=click.Path(path_type=Path), required=True)
 @click.option("--control-rust-repo", type=click.Path(path_type=Path, exists=True, file_okay=False), required=True)
+@click.option("--package-builder-sha", required=True, help="Exact revision that produced the native inputs.")
 def package_emulebb_rust_image_ci(
     *,
     variant: str,
     release_version: str,
     assets_dir: Path,
     control_rust_repo: Path,
+    package_builder_sha: str,
     use_ci_image_mirrors: bool = False,
 ) -> None:
-    """Build a verified multi-architecture Ubuntu or Alpine image."""
+    """Build a verified multi-architecture Debian or Alpine image."""
 
     if os.environ.get("GITHUB_ACTIONS") != "true":
         raise click.ClickException("CI image production requires GitHub Actions; use package-emulebb-rust-image-local for local validation.")
@@ -3561,6 +3563,7 @@ def package_emulebb_rust_image_ci(
             assets_dir=assets_dir,
             version=release_version,
             control_rust_root=control_rust_repo.resolve(),
+            package_builder_sha=package_builder_sha,
             variant=variant,
             **({"use_ci_image_mirrors": True} if use_ci_image_mirrors else {}),
         )

@@ -10,6 +10,9 @@ import pytest
 from emule_workspace import rust_images
 
 
+PACKAGE_BUILDER_SHA = "9" * 40
+
+
 @pytest.fixture
 def image_inputs(tmp_path, monkeypatch):
     monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
@@ -91,16 +94,26 @@ def hosted_image_inputs(image_inputs, monkeypatch):
                         "GITHUB_WORKFLOW_SHA": context["workflowSha"]}.items():
         monkeypatch.setenv(name, value)
     manifest.update(origin="github-actions", workflow={**context, "runAttempt": "2"})
-    manifest["source"]["emulebbBuild"] = {"commit": "a" * 40}
+    manifest["source"]["emulebbBuild"] = {"commit": PACKAGE_BUILDER_SHA}
     path.write_text(json.dumps(manifest))
     return assets, path, manifest, context
 
 
 def test_hosted_image_accepts_an_earlier_attempt_from_the_same_exact_run(hosted_image_inputs, tmp_path):
     assets, path, manifest, _ = hosted_image_inputs
-    result = rust_images.verified_packages(tmp_path, assets, "0.1.0-beta.2", ("amd64",))
+    result = rust_images.verified_packages(tmp_path, assets, "0.1.0-beta.2", ("amd64",),
+                                           package_builder_sha=PACKAGE_BUILDER_SHA)
+    assert result[0]["source"]["emulebbBuild"]["commit"] == PACKAGE_BUILDER_SHA
     assert result[0]["workflow"]["runAttempt"] == "2"
     assert result[0]["manifestSha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+@pytest.mark.parametrize("pin, message", [(None, "explicit full package Builder"), ("main", "explicit full package Builder"),
+                                          ("a" * 40, "pinned current package builder")])
+def test_hosted_images_require_the_native_package_builder_pin(hosted_image_inputs, tmp_path, pin, message):
+    assets, _, _, _ = hosted_image_inputs
+    with pytest.raises(RuntimeError, match=message):
+        rust_images.verified_packages(tmp_path, assets, "0.1.0-beta.2", ("amd64",), package_builder_sha=pin)
 
 
 @pytest.mark.parametrize("fault", ["local-origin", "wrong-repo", "wrong-run", "wrong-workflow", "future-attempt",
@@ -120,7 +133,8 @@ def test_hosted_image_rejects_foreign_or_stale_production(hosted_image_inputs, t
         manifest["workflow"][key] = value
     path.write_text(json.dumps(manifest))
     with pytest.raises(RuntimeError, match="Artifact must originate|pinned current package builder"):
-        rust_images.verified_packages(tmp_path, assets, "0.1.0-beta.2", ("amd64",))
+        rust_images.verified_packages(tmp_path, assets, "0.1.0-beta.2", ("amd64",),
+                                     package_builder_sha=PACKAGE_BUILDER_SHA)
 
 
 def test_hosted_oci_digest_uses_only_the_clean_workflow_pinned_control_code(hosted_image_inputs, tmp_path, monkeypatch):
@@ -183,7 +197,7 @@ def test_failed_image_build_invalidates_old_sidecars_and_removes_only_its_worker
             revision = "b" * 40
         return subprocess.CompletedProcess(command, 0)
     monkeypatch.setattr(rust_images, "LinuxDocker", Docker)
-    monkeypatch.setattr(rust_images, "verified_packages", lambda *args: [])
+    monkeypatch.setattr(rust_images, "verified_packages", lambda *args, **kwargs: [])
     monkeypatch.setattr(rust_images, "git_output", lambda repo, *args: "" if args[0] == "status" else revision)
     monkeypatch.setattr(rust_images.subprocess, "run", run)
     with pytest.raises(RuntimeError, match="diagnostics"):

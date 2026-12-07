@@ -164,6 +164,7 @@ class CandidateContext:
     apk_version_code: int | None = None
     producer_build_root: Path | None = None
     apk_universal_api28: bool = False
+    oci_builder_sha: str | None = None
 
     def checked(self) -> CandidateContext:
         if not isinstance(self.version, str) or not _is_release_version(self.version):
@@ -191,6 +192,8 @@ class CandidateContext:
         if self.release_validator_build_sha is not None and (
                 not isinstance(self.release_validator_build_sha, str) or SHA.fullmatch(self.release_validator_build_sha) is None):
             raise RuntimeError("Candidate reader requires an explicit full Build revision")
+        if self.oci_builder_sha is not None:
+            self.require_oci_builder_sha()
         if type(self.apk_universal_api28) is not bool:
             raise RuntimeError("APK API 28 selection must be explicit caller input")
         if self.apk_sources is None:
@@ -208,6 +211,11 @@ class CandidateContext:
                     or type(self.apk_version_code) is not int or not 1 <= self.apk_version_code <= 2_100_000_000):
                 raise RuntimeError("APK selection requires nightly/full scope, trusted signer, reader and Harness checkout")
         return self
+
+    def require_oci_builder_sha(self) -> str:
+        if not isinstance(self.oci_builder_sha, str) or SHA.fullmatch(self.oci_builder_sha) is None:
+            raise RuntimeError("Release candidate requires an explicit full OCI Builder revision")
+        return self.oci_builder_sha
 
     @property
     def stem(self) -> str:
@@ -228,6 +236,8 @@ def _authority_record(context: CandidateContext) -> dict:
     result = {}
     if context.release_validator_build_sha is not None:
         result["releaseValidatorBuild"] = context.release_validator_build_sha
+    if context.oci_builder_sha is not None:
+        result["ociBuilder"] = context.oci_builder_sha
     if context.apk_sources is not None:
         result.update(apkSources=context.apk_sources.record(), apkSignerSha256=context.apk_signer_sha256,
                       apkVersionCode=context.apk_version_code)
@@ -1363,6 +1373,7 @@ def _local_native_file(path: Path) -> Path:
 
 def _images(root: Path, archives: Path, context: CandidateContext,
             packages: dict[str, dict], archive_identity: ArchiveIdentity) -> dict:
+    oci_builder_sha = context.require_oci_builder_sha()
     images = {}
     for variant in IMAGE_VARIANTS:
         prefix = image_prefix(context.version, variant)
@@ -1389,7 +1400,7 @@ def _images(root: Path, archives: Path, context: CandidateContext,
             "version": context.version, "variant": variant,
             "image": f"ghcr.io/emulebb/emulebb-rust:{context.version}-{variant}",
             "sourceSha": context.source["emulebbRust"], "sourceDirty": False,
-            "builderSha": context.source["emulebbBuild"], "archiveSha256": archive_hash,
+            "builderSha": oci_builder_sha, "archiveSha256": archive_hash,
             "ociManifestDigest": digest,
         }
         _fields(metadata, {"schema": "emulebb.rust.image/2", **common,
@@ -1416,7 +1427,7 @@ def _images(root: Path, archives: Path, context: CandidateContext,
         summary_name = f"{prefix}-image-security.json"
         summary = _read(root / summary_name)
         assembly_attempt = _hosted(summary, context, summary_name)
-        proof_common = {**common, "validatorSha": context.source["emulebbBuild"],
+        proof_common = {**common, "validatorSha": oci_builder_sha,
                         "harnessSha": context.source["emulebbBuildTests"]}
         _fields(summary, {"schema": "emulebb.rust.image-security-set/1", "status": "passed",
                           "archive": archive_name, **proof_common}, summary_name)
@@ -1516,6 +1527,7 @@ def _original_context(saved: dict, context: CandidateContext) -> CandidateContex
     _fields(saved, {"formatVersion": CANDIDATE_FORMAT_VERSION, "releaseVersion": context.version,
                     "channel": context.channel, "platformProfile": context.platform_profile}, "Saved candidate")
     _same(saved.get("source"), context.source, "Saved candidate source")
+    _same(saved.get("ociBuilder"), context.require_oci_builder_sha(), "Saved candidate ociBuilder")
     for key in ("releaseValidatorBuild", "apkSources", "apkSignerSha256", "apkVersionCode"):
         _same(saved.get(key), _authority_record(context).get(key), "Saved candidate " + key)
     workflow = _object(saved.get("workflow"), "Saved candidate workflow")

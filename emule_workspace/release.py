@@ -1105,6 +1105,7 @@ def build_emulebb_rust_image_ci(
     output_root: Path,
     assets_dir: Path,
     version: str,
+    package_builder_sha: str,
     control_rust_root: Path | None = None,
     variant: str = "debian",
     use_ci_image_mirrors: bool = False,
@@ -1114,7 +1115,7 @@ def build_emulebb_rust_image_ci(
 
     return build_image(rust_root=rust_root, output_root=output_root, assets_dir=assets_dir,
                        version=version, image=f"ghcr.io/emulebb/emulebb-rust:{version}-{variant}",
-                       control_rust_root=control_rust_root, variant=variant,
+                       control_rust_root=control_rust_root, variant=variant, package_builder_sha=package_builder_sha,
                        **({"use_ci_image_mirrors": True} if use_ci_image_mirrors else {}))
 
 

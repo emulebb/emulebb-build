@@ -1890,6 +1890,7 @@ def test_emulebb_rust_image_context_stages_only_verified_packages(
         output_root=tmp_path / "output",
         assets_dir=assets,
         version="0.1.0-beta.1",
+        package_builder_sha="a" * 40,
     )
     assert archive == tmp_path / "output" / "artifacts" / "emulebb-rust-v0.1.0-beta.1-debian-multiarch.oci.tar"
     context = tmp_path / "output" / "packages" / "build" / "emulebb-rust-image-debian"
@@ -1924,6 +1925,7 @@ def test_emulebb_rust_nightly_image_is_an_archive_without_channel_promotion(
         output_root=tmp_path / "output",
         assets_dir=assets,
         version=version,
+        package_builder_sha="a" * 40,
     )
 
     command = next(command for command in commands if command[:3] == ["docker", "buildx", "build"])

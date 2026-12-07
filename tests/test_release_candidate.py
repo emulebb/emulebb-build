@@ -39,7 +39,7 @@ def evidence(tmp_path, image_runtime_fields):
     workflow = {"repository": "example/project", "runId": "101",
                 "runAttempt": "1", "workflowSha": "7" * 40}
     context = candidate.CandidateContext(VERSION, "candidate", source,
-                                         {**workflow, "runAttempt": "2"})
+                                         {**workflow, "runAttempt": "2"}, oci_builder_sha="8" * 40)
 
     def save(name, value):
         (root / name).write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
@@ -139,7 +139,7 @@ def evidence(tmp_path, image_runtime_fields):
             "version": VERSION, "variant": variant,
             "image": f"ghcr.io/emulebb/emulebb-rust:{VERSION}-{variant}",
             "sourceSha": source["emulebbRust"], "sourceDirty": False,
-            "builderSha": source["emulebbBuild"], "archiveSha256": _sha256(archive),
+            "builderSha": context.oci_builder_sha, "archiveSha256": _sha256(archive),
             "ociManifestDigest": digest,
         }
         metadata = save(archive_name + ".manifest.json", {
@@ -184,7 +184,7 @@ def evidence(tmp_path, image_runtime_fields):
             report = {
                 "schema": "emulebb.rust.image-security/2", "status": "passed", **common,
                 "origin": "github-actions", "workflow": workflow, "producerWorkflow": workflow,
-                "validatorSha": source["emulebbBuild"], "harnessSha": source["emulebbBuildTests"],
+                "validatorSha": context.oci_builder_sha, "harnessSha": source["emulebbBuildTests"],
                 "imageManifestSha256": _sha256(root / (archive_name + ".manifest.json")),
                 "dockerfileSha256": metadata["dockerfileSha256"], "scannerImage": candidate.TRIVY_IMAGE,
                 "inputs": inputs, "smoke": smoke_name, "smokeSha256": _sha256(root / smoke_name),
@@ -211,7 +211,7 @@ def evidence(tmp_path, image_runtime_fields):
         save(summary_name, {
             "schema": "emulebb.rust.image-security-set/1", "status": "passed", **common,
             "origin": "github-actions", "workflow": workflow, "archive": archive_name,
-            "validatorSha": source["emulebbBuild"], "harnessSha": source["emulebbBuildTests"],
+            "validatorSha": context.oci_builder_sha, "harnessSha": source["emulebbBuildTests"],
             "inputs": inputs, "nativeEvidence": proofs, "artifacts": records(retained),
         })
         sums(prefix + "-image-security-SHA256SUMS", retained | {summary_name})
@@ -606,6 +606,8 @@ def test_complete_candidate_covers_all_native_and_musl_cpus_and_both_images(evid
     assert len(saved["artifacts"]) == 73
     assert saved["formatVersion"] == 5
     assert saved["platformProfile"] == "full"
+    assert saved["ociBuilder"] == "8" * 40
+    assert saved["source"]["emulebbBuild"] == "2" * 40
     assert {item["platform"] for item in saved["packageSmoke"]} == set(PAYLOADS)
     assert set(saved["images"]) == {"debian", "alpine"}
     assert all(set(image["platforms"]) == {"linux/amd64", "linux/arm64"} for image in saved["images"].values())
@@ -1184,7 +1186,8 @@ def test_musl_requires_native_full_workspace_and_static_binary(evidence, fault):
         candidate.write_candidate(**args(evidence))
 
 
-@pytest.mark.parametrize("fault", ["qemu", "wrong-config", "wrong-source", "local-origin", "future-attempt"])
+@pytest.mark.parametrize("fault", ["qemu", "wrong-config", "wrong-source", "wrong-oci-builder",
+                                  "wrong-oci-validator", "local-origin", "future-attempt"])
 def test_each_image_requires_its_exact_native_cpu_proof(evidence, fault):
     name = f"{STEM}-alpine-image-arm64-security.json"
     data = evidence["read"](name)
@@ -1194,6 +1197,10 @@ def test_each_image_requires_its_exact_native_cpu_proof(evidence, fault):
         data["platforms"][0]["imageConfigDigest"] = "sha256:" + "f" * 64
     elif fault == "wrong-source":
         data["sourceSha"] = "9" * 40
+    elif fault == "wrong-oci-builder":
+        data["builderSha"] = evidence["context"].source["emulebbBuild"]
+    elif fault == "wrong-oci-validator":
+        data["validatorSha"] = evidence["context"].source["emulebbBuild"]
     elif fault == "local-origin":
         data["origin"] = "local-development"
     elif fault == "future-attempt":
@@ -1202,6 +1209,18 @@ def test_each_image_requires_its_exact_native_cpu_proof(evidence, fault):
     evidence["refresh_image"]("alpine")
     with pytest.raises(RuntimeError):
         candidate.write_candidate(**args(evidence))
+
+
+def test_candidate_rejects_using_native_builder_for_oci_authority(evidence):
+    context = replace(evidence["context"], oci_builder_sha=evidence["context"].source["emulebbBuild"])
+    with pytest.raises(RuntimeError, match="debian does not match the required release identity"):
+        candidate.write_candidate(**{**args(evidence), "context": context})
+
+    path = candidate.write_candidate(**args(evidence))
+    with pytest.raises(RuntimeError, match="ociBuilder"):
+        candidate.verify_public_candidate(
+            release_dir=evidence["release_dir"], context=context, verified_candidate_sha256=_sha256(path),
+        )
 
 
 def test_actual_archive_is_rehashed_on_every_verification(evidence):
@@ -1262,7 +1281,8 @@ def test_symlink_cannot_replace_an_allowed_public_file(evidence, tmp_path):
         candidate.write_candidate(**args(evidence))
 
 
-@pytest.mark.parametrize("fault", ["missing-harness", "mutable-builder", "mutable-workflow", "zero-attempt"])
+@pytest.mark.parametrize("fault", ["missing-harness", "mutable-builder", "mutable-workflow", "zero-attempt",
+                                  "missing-oci", "mutable-oci"])
 def test_expected_context_must_pin_every_source_and_the_workflow(evidence, fault):
     source = dict(evidence["context"].source)
     workflow = dict(evidence["context"].workflow)
@@ -1272,9 +1292,11 @@ def test_expected_context_must_pin_every_source_and_the_workflow(evidence, fault
         source["emulebbBuild"] = "main"
     elif fault == "mutable-workflow":
         workflow["workflowSha"] = "main"
-    else:
+    elif fault == "zero-attempt":
         workflow["runAttempt"] = "0"
     context = replace(evidence["context"], source=source, workflow=workflow)
+    if fault in {"missing-oci", "mutable-oci"}:
+        context = replace(context, oci_builder_sha=None if fault == "missing-oci" else "main")
     with pytest.raises(RuntimeError):
         candidate.write_candidate(**{**args(evidence), "context": context})
 

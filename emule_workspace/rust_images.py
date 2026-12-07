@@ -38,7 +38,7 @@ def image_package_name(version: str, architecture: str, variant: str) -> str:
 
 
 def verified_packages(rust_root: Path, assets: Path, version: str, architectures: tuple[str, ...],
-                      variant: str = "debian") -> list[dict]:
+                      variant: str = "debian", *, package_builder_sha: str | None = None) -> list[dict]:
     """Require exact, clean source and matching payload/SBOM bytes for every CPU."""
     from .release import _sha256, _emulebb_rust_artifact_origin, _assert_emulebb_rust_hosted_artifact
 
@@ -48,6 +48,8 @@ def verified_packages(rust_root: Path, assets: Path, version: str, architectures
         raise RuntimeError("Image builds require a clean current Rust source checkout")
     source_sha = git_output(rust_root, "rev-parse", "HEAD").strip()
     hosted = _emulebb_rust_artifact_origin()["origin"] == "github-actions"
+    if hosted and (not isinstance(package_builder_sha, str) or re.fullmatch(r"[0-9a-f]{40}", package_builder_sha) is None):
+        raise RuntimeError("Hosted image builds require an explicit full package Builder revision")
     inputs = []
     for arch in architectures:
         name = image_package_name(version, arch, variant)
@@ -67,7 +69,7 @@ def verified_packages(rust_root: Path, assets: Path, version: str, architectures
             raise RuntimeError("Alpine image inputs require the matching static musl target")
         if hosted:
             _assert_emulebb_rust_hosted_artifact(data)
-            if data.get("source", {}).get("emulebbBuild", {}).get("commit") != git_output(Path(__file__).resolve().parents[1], "rev-parse", "HEAD").strip():
+            if data.get("source", {}).get("emulebbBuild", {}).get("commit") != package_builder_sha:
                 raise RuntimeError("Hosted image inputs must use the pinned current package builder")
         elif data.get("origin") != "local-development" or data.get("workflow") is not None:
             raise RuntimeError("Local image inputs require explicit local-development provenance")
@@ -98,7 +100,8 @@ def archive_digest(rust_root: Path, archive: Path, *, control_rust_root: Path | 
 
 def build_image(*, rust_root: Path, output_root: Path, assets_dir: Path, version: str, image: str,
                 architectures: tuple[str, ...] = ("amd64", "arm64"), wsl_distro: str = "Ubuntu",
-                control_rust_root: Path | None = None, variant: str = "debian", use_ci_image_mirrors: bool = False) -> Path:
+                control_rust_root: Path | None = None, variant: str = "debian", use_ci_image_mirrors: bool = False,
+                package_builder_sha: str | None = None) -> Path:
     """Build an inventoried archive with fresh OS packages and an owned builder."""
     from .release import _is_release_version, _sha256, _emulebb_rust_artifact_origin
 
@@ -116,7 +119,8 @@ def build_image(*, rust_root: Path, output_root: Path, assets_dir: Path, version
     builder_sha = git_output(builder_root, "rev-parse", "HEAD").strip()
     builder_config = Path(__file__).parent / "release_assets/rust_images/buildkitd.toml"
     recipe = image_recipe(variant)
-    inputs = verified_packages(rust_root, assets_dir, version, architectures, variant)
+    inputs = verified_packages(rust_root, assets_dir, version, architectures, variant,
+                               package_builder_sha=package_builder_sha)
     context = output_root / "packages/build" / f"emulebb-rust-image-{variant}"
     if not context.resolve().is_relative_to(output_root):
         raise RuntimeError("Image context must remain below the operator output root")
@@ -179,7 +183,8 @@ def build_image(*, rust_root: Path, output_root: Path, assets_dir: Path, version
                 raise RuntimeError("Image builder returned without producing the candidate archive")
             # Recheck source and package bytes after the build; a clean HEAD move
             # or changed payload must not inherit the initial input identity.
-            if verified_packages(rust_root, assets_dir, version, architectures, variant) != inputs:
+            if verified_packages(rust_root, assets_dir, version, architectures, variant,
+                                 package_builder_sha=package_builder_sha) != inputs:
                 raise RuntimeError("Image package inputs changed during production")
             if (git_output(builder_root, "status", "--porcelain").strip()
                     or git_output(builder_root, "rev-parse", "HEAD").strip() != builder_sha):
