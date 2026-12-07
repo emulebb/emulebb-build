@@ -76,6 +76,33 @@ def test_windows_x86_candidate_keeps_its_producer_and_artifact_scope(mutation):
             check_workflow(workflow)
 
 
+@pytest.mark.parametrize("wrong_role", [False, True])
+def test_oci_release_uses_its_own_producer_and_separate_native_checkout(wrong_role):
+    workflow = draft_release()
+    authorities = workflow["env"] = {"EMULEBB_OCI_BUILD_REF": "c" * 40}
+    jobs = workflow["jobs"]
+    for name in ("image-candidate", "image-native-validation"):
+        step = next(step for step in jobs[name]["steps"] if step["with"]["path"] == ".ci/emulebb-build")
+        step["with"]["ref"] = "${{ env.EMULEBB_OCI_BUILD_REF }}"
+    for name in ("assemble-candidate", "publish-image", "publish-native"):
+        step = next(step for step in jobs[name]["steps"] if step["with"]["path"] == "emulebb-image-build")
+        step["with"]["path"] = "emulebb-native-build"
+        if name == "assemble-candidate":
+            jobs[name]["steps"].append({
+                **step, "with": {**step["with"], "path": "emulebb-oci-build", "ref": "${{ env.EMULEBB_OCI_BUILD_REF }}"},
+            })
+    if wrong_role:
+        step = next(step for step in jobs["publish-image"]["steps"] if step["with"]["path"] == "emulebb-native-build")
+        step["with"]["ref"] = "${{ env.EMULEBB_OCI_BUILD_REF }}"
+        with pytest.raises(RuntimeError, match="emulebb-native-build must check out emulebb/emulebb-build at EMULEBB_BUILD_REF"):
+            check_workflow(workflow)
+        return
+    check_workflow(workflow)
+    authorities["EMULEBB_OCI_BUILD_REF"] = "main"
+    with pytest.raises(RuntimeError, match="expected immutable EMULEBB_OCI_BUILD_REF"):
+        check_workflow(workflow)
+
+
 def test_nightly_requires_distribution_uses_and_checkout_to_advance_together():
     sha = "a" * 40
     workflow = {"jobs": {
@@ -106,7 +133,7 @@ def test_nightly_forwards_verified_prepublication_mode():
 
 
 def test_catalog_workflows_require_same_run_base_and_read_only_permissions():
-    validator, harness = "a" * 40, "b" * 40
+    validator, harness, separate = "a" * 40, "b" * 40, "c" * 40
     jobs = {"seal-distributions": {
         "permissions": {"actions": "read", "contents": "read"},
         "if": "${{ !cancelled() && needs.prepare.result == 'success' && "
@@ -116,34 +143,38 @@ def test_catalog_workflows_require_same_run_base_and_read_only_permissions():
     }}
     for suffix, workflow in (("distributions", "rust-distribution-qualification"),
                              ("nas", "rust-nas-candidate"), ("scoop", "release-scoop")):
+        builder = validator if suffix == "distributions" else separate
         job = jobs[f"optional-{suffix}"] = {
-            "uses": f"emulebb/emulebb-build/.github/workflows/{workflow}.yml@{validator}",
+            "uses": f"emulebb/emulebb-build/.github/workflows/{workflow}.yml@{builder}",
             "needs": ["prepare", "assemble-candidate"],
             "if": "${{ !cancelled() && needs.assemble-candidate.result == 'success' && "
                   "inputs.channel == 'nightly' && (inputs.publish || inputs.rehearse_optional_distributions) }}",
-            "with": {**RELEASE_BASE_INPUTS, "builder_ref": validator},
+            "with": {**RELEASE_BASE_INPUTS, "builder_ref": builder},
             "permissions": {"actions": "read", "contents": "read"},
         }
         if suffix != "distributions":
             job["with"]["harness_ref"] = harness
-    jobs["gluetun-controlled"] = {
-        **jobs["optional-nas"],
-        "with": {**jobs["optional-nas"]["with"], "distribution": "gluetun"},
-    }
+    for name, distribution in (("optional-compose", "compose"), ("gluetun-controlled", "gluetun")):
+        jobs[name] = {
+            **jobs["optional-nas"],
+            "with": {**jobs["optional-nas"]["with"], "distribution": distribution},
+        }
     errors = []
-    _check_distribution_jobs(jobs, validator, harness, errors)
+    _check_distribution_jobs(jobs, validator, harness, errors, split_oci=True)
     assert errors == []
     jobs["optional-nas"]["with"]["base_candidate_artifact_id"] = "1"
     jobs["optional-scoop"]["permissions"]["contents"] = "write"
-    _check_distribution_jobs(jobs, validator, harness, errors)
+    _check_distribution_jobs(jobs, validator, harness, errors, split_oci=True)
     assert len(errors) == 2
     assert errors[0].startswith("optional-nas:")
     assert errors[1].startswith("optional-scoop:")
     jobs["seal-distributions"]["if"] = jobs["seal-distributions"]["if"].replace(
         "needs.gluetun-controlled.result == 'success' && ", "")
     errors = []
-    _check_distribution_jobs(jobs, validator, harness, errors)
+    jobs["gluetun-controlled"]["with"]["builder_ref"] = validator
+    _check_distribution_jobs(jobs, validator, harness, errors, split_oci=True)
     assert any(error.startswith("seal-distributions:") for error in errors)
+    assert any(error.startswith("gluetun-controlled:") for error in errors)
 
 
 def test_gluetun_recovery_requires_both_same_run_native_reports():
