@@ -9,6 +9,7 @@ import shutil
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 from .process import find_tool, run_captured
 
@@ -85,16 +86,22 @@ def _npm_validation_tool(repo: Path, output: Path, expected: str,
     return RustValidationTool(expected, path, detected or None, "path" if path else None)
 
 
-def rust_validation_tools(repo: Path, output: Path, environment: dict[str, str]) -> dict[str, RustValidationTool]:
-    """Resolve pinned Go and npm without installing tools or changing the operator environment."""
+def rust_validation_tools(
+    repo: Path, output: Path, environment: dict[str, str],
+    *, names: tuple[Literal["go", "npm"], ...] = ("go", "npm"),
+) -> dict[str, RustValidationTool]:
+    """Resolve selected validation pins without installing tools or changing the operator environment."""
     manifest = json.loads((repo / "tools" / "ci-toolchain.json").read_text(encoding="utf-8"))
     if not isinstance(manifest, dict):
         raise RuntimeError("tools/ci-toolchain.json must contain version pins")
-    for tool in ("go", "npm"):
+    for tool in names:
         if not isinstance(manifest.get(tool), str) or not re.fullmatch(r"\d+\.\d+\.\d+", manifest[tool]):
             raise RuntimeError(f"Invalid {tool} version in tools/ci-toolchain.json")
-    return {"go": _go_validation_tool(repo, manifest["go"], environment),
-            "npm": _npm_validation_tool(repo, output, manifest["npm"], environment)}
+    return {
+        name: (_go_validation_tool(repo, manifest[name], environment) if name == "go"
+               else _npm_validation_tool(repo, output, manifest[name], environment))
+        for name in names
+    }
 
 
 def bind_rust_validation_tools(tools: dict[str, RustValidationTool], environment: dict[str, str]) -> None:
@@ -107,7 +114,8 @@ def bind_rust_validation_tools(tools: dict[str, RustValidationTool], environment
                            + ". Select the pinned installations and retry.")
     directories = dict.fromkeys(str(tool.path.parent) for tool in tools.values() if tool.path)
     environment["PATH"] = os.pathsep.join((*directories, environment.get("PATH", "")))
-    environment["GOTOOLCHAIN"] = "local"
+    if "go" in tools:
+        environment["GOTOOLCHAIN"] = "local"
 
 
 @dataclass(frozen=True)

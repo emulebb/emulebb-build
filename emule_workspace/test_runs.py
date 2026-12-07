@@ -22,6 +22,7 @@ from .config import (
     LocalPackageInstallOptions,
     ReleaseCampaignOptions,
     VariantComparisonOptions,
+    WORKSPACE_OUTPUT_ROOT_ENV,
     WorkspaceOptions,
 )
 from .build import (
@@ -49,6 +50,7 @@ from .network_context import (
 from .process import find_tool, get_python_invocation, run_native
 from .rust_affected import affected_rust_packages
 from .rust_source_cache import ensure_rust_source_cache
+from .toolchain import bind_rust_validation_tools, rust_validation_tools
 
 MATERIALIZED_ARR_SERVICE_WAIT_SECONDS = 120.0
 MATERIALIZED_ARR_SERVICE_POLL_SECONDS = 1.0
@@ -1496,8 +1498,12 @@ def invoke_rust_webui_tests(layout: WorkspaceLayout, *, unit_only: bool = False)
     args: list[str | Path] = ["-B", script]
     if unit_only:
         args.append("--unit-only")
+    workspace_env = _workspace_env(layout)
+    environment = {**os.environ, **{name: str(path) for name, path in workspace_env.items()}}
+    tools = rust_validation_tools(rust_root, workspace_env[WORKSPACE_OUTPUT_ROOT_ENV], environment, names=("npm",))
+    bind_rust_validation_tools(tools, environment)
     run_native(get_python_invocation().command(args), label="Rust WebUI tests",
-               cwd=rust_root, env=_workspace_env(layout))
+               cwd=rust_root, env=environment)
 
 
 def invoke_fake_kad_trust_soak(
