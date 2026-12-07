@@ -1483,7 +1483,7 @@ def invoke_rust_unit_tests(
         remove_rust_target_runtime_artifacts(layout)
 
 
-def invoke_rust_webui_tests(layout: WorkspaceLayout) -> None:
+def invoke_rust_webui_tests(layout: WorkspaceLayout, *, unit_only: bool = False) -> None:
     """Delegate the locked WebUI/browser gates to their selected source owner."""
     rust_root = layout.emulebb_rust_repo_root
     if rust_root is None:
@@ -1493,7 +1493,10 @@ def invoke_rust_webui_tests(layout: WorkspaceLayout) -> None:
         raise RuntimeError("test rust-webui requires the persisted Rust tools/test_webui.py owner.")
     # WHY: this source-owned helper also controls browser installation, caches,
     # staging and screenshots. A second npm sequence drifts from its CI gates.
-    run_native(get_python_invocation().command(["-B", script]), label="Rust WebUI tests",
+    args: list[str | Path] = ["-B", script]
+    if unit_only:
+        args.append("--unit-only")
+    run_native(get_python_invocation().command(args), label="Rust WebUI tests",
                cwd=rust_root, env=_workspace_env(layout))
 
 

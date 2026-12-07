@@ -1173,6 +1173,7 @@ def test_rust_webui_help_exposes_stateful_playwright_gate() -> None:
 
     assert result.exit_code == 0
     assert "stateful Playwright" in result.output
+    assert "--unit-only" in result.output
 
 
 def _workstream_cli_fixture(tmp_path, monkeypatch):

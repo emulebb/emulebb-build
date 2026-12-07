@@ -2440,13 +2440,14 @@ def test_rust_unit(*, package: str | None, affected_since: str | None, refresh_w
 
 
 @test.command("rust-webui")
+@click.option("--unit-only", is_flag=True, help="Run locked TypeScript and WebUI unit checks.")
 @_common_options
-def test_rust_webui(*, workspace_options: WorkspaceOptions, layout) -> None:
+def test_rust_webui(*, workspace_options: WorkspaceOptions, layout, unit_only: bool) -> None:
     """Run the Rust WebUI unit, stateful Playwright, type, and build gates."""
 
     _locked(
         "test rust-webui",
-        lambda **kwargs: invoke_rust_webui_tests(kwargs["layout"]),
+        lambda **kwargs: invoke_rust_webui_tests(kwargs["layout"], unit_only=unit_only),
     )(workspace_options=workspace_options, layout=layout)
 
 

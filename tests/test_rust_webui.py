@@ -46,10 +46,12 @@ def make_layout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> WorkspaceLay
 
 
 @pytest.mark.parametrize("exit_code", [0, 7])
+@pytest.mark.parametrize("unit_only", [False, True])
 def test_rust_webui_delegates_to_selected_persisted_owner_and_preserves_environment_and_failures(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     exit_code: int,
+    unit_only: bool,
 ) -> None:
     layout = make_layout(tmp_path, monkeypatch)
     script = layout.emulebb_rust_repo_root / "tools/test_webui.py"
@@ -62,7 +64,10 @@ def test_rust_webui_delegates_to_selected_persisted_owner_and_preserves_environm
     calls = []
     def execute(command, *, cwd, env, text, check):
         calls.append(command)
-        assert command == [str(selected_python), "-I", "-B", str(script)]
+        expected = [str(selected_python), "-I", "-B", str(script)]
+        if unit_only:
+            expected.append("--unit-only")
+        assert command == expected
         assert cwd == str(layout.emulebb_rust_repo_root) and text is True and check is False
         assert env["OPERATOR_SENTINEL"] == "preserved"
         for name in ("EMULEBB_WORKSPACE_ROOT", "EMULEBB_WORKSPACE_OUTPUT_ROOT", "CARGO_TARGET_DIR"):
@@ -71,9 +76,9 @@ def test_rust_webui_delegates_to_selected_persisted_owner_and_preserves_environm
     monkeypatch.setattr(process.subprocess, "run", execute)
     if exit_code:
         with pytest.raises(RuntimeError, match="Rust WebUI tests failed with exit code 7"):
-            test_runs.invoke_rust_webui_tests(layout)
+            test_runs.invoke_rust_webui_tests(layout, unit_only=unit_only)
     else:
-        test_runs.invoke_rust_webui_tests(layout)
+        test_runs.invoke_rust_webui_tests(layout, unit_only=unit_only)
     assert len(calls) == 1 and os.environ == before
 
 
