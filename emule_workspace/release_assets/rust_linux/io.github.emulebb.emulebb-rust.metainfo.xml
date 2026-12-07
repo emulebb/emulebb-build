@@ -13,14 +13,14 @@
     <p>The desktop launcher starts the daemon and opens its local WebUI in your default browser when available. Use the authenticated REST API to automate supported client operations.</p>
   </description>
   <launchable type="desktop-id">io.github.emulebb.emulebb-rust.desktop</launchable>
-  <url type="homepage">https://emulebb.github.io/</url>
+  <url type="homepage">https://emulebb.org/</url>
   <url type="vcs-browser">https://github.com/emulebb/emulebb-rust</url>
   <url type="bugtracker">https://github.com/emulebb/emulebb-rust/issues</url>
-  <url type="help">https://emulebb.github.io/emulebb-tooling/products/emulebb-rust/reference/GUIDE-GETTING-STARTED/</url>
+  <url type="help">https://emulebb.org/emulebb-tooling/products/emulebb-rust/reference/GUIDE-GETTING-STARTED/</url>
   <screenshots>
     <screenshot type="default">
       <caption>Search and build information in the browser WebUI</caption>
-      <image type="source" width="1280" height="720">https://emulebb.github.io/emulebb-tooling/assets/emulebb-rust/webui-eac9b37a6e20.png</image>
+      <image type="source" width="1280" height="720">https://emulebb.org/emulebb-tooling/assets/emulebb-rust/webui-eac9b37a6e20.png</image>
     </screenshot>
   </screenshots>
   <releases>

@@ -37,7 +37,13 @@ def test_catalog_candidates_use_exact_asset_identity(tmp_path, monkeypatch):
         "emulebb-rust/emulebb-rust.exe"
     )
     assert (folder / "chocolatey/tools/chocolateyinstall.ps1").is_file()
+    winget_locale = yaml.safe_load(next((folder / "winget").glob("*.locale.en-US.yaml")).read_text())
+    assert winget_locale["PackageUrl"] == "https://emulebb.org/"
+    assert "<projectUrl>https://emulebb.org/</projectUrl>" in (
+        folder / "chocolatey/emulebb-rust.nuspec"
+    ).read_text()
     scoop = json.loads((folder / "scoop/emulebb-rust.json").read_text())
+    assert scoop["homepage"] == "https://emulebb.org/"
     assert scoop["version"] == VERSION
     assert set(scoop["architecture"]) == {"64bit", "arm64"}
     assert scoop["architecture"]["arm64"]["hash"] == hashlib.sha256(b"arm64").hexdigest()
@@ -264,12 +270,15 @@ def test_catalog_stages_exact_deterministic_recipes(tmp_path, catalog_assembly, 
     if lane == "homebrew":
         intel, arm = receipt["payloads"]
         cask = artifacts[0]["emulebb-rust-nightly.rb"].decode()
+        assert 'homepage "https://emulebb.org/"' in cask
         assert 'app "eMuleBB Rust.app"' in cask
         assert f'sha256 arm: "{arm["sha256"]}"' in cask and f'intel: "{intel["sha256"]}"' in cask
         assert all(payload["notarized"] is False for payload in receipt["payloads"])
     else:
         recipe = artifacts[0]["PKGBUILD"].decode()
         srcinfo = artifacts[0][".SRCINFO"].decode()
+        assert "https://emulebb.org/" in recipe
+        assert "\turl = https://emulebb.org/" in srcinfo
         for payload in receipt["payloads"]:
             cpu = payload["architecture"]
             assert f"source_{cpu}=({payload['url']})" in recipe

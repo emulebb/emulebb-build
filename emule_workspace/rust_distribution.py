@@ -18,6 +18,7 @@ from pathlib import Path
 import yaml
 
 RELEASES = "https://github.com/emulebb/emulebb-rust/releases"
+PRODUCT_HOMEPAGE = "https://emulebb.org/"
 WINGET_ID = "eMuleBB.eMuleBBRust"
 WINGET_SCHEMA = "1.10.0"
 ARCHITECTURES = ("x64", "arm64")
@@ -72,7 +73,7 @@ def _winget(directory: Path, version: str, payloads: list[dict[str, str]]) -> No
             "ManifestType": "defaultLocale", "PackageLocale": "en-US", "Publisher": "eMuleBB",
             "PackageName": "eMuleBB Rust", "License": "GPL-2.0-only",
             "ShortDescription": "Headless eD2K and Kad client with a browser console.",
-            "PackageUrl": "https://emulebb.github.io/",
+            "PackageUrl": PRODUCT_HOMEPAGE,
             "ReleaseNotesUrl": f"{RELEASES}/tag/rust-v{version}",
             "InstallationNotes": 'Launch with emulebb-rust --profile "$env:LOCALAPPDATA\\eMuleBB\\Rust".',
         },
@@ -92,7 +93,7 @@ def _scoop(directory: Path, version: str, payloads: list[dict[str, str]]) -> Non
     manifest = {
         "version": version,
         "description": "Headless eD2K and Kad client with a browser console",
-        "homepage": "https://emulebb.github.io/",
+        "homepage": PRODUCT_HOMEPAGE,
         "license": "GPL-2.0-only",
         "architecture": {
             {"x64": "64bit", "arm64": "arm64"}[row["arch"]]: {
@@ -118,7 +119,7 @@ def _chocolatey(directory: Path, version: str, payloads: list[dict[str, str]]) -
   <metadata>
     <id>emulebb-rust</id><version>{version}</version><title>eMuleBB Rust</title>
     <authors>eMuleBB</authors><description>Headless eD2K and Kad client with a browser console.</description>
-    <projectUrl>https://emulebb.github.io/</projectUrl>
+    <projectUrl>{PRODUCT_HOMEPAGE}</projectUrl>
     <licenseUrl>https://www.gnu.org/licenses/old-licenses/gpl-2.0.html</licenseUrl>
   </metadata>
   <files><file src="tools/*" target="tools" /></files>
@@ -186,7 +187,7 @@ Version: {rpm_version(version)}
 Release: 1
 Summary: Headless eD2K and Kad client with a browser console
 License: GPL-2.0-only
-URL: https://emulebb.github.io/
+URL: {PRODUCT_HOMEPAGE}
 Requires: ca-certificates
 
 %description
@@ -392,7 +393,7 @@ def prepare_musl_recipes(output: Path, release_dir: Path, version: str, arch: st
     archive = f"{RELEASES}/download/rust-v{version}/{asset.name}"
     digest = manifest["sha256"]
     common = f"""pkgdesc='Headless eD2K and Kad client with a browser console'
-url='https://emulebb.github.io/'
+url='{PRODUCT_HOMEPAGE}'
 source=('{archive}')
 sha256sums=('{digest}')
 """
@@ -431,7 +432,7 @@ makedepends="zstd"
 options="!check !strip"
 builddir="$srcdir/emulebb-rust"
 pkgdesc="Headless eD2K and Kad client with a browser console"
-url="https://emulebb.github.io/"
+url="{PRODUCT_HOMEPAGE}"
 source="{archive}"
 sha512sums="{_sha512(asset)}  {asset.name}"
 """ + _MUSL_PACKAGE_RECIPE
@@ -458,7 +459,7 @@ define Package/emulebb-rust
   SECTION:=net
   CATEGORY:=Network
   TITLE:=Headless eD2K and Kad client
-  URL:=https://emulebb.github.io/
+  URL:={PRODUCT_HOMEPAGE}
   DEPENDS:=@TARGET_{openwrt_target} +ca-bundle
 endef
 
@@ -562,7 +563,7 @@ def prepare_fdroid_candidate(output: Path, release_dir: Path, version: str) -> P
     folder = _candidate_directory(output, version, "fdroid")
     metadata = {
         "Categories": ["Internet"], "License": "GPL-2.0-only",
-        "WebSite": "https://emulebb.github.io/",
+        "WebSite": PRODUCT_HOMEPAGE,
         "SourceCode": "https://github.com/emulebb/emulebb-rust",
         "IssueTracker": "https://github.com/emulebb/emulebb-rust/issues",
         "RepoType": "git", "Repo": "https://github.com/emulebb/emulebb-rust.git",
@@ -622,7 +623,7 @@ def _homebrew_cask(folder: Path, version: str, payloads: list[dict]) -> None:
   url "{RELEASES}/download/rust-v#{{version}}/emulebb-rust-v#{{version}}-macos-#{{arch}}.dmg"
   name "eMuleBB Rust"
   desc "Headless eD2K and Kad client with a browser console"
-  homepage "https://emulebb.github.io/"
+  homepage "{PRODUCT_HOMEPAGE}"
 
   app "eMuleBB Rust.app"
 end
@@ -635,7 +636,7 @@ def _aur_recipe(folder: Path, version: str, payloads: list[dict]) -> None:
         "pkgdesc": "Headless eD2K and Kad client with a browser console",
         "pkgver": version.replace("-", "."),
         "pkgrel": "1",
-        "url": "https://emulebb.github.io/",
+        "url": PRODUCT_HOMEPAGE,
         "arch": tuple(row["architecture"] for row in payloads),
         "license": ("GPL-2.0-only",),
         "depends": ("ca-certificates",),
