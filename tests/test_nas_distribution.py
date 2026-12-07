@@ -182,15 +182,29 @@ def gluetun_inputs(nas_inputs, tmp_path, monkeypatch):
         old = reports / f"emulebb-rust-nas-native-{arch}" / f"{context.stem}-distribution-nas-{arch}-smoke.json"
         proof = json.loads(old.read_text(encoding="utf-8"))
         proof.update({
-            "schema": "emulebb.rust.gluetun-controlled-smoke/1", "gluetunImage": nas.GLUETUN_IMAGE,
-            "compatibilityOnly": False, "freshProfileSettings": True,
+            "schema": nas.GLUETUN_CONTROLLED_MATRIX, "gluetunImage": nas.GLUETUN_IMAGE,
             "baseCandidateManifestSha256": args.base_digest, "bundleSha256": _sha256(bundle),
             "composeSha256": {name: hashlib.sha256(data).hexdigest() for name, data in templates.items()},
-            "appVersion": context.version, "appSourceRevision": args.source, "appBuild": "release",
-            "appPlatform": "x64" if arch == "amd64" else "arm64", "authenticatedStatus": 200,
-            "webui": True, "serviceHealthGate": True, "tunnelTraffic": True,
-            "tunnelIsolation": True, "tunnelRecovery": True,
         })
+        proof["guardModes"] = {
+            mode: {
+                **{key: proof[key] for key in nas.GLUETUN_BOUND_FIELDS},
+                "schema": nas.GLUETUN_CONTROLLED_PROOF, "gluetunImage": nas.GLUETUN_IMAGE,
+                "vpnGuardMode": mode, "compatibilityOnly": False, "freshProfileSettings": True,
+                "appVersion": context.version, "appSourceRevision": args.source, "appBuild": "release",
+                "appPlatform": "x64" if arch == "amd64" else "arm64", "authenticatedStatus": 200,
+                "webui": True, "serviceHealthGate": True, "tunnelTraffic": True,
+                "tunnelIsolation": True, "tunnelRecovery": True, "manualDisconnectPreserved": True,
+                "kadColdRestoreFromSqlite": True, "kadClearedContactsPreserved": True,
+                "tunnelResets": [
+                    {"beforeIfindex": before, "afterIfindex": before + 1, "ipv4Changed": True,
+                     "authenticatedRestContinuous": True, "sameDaemon": True, "ed2kHighId": True,
+                     "kadExchange": True, "tcpNatPmp": True, "udpNatPmp": True, "offTunnelPeerDnsPackets": 0}
+                    for before in (10, 11)
+                ],
+            }
+            for mode in nas.GLUETUN_GUARD_MODES
+        }
         save(directory / filename, proof)
         selected = json.loads((inputs / f"gluetun-provider-authority-{arch}.json").read_text(encoding="utf-8"))
         assert selected == {
@@ -212,7 +226,9 @@ def gluetun_inputs(nas_inputs, tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("fault", [None, "missing-provider", "wrong-dns", "private-field", "wrong-base",
-                                    "wrong-config", "off-tunnel-traffic", "missing-arm64", "foreign-run"])
+                                    "wrong-config", "off-tunnel-traffic", "missing-arm64", "foreign-run",
+                                    "legacy-controlled", "missing-guard-mode", "wrong-guard-image", "same-ifindex",
+                                    "discontinuous-ifindex", "physical-leak", "no-tcp-lease", "no-kad-restore"])
 def test_gluetun_publication_requires_controlled_and_sanitized_provider_proofs(gluetun_inputs, tmp_path, fault):
     args, context, inputs, reports = gluetun_inputs
     provider = json.loads(args.provider_proof.read_text(encoding="utf-8"))
@@ -223,6 +239,28 @@ def test_gluetun_publication_requires_controlled_and_sanitized_provider_proofs(g
         foreign = json.loads(arm64.read_text(encoding="utf-8"))
         foreign["workflow"]["runId"] = "435"
         save(arm64, foreign)
+    elif fault in {"legacy-controlled", "missing-guard-mode", "wrong-guard-image", "same-ifindex",
+                   "discontinuous-ifindex", "physical-leak", "no-tcp-lease", "no-kad-restore"}:
+        controlled = json.loads(arm64.read_text(encoding="utf-8"))
+        block = controlled["guardModes"]["block"]
+        if fault == "legacy-controlled":
+            controlled.update(block, schema="emulebb.rust.gluetun-controlled-smoke/1")
+            del controlled["guardModes"]
+        elif fault == "missing-guard-mode":
+            del controlled["guardModes"]["block"]
+        elif fault == "wrong-guard-image":
+            block["imageConfigDigest"] = "sha256:" + "f" * 64
+        elif fault == "same-ifindex":
+            block["tunnelResets"][0]["afterIfindex"] = 10
+        elif fault == "discontinuous-ifindex":
+            block["tunnelResets"][1]["beforeIfindex"] = 9
+        elif fault == "physical-leak":
+            block["tunnelResets"][0]["offTunnelPeerDnsPackets"] = 1
+        elif fault == "no-tcp-lease":
+            del block["tunnelResets"][0]["tcpNatPmp"]
+        else:
+            block["kadColdRestoreFromSqlite"] = False
+        save(arm64, controlled)
     elif fault == "missing-provider":
         args.provider_proof = None
     else:
@@ -243,6 +281,37 @@ def test_gluetun_publication_requires_controlled_and_sanitized_provider_proofs(g
                                          base_manifest_sha256=args.base_digest)
     assert included == {path.name for path in output.iterdir()}
     assert len(included) == 5
+
+
+def test_gluetun_native_runs_both_guard_modes_and_binds_their_receipts(gluetun_inputs, tmp_path, monkeypatch):
+    args, context, inputs, reports = gluetun_inputs
+    name = f"{context.stem}-distribution-gluetun-amd64-smoke.json"
+    existing = reports / "emulebb-rust-gluetun-native-amd64" / name
+    issued = json.loads(existing.read_text(encoding="utf-8"))
+    monkeypatch.setattr(nas, "_checked_checkout", lambda root, *args, **kwargs: root)
+    monkeypatch.setattr(nas, "_checked_archive", lambda *args: tmp_path / "admitted.oci.tar")
+    monkeypatch.setattr(nas, "_mirror", lambda *args: issued["runtimeImage"])
+
+    @contextmanager
+    def registry():
+        yield "127.0.0.1:54321"
+
+    monkeypatch.setattr(nas, "_registry", registry)
+    observed = {}
+
+    def run(command, *, check, timeout):
+        assert check and timeout == 720
+        mode = command[command.index("--vpn-guard-mode") + 1]
+        mode_report = Path(command[command.index("--report-path") + 1])
+        assert mode not in observed and mode_report not in observed.values()
+        observed[mode] = mode_report
+        save(mode_report, issued["guardModes"][mode])
+
+    monkeypatch.setattr(nas.subprocess, "run", run)
+    report = tmp_path / name
+    nas.native(inputs, tmp_path, tmp_path, "amd64", report, args, "gluetun")
+    assert tuple(observed) == nas.GLUETUN_GUARD_MODES
+    assert json.loads(report.read_text(encoding="utf-8"))["guardModes"] == issued["guardModes"]
 
 
 @pytest.mark.parametrize("fault", [None, "foreign-base", "wrong-authority", "registry-cleanup", "private-field",

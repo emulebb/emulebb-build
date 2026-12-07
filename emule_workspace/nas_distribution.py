@@ -39,6 +39,13 @@ TEMPLATES = ("compose.yaml", "compose.read-only-share.yaml")
 DEBIAN_TEMPLATES = {"compose": "compose.example.yaml", "gluetun": "compose.gluetun.example.yaml"}
 BUNDLE_SUFFIXES = {"nas": "nas-compose", "compose": "compose", "gluetun": "gluetun-compose"}
 GLUETUN_IMAGE = "qmcgaw/gluetun:v3.41.3@sha256:fa19cc76b2af13d57a8d3dc3066f2ada061b1c761b8aecf989b3877c0486e027"
+GLUETUN_CONTROLLED_PROOF = "emulebb.rust.gluetun-controlled-smoke/2"
+GLUETUN_CONTROLLED_MATRIX = "emulebb.rust.gluetun-controlled-matrix/1"
+GLUETUN_GUARD_MODES = ("off", "block")
+GLUETUN_BOUND_FIELDS = (
+    "status", "releaseVersion", "bundleSha256", "composeSha256", "image", "imageManifestDigest",
+    "imageConfigDigest", "platform", "runtimeExecution", "runtimeImage", "cleanup",
+)
 GLUETUN_PROVIDER_AUTHORITY = "emulebb.rust.gluetun-provider-authority/1"
 GLUETUN_PROVIDER_PROOF = "emulebb.rust.gluetun-provider-smoke/1"
 GLUETUN_PROVIDER_CHECKS = (
@@ -167,14 +174,7 @@ def _verify_native(root: Path, context: CandidateContext, arch: str, identity: d
     if mirror is None or int(mirror[1]) > 65535:
         raise RuntimeError(f"{name} requires the exact OCI index at an isolated loopback registry")
     if lane == "gluetun":
-        _fields(receipt, {
-            "schema": "emulebb.rust.gluetun-controlled-smoke/1", "gluetunImage": GLUETUN_IMAGE,
-            "compatibilityOnly": False, "freshProfileSettings": True,
-            "appVersion": context.version, "appSourceRevision": source, "appBuild": "release",
-            "appPlatform": "x64" if arch == "amd64" else "arm64", "authenticatedStatus": 200,
-            "webui": True, "serviceHealthGate": True,
-            "tunnelTraffic": True, "tunnelIsolation": True, "tunnelRecovery": True,
-        }, name)
+        _verify_gluetun_guard_modes(receipt, context, arch, name)
         return
     _fields(receipt, {
         "schema": f"emulebb.rust.{'plain' if lane == 'compose' else 'nas'}-compose-smoke/1",
@@ -207,6 +207,44 @@ def _verify_native(root: Path, context: CandidateContext, arch: str, identity: d
     if (started["containerId"] != restarted["containerId"] or started["startedAt"] == restarted["startedAt"]
             or started["containerId"] == replaced["containerId"]):
         raise RuntimeError(f"{name} requires both restart and replacement")
+
+
+def _verify_gluetun_guard_modes(receipt: dict, context: CandidateContext, arch: str, name: str) -> None:
+    _fields(receipt, {"schema": GLUETUN_CONTROLLED_MATRIX, "gluetunImage": GLUETUN_IMAGE}, name)
+    modes = _object(receipt.get("guardModes"), name)
+    if set(modes) != set(GLUETUN_GUARD_MODES):
+        raise RuntimeError(f"{name} requires separate VPN Guard off and block receipts")
+    for mode in GLUETUN_GUARD_MODES:
+        label = f"{name} (VPN Guard {mode})"
+        proof = _object(modes[mode], label)
+        _fields(proof, {key: receipt[key] for key in GLUETUN_BOUND_FIELDS}, label)
+        _fields(proof, {
+            "schema": GLUETUN_CONTROLLED_PROOF, "gluetunImage": GLUETUN_IMAGE,
+            "vpnGuardMode": mode, "compatibilityOnly": False, "freshProfileSettings": True,
+            "appVersion": context.version, "appSourceRevision": context.source["emulebbRust"],
+            "appBuild": "release", "appPlatform": "x64" if arch == "amd64" else "arm64",
+            "authenticatedStatus": 200, "webui": True, "serviceHealthGate": True,
+            "tunnelTraffic": True, "tunnelIsolation": True, "tunnelRecovery": True,
+            "manualDisconnectPreserved": True, "kadColdRestoreFromSqlite": True,
+            "kadClearedContactsPreserved": True,
+        }, label)
+        resets = proof.get("tunnelResets")
+        if not isinstance(resets, list) or len(resets) != 2:
+            raise RuntimeError(f"{label} requires two controlled tunnel resets")
+        previous = None
+        for number, entry in enumerate(resets, 1):
+            reset_label = f"{label}, reset {number}"
+            reset = _object(entry, reset_label)
+            before = _positive(reset.get("beforeIfindex"), reset_label)
+            after = _positive(reset.get("afterIfindex"), reset_label)
+            if before == after or (previous is not None and previous != before):
+                raise RuntimeError(f"{reset_label} requires a new, consecutive tunnel interface index")
+            _fields(reset, {
+                "ipv4Changed": True, "authenticatedRestContinuous": True, "sameDaemon": True,
+                "ed2kHighId": True, "kadExchange": True, "tcpNatPmp": True, "udpNatPmp": True,
+                "offTunnelPeerDnsPackets": 0,
+            }, reset_label)
+            previous = after
 
 
 def _provider_authority(context: CandidateContext, identity: dict, bundle: Path, templates: dict[str, bytes],
@@ -417,12 +455,31 @@ def native(inputs: Path, archives: Path, harness: Path, arch: str, report: Path,
                     "--nas-compose", str(root / TEMPLATES[0]), "--nas-share", str(root / TEMPLATES[1]),
                     "--nas-test-image", target, "--nas-expected-source-sha", args.source,
                 ]
-            subprocess.run([
+            command = [
                 sys.executable, "-B", str(script), *options, "--image", public,
                 "--platform", platform, "--release-version", args.version,
-                "--scratch-root", str(root), "--report-path", str(report),
-            ], check=True, timeout=720)
-    raw = _read(report)
+                "--scratch-root", str(root),
+            ]
+            if lane == "gluetun":
+                modes = {}
+                for mode in GLUETUN_GUARD_MODES:
+                    mode_report = root / f"vpn-guard-{mode}.json"
+                    # Each invocation provisions its own Compose project and profile.
+                    try:
+                        subprocess.run([*command, "--vpn-guard-mode", mode, "--report-path", str(mode_report)],
+                                       check=True, timeout=720)
+                    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                        if mode_report.is_file():
+                            modes[mode] = _read(mode_report)
+                        report.write_text(json.dumps({"status": "failed", "guardModes": modes}, indent=2) + "\n",
+                                          encoding="utf-8")
+                        raise
+                    modes[mode] = _read(mode_report)
+                raw = {key: modes["off"].get(key) for key in GLUETUN_BOUND_FIELDS}
+                raw.update({"schema": GLUETUN_CONTROLLED_MATRIX, "gluetunImage": GLUETUN_IMAGE, "guardModes": modes})
+            else:
+                subprocess.run([*command, "--report-path", str(report)], check=True, timeout=720)
+                raw = _read(report)
     raw.update({
         "origin": "github-actions", "workflow": context.workflow, "sourceSha": args.source,
         "harnessSha": args.harness_sha, "baseCandidateManifestSha256": args.base_digest,
