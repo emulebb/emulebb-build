@@ -10,6 +10,9 @@ import pytest
 from emule_workspace import rust_images
 
 
+PACKAGE_BUILDER_SHA = "9" * 40
+
+
 @pytest.fixture
 def image_inputs(tmp_path, monkeypatch):
     monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
@@ -79,7 +82,7 @@ def test_alpine_requires_matching_musl_package_provenance(image_inputs, tmp_path
         with pytest.raises(RuntimeError, match="matching static musl target"):
             rust_images.verified_packages(tmp_path, assets, "0.1.0-beta.2", (architecture,), "alpine")
     with pytest.raises(RuntimeError, match="missing"):
-        rust_images.verified_packages(tmp_path, assets, "0.1.0-beta.2", (architecture,), "ubuntu")
+        rust_images.verified_packages(tmp_path, assets, "0.1.0-beta.2", (architecture,), "debian")
 
 
 @pytest.fixture
@@ -91,16 +94,26 @@ def hosted_image_inputs(image_inputs, monkeypatch):
                         "GITHUB_WORKFLOW_SHA": context["workflowSha"]}.items():
         monkeypatch.setenv(name, value)
     manifest.update(origin="github-actions", workflow={**context, "runAttempt": "2"})
-    manifest["source"]["emulebbBuild"] = {"commit": "a" * 40}
+    manifest["source"]["emulebbBuild"] = {"commit": PACKAGE_BUILDER_SHA}
     path.write_text(json.dumps(manifest))
     return assets, path, manifest, context
 
 
 def test_hosted_image_accepts_an_earlier_attempt_from_the_same_exact_run(hosted_image_inputs, tmp_path):
     assets, path, manifest, _ = hosted_image_inputs
-    result = rust_images.verified_packages(tmp_path, assets, "0.1.0-beta.2", ("amd64",))
+    result = rust_images.verified_packages(tmp_path, assets, "0.1.0-beta.2", ("amd64",),
+                                           package_builder_sha=PACKAGE_BUILDER_SHA)
+    assert result[0]["source"]["emulebbBuild"]["commit"] == PACKAGE_BUILDER_SHA
     assert result[0]["workflow"]["runAttempt"] == "2"
     assert result[0]["manifestSha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+@pytest.mark.parametrize("pin, message", [(None, "explicit full package Builder"), ("main", "explicit full package Builder"),
+                                          ("a" * 40, "pinned current package builder")])
+def test_hosted_images_require_the_native_package_builder_pin(hosted_image_inputs, tmp_path, pin, message):
+    assets, _, _, _ = hosted_image_inputs
+    with pytest.raises(RuntimeError, match=message):
+        rust_images.verified_packages(tmp_path, assets, "0.1.0-beta.2", ("amd64",), package_builder_sha=pin)
 
 
 @pytest.mark.parametrize("fault", ["local-origin", "wrong-repo", "wrong-run", "wrong-workflow", "future-attempt",
@@ -120,7 +133,8 @@ def test_hosted_image_rejects_foreign_or_stale_production(hosted_image_inputs, t
         manifest["workflow"][key] = value
     path.write_text(json.dumps(manifest))
     with pytest.raises(RuntimeError, match="Artifact must originate|pinned current package builder"):
-        rust_images.verified_packages(tmp_path, assets, "0.1.0-beta.2", ("amd64",))
+        rust_images.verified_packages(tmp_path, assets, "0.1.0-beta.2", ("amd64",),
+                                     package_builder_sha=PACKAGE_BUILDER_SHA)
 
 
 def test_hosted_oci_digest_uses_only_the_clean_workflow_pinned_control_code(hosted_image_inputs, tmp_path, monkeypatch):
@@ -141,7 +155,7 @@ def test_hosted_oci_digest_uses_only_the_clean_workflow_pinned_control_code(host
 
 
 @pytest.mark.parametrize("fault", ["timeout", "builder-moved"])
-@pytest.mark.parametrize("variant,mirrors", [("ubuntu", False), ("alpine", True)])
+@pytest.mark.parametrize("variant,mirrors", [("debian", False), ("alpine", True)])
 def test_failed_image_build_invalidates_old_sidecars_and_removes_only_its_worker(tmp_path, monkeypatch, fault, variant, mirrors):
     monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
     rust = tmp_path / "rust"
@@ -183,7 +197,7 @@ def test_failed_image_build_invalidates_old_sidecars_and_removes_only_its_worker
             revision = "b" * 40
         return subprocess.CompletedProcess(command, 0)
     monkeypatch.setattr(rust_images, "LinuxDocker", Docker)
-    monkeypatch.setattr(rust_images, "verified_packages", lambda *args: [])
+    monkeypatch.setattr(rust_images, "verified_packages", lambda *args, **kwargs: [])
     monkeypatch.setattr(rust_images, "git_output", lambda repo, *args: "" if args[0] == "status" else revision)
     monkeypatch.setattr(rust_images.subprocess, "run", run)
     with pytest.raises(RuntimeError, match="diagnostics"):
@@ -211,14 +225,16 @@ def test_failed_image_build_invalidates_old_sidecars_and_removes_only_its_worker
 
 
 @pytest.mark.parametrize("fault", [None, "timeout", "invalid-schema", "wrong-version", "root-daemon",
-                                 "missing-temp-owner", "wrong-network-fixture"])
-def test_fresh_wsl_smoke_requires_current_release_proof_and_removes_only_labeled_workloads(tmp_path, monkeypatch, fault):
+                                 "missing-temp-owner", "wrong-network-fixture", "missing-trust",
+                                 "wrong-elf", "newer-glibc"])
+def test_fresh_wsl_smoke_requires_current_release_proof_and_removes_only_labeled_workloads(
+        tmp_path, monkeypatch, fault, image_runtime_fields):
     output = tmp_path / "output"
     output.mkdir()
     archive = output / "image.oci.tar"
     archive.write_bytes(b"archive")
     image = "local/test:beta"
-    manifest = {"schema": "emulebb.rust.image/2", "image": image, "variant": "ubuntu", "sourceSha": "a" * 40, "version": "0.1.0-beta.2",
+    manifest = {"schema": "emulebb.rust.image/2", "image": image, "variant": "debian", "sourceSha": "a" * 40, "version": "0.1.0-beta.2",
                 "architectures": ["amd64"], "archiveSha256": hashlib.sha256(b"archive").hexdigest()}
     archive.with_name(archive.name + ".manifest.json").write_text(json.dumps(manifest))
     layout = SimpleNamespace(output_root=output, emulebb_rust_repo_root=tmp_path / "rust", tests_repo_root=tmp_path / "harness")
@@ -242,8 +258,9 @@ def test_fresh_wsl_smoke_requires_current_release_proof_and_removes_only_labeled
         kwargs["stdout"].write("retained runtime diagnostics\n")
         if fault == "timeout":
             raise subprocess.TimeoutExpired(command, 1)
-        result = {"schema": "emulebb.rust.image-smoke/4", "status": "passed", "image": image, "archiveSha256": manifest["archiveSha256"],
-                  "platforms": [{"platform": "linux/amd64", "appVersion": manifest["version"], "appBuild": "release",
+        result = {"schema": "emulebb.rust.image-smoke/5", "status": "passed", "image": image, "archiveSha256": manifest["archiveSha256"],
+                  "platforms": [{"platform": "linux/amd64", **image_runtime_fields("debian", "amd64"),
+                                 "appVersion": manifest["version"], "appBuild": "release",
                                  "appPlatform": "x64", "authenticatedStatus": 200, "unauthenticatedStatus": 401,
                                  "firstRunProfile": True, "webui": True, "uid": 1234, "gid": 1235,
                                  "configOwner": "1234:1235", "incomingOwner": "1234:1235", "tempOwner": "1234:1235",
@@ -261,6 +278,11 @@ def test_fresh_wsl_smoke_requires_current_release_proof_and_removes_only_labeled
             del result["platforms"][0]["tempOwner"]
         elif fault == "wrong-network-fixture":
             result["platforms"][0]["networkFixture"] = "unproven"
+        elif fault == "missing-trust":
+            result["platforms"][0]["debianRuntime"]["caCertificates"] = 0
+        elif fault in {"wrong-elf", "newer-glibc"}:
+            daemon = result["platforms"][0]["debianRuntime"]["binaries"]["emulebb-rust"]
+            daemon.update({"elfMachine": "AArch64"} if fault == "wrong-elf" else {"minimumGlibc": "2.42"})
         Path(command[command.index("--report-path") + 1]).write_text(json.dumps(result))
         return subprocess.CompletedProcess(command, 0)
     monkeypatch.setattr(rust_images, "git_output", lambda repo, *args: "" if args[0] == "status" else "a" * 40)

@@ -4,10 +4,12 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 import os
+import subprocess
 
 import pytest
 
-from emule_workspace import test_runs
+from emule_workspace import rust_affected, test_runs
+from emule_workspace.git_environment import git_environment
 
 
 def _layout(tmp_path: Path) -> SimpleNamespace:
@@ -138,3 +140,121 @@ def test_rust_unit_runs_have_distinct_owned_scratch_without_changing_parent_temp
     assert all(not path.exists() and path.is_relative_to(layout.output_root / "tmp/rust-unit") for path in observed)
     assert set(os.environ) == set(parent_environment)
     assert all(os.environ[key] == value for key, value in parent_environment.items())
+
+
+def test_affected_paths_include_both_rename_ends_and_all_git_layers(tmp_path):
+    repo = tmp_path.resolve()
+    old = "crates/first/moved.rs"
+    new = "crates/second/moved.rs"
+    staged = "crates/first/staged.rs"
+    unstaged = "crates/first/unstaged.rs"
+    committed = "crates/first/committed.rs"
+    untracked = "crates/second/new file.rs"
+    environment = git_environment()
+    environment.update(GIT_AUTHOR_NAME="Fixture", GIT_AUTHOR_EMAIL="fixture@example.invalid",
+                       GIT_COMMITTER_NAME="Fixture", GIT_COMMITTER_EMAIL="fixture@example.invalid")
+
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=repo, env=environment).decode().strip()
+
+    git("init", "--quiet")
+    for path in (old, new):
+        (repo / path).parent.mkdir(parents=True, exist_ok=True)
+    for path in (old, staged, unstaged, committed):
+        (repo / path).write_text("base", encoding="utf-8")
+    git("add", "--all")
+    base = git("commit-tree", git("write-tree"), "-m", "Fixture base")
+    git("update-ref", "HEAD", base)
+    (repo / committed).write_text("committed", encoding="utf-8")
+    git("add", "--", committed)
+    head = git("commit-tree", git("write-tree"), "-p", base, "-m", "Fixture change")
+    git("update-ref", "HEAD", head)
+    git("mv", old, new)
+    (repo / staged).write_text("staged", encoding="utf-8")
+    git("add", "--", staged)
+    (repo / staged).write_text("base", encoding="utf-8")
+    (repo / unstaged).write_text("unstaged", encoding="utf-8")
+    (repo / untracked).write_text("untracked", encoding="utf-8")
+
+    assert rust_affected._changed_paths(repo, "HEAD^") == (base, {old, new, staged, unstaged, committed, untracked})
+    with pytest.raises(ValueError, match="Cannot resolve Rust comparison ref"):
+        rust_affected._changed_paths(repo, "--help")
+
+
+def _cargo_metadata(repo):
+    packages = []
+    for name in ("leaf", "middle", "root", "unrelated"):
+        path = repo / "crates" / name
+        packages.append({
+            "name": name,
+            "id": f"{name} 0.1.0",
+            "manifest_path": str(path / "Cargo.toml"),
+            "dependencies": [],
+            "targets": [{"kind": ["lib"], "src_path": str(path / "src/lib.rs")}],
+        })
+    packages[1]["dependencies"].append({
+        "name": "leaf", "rename": "alias", "path": str(repo / "crates/leaf"), "optional": True,
+    })
+    packages[2]["dependencies"].append({
+        "name": "middle", "path": str(repo / "crates/middle"), "kind": "dev", "target": "cfg(unix)",
+    })
+    packages[3]["targets"].append({
+        "kind": ["custom-build"], "src_path": str(repo / "crates/unrelated/custom.rs"),
+    })
+    return {"workspace_root": str(repo), "packages": packages, "workspace_members": [p["id"] for p in packages]}
+
+
+@pytest.mark.parametrize(("paths", "features", "expected", "reason"), [
+    ({"crates/leaf/src/lib.rs"}, (), ["-p", "leaf", "-p", "middle", "-p", "root"], "Testing leaf, middle, root"),
+    ({"crates/leaf/old.rs", "crates/unrelated/new.rs"}, (),
+     ["-p", "leaf", "-p", "middle", "-p", "root", "-p", "unrelated"], "Testing leaf, middle, root, unrelated"),
+    ({"crates/leaf/Cargo.toml"}, (), ["--workspace"], "a manifest"),
+    ({"Cargo.lock"}, (), ["--workspace"], "a manifest"),
+    ({"rust-toolchain.toml"}, (), ["--workspace"], "a manifest"),
+    ({"crates/leaf/.cargo/config.toml"}, (), ["--workspace"], "a manifest"),
+    ({"crates/leaf/build.rs"}, (), ["--workspace"], "a manifest"),
+    ({"crates/unrelated/custom.rs"}, (), ["--workspace"], "a Cargo build script changed"),
+    ({"shared/tool.py"}, (), ["--workspace"], "uncertain package ownership"),
+    ({"crates/leaf/src/lib.rs"}, ("diagnostics",), ["--workspace", "--features=diagnostics"], "explicit Cargo features"),
+    (set(), (), [], "No tests run"),
+])
+def test_affected_mode_selects_packages_under_scratch_or_falls_back(
+    tmp_path, monkeypatch, capsys, paths, features, expected, reason,
+):
+    layout = _layout(tmp_path)
+    repo = layout.emulebb_rust_repo_root
+    monkeypatch.setattr(rust_affected, "_changed_paths", lambda *_: ("fixture-base", paths))
+    monkeypatch.setattr(test_runs, "_workspace_env", lambda _: {})
+    cache_calls, cargo_calls = [], []
+    monkeypatch.setattr(test_runs, "ensure_rust_source_cache", lambda *_args, **_kwargs: cache_calls.append(True))
+
+    def cargo_metadata(args, *, cwd, env, **_kwargs):
+        assert args == ["cargo", "metadata", "--no-deps", "--locked", "--offline", "--format-version", "1"]
+        assert cwd == repo
+        scratch = Path(env["EMULEBB_RUST_TEST_SCRATCH"])
+        assert scratch.is_dir() and env["TEMP"] == str(scratch)
+        return json.dumps(_cargo_metadata(repo)).encode()
+
+    def cargo_test(args, *, cwd, env, **_kwargs):
+        assert cwd == repo
+        scratch = Path(env["EMULEBB_RUST_TEST_SCRATCH"])
+        assert scratch.is_dir() and env["TEMP"] == str(scratch)
+        cargo_calls.append(args)
+
+    monkeypatch.setattr(rust_affected.subprocess, "check_output", cargo_metadata)
+    monkeypatch.setattr(test_runs, "run_native", cargo_test)
+    test_runs.invoke_rust_unit_tests(layout, affected_since="HEAD", features=features)
+    assert cargo_calls == ([["cargo", "test", "--locked", *expected]] if expected else [])
+    assert cache_calls == ([True] if expected else [])
+    assert not list((layout.output_root / "tmp/rust-unit").iterdir())
+    output = capsys.readouterr().out
+    assert "Partial Rust developer feedback since fixture-base" in output
+    assert reason in output
+
+
+def test_affected_graph_rejects_an_unmapped_path_dependency(tmp_path):
+    repo = tmp_path.resolve()
+    metadata = _cargo_metadata(repo)
+    metadata["packages"][1]["dependencies"][0]["path"] = str(repo / "outside")
+    with pytest.raises(ValueError, match="no matching workspace package"):
+        rust_affected._select_packages(repo, metadata, {"crates/leaf/src/lib.rs"})

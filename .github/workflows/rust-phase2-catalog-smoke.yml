@@ -1,0 +1,242 @@
+name: Rust Phase 2 catalog smoke
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  RELEASE_REPOSITORY: emulebb/emulebb-rust
+  RELEASE_VERSION: 0.1.0-beta.2.nightly.20261130.gab3ba9ae
+  RELEASE_SOURCE: ab3ba9aee8b34e9bcfcb3bb9d210ff8386cf67f5
+  RELEASE_RUN: '46538480109'
+  RELEASE_ATTEMPT: '1'
+  CANDIDATE_SHA256: 9094585180469e100f1ae8dd01b13e0421700343c7b00e0da8344c35c09c5d71
+  SUMS_SHA256: 46f8e7f59d52d75a021a96a4fecfd59b2027543dbe186bcef8a4f190f9faa2b7
+  HARNESS_SHA: 413979ce96d0b4187831fadc3a01b7b86f9b8559
+
+jobs:
+  stage:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      homebrew: ${{ steps.homebrew.outputs.artifact-id }}
+      aur: ${{ steps.aur.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.15.2'
+      - name: Verify and stage the exact published Nightly
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="rust-v$RELEASE_VERSION"
+          stem="emulebb-$tag"
+          root="$RUNNER_TEMP/catalog-stage"
+          input="$root/input"
+          mkdir -p "$input"
+          test "$(gh api "repos/$RELEASE_REPOSITORY/commits/$tag" --jq .sha)" = "$RELEASE_SOURCE"
+          test "$(gh api "repos/$RELEASE_REPOSITORY/releases/tags/$tag" --jq .draft)" = false
+          gh api "repos/$RELEASE_REPOSITORY/actions/runs/$RELEASE_RUN" |
+            jq -e --arg source "$RELEASE_SOURCE" --argjson attempt "$RELEASE_ATTEMPT" '
+              .head_sha == $source and .run_attempt == $attempt and .conclusion == "success"
+              and .path == ".github/workflows/nightly.yml"' >/dev/null
+          gh release download "$tag" --repo "$RELEASE_REPOSITORY" --dir "$input" \
+            --pattern "$stem-candidate-manifest.json" --pattern SHA256SUMS \
+            --pattern "$stem-macos-x64.dmg*" --pattern "$stem-macos-arm64.dmg*" \
+            --pattern "$stem-linux-amd64-musl.tar.zst*" --pattern "$stem-linux-arm64-musl.tar.zst*" \
+            --pattern "$stem-linux-amd64-musl.sbom.spdx.json" --pattern "$stem-linux-arm64-musl.sbom.spdx.json"
+          (
+            cd "$input"
+            printf '%s  %s\n' "$SUMS_SHA256" SHA256SUMS "$CANDIDATE_SHA256" "$stem-candidate-manifest.json" |
+              sha256sum --check --strict
+            for member in "$stem"-macos-*.dmg* "$stem"-linux-*-musl.tar.zst* "$stem"-linux-*-musl.sbom.spdx.json; do
+              digest=$(awk -v name="$member" '$2 == name {print $1}' SHA256SUMS)
+              [[ "$digest" =~ ^[0-9a-f]{64}$ ]]
+              printf '%s  %s\n' "$digest" "$member" | sha256sum --check --strict
+            done
+            jq -e --arg version "$RELEASE_VERSION" --arg source "$RELEASE_SOURCE" \
+              --arg repo "$RELEASE_REPOSITORY" --arg run "$RELEASE_RUN" --arg attempt "$RELEASE_ATTEMPT" '
+                .releaseVersion == $version and .source.emulebbRust == $source and .channel == "nightly"
+                and .workflow.repository == $repo and .workflow.workflowSha == $source
+                and .workflow.runId == $run and .workflow.runAttempt == $attempt' "$stem-candidate-manifest.json" >/dev/null
+          )
+          python -m pip install PyYAML==6.0.4 pydantic==2.14.3 click==8.4.1
+          for lane in homebrew aur; do
+            recipe=$(python -B -c 'import sys; from pathlib import Path; from emule_workspace.rust_distribution import prepare_release_distribution; print(prepare_release_distribution(Path(sys.argv[1]), Path(sys.argv[2]), *sys.argv[3:], None))' \
+              "$root" "$input" "$CANDIDATE_SHA256" "$lane")
+            mkdir -p "$root/$lane/input"
+            mv "$recipe" "$root/$lane/recipe"
+          done
+          cp "$input/$stem"-macos-*.dmg "$root/homebrew/input/"
+          cp "$input/$stem"-linux-*-musl.tar.zst "$root/aur/input/"
+      - id: homebrew
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: phase2-homebrew-inputs
+          path: ${{ runner.temp }}/catalog-stage/homebrew/
+          if-no-files-found: error
+      - id: aur
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: phase2-aur-inputs
+          path: ${{ runner.temp }}/catalog-stage/aur/
+          include-hidden-files: true
+          if-no-files-found: error
+
+  homebrew:
+    needs: stage
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15-intel
+            arch: x64
+            machine: x86_64
+            digest: e33b622587eb49eeacb83ac5b95859e370dcb857873c36cf3ab1279b3fa34065
+          - runner: macos-15
+            arch: arm64
+            machine: arm64
+            digest: 39217571cebc6c353dc888dced7e5d2ec71dfd1a86fad5cbaaf573990a57ec6b
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: emulebb/emulebb-build-tests
+          ref: ${{ env.HARNESS_SHA }}
+          path: catalog-harness
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.15.2'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.stage.outputs.homebrew }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/catalog-homebrew
+      - name: Validate, install, exercise, and remove the local cask
+        env:
+          ARCH: ${{ matrix.arch }}
+          MACHINE: ${{ matrix.machine }}
+          DMG_SHA: ${{ matrix.digest }}
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_ANALYTICS: '1'
+          NO_PROXY: 127.0.0.1,localhost
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "$MACHINE"
+          python -m pip install PyYAML==6.0.4
+          input="$RUNNER_TEMP/catalog-homebrew"
+          work=$(mktemp -d "$RUNNER_TEMP/catalog-cask.XXXXXX")
+          tap="emulebb-smoke/phase2-$GITHUB_RUN_ID"
+          cask="$tap/emulebb-rust-nightly"
+          app="$work/apps/eMuleBB Rust.app"
+          dmg="$input/input/emulebb-rust-v$RELEASE_VERSION-macos-$ARCH.dmg"
+          export XDG_CONFIG_HOME="$work/config" HOMEBREW_CACHE="$work/cache" HOMEBREW_CASK_OPTS="--appdir=$work/apps"
+          mkdir -p "$work/tap/Casks" "$work/apps"
+          cp "$input/recipe/emulebb-rust-nightly.rb" "$work/tap/Casks/"
+          ruby -c "$work/tap/Casks/emulebb-rust-nightly.rb"
+          git -C "$work/tap" init --quiet
+          git -C "$work/tap" add -- Casks/emulebb-rust-nightly.rb
+          git -C "$work/tap" -c user.name=Fixture -c user.email=fixture@example.invalid \
+            commit --quiet --no-gpg-sign -m "Stage exact cask"
+          brew --version
+          registered=$(brew list --cask --versions)
+          if grep -Eq "^emulebb-rust-nightly([[:space:]]|$)" <<< "$registered"; then
+            echo "Homebrew smoke requires a runner without the selected cask"
+            exit 1
+          fi
+          brew tap --custom-remote "$tap" "file://$work/tap"
+          installed=0
+          cleanup() {
+            if [[ "$installed" == 1 ]]; then brew uninstall --cask "$cask" || true; fi
+            brew untap "$tap"
+          }
+          trap cleanup EXIT
+          if brew command trust >/dev/null 2>&1; then brew trust --cask "$cask"; fi
+          brew audit --cask "$cask"
+          installed=1
+          brew install --cask "$cask"
+          python -B -m emule_workspace.catalog_smoke \
+            --harness catalog-harness --harness-sha "$HARNESS_SHA" \
+            --source-sha "$RELEASE_SOURCE" --version "$RELEASE_VERSION" --architecture "$ARCH" \
+            --installed-app "$app" --dmg "$dmg" --dmg-sha256 "$DMG_SHA" --work "$work/runtime" > "$work/proof.json"
+          database="$work/runtime/profile/emulebb-rust-metadata.db"
+          before=$(shasum -a 256 "$database")
+          brew uninstall --cask "$cask"
+          installed=0
+          test ! -e "$app" && test ! -L "$app"
+          test "$(shasum -a 256 "$database")" = "$before"
+          brew untap "$tap"
+          trap - EXIT
+          jq --arg brew "$(brew --version)" '. + {schema: "emulebb.rust.homebrew-smoke/1", status: "passed",
+            brewVersion: $brew, uninstallPreservedProfile: true}' "$work/proof.json" > "$RUNNER_TEMP/homebrew-smoke.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: phase2-homebrew-${{ matrix.arch }}-smoke
+          path: ${{ runner.temp }}/homebrew-smoke.json
+          if-no-files-found: error
+
+  aur:
+    needs: stage
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      ARCH_IMAGE: archlinux@sha256:949ecb1661609ab7e8f6854ba03efd62792e7a796313738e94b040c095c20d91
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.stage.outputs.aur }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/catalog-aur
+      - name: Verify both sources and build the x86_64 recipe offline
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          root="$RUNNER_TEMP/catalog-aur"
+          proof="$RUNNER_TEMP/aur-preflight"
+          mkdir "$proof"
+          docker pull "$ARCH_IMAGE"
+          docker run --rm --network none \
+            -v "$root/input:/inputs:ro" -v "$root/recipe:/recipe:ro" -v "$proof:/proof" \
+            "$ARCH_IMAGE" bash -euc '
+              set -o pipefail
+              useradd -m packager
+              mkdir /work
+              cp /recipe/{PKGBUILD,.SRCINFO,distribution.json} /inputs/*.tar.zst /work/
+              chown -R packager:packager /work
+              cd /work
+              runuser -u packager -- makepkg --printsrcinfo | sed "/^#/d" > observed.srcinfo
+              cmp .SRCINFO observed.srcinfo
+              for cpu in x86_64 aarch64; do
+                cp /etc/makepkg.conf "$cpu.conf"
+                printf "\nCARCH=%s\n" "$cpu" >> "$cpu.conf"
+                runuser -u packager -- makepkg --config "$cpu.conf" --verifysource --noconfirm > "/proof/source-$cpu.log"
+              done
+              runuser -u packager -- makepkg --nodeps --noconfirm
+              set -- ./*.pkg.tar.zst
+              test "$#" = 1
+              pacman -Qp "$1" > /proof/package.txt
+              bsdtar -tf "$1" > /proof/installed-paths.txt
+              grep -Fx usr/lib/emulebb-rust/emulebb-rust /proof/installed-paths.txt
+              grep -Fx usr/lib/emulebb-rust/webui/index.html /proof/installed-paths.txt
+              cp "$1" PKGBUILD .SRCINFO distribution.json /proof/
+              cd /proof
+              sha256sum -- ./*.pkg.tar.zst > SHA256SUMS
+            '
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: phase2-aur-x86_64-build-and-both-source-checks
+          path: ${{ runner.temp }}/aur-preflight/
+          include-hidden-files: true
+          if-no-files-found: error

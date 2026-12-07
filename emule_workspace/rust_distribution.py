@@ -7,6 +7,7 @@ import json
 import platform
 import plistlib
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -17,6 +18,7 @@ from pathlib import Path
 import yaml
 
 RELEASES = "https://github.com/emulebb/emulebb-rust/releases"
+PRODUCT_HOMEPAGE = "https://emulebb.org/"
 WINGET_ID = "eMuleBB.eMuleBBRust"
 WINGET_SCHEMA = "1.10.0"
 ARCHITECTURES = ("x64", "arm64")
@@ -71,7 +73,7 @@ def _winget(directory: Path, version: str, payloads: list[dict[str, str]]) -> No
             "ManifestType": "defaultLocale", "PackageLocale": "en-US", "Publisher": "eMuleBB",
             "PackageName": "eMuleBB Rust", "License": "GPL-2.0-only",
             "ShortDescription": "Headless eD2K and Kad client with a browser console.",
-            "PackageUrl": "https://emulebb.github.io/",
+            "PackageUrl": PRODUCT_HOMEPAGE,
             "ReleaseNotesUrl": f"{RELEASES}/tag/rust-v{version}",
             "InstallationNotes": 'Launch with emulebb-rust --profile "$env:LOCALAPPDATA\\eMuleBB\\Rust".',
         },
@@ -91,7 +93,7 @@ def _scoop(directory: Path, version: str, payloads: list[dict[str, str]]) -> Non
     manifest = {
         "version": version,
         "description": "Headless eD2K and Kad client with a browser console",
-        "homepage": "https://emulebb.github.io/",
+        "homepage": PRODUCT_HOMEPAGE,
         "license": "GPL-2.0-only",
         "architecture": {
             {"x64": "64bit", "arm64": "arm64"}[row["arch"]]: {
@@ -117,7 +119,7 @@ def _chocolatey(directory: Path, version: str, payloads: list[dict[str, str]]) -
   <metadata>
     <id>emulebb-rust</id><version>{version}</version><title>eMuleBB Rust</title>
     <authors>eMuleBB</authors><description>Headless eD2K and Kad client with a browser console.</description>
-    <projectUrl>https://emulebb.github.io/</projectUrl>
+    <projectUrl>{PRODUCT_HOMEPAGE}</projectUrl>
     <licenseUrl>https://www.gnu.org/licenses/old-licenses/gpl-2.0.html</licenseUrl>
   </metadata>
   <files><file src="tools/*" target="tools" /></files>
@@ -185,7 +187,7 @@ Version: {rpm_version(version)}
 Release: 1
 Summary: Headless eD2K and Kad client with a browser console
 License: GPL-2.0-only
-URL: https://emulebb.github.io/
+URL: {PRODUCT_HOMEPAGE}
 Requires: ca-certificates
 
 %description
@@ -362,10 +364,22 @@ def prepare_universal_macos(output: Path, release_dir: Path, version: str) -> Pa
 
 
 _MUSL_RECIPE_LAUNCHER = '#!/bin/sh\nexec /usr/lib/emulebb-rust/emulebb-rust "$@"\n'
+_MUSL_PACKAGE_RECIPE = """package() {
+  install -Dm755 "$srcdir/emulebb-rust/emulebb-rust" "$pkgdir/usr/lib/emulebb-rust/emulebb-rust"
+  install -Dm644 "$srcdir/emulebb-rust/emulebb-rust-settings.toml" "$pkgdir/usr/lib/emulebb-rust/emulebb-rust-settings.toml"
+  cp -R "$srcdir/emulebb-rust/webui" "$pkgdir/usr/lib/emulebb-rust/webui"
+  install -Dm644 "$srcdir/emulebb-rust/LICENSE" "$pkgdir/usr/share/licenses/emulebb-rust/LICENSE"
+  cp -R "$srcdir/emulebb-rust/licenses/." "$pkgdir/usr/share/licenses/emulebb-rust"
+  install -d "$pkgdir/usr/bin"
+  printf '%s\\n' """ + " ".join(f"'{line}'" for line in _MUSL_RECIPE_LAUNCHER.splitlines()) + """ > "$pkgdir/usr/bin/emulebb-rust"
+  chmod 0755 "$pkgdir/usr/bin/emulebb-rust"
+}
+"""
 
 
-def prepare_musl_recipes(output: Path, release_dir: Path, version: str, arch: str) -> Path:
-    """Stage Arch, Alpine and OpenWrt recipes for a checksum-bound static Linux payload."""
+def prepare_musl_recipes(output: Path, release_dir: Path, version: str, arch: str, *,
+                         arch_only: bool = False) -> Path:
+    """Stage checksum-bound static Linux recipes, or only the Arch PKGBUILD."""
     from .release import _is_release_version
 
     if not _is_release_version(version):
@@ -379,20 +393,9 @@ def prepare_musl_recipes(output: Path, release_dir: Path, version: str, arch: st
     archive = f"{RELEASES}/download/rust-v{version}/{asset.name}"
     digest = manifest["sha256"]
     common = f"""pkgdesc='Headless eD2K and Kad client with a browser console'
-url='https://emulebb.github.io/'
+url='{PRODUCT_HOMEPAGE}'
 source=('{archive}')
 sha256sums=('{digest}')
-"""
-    package = """package() {
-  install -Dm755 "$srcdir/emulebb-rust/emulebb-rust" "$pkgdir/usr/lib/emulebb-rust/emulebb-rust"
-  install -Dm644 "$srcdir/emulebb-rust/emulebb-rust-settings.toml" "$pkgdir/usr/lib/emulebb-rust/emulebb-rust-settings.toml"
-  cp -R "$srcdir/emulebb-rust/webui" "$pkgdir/usr/lib/emulebb-rust/webui"
-  install -Dm644 "$srcdir/emulebb-rust/LICENSE" "$pkgdir/usr/share/licenses/emulebb-rust/LICENSE"
-  cp -R "$srcdir/emulebb-rust/licenses/." "$pkgdir/usr/share/licenses/emulebb-rust"
-  install -d "$pkgdir/usr/bin"
-  printf '%s\\n' """ + " ".join(f"'{line}'" for line in _MUSL_RECIPE_LAUNCHER.splitlines()) + """ > "$pkgdir/usr/bin/emulebb-rust"
-  chmod 0755 "$pkgdir/usr/bin/emulebb-rust"
-}
 """
     arch_recipe = f"""pkgname=emulebb-rust
 pkgver={version.replace("-", ".")}
@@ -401,8 +404,10 @@ arch=('{arch}')
 license=('GPL-2.0-only')
 depends=('ca-certificates')
 options=('!strip')
-""" + common + package
+""" + common + _MUSL_PACKAGE_RECIPE
     (folder / "PKGBUILD").write_text(arch_recipe, encoding="utf-8", newline="\n")
+    if arch_only:
+        return folder
     base, _, suffix = version.partition("-")
     beta = re.fullmatch(r"(beta|rc)\.(\d+)(?:\.nightly\.(\d{8})\.g[0-9a-f]+)?", suffix)
     if suffix and beta is None:
@@ -427,10 +432,10 @@ makedepends="zstd"
 options="!check !strip"
 builddir="$srcdir/emulebb-rust"
 pkgdesc="Headless eD2K and Kad client with a browser console"
-url="https://emulebb.github.io/"
+url="{PRODUCT_HOMEPAGE}"
 source="{archive}"
 sha512sums="{_sha512(asset)}  {asset.name}"
-""" + package
+""" + _MUSL_PACKAGE_RECIPE
     (folder / "APKBUILD").write_text(alpine_recipe, encoding="utf-8", newline="\n")
     openwrt_target = {"x86_64": "x86_64", "aarch64": "armsr_armv8"}[arch]
     package_dir = folder / "openwrt" / "emulebb-rust"
@@ -454,7 +459,7 @@ define Package/emulebb-rust
   SECTION:=net
   CATEGORY:=Network
   TITLE:=Headless eD2K and Kad client
-  URL:=https://emulebb.github.io/
+  URL:={PRODUCT_HOMEPAGE}
   DEPENDS:=@TARGET_{openwrt_target} +ca-bundle
 endef
 
@@ -558,7 +563,7 @@ def prepare_fdroid_candidate(output: Path, release_dir: Path, version: str) -> P
     folder = _candidate_directory(output, version, "fdroid")
     metadata = {
         "Categories": ["Internet"], "License": "GPL-2.0-only",
-        "WebSite": "https://emulebb.github.io/",
+        "WebSite": PRODUCT_HOMEPAGE,
         "SourceCode": "https://github.com/emulebb/emulebb-rust",
         "IssueTracker": "https://github.com/emulebb/emulebb-rust/issues",
         "RepoType": "git", "Repo": "https://github.com/emulebb/emulebb-rust.git",
@@ -605,8 +610,63 @@ def prepare_nas_template(output: Path, version: str, image: str) -> Path:
     return folder
 
 
+def _homebrew_cask(folder: Path, version: str, payloads: list[dict]) -> None:
+    intel, arm = payloads
+    token = "emulebb-rust-nightly" if ".nightly." in version else "emulebb-rust"
+    (folder / f"{token}.rb").write_text(f'''cask "{token}" do
+  arch arm: "arm64", intel: "x64"
+
+  version "{version}"
+  sha256 arm: "{arm["sha256"]}",
+         intel: "{intel["sha256"]}"
+
+  url "{RELEASES}/download/rust-v#{{version}}/emulebb-rust-v#{{version}}-macos-#{{arch}}.dmg"
+  name "eMuleBB Rust"
+  desc "Headless eD2K and Kad client with a browser console"
+  homepage "{PRODUCT_HOMEPAGE}"
+
+  app "eMuleBB Rust.app"
+end
+''', encoding="utf-8", newline="\n")
+
+
+def _aur_recipe(folder: Path, version: str, payloads: list[dict]) -> None:
+    package = "emulebb-rust-bin"
+    fields = {
+        "pkgdesc": "Headless eD2K and Kad client with a browser console",
+        "pkgver": version.replace("-", "."),
+        "pkgrel": "1",
+        "url": PRODUCT_HOMEPAGE,
+        "arch": tuple(row["architecture"] for row in payloads),
+        "license": ("GPL-2.0-only",),
+        "depends": ("ca-certificates",),
+        "provides": ("emulebb-rust",),
+        "conflicts": ("emulebb-rust",),
+        "options": ("!strip",),
+    }
+    for row in payloads:
+        fields[f"source_{row['architecture']}"] = (row["url"],)
+        fields[f"sha256sums_{row['architecture']}"] = (row["sha256"],)
+
+    recipe = [f"pkgname={package}"]
+    srcinfo = [f"pkgbase = {package}"]
+    for key, field in fields.items():
+        if isinstance(field, str):
+            recipe.append(f"{key}={shlex.quote(field)}")
+            srcinfo.append(f"\t{key} = {field}")
+        else:
+            recipe.append(f"{key}=({' '.join(shlex.quote(value) for value in field)})")
+            srcinfo.extend(f"\t{key} = {value}" for value in field)
+    # One metadata table keeps the reviewable .SRCINFO and PKGBUILD in sync.
+    (folder / "PKGBUILD").write_text("\n".join(recipe) + "\n\n" + _MUSL_PACKAGE_RECIPE,
+                                    encoding="utf-8", newline="\n")
+    (folder / ".SRCINFO").write_text("\n".join([*srcinfo, "", f"pkgname = {package}", ""]),
+                                    encoding="utf-8", newline="\n")
+
+
 def prepare_release_distribution(
     output: Path, release_dir: Path, candidate_sha256: str, lane: str, architecture: str | None,
+    *, rust_repo: Path | None = None,
 ) -> Path:
     """Stage one optional lane from a verified Nightly or Beta 3 assembly."""
     from .release_candidate import CANDIDATE_FORMAT_VERSION
@@ -648,7 +708,47 @@ def prepare_release_distribution(
             raise ValueError(f"Candidate inventory does not match {name}.")
         return path
 
-    if lane == "fedora" and architecture in {"x86_64", "aarch64"}:
+    catalog_payloads = []
+    if lane in {"homebrew", "aur"} and architecture is None:
+        if len(inventory) != len(candidate["artifacts"]):
+            raise ValueError("Catalog candidate inventory repeats an asset name.")
+        targets = (("x64", "macos-x64", ".dmg"), ("arm64", "macos-arm64", ".dmg")) if lane == "homebrew" else (
+            ("x86_64", "linux-amd64-musl", ".tar.zst"), ("aarch64", "linux-arm64-musl", ".tar.zst"),
+        )
+        for cpu, target_platform, extension in targets:
+            suffix = target_platform + extension
+            asset = verified_member(f"{stem}-{suffix}")
+            manifest_path = verified_member(asset.name + ".manifest.json")
+            _, metadata = _verified_asset(release_dir, version, suffix)
+            sbom_name = f"{asset.name.removesuffix('.tar.zst')}.sbom.spdx.json"
+            if (metadata.get("schema") != "emulebb.rust.package/2" or metadata.get("sourceDirty") is not False
+                    or metadata.get("platform") != target_platform
+                    or metadata["source"]["emulebbRust"]["commit"] != source):
+                raise ValueError(f"Catalog payload has the wrong source or platform: {asset.name}.")
+            if metadata.get("sbom") != sbom_name or _sha256(verified_member(sbom_name)) != metadata.get("sbomSha256"):
+                raise ValueError(f"Catalog payload SBOM differs from its package manifest: {asset.name}.")
+            row = {"architecture": cpu, "asset": asset.name, "sha256": metadata["sha256"],
+                   "url": f"{RELEASES}/download/rust-v{version}/{asset.name}",
+                   "manifest": manifest_path.name, "manifestSha256": _sha256(manifest_path),
+                   "sbom": sbom_name, "sbomSha256": metadata["sbomSha256"]}
+            if lane == "aur":
+                files = metadata.get("files", {})
+                required = {f"emulebb-rust/{name}" for name in (
+                    "emulebb-rust", "LICENSE", "emulebb-rust-settings.toml", "webui/index.html",
+                )}
+                if (metadata.get("libc") != "musl" or metadata.get("target") != f"{cpu}-unknown-linux-musl"
+                        or not isinstance(files, dict) or not required.issubset(files)
+                        or not any(name.startswith("emulebb-rust/webui/assets/") for name in files)
+                        or not any(name.startswith("emulebb-rust/licenses/") for name in files)):
+                    raise ValueError(f"AUR needs the matching static daemon, WebUI and licenses: {asset.name}.")
+            else:
+                if any(type(metadata.get(key)) is not bool for key in ("signed", "notarized")):
+                    raise ValueError(f"Homebrew needs explicit signing and notarization metadata: {asset.name}.")
+                row.update(signed=metadata["signed"], notarized=metadata["notarized"])
+            catalog_payloads.append(row)
+        folder = _candidate_directory(output, version, lane)
+        (_homebrew_cask if lane == "homebrew" else _aur_recipe)(folder, version, catalog_payloads)
+    elif lane == "fedora" and architecture in {"x86_64", "aarch64"}:
         deb_arch = {"x86_64": "amd64", "aarch64": "arm64"}[architecture]
         suffix = f"linux-{deb_arch}.deb"
         verified_member(f"{stem}-{suffix}")
@@ -700,14 +800,42 @@ for rollback.
         (folder / "compose.yaml").unlink()
         (folder / "compose.read-only-share.yaml").unlink()
         (folder / "candidate.json").unlink()
+    elif lane in {"compose", "gluetun"} and architecture is None:
+        from .release_candidate import _checked_checkout
+
+        if rust_repo is None:
+            raise ValueError("Compose staging requires the exact Rust source checkout.")
+        checkout = _checked_checkout(rust_repo, source, "Compose source")
+        debian = candidate["images"]["debian"]
+        index_file = verified_member(f"{stem}-debian-multiarch.oci.digest")
+        index = index_file.read_text(encoding="ascii").strip()
+        if (not re.fullmatch(r"sha256:[0-9a-f]{64}", index) or index != debian["ociManifestDigest"]
+                or set(debian["platforms"]) != {"linux/amd64", "linux/arm64"}):
+            raise ValueError("Compose staging needs the verified Debian index for amd64 and arm64.")
+        source_dir = checkout / "packaging" / "docker"
+        template_name = "compose.example.yaml" if lane == "compose" else "compose.gluetun.example.yaml"
+        suffix = "compose" if lane == "compose" else "gluetun-compose"
+        image = f"ghcr.io/emulebb/emulebb-rust@{index}"
+        folder = _candidate_directory(output, version, lane)
+        with zipfile.ZipFile(folder / f"{stem}-{suffix}.zip", "x") as bundle:
+            for name, content in (
+                (template_name, (source_dir / template_name).read_bytes()),
+                ("SETUP.md", (source_dir / "SETUP.md").read_bytes()),
+                (".env", f"EMULEBB_IMAGE={image}\n".encode("ascii")),
+            ):
+                entry = zipfile.ZipInfo(name)
+                entry.create_system = 3
+                entry.external_attr = 0o100644 << 16
+                bundle.writestr(entry, content, compress_type=zipfile.ZIP_DEFLATED)
     else:
-        raise ValueError("Select scoop, nas, or fedora with its native architecture.")
+        raise ValueError("Select homebrew, aur, scoop, nas, compose, gluetun, or Fedora with its native architecture.")
 
     assets = [{"name": path.name, "sha256": _sha256(path), "sizeBytes": path.stat().st_size}
               for path in sorted(folder.iterdir())]
     (folder / "distribution.json").write_text(json.dumps({
         "version": version, "lane": lane, "architecture": architecture, "status": "candidate",
         "candidateSha256": candidate_sha256, "sourceSha": source, "artifacts": assets,
+        **({"payloads": catalog_payloads} if catalog_payloads else {}),
     }, indent=2) + "\n", encoding="utf-8", newline="\n")
     return folder
 

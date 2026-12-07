@@ -13,7 +13,7 @@ from emule_workspace import image_security
 from emule_workspace.rust_images import image_prefix, image_recipe, image_package_name
 
 
-def write_platform_export(path, architecture, *, source="a" * 40, version="0.1.0-beta.2", variant="ubuntu"):
+def write_platform_export(path, architecture, *, source="a" * 40, version="0.1.0-beta.2", variant="debian"):
     config = json.dumps({"os": "linux", "architecture": architecture, "config": {"Labels": {
         "org.opencontainers.image.revision": source, "org.opencontainers.image.version": version,
         "io.emulebb.image.variant": variant}}}).encode()
@@ -25,8 +25,8 @@ def write_platform_export(path, architecture, *, source="a" * 40, version="0.1.0
     return "sha256:" + hashlib.sha256(config).hexdigest()
 
 
-@pytest.fixture(params=["ubuntu", "alpine"])
-def scanner(tmp_path, monkeypatch, request):
+@pytest.fixture(params=["debian", "alpine"])
+def scanner(tmp_path, monkeypatch, request, image_runtime_fields):
     variant = request.param
     monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
     output = tmp_path / "output"
@@ -54,9 +54,10 @@ def scanner(tmp_path, monkeypatch, request):
         fixture = output / f"{arch}.tar"
         identities[f"linux/{arch}"] = {"imageManifestDigest": "sha256:" + digest * 64,
                                        "imageConfigDigest": write_platform_export(fixture, arch, variant=variant)}
-    smoke.write_text(json.dumps({"schema": "emulebb.rust.image-smoke/4", "status": "passed", "image": manifest["image"],
+    smoke.write_text(json.dumps({"schema": "emulebb.rust.image-smoke/5", "status": "passed", "image": manifest["image"],
                                  "archiveSha256": manifest["archiveSha256"],
-                                 "platforms": [{"platform": cpu, **identity, "firstRunProfile": True, "webui": True,
+                                 "platforms": [{"platform": cpu, **identity,
+                                                **image_runtime_fields(variant, cpu.removeprefix("linux/")), "firstRunProfile": True, "webui": True,
                                                 "uid": 1234, "gid": 1235, "daemonUid": 1234, "daemonGid": 1235,
                                                 "configOwner": "1234:1235", "incomingOwner": "1234:1235", "tempOwner": "1234:1235",
                                                 "networkFixture": "saved-eth0-interface-before-s6", "publishedPorts": 0,
@@ -99,7 +100,7 @@ def scanner(tmp_path, monkeypatch, request):
             arch = command[command.index("--platform", command.index("image")) + 1].split("/")[1]
             if faults["wrong_sbom_arch"]:
                 arch = "amd64"
-            libc, purl = ("libc6", f"pkg:deb/ubuntu/libc6@2.43?arch={arch}") if variant == "ubuntu" else (
+            libc, purl = ("libc6", f"pkg:deb/debian/libc6@2.41?arch={arch}") if variant == "debian" else (
                 "musl", "pkg:apk/alpine/musl@1.2.6?arch=" + {"amd64": "x86_64", "arm64": "aarch64"}[arch])
             (log.parent / name).write_text(json.dumps({"spdxVersion": "SPDX-2.3", "packages": [
                 {"name": libc, "externalRefs": [{"referenceType": "purl", "referenceLocator": purl}]}]}))
@@ -188,8 +189,8 @@ def test_export_must_match_exact_config_and_cpu(tmp_path):
         image_security.verify_platform_export(archive, architecture="arm64", expected_config=expected, **kwargs)
 
 
-@pytest.mark.parametrize("source,version,variant", [("b" * 40, "0.1.0-beta.2", "ubuntu"),
-                                                   ("a" * 40, "0.1.0-beta.1", "ubuntu"),
+@pytest.mark.parametrize("source,version,variant", [("b" * 40, "0.1.0-beta.2", "debian"),
+                                                   ("a" * 40, "0.1.0-beta.1", "debian"),
                                                    ("a" * 40, "0.1.0-beta.2", "alpine")])
 def test_correct_cpu_and_digest_cannot_hide_wrong_revision_or_version_labels(tmp_path, source, version, variant):
     archive = tmp_path / "platform.tar"
@@ -428,7 +429,7 @@ def test_candidate_blocks_incomplete_foreign_or_misbound_native_evidence(candida
         else:
             path = case.evidence_dir / cpu["sbom"]
             sbom = json.loads(path.read_text())
-            sbom["packages"][0]["externalRefs"][0]["referenceLocator"] = "pkg:deb/ubuntu/libc6@2.43?arch=amd64"
+            sbom["packages"][0]["externalRefs"][0]["referenceLocator"] = "pkg:deb/debian/libc6@2.41?arch=amd64"
             path.write_text(json.dumps(sbom))
             cpu["sbomSha256"] = release._sha256(path)
         report_path.write_text(json.dumps(report))

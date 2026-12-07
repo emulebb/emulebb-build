@@ -9,6 +9,7 @@ import pytest
 
 from emule_workspace import test_runs
 from emule_workspace import process
+from emule_workspace import toolchain
 from emule_workspace.layout import TestTargets as LayoutTestTargets, WorkspaceLayout
 
 
@@ -46,15 +47,42 @@ def make_layout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> WorkspaceLay
 
 
 @pytest.mark.parametrize("exit_code", [0, 7])
+@pytest.mark.parametrize("unit_only", [False, True])
 def test_rust_webui_delegates_to_selected_persisted_owner_and_preserves_environment_and_failures(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     exit_code: int,
+    unit_only: bool,
 ) -> None:
     layout = make_layout(tmp_path, monkeypatch)
     script = layout.emulebb_rust_repo_root / "tools/test_webui.py"
     script.parent.mkdir()
     script.write_text("# Synthetic selected source owner\n", encoding="utf-8")
+    (script.parent / "ci-toolchain.json").write_text('{"npm": "11.20.0"}', encoding="utf-8")
+    npm_name = "npm.cmd" if os.name == "nt" else "npm"
+    global_npm = tmp_path / "global" / npm_name
+    managed_directory = layout.output_root / "tools/npm/11.20.0"
+    if os.name != "nt":
+        managed_directory /= "bin"
+    managed_directory.mkdir(parents=True)
+    managed_npm = managed_directory / npm_name
+    managed_npm.touch()
+
+    def lookup(name, *, path):
+        assert name == npm_name
+        assert path == str(global_npm.parent)
+        return str(global_npm)
+
+    def probe(path, args, repo, env):
+        assert args == ("--version",) and repo == layout.emulebb_rust_repo_root
+        assert env["NPM_CONFIG_OFFLINE"] == "true"
+        assert path in (global_npm, managed_npm)
+        return "11.20.0" if path == managed_npm else "12.2.3"
+
+    monkeypatch.setattr(toolchain.shutil, "which", lookup)
+    monkeypatch.setattr(toolchain, "_probe_tool", probe)
+    monkeypatch.setenv("PATH", str(global_npm.parent))
+    monkeypatch.setenv("GOTOOLCHAIN", "auto")
     selected_python = tmp_path / "selected-python.exe"
     monkeypatch.setattr(test_runs, "get_python_invocation", lambda: process.PythonInvocation(selected_python, ("-I",)))
     monkeypatch.setenv("OPERATOR_SENTINEL", "preserved")
@@ -62,18 +90,23 @@ def test_rust_webui_delegates_to_selected_persisted_owner_and_preserves_environm
     calls = []
     def execute(command, *, cwd, env, text, check):
         calls.append(command)
-        assert command == [str(selected_python), "-I", "-B", str(script)]
+        expected = [str(selected_python), "-I", "-B", str(script)]
+        if unit_only:
+            expected.append("--unit-only")
+        assert command == expected
         assert cwd == str(layout.emulebb_rust_repo_root) and text is True and check is False
         assert env["OPERATOR_SENTINEL"] == "preserved"
+        assert env["PATH"].split(os.pathsep) == [str(managed_directory), before["PATH"]]
+        assert env["GOTOOLCHAIN"] == before["GOTOOLCHAIN"]
         for name in ("EMULEBB_WORKSPACE_ROOT", "EMULEBB_WORKSPACE_OUTPUT_ROOT", "CARGO_TARGET_DIR"):
             assert env[name] == before[name]
         return subprocess.CompletedProcess(command, exit_code)
     monkeypatch.setattr(process.subprocess, "run", execute)
     if exit_code:
         with pytest.raises(RuntimeError, match="Rust WebUI tests failed with exit code 7"):
-            test_runs.invoke_rust_webui_tests(layout)
+            test_runs.invoke_rust_webui_tests(layout, unit_only=unit_only)
     else:
-        test_runs.invoke_rust_webui_tests(layout)
+        test_runs.invoke_rust_webui_tests(layout, unit_only=unit_only)
     assert len(calls) == 1 and os.environ == before
 
 

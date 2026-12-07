@@ -1,11 +1,14 @@
+from copy import deepcopy
+from pathlib import Path
 import shlex
 
 import pytest
+import yaml
 
 from emule_workspace.release_workflow_contract import (
     APK_PREFLIGHT_ARGUMENTS, APK_PREFLIGHT_CHECKOUTS, CHECKOUTS, RELEASE_PREFLIGHT_CHECKOUTS, RELEASE_PREFLIGHT_COMMAND,
     RELEASE_BASE_INPUTS, REQUIRED_DEPENDENCIES, _check_distribution_jobs, check_nightly,
-    check_workflow,
+    WINDOWS_X86_CANDIDATE_CONDITION, WINDOWS_X86_CANDIDATE_JOB, check_workflow,
 )
 
 
@@ -46,6 +49,60 @@ def test_workflow_cross_checks_effective_artifact_roles_and_gates():
     assert "publish-native: publication condition" in str(error.value)
 
 
+@pytest.mark.parametrize("mutation", ["none", "wrong-producer", "step-shadow", "wrong-namespace"])
+def test_windows_x86_candidate_keeps_its_producer_and_artifact_scope(mutation):
+    workflow = draft_release()
+    validator = "b" * 40
+    workflow["env"] = {"EMULEBB_BUILD_REF": "a" * 40, "EMULEBB_RELEASE_VALIDATOR_REF": validator}
+    jobs = workflow["jobs"]
+    candidate = deepcopy(jobs["native-package"])
+    candidate["if"] = WINDOWS_X86_CANDIDATE_CONDITION
+    candidate["strategy"] = {"matrix": {"include": [
+        {"os": "windows", "arch": "x86", "slug": "windows-x86", "runner": "windows-2025"},
+    ]}}
+    candidate["env"] = {"EMULEBB_BUILD_REF": validator, "NATIVE_PAYLOAD_PREFIX": "emulebb-rust-port-candidate"}
+    jobs[WINDOWS_X86_CANDIDATE_JOB] = candidate
+    if mutation == "wrong-producer":
+        candidate["env"]["EMULEBB_BUILD_REF"] = "c" * 40
+    elif mutation == "step-shadow":
+        candidate["steps"][0]["env"] = {"EMULEBB_BUILD_REF": "c" * 40}
+    elif mutation == "wrong-namespace":
+        candidate["env"]["NATIVE_PAYLOAD_PREFIX"] = "emulebb-rust-native-payload"
+
+    if mutation == "none":
+        check_workflow(workflow)
+    else:
+        with pytest.raises(RuntimeError, match=WINDOWS_X86_CANDIDATE_JOB):
+            check_workflow(workflow)
+
+
+@pytest.mark.parametrize("wrong_role", [False, True])
+def test_oci_release_uses_its_own_producer_and_separate_native_checkout(wrong_role):
+    workflow = draft_release()
+    authorities = workflow["env"] = {"EMULEBB_OCI_BUILD_REF": "c" * 40}
+    jobs = workflow["jobs"]
+    for name in ("image-candidate", "image-native-validation"):
+        step = next(step for step in jobs[name]["steps"] if step["with"]["path"] == ".ci/emulebb-build")
+        step["with"]["ref"] = "${{ env.EMULEBB_OCI_BUILD_REF }}"
+    for name in ("assemble-candidate", "publish-image", "publish-native"):
+        step = next(step for step in jobs[name]["steps"] if step["with"]["path"] == "emulebb-image-build")
+        step["with"]["path"] = "emulebb-native-build"
+        if name == "assemble-candidate":
+            jobs[name]["steps"].append({
+                **step, "with": {**step["with"], "path": "emulebb-oci-build", "ref": "${{ env.EMULEBB_OCI_BUILD_REF }}"},
+            })
+    if wrong_role:
+        step = next(step for step in jobs["publish-image"]["steps"] if step["with"]["path"] == "emulebb-native-build")
+        step["with"]["ref"] = "${{ env.EMULEBB_OCI_BUILD_REF }}"
+        with pytest.raises(RuntimeError, match="emulebb-native-build must check out emulebb/emulebb-build at EMULEBB_BUILD_REF"):
+            check_workflow(workflow)
+        return
+    check_workflow(workflow)
+    authorities["EMULEBB_OCI_BUILD_REF"] = "main"
+    with pytest.raises(RuntimeError, match="expected immutable EMULEBB_OCI_BUILD_REF"):
+        check_workflow(workflow)
+
+
 def test_nightly_requires_distribution_uses_and_checkout_to_advance_together():
     sha = "a" * 40
     workflow = {"jobs": {
@@ -76,34 +133,68 @@ def test_nightly_forwards_verified_prepublication_mode():
 
 
 def test_catalog_workflows_require_same_run_base_and_read_only_permissions():
-    validator, harness = "a" * 40, "b" * 40
+    validator, harness, separate = "a" * 40, "b" * 40, "c" * 40
     jobs = {"seal-distributions": {
         "permissions": {"actions": "read", "contents": "read"},
         "if": "${{ !cancelled() && needs.prepare.result == 'success' && "
               "needs.assemble-candidate.result == 'success' && "
+              "needs.gluetun-controlled.result == 'success' && "
               "(inputs.rehearse_optional_distributions || (inputs.channel == 'nightly' && inputs.publish)) }}",
     }}
     for suffix, workflow in (("distributions", "rust-distribution-qualification"),
                              ("nas", "rust-nas-candidate"), ("scoop", "release-scoop")):
+        builder = validator if suffix == "distributions" else separate
         job = jobs[f"optional-{suffix}"] = {
-            "uses": f"emulebb/emulebb-build/.github/workflows/{workflow}.yml@{validator}",
+            "uses": f"emulebb/emulebb-build/.github/workflows/{workflow}.yml@{builder}",
             "needs": ["prepare", "assemble-candidate"],
             "if": "${{ !cancelled() && needs.assemble-candidate.result == 'success' && "
                   "inputs.channel == 'nightly' && (inputs.publish || inputs.rehearse_optional_distributions) }}",
-            "with": {**RELEASE_BASE_INPUTS, "builder_ref": validator},
+            "with": {**RELEASE_BASE_INPUTS, "builder_ref": builder},
             "permissions": {"actions": "read", "contents": "read"},
         }
         if suffix != "distributions":
             job["with"]["harness_ref"] = harness
+    for name, distribution in (("optional-compose", "compose"), ("gluetun-controlled", "gluetun")):
+        jobs[name] = {
+            **jobs["optional-nas"],
+            "with": {**jobs["optional-nas"]["with"], "distribution": distribution},
+        }
     errors = []
-    _check_distribution_jobs(jobs, validator, harness, errors)
+    _check_distribution_jobs(jobs, validator, harness, errors, split_oci=True)
     assert errors == []
     jobs["optional-nas"]["with"]["base_candidate_artifact_id"] = "1"
     jobs["optional-scoop"]["permissions"]["contents"] = "write"
-    _check_distribution_jobs(jobs, validator, harness, errors)
+    _check_distribution_jobs(jobs, validator, harness, errors, split_oci=True)
     assert len(errors) == 2
     assert errors[0].startswith("optional-nas:")
     assert errors[1].startswith("optional-scoop:")
+    jobs["seal-distributions"]["if"] = jobs["seal-distributions"]["if"].replace(
+        "needs.gluetun-controlled.result == 'success' && ", "")
+    errors = []
+    jobs["gluetun-controlled"]["with"]["builder_ref"] = validator
+    _check_distribution_jobs(jobs, validator, harness, errors, split_oci=True)
+    assert any(error.startswith("seal-distributions:") for error in errors)
+    assert any(error.startswith("gluetun-controlled:") for error in errors)
+
+
+def test_gluetun_recovery_requires_both_same_run_native_reports():
+    workflow_path = Path(__file__).resolve().parents[1] / ".github/workflows/rust-nas-candidate.yml"
+    jobs = yaml.safe_load(workflow_path.read_text(encoding="utf-8"))["jobs"]
+    for name in ("stage", "native"):
+        assert jobs[name]["continue-on-error"] == "${{ inputs.distribution != 'gluetun' }}"
+    assert {entry["arch"] for entry in jobs["native"]["strategy"]["matrix"]["include"]} == {"amd64", "arm64"}
+    gate = jobs["require-controlled-gluetun"]
+    assert gate["needs"] == ["stage", "native"]
+    assert gate["if"] == "${{ !cancelled() && inputs.distribution == 'gluetun' }}"
+    assert not gate.get("continue-on-error")
+    assert gate["steps"][0]["env"] == {
+        "STAGE_RESULT": "${{ needs.stage.result }}",
+        "NATIVE_RESULT": "${{ needs.native.result }}",
+    }
+    assert gate["steps"][1]["with"]["pattern"] == "emulebb-rust-gluetun-native-*"
+    assert jobs["collect"]["if"] == (
+        "${{ !cancelled() && inputs.distribution != 'gluetun' && needs.stage.outputs.input_id != '' }}"
+    )
 
 
 def test_candidate_assembly_requires_the_declared_conditional_readers():
@@ -183,3 +274,44 @@ def test_release_preflight_is_unconditional_and_consumes_the_effective_pins(apk_
     source["steps"].pop()
     with pytest.raises(RuntimeError, match="must run the exact release input gate"):
         check_workflow(workflow, require_release_preflight=True)
+
+def test_retained_distributions_are_manual_and_arch_replay_is_a_single_guest():
+    root = Path(__file__).resolve().parents[1] / ".github/workflows"
+    wrapper = yaml.safe_load((root / "rust-distribution-candidates.yml").read_text(encoding="utf-8"))
+    modes = wrapper[True]
+    assert set(modes) == {"workflow_dispatch"}
+    assert modes["workflow_dispatch"]["inputs"]["release_version"]["required"] is True
+    assert modes["workflow_dispatch"]["inputs"]["arch_arm_only"]["default"] is False
+    guest = yaml.safe_load((root / "android-guest.yml").read_text(encoding="utf-8"))
+    assert guest[True]["push"]["branches"] == ["main"]
+
+    worker = yaml.safe_load((root / "rust-distribution-qualification.yml").read_text(encoding="utf-8"))
+    jobs = worker["jobs"]
+    recipes = jobs["recipes"]
+    lane_selector = recipes["strategy"]["matrix"]["include"]
+    assert '"lane":"arch-arm"' in lane_selector.split("||", 1)[0]
+    for name in ("windows-catalogs", "fedora", "deb", "openwrt-arm64-guest", "macos-universal2", "nas"):
+        assert "!inputs.arch_arm_only" in jobs[name]["if"]
+
+    steps = recipes["steps"]
+    restore, verify, save = (next(step for step in steps if step.get("name") == title) for title in (
+        "Restore the exact Arch Linux ARM rootfs", "Verify the original generic Arch Linux ARM rootfs",
+        "Cache the verified Arch Linux ARM rootfs",
+    ))
+    assert steps.index(restore) < steps.index(verify) < steps.index(save)
+    assert restore["with"] == save["with"]
+    assert "ARCH_ARM_ROOTFS_SHA256" in restore["with"]["key"]
+    assert "sha256sum --check --strict" in verify["run"] and "verify-rootfs" in verify["run"]
+    assert not any(step.get("with", {}).get("name") == "arch-arm-original-rootfs" for step in steps)
+
+    build = next(step for step in steps if step.get("name") == "Build Arch Linux ARM package and freeze target smoke tools")
+    plan = next(line for line in build["run"].splitlines() if "-Su --print" in line)
+    assert "--needed" not in plan
+    assert "-Syu --print --quiet --needed --noconfirm python git binutils ca-certificates" in build["run"]
+    assert "python-psutil python-yaml python-jsonschema" in build["run"]
+    assert "repo-add --include-sigs" in build["run"]
+    guest = next(step for step in steps if step.get("name") == "Exercise the exact Arch or Alpine package in a full-system guest")
+    assert '--rust-repo "$GITHUB_WORKSPACE/candidate-arch-rust"' in guest["run"]
+    assert '--openapi-contract "$contract" --openapi-sha256 "$contract_sha"' in guest["run"]
+    tooling = next(step for step in steps if step.get("name") == "Checkout the Arch ARM fixture contract at the package Tooling source")
+    assert tooling["with"]["ref"] == "${{ steps.musl-source.outputs.tooling }}"

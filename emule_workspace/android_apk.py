@@ -15,11 +15,14 @@ from .android_inputs import tool_inputs
 from .android_package import identity
 from .android_apk_notices import (audit_packaged_notices, notice_inventory, spdx_components,
                                  stage_runtime_notices, stage_source_notices)
+from .android_toolchain import APK_TOOLCHAIN_IMAGE, APK_X86_TOOLCHAIN_IMAGE
 from .android_toolchain import prepare_apk_toolchain as prepare_toolchain
 from .android_validation import (
-    ARMV7_ABI, ARMV7_RUST_TARGET, MIN_API, TARGETS, _runtime_dependencies, audit_android_elf, compiler_environment,
+    ARMV7_ABI, ARMV7_RUST_TARGET, MIN_API, TARGETS, X86_ABI, X86_RUST_TARGET,
+    _runtime_dependencies, audit_android_elf, compiler_environment,
 )
 from .linux_containers import LinuxDocker, _builder_user, run_owned_container
+from .workstreams import _safe_path
 
 APPLICATION_ID = "org.emulebb.android"
 APK_PACKAGE_SCHEMA = "emulebb.android.apk-package/2"
@@ -68,9 +71,14 @@ def probe_gradle(layout, *, wsl_distro: str = "Ubuntu") -> Path:
 
 def public_names(version: str) -> dict[str, str]:
     """Keep every published APK sidecar unambiguous beside daemon archives."""
+    return _apk_names(version)
+
+
+def _apk_names(version: str, *, x86_diagnostic: bool = False) -> dict[str, str]:
     if not release._is_release_version(version):
         raise ValueError("APK version must be a valid distribution version")
-    stem = f"emulebb-rust-v{version}-android-universal"
+    variant = "x86-debug" if x86_diagnostic else "universal"
+    stem = f"emulebb-rust-v{version}-android-{variant}"
     return {"apk": stem + ".apk", "manifest": stem + ".apk.manifest.json",
             "sbom": stem + ".sbom.spdx.json", "proof": stem + "-apk-lifecycle.json"}
 
@@ -188,9 +196,12 @@ def _sign(docker, *, base: list[str], image: str, scratch: Path, output: Path,
         forwarding = [argument for name in passwords for argument in ("--env", name)]
         tools = "/opt/android-tools/sdk/build-tools/" + tool_inputs()["assets"]["build-tools"]["version"]
         path = lambda item: "/output/" + item.relative_to(output).as_posix()
+        # WHY: Supported Android versions start at API 28. Preserve the audited ZIP layout
+        # and omit JAR signing entries so apksigcopier can reproduce the release signature.
         run_owned_container(docker, [*base, *mount, *forwarding, "--network", "none", image,
             tools + "/apksigner", "sign", "--ks", "/signing/release.keystore", "--ks-key-alias", alias,
             "--ks-pass", "env:" + passwords[0], "--key-pass", "env:" + passwords[1],
+            "--v1-signing-enabled", "false", "--alignment-preserved", "true",
             "--out", path(signed), path(unsigned)], report_root / "sign.log", timeout=120,
             environment=child)
         text = run_owned_container(docker, [*base, "--network", "none", image,
@@ -226,14 +237,19 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
         raise ValueError("TV development requires a debug APK")
     if universal_api28 and debug:
         raise ValueError("The API 28 production contract requires a release APK")
+    x86_diagnostic = debug_abi == X86_ABI
+    if x86_diagnostic and tv_development:
+        raise ValueError("The x86 diagnostic APK is a separate API 28 debug build mode")
     expanded_abis = tv_development or universal_api28
     targets = {abi: target for abi, (target, _machine) in TARGETS.items()}
     if expanded_abis:
         targets[ARMV7_ABI] = ARMV7_RUST_TARGET
+    if x86_diagnostic:
+        targets[X86_ABI] = X86_RUST_TARGET
     if debug_abi is not None and (not debug or debug_abi not in targets or kotlin_only or lint_only):
         raise ValueError("Select one supported ABI only for a debug APK build")
     abis = tuple(targets) if debug_abi is None else (debug_abi,)
-    min_sdk = MIN_API if expanded_abis else MIN_SDK
+    min_sdk = MIN_API if expanded_abis or x86_diagnostic else MIN_SDK
     selected_signing, retained_certificate = None, None
     if retained_signing:
         from .android_signing import retained_signing_inputs
@@ -251,7 +267,7 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
         raise RuntimeError("APK source differs from the requested revision")
     if not release_version.startswith(release._emulebb_rust_workspace_version(rust) + ".nightly."):
         raise RuntimeError("APK version differs from its Cargo source version")
-    prepare_toolchain(layout, wsl_distro=wsl_distro)
+    prepare_toolchain(layout, wsl_distro=wsl_distro, x86_diagnostic=x86_diagnostic)
     run_id = uuid4().hex
     scratch = output / "tmp/android-apk" / run_id
     report_root = output / "reports/android-apk" / run_id
@@ -267,7 +283,7 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
     for directory in (scratch, report_root, root):
         if directory.is_symlink() or not directory.resolve().is_relative_to(output):
             raise RuntimeError("APK output must stay within the inherited output root")
-        directory.mkdir(parents=True, exist_ok=True)
+        directory.mkdir(parents=True, exist_ok=directory != scratch)
     report = {"schema": "emulebb.android.apk-build/1", "status": "failed",
               "source": provenance["source"], "runtimeExecution": "not-run", "checks": []}
     from .rust_source_cache import container_cargo_jobs
@@ -285,20 +301,27 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
             user = _builder_user(docker)
             if user.split(":")[0] == "0":
                 raise RuntimeError("APK production requires a non-root operator")
-            owner = "uid-" + user.replace(":", "-gid-")
-            target = output / "builds/rust" / ("target-android-apk-" + owner)
-            home = output / "cache/android-apk-home" / owner
-            cargo_home = output / "cache/cargo-android-apk" / owner
+            if reproducibility_input:
+                target, home, cargo_home = (scratch / name for name in ("target", "home", "cargo-home"))
+            else:
+                owner = "uid-" + user.replace(":", "-gid-")
+                target = _safe_path(output, output / "builds/rust" / ("target-android-apk-" + owner))
+                home = _safe_path(output, output / "cache/android-apk-home" / owner)
+                cargo_home = _safe_path(output, output / "cache/cargo-android-apk" / owner)
             for directory in (target, home, cargo_home):
-                directory.mkdir(parents=True, exist_ok=True)
+                directory.mkdir(parents=True, exist_ok=not reproducibility_input)
             mini, pcp = release._emulebb_rust_native_source_roots(layout)
+            # WHY: Keep writable host caches partitioned by owner without
+            # embedding that owner's paths in compiled Android libraries.
             mounts = [argument for host, guest, readonly in (
                 (output, "/output", False), (rust, "/source", True),
-                (mini, "/native/miniupnp", True), (pcp, "/native/pcpnatpmp", True))
+                (mini, "/native/miniupnp", True), (pcp, "/native/pcpnatpmp", True),
+                (home, "/apk-home", False), (cargo_home, "/apk-cargo-home", False),
+                (target, "/apk-cargo-target", False))
                 for argument in ("--mount", f"type=bind,source={docker.path(host)},target={guest}" + (",readonly" if readonly else ""))]
             path = lambda item: "/output/" + item.relative_to(output).as_posix()
-            env = {"HOME": path(home), "CARGO_HOME": path(cargo_home), "CARGO_TARGET_DIR": path(target),
-                   "GRADLE_USER_HOME": path(home / "gradle"), "CARGO_BUILD_JOBS": str(jobs),
+            env = {"HOME": "/apk-home", "CARGO_HOME": "/apk-cargo-home", "CARGO_TARGET_DIR": "/apk-cargo-target",
+                   "GRADLE_USER_HOME": "/apk-home/gradle", "CARGO_BUILD_JOBS": str(jobs),
                    "RUSTUP_TOOLCHAIN": "1.98.1",
                    "MINIUPNP_ROOT": "/native/miniupnp", "PCPNATPMP_ROOT": "/native/pcpnatpmp",
                    "EMULEBB_SOURCE_REVISION": expected_source_sha, "EMULEBB_RELEASE_VERSION": release_version,
@@ -307,7 +330,12 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
                     "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
                     "--tmpfs", "/tmp:rw,exec,nosuid,nodev,size=512m,mode=1777", *mounts, *_container_environment(env),
                     "--workdir", "/source"]
-            image = "local/emulebb-android-apk-toolchain:reviewed"
+            image = APK_X86_TOOLCHAIN_IMAGE if x86_diagnostic else APK_TOOLCHAIN_IMAGE
+            if reproducibility_input:
+                report["reproducibility"] = {
+                    "toolchainImage": image, "cargoTarget": "fresh", "cargoHome": "fresh",
+                    "gradleUserHome": "fresh", "gradleBuildCache": "disabled",
+                }
             def execute(label, command, *, extra=(), network="none", capture=False):
                 result = run_owned_container(docker, [*base, *extra, "--network", network, image, *command],
                     report_root / (label + ".log"), timeout=3600, capture=capture)
@@ -322,7 +350,8 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
             def gradle(task, label):
                 try:
                     execute(label, ["gradle", "--no-daemon", "--console=plain", "--project-dir", path(project),
-                        "--project-cache-dir", path(home / "gradle-project-cache"), *verification,
+                        "--project-cache-dir", "/apk-home/gradle-project-cache", *verification,
+                        *(["--no-build-cache"] if reproducibility_input else []),
                         "-PandroidBuildRoot=" + path(scratch / "gradle-build"),
                         "-PemulebbNativeDir=" + path(native), "-PemulebbWebuiDir=" + path(webui),
                         "-PemulebbNoticesDir=" + path(notices),
@@ -330,6 +359,7 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
                         "-PemulebbRuntimeVariant=" + ("debug" if debug else "release"),
                         *(["-PemulebbTvDevelopment=true"] if tv_development else []),
                         *(["-PemulebbUniversalApi28=true"] if universal_api28 else []),
+                        *(["-PemulebbX86Diagnostic=true"] if x86_diagnostic else []),
                         "-PemulebbVersionName=" + release_version, "-PemulebbVersionCode=" + str(version_code),
                         ":app:" + task], network="bridge")
                 finally:
@@ -369,16 +399,22 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
                 report.update(status="passed", scope="gradle-lint", applicationQualification="not-run")
                 return report_root / "build.json"
             execute("fetch-locked", ["cargo", "fetch", "--locked", "--manifest-path", "/source/Cargo.toml"], network="bridge")
-            from .rust_source_cache import ensure_rust_source_cache
-            invocation = 0
-            def cache_cargo(arguments):
-                nonlocal invocation
-                invocation += 1
-                return run_owned_container(docker, [*base, image, "cargo", *arguments],
-                    report_root / f"source-cache-{invocation}.log", timeout=120, capture=True)
-            ensure_rust_source_cache(layout, target=target, runner=cache_cargo,
-                execution_source="/source", execution_target=env["CARGO_TARGET_DIR"],
-                native_roots=(mini, pcp), execution_identity={"image": image, "inputs": tool_inputs()})
+            if not reproducibility_input:
+                # The fence only invalidates reused workspace artifacts. The
+                # reproduction target is created empty inside this run's scratch.
+                from .rust_source_cache import ensure_rust_source_cache
+                invocation = 0
+                def cache_cargo(arguments):
+                    nonlocal invocation
+                    invocation += 1
+                    return run_owned_container(docker, [*base, image, "cargo", *arguments],
+                        report_root / f"source-cache-{invocation}.log", timeout=120, capture=True)
+                ensure_rust_source_cache(layout, target=target, runner=cache_cargo,
+                    execution_source="/source", execution_target=env["CARGO_TARGET_DIR"],
+                    native_roots=(mini, pcp), execution_identity={
+                        "image": image, "inputs": tool_inputs(),
+                        "cargoHome": env["CARGO_HOME"], "targetDirectory": env["CARGO_TARGET_DIR"],
+                    })
             report["native"] = {}
             for abi in abis:
                 triple = targets[abi]
@@ -416,7 +452,7 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
                 report.update(status="passed", scope="unsigned-reproduction-input",
                               unsignedSha256=release._sha256(candidate), versionCode=version_code)
                 return candidate
-            names = public_names(release_version)
+            names = _apk_names(release_version, x86_diagnostic=x86_diagnostic)
             signed = root / names["apk"]
             if signed.is_symlink():
                 raise RuntimeError("APK output cannot replace a symlink")

@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
+from functools import partial
 import hashlib
 import json
 import os
@@ -21,7 +22,8 @@ from typing import Iterator
 AVD = "emulebb-smoke-x64"
 SERIAL = "emulator-5580"
 CONSOLE_PORT = 5580
-GUESTS = {"min": (28, 4096), "apk29": (29, 4096), "apk30": (30, 4096), "tv36": (36, 4096), "apk37": (37, 16384)}
+GUESTS = {"min": (28, 4096), "x86-28": (28, 4096), "apk29": (29, 4096), "apk30": (30, 4096),
+          "tv36": (36, 4096), "apk37": (37, 16384)}
 
 
 @dataclass(frozen=True)
@@ -229,8 +231,8 @@ def boot_and_smoke(harness: Path, *, output: Path, sdk: Path, user_home: Path,
                    avd_home: Path, manifest: Path, report: Path,
                    source_sha: str | None = None, manifest_sha256: str | None = None,
                    certificate_sha256: str | None = None, image: str = "apk37",
-                   universal_tv: bool = False) -> Path:
-    """Verify a retained x86_64 APK on one disposable, loopback-owned ADB session."""
+                   universal_tv: bool = False, avd: str | None = None) -> Path:
+    """Verify a retained debug APK on one disposable, loopback-owned ADB session."""
     output = output.resolve()
     if (manifest.is_symlink() or not manifest.resolve().is_relative_to(output)
             or not report.resolve().is_relative_to(output) or report.exists()
@@ -248,10 +250,12 @@ def boot_and_smoke(harness: Path, *, output: Path, sdk: Path, user_home: Path,
     certificate = metadata.get("signerSha256")
     expected_api, expected_page_size = GUESTS[image]
     tv_dpad = image == "tv36"
-    if (universal_tv and image == "apk37") or (tv_dpad and not universal_tv):
+    x86_diagnostic = image == "x86-28"
+    abi = "x86" if x86_diagnostic else "x86_64"
+    if (universal_tv and (image == "apk37" or x86_diagnostic)) or (tv_dpad and not universal_tv):
         raise ValueError("Select the matching development guest and universal TV APK")
     min_sdk = 28 if expected_api < 31 or tv_dpad else 31
-    expected_abis = ["arm64-v8a", "x86_64", "armeabi-v7a"] if universal_tv else ["x86_64"]
+    expected_abis = ["arm64-v8a", "x86_64", "armeabi-v7a"] if universal_tv else [abi]
     if (metadata.get("debug") is not True or metadata.get("abis") != expected_abis
             or metadata.get("minSdk") != min_sdk
             or not isinstance(source, str) or re.fullmatch(r"[0-9a-f]{40}", source) is None
@@ -264,8 +268,11 @@ def boot_and_smoke(harness: Path, *, output: Path, sdk: Path, user_home: Path,
     parse_auxv = None
     if expected_api < 31:
         parse_auxv = run_path(str(harness / "emule_test_harness/android_guest_properties.py"))["page_size_from_auxv"]
+        if x86_diagnostic:
+            parse_auxv = partial(parse_auxv, word_bytes=4)
     with owned_emulator(output=output, sdk=sdk, user_home=user_home, avd_home=avd_home,
-                        directory=report.parent, avd=AVD, expected_api=expected_api,
+                        directory=report.parent, avd=avd or ("emulebb-smoke-x86" if x86_diagnostic else AVD),
+                        expected_api=expected_api,
                         expected_page_size=expected_page_size, parse_auxv=parse_auxv) as session:
         sdk_selection = {"min_sdk": min_sdk, "universal_tv": universal_tv,
                          "expected_api": expected_api} if min_sdk == 28 else {}
@@ -273,7 +280,7 @@ def boot_and_smoke(harness: Path, *, output: Path, sdk: Path, user_home: Path,
             sdk_selection["tv_dpad"] = True
         run_smoke(harness, environment=session.environment, adb=session.adb, serial=session.serial,
                   server_port=session.server_port, manifest=manifest, manifest_sha256=digest,
-                  source_sha=source, certificate_sha256=certificate, abi="x86_64", report=report, **sdk_selection)
+                  source_sha=source, certificate_sha256=certificate, abi=abi, report=report, **sdk_selection)
         with (report.parent / "emulator.json").open("x", encoding="utf-8") as stream:
             json.dump(session.guest_facts, stream, indent=2)
             stream.write("\n")

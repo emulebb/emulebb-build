@@ -14,6 +14,70 @@ from emule_workspace.linux_containers import run_owned_container
 from emule_workspace.linux_containers import _package_gnu_deb
 from emule_workspace.linux_containers import linux_test_plan, linux_quality_plan
 from emule_workspace import linux_containers
+from emule_workspace import linux_port_preflight
+
+
+@pytest.mark.parametrize(("target", "suite", "debian_arch"), [
+    ("i686-unknown-linux-gnu", "bookworm", "i386"),
+    ("loongarch64-unknown-linux-gnu", "forky", "loong64"),
+])
+def test_gnu_toolchain_pins_base_suite_and_target(tmp_path, monkeypatch, target, suite, debian_arch):
+    docker = SimpleNamespace(prefix=[], path=lambda path: path.as_posix(),
+                             run=lambda *args, **kwargs: SimpleNamespace(
+                                 stdout="amd64" if args[0] == "version" else "sha256:image"))
+    commands = []
+    monkeypatch.setattr(linux_port_preflight.subprocess, "run",
+                        lambda command, **kwargs: commands.append(command))
+    port = linux_port_preflight.PORTS[target]
+    assert linux_port_preflight._build_toolchain(
+        docker, target, port, "owned-port", tmp_path / "docker.log") == "sha256:image"
+    command, = commands
+    assert f"BASE_IMAGE={linux_port_preflight.TOOLCHAIN_BASES[suite]}" in command
+    assert {f"DEBIAN_SUITE={suite}", f"DEBIAN_ARCH={debian_arch}", f"RUST_TARGET={target}"} <= set(command)
+    if suite == "forky":
+        assert "TOOLCHAIN_STAGE=with-pinned-rust" in command
+        assert f"RUST_IMAGE={linux_port_preflight.TOOLCHAIN_BASES['trixie']}" in command
+    else:
+        assert not any(argument.startswith("TOOLCHAIN_STAGE=") for argument in command)
+
+
+@pytest.mark.parametrize("minimum", ["2.34", "2.38"])
+def test_gnu_i686_elf_audit_enforces_bookworm_glibc_baseline(minimum):
+    port = linux_port_preflight.PORTS["i686-unknown-linux-gnu"]
+    audit = (
+        "  Class: ELF32\n  Machine: Intel 80386\n  Data: 2's complement, little endian\n"
+        "      [Requesting program interpreter: /lib/ld-linux.so.2]\n"
+        f"  Name: GLIBC_2.3\n  Name: GLIBC_{minimum}\n"
+    )
+    if minimum == "2.38":
+        with pytest.raises(RuntimeError, match="above the selected 2.36 baseline"):
+            linux_port_preflight._audit_probe(audit, port)
+    else:
+        assert linux_port_preflight._audit_probe(audit, port) == minimum
+
+
+@pytest.mark.parametrize(("target", "machine", "order", "interpreter", "abi"), [
+    ("powerpc64le-unknown-linux-gnu", "PowerPC64", "little", "/lib64/ld64.so.2", "0x2, abiv2"),
+    ("s390x-unknown-linux-gnu", "IBM S/390", "big", "/lib/ld64.so.1", "0x0"),
+    ("loongarch64-unknown-linux-gnu", "LoongArch", "little", "/lib64/ld-linux-loongarch-lp64d.so.1",
+     "0x43, DOUBLE-FLOAT, OBJ-v1"),
+])
+def test_gnu_port_audit_checks_byte_order_loader_and_abi(target, machine, order, interpreter, abi):
+    port = linux_port_preflight.PORTS[target]
+    audit = (
+        f"  Class: ELF64\n  Machine: {machine}\n  Data: 2's complement, {order} endian\n  Flags: {abi}\n"
+        f"      [Requesting program interpreter: {interpreter}]\n"
+        "  Name: GLIBC_2.34\n"
+    )
+    assert linux_port_preflight._audit_probe(audit, port) == "2.34"
+    opposite = "big" if order == "little" else "little"
+    with pytest.raises(RuntimeError, match="expected ELF Data"):
+        linux_port_preflight._audit_probe(audit.replace(f"{order} endian", f"{opposite} endian"), port)
+    with pytest.raises(RuntimeError, match="wrong GNU loader"):
+        linux_port_preflight._audit_probe(audit.replace(interpreter, "/lib/unexpected.so"), port)
+    if port.abi_flag:
+        with pytest.raises(RuntimeError, match="ABI flags"):
+            linux_port_preflight._audit_probe(audit.replace(abi, "0x0"), port)
 
 
 @pytest.mark.parametrize("proof_ok,cleanup_ok", [(True, True), (False, True), (True, False)])
@@ -840,6 +904,35 @@ def test_preflight_requires_available_and_executable_arm64(tmp_path, monkeypatch
     with pytest.raises(RuntimeError):
         docker.preflight(tmp_path)
     assert not (tmp_path / "reports/linux-containers/preflight.json").exists()
+
+
+def test_linux_cross_package_checks_arm64_execution_before_build(tmp_path, monkeypatch):
+    from emule_workspace import release
+
+    rust = tmp_path / "workspace/rust"
+    rust.mkdir(parents=True)
+    (rust / "Cargo.toml").write_text('[workspace.package]\nversion = "0.1.0-beta.2"\n')
+    (rust / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.98.1"\n')
+    layout = SimpleNamespace(emulebb_rust_repo_root=rust, emule_workspace_root=rust.parent,
+                             output_root=tmp_path / "output")
+    monkeypatch.setattr(release, "_emulebb_rust_package_provenance", lambda *args: {
+        "source": {"emulebbRust": {"commit": "a" * 40}}})
+    calls = []
+
+    def run(*args, **kwargs):
+        calls.append(args)
+        if args[0] == "version":
+            return SimpleNamespace(stdout="amd64")
+        assert args[:6] == ("run", "--rm", "--network", "none", "--platform", "linux/arm64")
+        raise subprocess.CalledProcessError(126, args, stderr="exec format error")
+
+    docker = LinuxDocker()
+    monkeypatch.setattr(docker, "run", run)
+    with pytest.raises(RuntimeError, match="linux-containers --setup-arm64"):
+        linux_containers._build_linux_artifacts(layout, docker, libc="gnu", architecture="arm64",
+                                               webui_dist=None, release_version=None, test_scope="portable")
+    assert [call[0] for call in calls] == ["version", "run"]
+    assert not layout.output_root.exists()
 
 
 def test_setup_registers_only_pinned_arm64_and_retains_proof(tmp_path, monkeypatch):

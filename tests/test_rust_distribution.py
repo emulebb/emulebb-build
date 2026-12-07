@@ -37,7 +37,13 @@ def test_catalog_candidates_use_exact_asset_identity(tmp_path, monkeypatch):
         "emulebb-rust/emulebb-rust.exe"
     )
     assert (folder / "chocolatey/tools/chocolateyinstall.ps1").is_file()
+    winget_locale = yaml.safe_load(next((folder / "winget").glob("*.locale.en-US.yaml")).read_text())
+    assert winget_locale["PackageUrl"] == "https://emulebb.org/"
+    assert "<projectUrl>https://emulebb.org/</projectUrl>" in (
+        folder / "chocolatey/emulebb-rust.nuspec"
+    ).read_text()
     scoop = json.loads((folder / "scoop/emulebb-rust.json").read_text())
+    assert scoop["homepage"] == "https://emulebb.org/"
     assert scoop["version"] == VERSION
     assert set(scoop["architecture"]) == {"64bit", "arm64"}
     assert scoop["architecture"]["arm64"]["hash"] == hashlib.sha256(b"arm64").hexdigest()
@@ -92,6 +98,9 @@ def test_distribution_uses_only_selected_assembly(tmp_path, monkeypatch, version
         "source": {"emulebbRust": {"commit": source}}, "sbom": sbom.name,
         "sbomSha256": hashlib.sha256(sbom.read_bytes()).hexdigest(),
     }), encoding="utf-8")
+    debian_index = "sha256:" + "d" * 64
+    index_file = release_dir / f"{stem}-debian-multiarch.oci.digest"
+    index_file.write_text(debian_index + "\n", encoding="ascii")
     selected = release_dir / f"{stem}-candidate-manifest.json"
     selected.write_text(json.dumps({
         "formatVersion": CANDIDATE_FORMAT_VERSION, "releaseVersion": version,
@@ -101,8 +110,12 @@ def test_distribution_uses_only_selected_assembly(tmp_path, monkeypatch, version
              "sizeBytes": path.stat().st_size}
             for path in release_dir.iterdir()
         ],
-        "images": {"alpine": {"platforms": {"linux/amd64": {}, "linux/arm64": {}},
-                              "ociManifestDigest": "sha256:" + "b" * 64}},
+        "images": {
+            "alpine": {"platforms": {"linux/amd64": {}, "linux/arm64": {}},
+                       "ociManifestDigest": "sha256:" + "b" * 64},
+            "debian": {"platforms": {"linux/amd64": {}, "linux/arm64": {}},
+                       "ociManifestDigest": debian_index},
+        },
     }), encoding="utf-8")
     digest = hashlib.sha256(selected.read_bytes()).hexdigest()
     monkeypatch.setattr(release, "_assert_emulebb_rust_package_contents", lambda *_: None)
@@ -125,6 +138,37 @@ def test_distribution_uses_only_selected_assembly(tmp_path, monkeypatch, version
         overlay = yaml.safe_load(bundle.read("compose.read-only-share.yaml"))
         assert overlay["services"]["emulebb-rust"]["volumes"][0].endswith(":/shared:ro")
 
+    from emule_workspace import release_candidate
+
+    checkout = tmp_path / "rust"
+    source_dir = checkout / "packaging/docker"
+    source_dir.mkdir(parents=True)
+    (source_dir / "SETUP.md").write_bytes(b"Setup instructions\n")
+
+    def checked_checkout(path, revision, _label):
+        assert (path, revision) == (checkout, source)
+        return path
+
+    monkeypatch.setattr(release_candidate, "_checked_checkout", checked_checkout)
+    for lane, template, suffix in (
+        ("compose", "compose.example.yaml", "compose"),
+        ("gluetun", "compose.gluetun.example.yaml", "gluetun-compose"),
+    ):
+        (source_dir / template).write_bytes(b"services: {}\n")
+        staged = rust_distribution.prepare_release_distribution(
+            tmp_path, release_dir, digest, lane, None, rust_repo=checkout,
+        )
+        with zipfile.ZipFile(staged / f"{stem}-{suffix}.zip") as bundle:
+            assert set(bundle.namelist()) == {template, "SETUP.md", ".env"}
+            assert bundle.read(template) == (source_dir / template).read_bytes()
+            assert bundle.read(".env").decode() == f"EMULEBB_IMAGE=ghcr.io/emulebb/emulebb-rust@{debian_index}\n"
+
+    index_file.write_text("sha256:" + "e" * 64, encoding="ascii")
+    with pytest.raises(ValueError, match="Candidate inventory"):
+        rust_distribution.prepare_release_distribution(
+            tmp_path, release_dir, digest, "compose", None, rust_repo=checkout,
+        )
+
     def build_fixture(_tree, package, *, version, arch):
         assert arch == "x86_64"
         package.write_bytes(version.encode("ascii"))
@@ -143,6 +187,121 @@ def test_distribution_uses_only_selected_assembly(tmp_path, monkeypatch, version
     (release_dir / f"{stem}-windows-x64.zip").write_bytes(b"changed")
     with pytest.raises(ValueError, match="inventory does not match"):
         rust_distribution.prepare_release_distribution(tmp_path, release_dir, digest, "scoop", None)
+
+
+@pytest.fixture
+def catalog_assembly(tmp_path):
+    directory = tmp_path / "catalog-inputs"
+    directory.mkdir()
+    return directory
+
+
+def _write_catalog_assembly(directory, lane, fault=None):
+    from emule_workspace.release_candidate import CANDIDATE_FORMAT_VERSION
+
+    source = "abcdef1" + "0" * 33
+    stem = f"emulebb-rust-v{VERSION}"
+    platforms = ("macos-x64", "macos-arm64") if lane == "homebrew" else ("linux-amd64-musl", "linux-arm64-musl")
+    for platform_name in platforms:
+        asset = directory / (stem + "-" + platform_name + (".dmg" if lane == "homebrew" else ".tar.zst"))
+        asset.write_bytes(platform_name.encode("ascii"))
+        sbom = directory / (asset.name.removesuffix(".tar.zst") + ".sbom.spdx.json")
+        sbom.write_bytes(b'{"spdxVersion":"SPDX-2.3"}')
+        metadata = {
+            "asset": asset.name, "sha256": rust_distribution._sha256(asset), "version": VERSION,
+            "schema": "emulebb.rust.package/2", "sourceDirty": False, "platform": platform_name,
+            "source": {"emulebbRust": {"commit": source}},
+            "sbom": sbom.name, "sbomSha256": rust_distribution._sha256(sbom),
+        }
+        if lane == "homebrew":
+            metadata.update(signed=False, notarized=False)
+        else:
+            cpu = "x86_64" if "-amd64-" in platform_name else "aarch64"
+            metadata.update(libc="musl", target=f"{cpu}-unknown-linux-musl", files={
+                f"emulebb-rust/{name}": "a" * 64 for name in (
+                    "emulebb-rust", "LICENSE", "emulebb-rust-settings.toml", "webui/index.html",
+                    "webui/assets/index.js", "licenses/native.txt",
+                )
+            })
+        if platform_name == platforms[-1]:
+            if fault == "source":
+                metadata["source"]["emulebbRust"]["commit"] = "b" * 40
+            elif fault == "platform":
+                metadata["platform"] = platforms[0]
+            elif fault == "sbom":
+                metadata["sbomSha256"] = "b" * 64
+            elif fault == "layout":
+                del metadata["files"]["emulebb-rust/webui/assets/index.js"]
+            elif fault == "target":
+                metadata["target"] = "x86_64-unknown-linux-musl"
+            elif fault == "signing":
+                del metadata["notarized"]
+        asset.with_name(asset.name + ".manifest.json").write_text(json.dumps(metadata), encoding="utf-8")
+
+    manifest = directory / f"{stem}-candidate-manifest.json"
+    manifest.write_text(json.dumps({
+        "releaseVersion": VERSION, "source": {"emulebbRust": source}, "channel": "nightly",
+        "formatVersion": CANDIDATE_FORMAT_VERSION,
+        "artifacts": [
+            {"name": path.name, "sha256": rust_distribution._sha256(path), "sizeBytes": path.stat().st_size}
+            for path in sorted(directory.iterdir())
+        ],
+    }), encoding="utf-8")
+    if fault == "bytes":
+        asset.write_bytes(b"changed")
+    elif fault == "missing":
+        sbom.unlink()
+    return rust_distribution._sha256(manifest)
+
+
+@pytest.mark.parametrize("lane", ["homebrew", "aur"])
+def test_catalog_stages_exact_deterministic_recipes(tmp_path, catalog_assembly, lane):
+    candidate = _write_catalog_assembly(catalog_assembly, lane)
+    folders = [rust_distribution.prepare_release_distribution(tmp_path, catalog_assembly, candidate, lane, None)
+               for _ in range(2)]
+    artifacts = [{path.name: path.read_bytes() for path in folder.iterdir()} for folder in folders]
+    assert artifacts[0] == artifacts[1]
+    receipt = json.loads(artifacts[0]["distribution.json"])
+    assert receipt["candidateSha256"] == candidate and receipt["status"] == "candidate"
+    for payload in receipt["payloads"]:
+        assert payload["url"].endswith(f"/rust-v{VERSION}/{payload['asset']}")
+        for path_key, digest_key in (("asset", "sha256"), ("manifest", "manifestSha256"), ("sbom", "sbomSha256")):
+            assert payload[digest_key] == rust_distribution._sha256(catalog_assembly / payload[path_key])
+    if lane == "homebrew":
+        intel, arm = receipt["payloads"]
+        cask = artifacts[0]["emulebb-rust-nightly.rb"].decode()
+        assert 'homepage "https://emulebb.org/"' in cask
+        assert 'app "eMuleBB Rust.app"' in cask
+        assert f'sha256 arm: "{arm["sha256"]}"' in cask and f'intel: "{intel["sha256"]}"' in cask
+        assert all(payload["notarized"] is False for payload in receipt["payloads"])
+    else:
+        recipe = artifacts[0]["PKGBUILD"].decode()
+        srcinfo = artifacts[0][".SRCINFO"].decode()
+        assert "https://emulebb.org/" in recipe
+        assert "\turl = https://emulebb.org/" in srcinfo
+        for payload in receipt["payloads"]:
+            cpu = payload["architecture"]
+            assert f"source_{cpu}=({payload['url']})" in recipe
+            assert f"\tsha256sums_{cpu} = {payload['sha256']}" in srcinfo
+        assert rust_distribution._MUSL_PACKAGE_RECIPE in recipe
+        assert "systemctl" not in recipe
+
+
+@pytest.mark.parametrize(("lane", "fault", "message"), [
+    ("homebrew", "source", "wrong source or platform"),
+    ("homebrew", "platform", "wrong source or platform"),
+    ("homebrew", "signing", "explicit signing"),
+    ("homebrew", "bytes", "inventory does not match"),
+    ("aur", "sbom", "SBOM differs"),
+    ("aur", "missing", "inventory does not match"),
+    ("aur", "layout", "matching static daemon"),
+    ("aur", "target", "matching static daemon"),
+])
+def test_catalog_rejects_unrelated_material_before_staging(tmp_path, catalog_assembly, lane, fault, message):
+    candidate = _write_catalog_assembly(catalog_assembly, lane, fault)
+    with pytest.raises(ValueError, match=message):
+        rust_distribution.prepare_release_distribution(tmp_path, catalog_assembly, candidate, lane, None)
+    assert not (tmp_path / "artifacts").exists()
 
 
 def test_macos_deployment_target_accepts_legacy_and_current_load_commands():
@@ -184,6 +343,13 @@ def test_musl_recipe_candidate_preserves_installed_file_identity(tmp_path, lane,
     assert f"PKG_HASH:={hashlib.sha256(archive.read_bytes()).hexdigest()}" in makefile
     assert 'exec /usr/lib/emulebb-rust/emulebb-rust "$$$$@"' in makefile
     assert "chmod 0755 $(1)/usr/bin/emulebb-rust" in makefile
+    if lane == "arch":
+        source_manifest = json.loads(upstream.read_text(encoding="utf-8"))
+        source_manifest["workflow"] = None
+        upstream.write_text(json.dumps(source_manifest), encoding="utf-8")
+        staged = rust_distribution.prepare_musl_recipes(tmp_path, tmp_path, VERSION, machine, arch_only=True)
+        assert {path.name for path in staged.iterdir()} == {"PKGBUILD"}
+        assert (staged / "PKGBUILD").read_bytes() == recipe.read_bytes()
     candidate = folder / f"emulebb-rust-v{VERSION}-linux-{machine}-{suffix}"
     candidate.write_bytes(b"native-package")
     manifest_path = rust_distribution.record_musl_recipe_package(candidate, tmp_path, VERSION, machine, lane)

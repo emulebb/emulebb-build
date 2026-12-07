@@ -211,6 +211,20 @@ class LinuxDocker:
             capture_output=capture, timeout=timeout,
         )
 
+    def require_arm64_execution(self) -> str:
+        """Run an actual ARM64 binary on this Docker kernel."""
+        try:
+            machine = self.run("run", "--rm", "--network", "none", "--platform", "linux/arm64",
+                               ALPINE_IMAGE, "uname", "-m", capture=True, timeout=180).stdout.strip()
+        except subprocess.CalledProcessError as error:
+            raise RuntimeError(
+                "Docker could not execute the ARM64 probe. If emulation is missing, "
+                "run linux-containers --setup-arm64 and retry."
+            ) from error
+        if machine != "aarch64":
+            raise RuntimeError(f"ARM64 execution probe returned {machine!r}")
+        return machine
+
     def preflight(self, output: Path, *, setup_arm64: bool = False) -> dict:
         """@brief Verify both Linux architectures; optionally register pinned ARM64 QEMU."""
         versions = json.loads(self.run("version", "--format", "{{json .}}", capture=True, timeout=30).stdout)
@@ -224,11 +238,7 @@ class LinuxDocker:
         missing = {"linux/amd64", "linux/arm64"} - set(platforms)
         if missing:
             raise RuntimeError(f"Docker builder lacks {sorted(missing)}; run linux-containers --setup-arm64")
-        # WHY: advertised targets alone do not prove an ARM64 executable runs.
-        machine = self.run("run", "--rm", "--network", "none", "--platform", "linux/arm64",
-                           ALPINE_IMAGE, "uname", "-m", capture=True, timeout=180).stdout.strip()
-        if machine != "aarch64":
-            raise RuntimeError(f"ARM64 execution probe returned {machine!r}")
+        machine = self.require_arm64_execution()
         report = {"docker": versions["Server"]["Version"], "host_arch": versions["Server"]["Arch"],
                   "platforms": platforms, "arm64_execution": machine, "binfmt_image": BINFMT_IMAGE,
                   "alpine_image": ALPINE_IMAGE, "rust_images": RUST_IMAGES}
@@ -1218,6 +1228,8 @@ def _build_linux_artifacts(layout, docker: LinuxDocker, *, libc: str, architectu
         raise RuntimeError("Profile scratch proof requires native GNU AMD64")
     hosted_environment = _hosted_linux_environment(architecture, engine_arch)
     base, build_arch, cross = build_configuration(libc, architecture, engine_arch, use_ci_image_mirrors=use_ci_image_mirrors)
+    if cross:
+        docker.require_arm64_execution()
     test_plan = linux_test_plan(test_scope, cross=cross, rust_root=rust)
     if persistence_qualification:
         test_plan.append(("persistence-qualification-tests", [
@@ -1353,33 +1365,13 @@ def _build_linux_artifacts(layout, docker: LinuxDocker, *, libc: str, architectu
         raise RuntimeError("Linux staging must remain below the operator output root")
     if stage.exists():
         shutil.rmtree(stage)
-    stage.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(binary, stage / "emulebb-rust")
-    shutil.copy2(initializer, stage / "emulebb-profile-init")
     if webui_dist is None:
         webui_dist = root / "webui-built"
         subprocess.run([sys.executable, "-B", str(rust / "tools/build_webui.py"), "--stage-dir", str(webui_dist)], check=True)
     if not webui_dist.resolve().is_relative_to(output) or not (webui_dist / "index.html").is_file():
         raise RuntimeError("--webui-dist must contain index.html below the output root")
-    if (stage / "webui").exists():
-        shutil.rmtree(stage / "webui")
-    shutil.copytree(webui_dist, stage / "webui")
-    for name in ("LICENSE",):
-        shutil.copy2(rust / name, stage / name)
-    release._stage_emulebb_rust_bootstrap(rust, stage)
-    notices = stage / "licenses"
-    notices.mkdir()
-    shutil.copy2(miniupnp / "miniupnpc" / "LICENSE", notices / "MiniUPnPc-LICENSE")
-    shutil.copy2(pcpnatpmp / "COPYING", notices / "libpcpnatpmp-COPYING")
-    shutil.copy2(layout.tooling_repo_root / "docs/products/emulebb-rust/RELEASE-SCOPE.md", stage / "RELEASE-SCOPE.md")
-    (stage / "README.txt").write_text(
-        f"eMuleBB Rust {version}, Linux {architecture} {libc}.\n"
-        "Run ./emulebb-rust: its executable directory is the default profile, independent of the shell working directory.\n"
-        "Use --profile <writable-directory> to select another profile; relative paths use the shell working directory.\n"
-        "Open http://127.0.0.1:20017/ and enter change_me_123change_me_123change_me_123.\n"
-        "Replace the shared starter key before exposing the API outside this computer.\n"
-        "The adjacent webui directory is required.\n"
-        "Linux kernel and CPU requirements still apply; TLS requires system CA certificates.\n", encoding="utf-8")
+    release._stage_emulebb_rust_linux_portable(layout, rust_root=rust, stage=stage, executable=binary,
+                                               webui=webui_dist, version=version, architecture=architecture, libc=libc)
     stem = f"emulebb-rust-v{version}-linux-{architecture}-{libc}"
     archive = root / f"{stem}.tar.zst"
     release._write_emulebb_rust_linux_sbom(layout=layout, rust_root=rust, package_root=stage, release_root=root,

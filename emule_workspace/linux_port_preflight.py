@@ -1,0 +1,328 @@
+"""Bounded compile and link diagnostics for Debian GNU Linux ports."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import json
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import tomllib
+from uuid import uuid4
+
+from . import release
+from .git import git_output
+from .linux_containers import LinuxDocker, _builder_user, _linux_release_channel, run_owned_container
+from .release import _emulebb_rust_native_source_roots, _sha256
+from .workstreams import _safe_path
+
+
+@dataclass(frozen=True)
+class LinuxPort:
+    asset_arch: str
+    gnu_triple: str
+    debian_architecture: str
+    suite: str
+    elf_class: str
+    elf_machine: str
+    interpreter: str
+    abi_flag: str | None
+    qemu_machine: str
+    byte_order: str = "little"
+
+
+PORTS = {
+    "riscv64gc-unknown-linux-gnu": LinuxPort(
+        "riscv64", "riscv64-linux-gnu", "riscv64", "trixie", "ELF64", "RISC-V",
+        "/lib/ld-linux-riscv64-lp64d.so.1", "double-float ABI", "qemu-system-riscv64 -M virt"),
+    "armv7-unknown-linux-gnueabihf": LinuxPort(
+        "armv7", "arm-linux-gnueabihf", "armhf", "trixie", "ELF32", "ARM",
+        "/lib/ld-linux-armhf.so.3", "hard-float ABI", "qemu-system-arm -M virt -cpu cortex-a15"),
+    "i686-unknown-linux-gnu": LinuxPort(
+        "i686", "i686-linux-gnu", "i386", "bookworm", "ELF32", "Intel 80386",
+        "/lib/ld-linux.so.2", None, "qemu-system-i386 -M pc"),
+    "powerpc64le-unknown-linux-gnu": LinuxPort(
+        "ppc64le", "powerpc64le-linux-gnu", "ppc64el", "trixie", "ELF64", "PowerPC64",
+        "/lib64/ld64.so.2", "abiv2", "qemu-system-ppc64 -M pseries"),
+    "s390x-unknown-linux-gnu": LinuxPort(
+        "s390x", "s390x-linux-gnu", "s390x", "trixie", "ELF64", "IBM S/390",
+        "/lib/ld64.so.1", None, "qemu-system-s390x -M s390-ccw-virtio", byte_order="big"),
+    "loongarch64-unknown-linux-gnu": LinuxPort(
+        "loong64", "loongarch64-linux-gnu", "loong64", "forky", "ELF64", "LoongArch",
+        "/lib64/ld-linux-loongarch-lp64d.so.1", "DOUBLE-FLOAT", "qemu-system-loongarch64 -M virt -cpu la464"),
+}
+TOOLCHAIN_BASES = {
+    "trixie": "docker.io/library/rust:1.98.1-trixie@sha256:a8a5f0a1e5fe7dfe1d352591e4a1c7dd2c08fd70475cae872cf3458ba0df0546",
+    "bookworm": "docker.io/library/rust:1.98.1-bookworm@sha256:93ce27a88655056a51dbdd8f5f2d7ddc071c7b0070fb288a37b5a285fc83971e",
+    "forky": "docker.io/library/buildpack-deps:forky-curl@sha256:c38a09f3eded440f2196f21510de194e8806ae8d413041e2fae96d38749b7079",
+}
+DEBIAN_RELEASES = {"bookworm": "Debian 12", "trixie": "Debian 13", "forky": "Debian Forky (testing)"}
+RECIPE = Path(__file__).parent / "release_assets/linux-ports/Dockerfile"
+C_PROBE = """\
+#define _FILE_OFFSET_BITS 64
+#include <sys/types.h>
+
+_Static_assert(sizeof(off_t) >= 8, "64-bit file offsets required");
+
+int emulebb_c_off_t_size(void) {
+    return sizeof(off_t);
+}
+"""
+RUST_PROBE = """\
+unsafe extern "C" {
+    fn emulebb_c_off_t_size() -> i32;
+}
+
+fn main() {
+    let bytes = unsafe { emulebb_c_off_t_size() };
+    assert!(bytes >= 8);
+    println!("C off_t bytes: {bytes}");
+}
+"""
+PROBE = """\
+set -eu
+rustc -vV
+rustup target list --toolchain 1.98.1 --installed | grep -Fx "$RUST_TARGET"
+command -v "$CC"
+"$CC" --version | head -1
+"$CC" -print-sysroot
+"$CC" -print-file-name=libc.so
+dpkg-query -W "gcc-$GNU_TRIPLE" "libc6-$DEBIAN_ARCH-cross" "libc6-dev-$DEBIAN_ARCH-cross"
+"$CC" -c /diagnostic/probe.c -o /diagnostic/probe.o
+rustc --edition 2024 --target "$RUST_TARGET" -C "linker=$CC" -C link-arg=/diagnostic/probe.o \
+    /diagnostic/probe.rs -o /diagnostic/abi-probe
+readelf --wide --file-header --program-headers --version-info /diagnostic/abi-probe > /diagnostic/elf.txt
+"""
+
+
+def _audit_probe(audit: str, port: LinuxPort) -> str:
+    # WHY: ELF machine IDs can be shared by big- and little-endian userspaces.
+    for field, expected in (("Class", port.elf_class), ("Machine", port.elf_machine),
+                            ("Data", f"2's complement, {port.byte_order} endian")):
+        if re.search(rf"(?m)^\s*{field}:\s+{re.escape(expected)}\s*$", audit) is None:
+            raise RuntimeError(f"Link probe lacks the expected ELF {field}: {expected}")
+    if (f"[Requesting program interpreter: {port.interpreter}]" not in audit
+            or port.abi_flag is not None and port.abi_flag not in audit):
+        raise RuntimeError("Link probe has the wrong GNU loader or ABI flags")
+    glibc_versions = re.findall(r"\bName: GLIBC_(\d+\.\d+(?:\.\d+)?)\b", audit)
+    if not glibc_versions:
+        raise RuntimeError("GNU link probe lacks glibc symbol requirements")
+    minimum = max(glibc_versions, key=lambda value: tuple(map(int, value.split("."))))
+    if port.suite == "bookworm" and tuple(map(int, minimum.split("."))) > (2, 36):
+        raise RuntimeError(f"Bookworm port needs glibc {minimum}, above the selected 2.36 baseline")
+    return minimum
+
+
+def _build_toolchain(docker: LinuxDocker, target: str, port: LinuxPort, image: str, log: Path) -> str:
+    if docker.run("version", "--format", "{{.Server.Arch}}", capture=True, timeout=30).stdout.strip() != "amd64":
+        raise RuntimeError("The Linux port toolchain requires a native AMD64 Docker host")
+    command = [*docker.prefix, "docker", "build", "--platform", "linux/amd64", "--tag", image,
+               "--build-arg", f"BASE_IMAGE={TOOLCHAIN_BASES[port.suite]}", "--build-arg", f"RUST_TARGET={target}",
+               "--build-arg", f"GNU_TRIPLE={port.gnu_triple}", "--build-arg", f"DEBIAN_ARCH={port.debian_architecture}",
+               "--build-arg", f"DEBIAN_SUITE={port.suite}"]
+    if port.suite == "forky":
+        # Keep the Rust pin while installing the host and cross toolchains
+        # together from one signed snapshot into a host without preloaded headers.
+        command.extend(("--build-arg", f"RUST_IMAGE={TOOLCHAIN_BASES['trixie']}",
+                        "--build-arg", "TOOLCHAIN_STAGE=with-pinned-rust"))
+    command.append(docker.path(RECIPE.parent))
+    with log.open("w", encoding="utf-8") as stream:
+        subprocess.run(command, stdout=stream, stderr=subprocess.STDOUT, check=True, timeout=1200)
+    return docker.run("image", "inspect", "--format", "{{.Id}}", image, capture=True, timeout=30).stdout.strip()
+
+
+def preflight_linux_port(layout, *, target: str, build_dependencies: bool) -> Path:
+    """Record exact compiler and link diagnostics separately from runtime qualification."""
+    port = PORTS[target]
+    rust = layout.emulebb_rust_repo_root.resolve()
+    if not re.search(r'(?m)^channel\s*=\s*"1\.98\.1"\s*$', (rust / "rust-toolchain.toml").read_text(encoding="utf-8")):
+        raise RuntimeError("The Linux-port probe toolchain must match Rust's toolchain pin")
+    sources = {"rust": rust, **dict(zip(("miniupnp", "pcpnatpmp"), _emulebb_rust_native_source_roots(layout)))}
+    def source_state():
+        return {name: {"commit": git_output(root, "rev-parse", "HEAD").strip(),
+                       "dirty": bool(git_output(root, "status", "--porcelain").strip())}
+                for name, root in sources.items()}
+    identity = source_state()
+    run_id = uuid4().hex
+    scratch = (layout.output_root / "reports/linux-port-preflight" / target / run_id).resolve()
+    if not scratch.is_relative_to(layout.output_root.resolve()):
+        raise RuntimeError("Linux-port evidence escaped the inherited output root")
+    scratch.mkdir(parents=True)
+    receipt = scratch / "preflight.json"
+    report = {"schema": "emulebb.rust.linux-port-preflight/1", "status": "running",
+              "target": target, "distribution": DEBIAN_RELEASES[port.suite],
+              "sysrootSuite": port.suite, "sources": identity,
+              "cargoLockSha256": _sha256(rust / "Cargo.lock"), "producerRecipeSha256": _sha256(RECIPE),
+              "producerBase": TOOLCHAIN_BASES[port.suite],
+              "rustToolchainBase": TOOLCHAIN_BASES["trixie" if port.suite == "forky" else port.suite],
+              "sysrootSnapshot": "20261130T000000Z", "guestPlan": port.qemu_machine,
+              "publicationEligible": False, "runtimeExecuted": False}
+    print(f"Linux port diagnostics: {scratch}", flush=True)
+    image = f"local/emulebb-linux-port-preflight:{run_id}"
+    try:
+        (scratch / "probe.c").write_text(C_PROBE, encoding="ascii", newline="\n")
+        (scratch / "probe.rs").write_text(RUST_PROBE, encoding="ascii", newline="\n")
+        (scratch / "probe.sh").write_text(PROBE, encoding="ascii", newline="\n")
+        with LinuxDocker() as docker:
+            try:
+                report["toolchainImageId"] = _build_toolchain(docker, target, port, image, scratch / "toolchain.log")
+                report["rustStdAvailable"] = True
+                compiler = f"{port.gnu_triple}-gcc"
+                output = f"type=bind,source={docker.path(scratch)},target=/diagnostic"
+                user = _builder_user(docker)
+                environment = ["--env", f"CC={compiler}", "--env", f"GNU_TRIPLE={port.gnu_triple}",
+                               "--env", f"RUST_TARGET={target}", "--env", f"DEBIAN_ARCH={port.debian_architecture}",
+                               "--env", "LC_ALL=C"]
+                run_owned_container(docker, ["--rm", "--network", "none", "--user", user,
+                                             "--mount", output, *environment, image, "sh", "/diagnostic/probe.sh"],
+                                    scratch / "link.log", timeout=60)
+                minimum_glibc = _audit_probe((scratch / "elf.txt").read_text(encoding="ascii"), port)
+                report.update(linkProbeSha256=_sha256(scratch / "abi-probe"), linkProbeMinimumGlibc=minimum_glibc)
+                if build_dependencies:
+                    names = target.replace("-", "_")
+                    mounts = ["--mount", output, "--mount", f"type=bind,source={docker.path(rust)},target=/rust,readonly"]
+                    for name in ("miniupnp", "pcpnatpmp"):
+                        mounts.extend(("--mount", f"type=bind,source={docker.path(sources[name])},target=/native/{name},readonly"))
+                    dependency_environment = [
+                        "--env", f"CARGO_TARGET_{names.upper()}_LINKER={compiler}",
+                        "--env", f"CC_{names}={compiler}", "--env", f"AR_{names}={port.gnu_triple}-ar",
+                        "--env", "CARGO_PROFILE_TEST_DEBUG=0",
+                        "--env", "CARGO_HOME=/diagnostic/cargo-home", "--env", "HOME=/diagnostic",
+                        "--env", "MINIUPNP_ROOT=/native/miniupnp", "--env", "PCPNATPMP_ROOT=/native/pcpnatpmp",
+                    ]
+                    # Core links SQLite and AWS-LC TLS. Include both native NAT crates explicitly.
+                    run_owned_container(docker, ["--rm", "--user", user, *mounts, *environment, *dependency_environment,
+                                                 "--workdir", "/rust", image, "cargo", "+1.98.1", "test", "--locked", "--no-run",
+                                                 "--lib", "--jobs", "2", "--target", target, "--target-dir", "/diagnostic/target",
+                                                 "-p", "emulebb-core", "-p", "emulebb-miniupnpc", "-p", "emulebb-pcpnatpmp"],
+                                        scratch / "dependencies.log", timeout=900)
+                    report["dependenciesLinked"] = ["SQLite (bundled)", "AWS-LC TLS", "MiniUPnPc", "libpcpnatpmp"]
+            finally:
+                subprocess.run([*docker.prefix, "docker", "image", "rm", image], capture_output=True, timeout=60)
+        if source_state() != identity or _sha256(rust / "Cargo.lock") != report["cargoLockSha256"]:
+            raise RuntimeError("Linux-port source identity changed during preflight")
+        report["status"] = "passed"
+    except BaseException as error:
+        report.update(status="failed", error=str(error))
+        raise
+    finally:
+        receipt.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8", newline="\n")
+    return receipt
+
+
+def package_linux_port(layout, *, target: str, version: str, expected_source_sha: str) -> Path:
+    """Build the exact GNU port and produce a standard package manifest and SPDX SBOM."""
+    port = PORTS[target]
+    rust = layout.emulebb_rust_repo_root.resolve()
+    output = layout.output_root.resolve()
+    if output.is_relative_to(layout.emule_workspace_root.resolve()):
+        raise RuntimeError("Linux port packaging output must be outside the source workspace")
+    if not release._is_release_version(version):
+        raise ValueError("Linux port packaging requires a valid release version")
+    release._assert_emulebb_rust_version_matches(rust, version)
+    with (rust / "rust-toolchain.toml").open("rb") as stream:
+        if tomllib.load(stream)["toolchain"]["channel"] != "1.98.1":
+            raise RuntimeError("The pinned Linux port image and Rust toolchain must match")
+    provenance = release._emulebb_rust_package_provenance(layout, rust)
+    source = provenance["source"]["emulebbRust"]["commit"]
+    if source != expected_source_sha:
+        raise RuntimeError("Linux port packaging requires the independently selected Rust revision")
+    channel = _linux_release_channel(libc="gnu", version=version, source=source, requested=None)
+
+    run_id = uuid4().hex
+    report = _safe_path(output, output / "reports/rust-linux-port" / target / run_id)
+    scratch_root = _safe_path(output, output / "tmp/rust-linux-port")
+    final = _safe_path(output, output / "packages/rust-linux-port" / version / port.asset_arch / run_id)
+    report.mkdir(parents=True)
+    scratch_root.mkdir(parents=True, exist_ok=True)
+    final.parent.mkdir(parents=True, exist_ok=True)
+    image = f"local/emulebb-linux-port:{run_id}"
+    miniupnp, pcpnatpmp = _emulebb_rust_native_source_roots(layout)
+    print(f"Linux GNU {port.asset_arch} build logs: {report}", flush=True)
+
+    with TemporaryDirectory(prefix=f"{port.asset_arch}-", dir=scratch_root) as directory, LinuxDocker() as docker:
+        scratch = _safe_path(output, Path(directory))
+        user = _builder_user(docker)
+        registry = _safe_path(output, output / "cache/cargo-linux-registry" / user.replace(":", "-"))
+        registry.mkdir(parents=True, exist_ok=True)
+        command = [
+            "--rm", "--platform", "linux/amd64", "--user", user, "--cpus", "2",
+            "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+            "--mount", f"type=bind,source={docker.path(rust)},target=/source,readonly",
+            "--mount", f"type=bind,source={docker.path(miniupnp)},target=/native/miniupnp,readonly",
+            "--mount", f"type=bind,source={docker.path(pcpnatpmp)},target=/native/pcpnatpmp,readonly",
+            "--mount", f"type=bind,source={docker.path(scratch)},target=/port",
+            "--mount", f"type=bind,source={docker.path(registry)},target=/usr/local/cargo/registry",
+            "--workdir", "/source", "--env", "HOME=/port", "--env", "LC_ALL=C",
+            "--env", "MINIUPNP_ROOT=/native/miniupnp", "--env", "PCPNATPMP_ROOT=/native/pcpnatpmp",
+            "--env", f"CARGO_TARGET_{target.upper().replace('-', '_')}_LINKER={port.gnu_triple}-gcc",
+            "--env", f"CC_{target.replace('-', '_')}={port.gnu_triple}-gcc",
+            "--env", f"AR_{target.replace('-', '_')}={port.gnu_triple}-ar",
+            "--env", f"EMULEBB_RELEASE_VERSION={version}", "--env", f"EMULEBB_SOURCE_REVISION={source}",
+            "--env", f"EMULEBB_RELEASE_CHANNEL={channel}",
+        ]
+        try:
+            image_id = _build_toolchain(docker, target, port, image, report / "toolchain.log")
+            # The image installs this exact toolchain. Select it explicitly so offline Cargo
+            # does not try to download the source checkout's optional lint or format components.
+            cargo = [image, "cargo", "+1.98.1"]
+            run_owned_container(docker, [*command, *cargo, "fetch", "--locked", "--target", target],
+                                report / "cargo-fetch.log", timeout=900)
+            run_owned_container(
+                docker, ["--network", "none", *command, *cargo, "build", "--offline", "--locked",
+                         "--release", "--target", target, "--target-dir", "/port/target", "--jobs", "2",
+                         "-p", "emulebb-daemon", "--bin", "emulebb-rust", "--bin", "emulebb-profile-init"],
+                report / "cargo-build.log", timeout=7200,
+            )
+            minimum_glibc = {}
+            for executable in ("emulebb-rust", "emulebb-profile-init"):
+                audit = run_owned_container(
+                    docker, ["--network", "none", *command, image, "readelf", "--wide", "--file-header",
+                             "--program-headers", "--dynamic", "--version-info",
+                             f"/port/target/{target}/release/{executable}"],
+                    report / f"{executable}.elf.txt", timeout=60, capture=True,
+                )
+                minimum_glibc[executable] = _audit_probe(audit, port)
+            tools = run_owned_container(
+                docker, ["--network", "none", *command, image, "dpkg-query", "-W",
+                         f"gcc-{port.gnu_triple}", f"libc6-dev-{port.debian_architecture}-cross", "binutils"],
+                report / "toolchain-packages.txt", timeout=60, capture=True,
+            )
+        finally:
+            subprocess.run([*docker.prefix, "docker", "image", "rm", image], capture_output=True, timeout=60)
+
+        webui = scratch / "webui"
+        with (report / "webui.log").open("w", encoding="utf-8") as log:
+            subprocess.run([sys.executable, "-B", str(rust / "tools/build_webui.py"), "--stage-dir", str(webui)],
+                           stdout=log, stderr=subprocess.STDOUT, check=True, timeout=900)
+        stage = scratch / "staging" / "emulebb-rust"
+        release._stage_emulebb_rust_linux_portable(
+            layout, rust_root=rust, stage=stage, executable=scratch / "target" / target / "release" / "emulebb-rust",
+            webui=webui, version=version, architecture=port.asset_arch, libc="gnu",
+        )
+        bundle = scratch / "package"
+        bundle.mkdir()
+        asset = bundle / f"emulebb-rust-v{version}-linux-{port.asset_arch}-gnu.tar.zst"
+        release._write_emulebb_rust_linux_sbom(layout=layout, rust_root=rust, package_root=stage, release_root=bundle,
+                                             asset_name=asset.name, version=version, arch=f"{port.asset_arch}-gnu")
+        release._write_emulebb_rust_portable_archive(stage, asset)
+        sbom = asset.with_name(asset.name.removesuffix(".tar.zst") + ".sbom.spdx.json")
+        shutil.copy2(stage / "SBOM.spdx.json", sbom)
+        manifest = asset.with_name(asset.name + ".manifest.json")
+        manifest.write_text(json.dumps({
+            **provenance, "package": "emulebb-rust", "version": version, "channel": channel, "target": target,
+            "baseVersion": release._emulebb_rust_workspace_version(rust),
+            "platform": f"linux-{port.asset_arch}-gnu", "libc": "gnu",
+            "asset": asset.name, "sha256": _sha256(asset), "sbom": sbom.name, "sbomSha256": _sha256(sbom),
+            "files": release._staged_package_file_hashes(stage), "minimumGlibc": minimum_glibc,
+            "builderBase": TOOLCHAIN_BASES[port.suite], "toolchainImageId": image_id,
+            "builderRecipeSha256": _sha256(RECIPE), "resolvedToolchain": tools,
+            "cargoLockSha256": _sha256(rust / "Cargo.lock"), "buildExecution": "cross",
+        }, indent=2) + "\n", encoding="utf-8", newline="\n")
+        release._write_sha256sums(bundle / "SHA256SUMS", (asset, manifest, sbom))
+        release._assert_emulebb_rust_package_provenance(layout, rust, provenance)
+        bundle.rename(final)
+    return final / asset.name

@@ -53,23 +53,24 @@ def test_jni_library_must_not_have_a_program_interpreter(tmp_path):
         android.audit_android_elf(elf(tmp_path), "arm64-v8a", shared_library=True)
 
 
-def test_armv7_elf32_checks_cpu_layout_and_loader():
+@pytest.mark.parametrize("abi,machine", [("armeabi-v7a", 40), ("x86", 3)])
+def test_elf32_checks_cpu_layout_and_loader(abi, machine):
     content = bytearray(4096)
     content[:7] = b"\x7fELF\x01\x01\x01"
-    struct.pack_into("<HH", content, 16, 3, 40)
+    struct.pack_into("<HH", content, 16, 3, machine)
     struct.pack_into("<I", content, 28, 52)
     struct.pack_into("<HH", content, 42, 32, 1)
     struct.pack_into("<IIIIIIII", content, 52, 1, 0, 0, 0, 4096, 4096, 5, 4096)
-    result = android.audit_android_elf_stream(BytesIO(content), len(content), "armeabi-v7a", shared_library=True)
-    assert result == {"abi": "armeabi-v7a", "elfMachine": 40, "pageSize": 4096,
+    result = android.audit_android_elf_stream(BytesIO(content), len(content), abi, shared_library=True)
+    assert result == {"abi": abi, "elfMachine": machine, "pageSize": 4096,
                       "loadAlignments": [4096], "sharedLibrary": True}
     with pytest.raises(RuntimeError, match="Bionic"):
-        android.audit_android_elf_stream(BytesIO(content), len(content), "armeabi-v7a")
+        android.audit_android_elf_stream(BytesIO(content), len(content), abi)
     with pytest.raises(RuntimeError, match="ELF class"):
         android.audit_android_elf_stream(BytesIO(content), len(content), "arm64-v8a", shared_library=True)
     struct.pack_into("<I", content, 28, len(content))
     with pytest.raises(RuntimeError, match="out of bounds"):
-        android.audit_android_elf_stream(BytesIO(content), len(content), "armeabi-v7a", shared_library=True)
+        android.audit_android_elf_stream(BytesIO(content), len(content), abi, shared_library=True)
 
 
 @pytest.mark.parametrize("mutate", [
@@ -103,7 +104,18 @@ def test_rust_and_native_compilers_share_api_floor_without_parent_environment_ch
 
 def test_unsupported_android_abi_is_rejected():
     with pytest.raises(ValueError):
-        android.compiler_environment("x86")
+        android.compiler_environment("mips")
+
+
+def test_x86_diagnostic_compiler_uses_api28_and_stays_out_of_default_targets():
+    values = android.compiler_environment("x86", min_api=28)
+    compiler = values["CARGO_TARGET_I686_LINUX_ANDROID_LINKER"]
+    assert compiler.endswith("/i686-linux-android28-clang")
+    assert values["CC_i686_linux_android"] == compiler
+    assert values["RUSTFLAGS"] == "-C link-arg=-Wl,-z,max-page-size=4096"
+    assert "x86" not in android.TARGETS
+    with pytest.raises(ValueError):
+        android.compiler_environment("x86", min_api=31)
 
 
 def test_armv7_rust_target_uses_the_distinct_ndk_driver():

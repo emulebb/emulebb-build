@@ -6,6 +6,23 @@ import pytest
 from emule_workspace import nightly_replay as replay
 
 
+@pytest.mark.parametrize("variant,first_api", [("ubuntu", 31), ("ubuntu", 28), ("debian", 28)])
+def test_replay_reads_image_and_apk_artifacts_from_the_exact_workflow(variant, first_api):
+    image_matrix = {"variant": [variant, "alpine"]}
+    release = {"jobs": {
+        "image-candidate": {"strategy": {"matrix": image_matrix}},
+        "image-native-validation": {"strategy": {"matrix": image_matrix}},
+        "android-apk-qualification": {"strategy": {"matrix": {
+            "image": [f"apk{api}" for api in range(first_api, 38)]}}},
+    }}
+    variants, apks = replay._workflow_matrices(release)
+    names = replay._destinations(variants, apks)
+    assert names[f"emulebb-rust-image-archive-{variant}"] == "archives"
+    assert names[f"emulebb-rust-image-native-proof-{variant}-arm64"] == f"image-evidence/{variant}"
+    assert ("emulebb-rust-android-apk-proof-apk28" in names) == (first_api == 28)
+    assert len([name for name in names if "-image-archive-" in name]) == 2
+
+
 def test_selects_only_artifacts_available_by_the_completed_attempt():
     run = {"id": 42, "head_sha": "a" * 40, "updated_at": "2026-11-24T20:51:16Z"}
     artifact = {"name": "payload", "id": 1, "expired": False, "size_in_bytes": 100,
@@ -20,6 +37,20 @@ def test_selects_only_artifacts_available_by_the_completed_attempt():
         replay._select_artifacts(run, {"artifacts": [foreign], "total_count": 1}, {"payload"})
     with pytest.raises(RuntimeError, match="Missing retained inputs"):
         replay._select_artifacts(run, {"artifacts": [later], "total_count": 1}, {"payload"})
+
+
+def test_artifact_inventory_checks_all_pages_for_duplicate_rows(monkeypatch):
+    first = [{"id": n} for n in range(100)]
+    second = [{"id": 100}]
+
+    def github(resource):
+        return {"total_count": 101, "artifacts": list(second if resource.endswith("&page=2") else first)}
+
+    monkeypatch.setattr(replay, "_github", github)
+    assert replay._artifact_inventory(42)["artifacts"] == first + second
+    second[0] = {"id": 99}
+    with pytest.raises(RuntimeError, match="inventory is incomplete"):
+        replay._artifact_inventory(42)
 
 
 def test_cached_artifact_must_match_github_digest(tmp_path):
