@@ -909,6 +909,8 @@ def test_preflight_requires_available_and_executable_arm64(tmp_path, monkeypatch
 def test_linux_cross_package_checks_arm64_execution_before_build(tmp_path, monkeypatch):
     from emule_workspace import release
 
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+
     rust = tmp_path / "workspace/rust"
     rust.mkdir(parents=True)
     (rust / "Cargo.toml").write_text('[workspace.package]\nversion = "0.1.0-beta.2"\n')
