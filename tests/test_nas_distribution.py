@@ -220,15 +220,18 @@ def gluetun_inputs(nas_inputs, tmp_path, monkeypatch):
         }
     authority = json.loads((inputs / "gluetun-provider-authority-amd64.json").read_text(encoding="utf-8"))
     provider = tmp_path / "sanitized-provider.json"
-    save(provider, {**authority, "schema": "emulebb.rust.gluetun-provider-smoke/1", "status": "passed",
+    save(provider, {**authority, "schema": "emulebb.rust.gluetun-provider-smoke/2", "status": "passed",
                     "offTunnelPacketCount": 0, "checks": {"authenticatedRestAndWebui": True, "freshProfileDns": True,
-                    "routedTraffic": True, "tunnelIsolation": True, "tunnelRecovery": True, "cleanTeardown": True}})
+                    "routedTraffic": True, "tunnelIsolation": True, "tunnelRecovery": True, "cleanTeardown": True,
+                    "sameDaemon": True, "tunnelInterfaceRecreated": True, "authenticatedRestContinuous": True,
+                    "ed2kHighId": True, "kadOpen": True, "tcpNatPmp": True, "udpNatPmp": True}})
     args.provider_proof = provider
     return args, context, inputs, reports
 
 
 @pytest.mark.parametrize("fault", [None, "missing-provider", "wrong-dns", "private-field", "wrong-base",
                                     "wrong-config", "off-tunnel-traffic", "missing-arm64", "foreign-run",
+                                    "manual-provider-proof", "daemon-restarted", "no-provider-udp-lease",
                                     "legacy-controlled", "missing-guard-mode", "wrong-guard-image", "same-ifindex",
                                     "discontinuous-ifindex", "same-ipv4", "discontinuous-ipv4",
                                     "physical-leak", "no-tcp-lease", "no-kad-restore", "preloaded-helpers"])
@@ -273,6 +276,15 @@ def test_gluetun_publication_requires_controlled_and_sanitized_provider_proofs(g
         save(arm64, controlled)
     elif fault == "missing-provider":
         args.provider_proof = None
+    elif fault == "manual-provider-proof":
+        provider["schema"] = "emulebb.rust.gluetun-provider-smoke/1"
+        for check in ("sameDaemon", "tunnelInterfaceRecreated", "authenticatedRestContinuous",
+                      "ed2kHighId", "kadOpen", "tcpNatPmp", "udpNatPmp"):
+            del provider["checks"][check]
+        save(args.provider_proof, provider)
+    elif fault in {"daemon-restarted", "no-provider-udp-lease"}:
+        provider["checks"]["sameDaemon" if fault == "daemon-restarted" else "udpNatPmp"] = False
+        save(args.provider_proof, provider)
     else:
         change = {
             "wrong-dns": {"dnsEndpoint": "1.1.1.1:53"}, "private-field": {"endpoint": "private"},

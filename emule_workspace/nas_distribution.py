@@ -48,10 +48,12 @@ GLUETUN_BOUND_FIELDS = (
     "imageConfigDigest", "platform", "runtimeExecution", "runtimeImage", "cleanup",
 )
 GLUETUN_PROVIDER_AUTHORITY = "emulebb.rust.gluetun-provider-authority/1"
-GLUETUN_PROVIDER_PROOF = "emulebb.rust.gluetun-provider-smoke/1"
+GLUETUN_PROVIDER_PROOF = "emulebb.rust.gluetun-provider-smoke/2"
 GLUETUN_PROVIDER_CHECKS = (
     "authenticatedRestAndWebui", "freshProfileDns", "routedTraffic",
     "tunnelIsolation", "tunnelRecovery", "cleanTeardown",
+    "sameDaemon", "tunnelInterfaceRecreated", "authenticatedRestContinuous",
+    "ed2kHighId", "kadOpen", "tcpNatPmp", "udpNatPmp",
 )
 
 
@@ -505,7 +507,7 @@ def seal(inputs: Path, reports: Path, destination: Path, args: argparse.Namespac
     """Retain the ZIP and both exact native receipts in one public admission envelope."""
     provider = getattr(args, "provider_proof", None)
     if lane == "gluetun" and provider is None:
-        raise RuntimeError("Gluetun sealing requires a separately admitted provider receipt")
+        raise RuntimeError("Gluetun sealing requires a separately admitted same-daemon provider recovery receipt")
     variant = "debian" if lane in DEBIAN_TEMPLATES else "alpine"
     context, identity = _base_inputs(inputs / "core", args, variant)
     bundle = f"{context.stem}-{BUNDLE_SUFFIXES[lane]}.zip"
