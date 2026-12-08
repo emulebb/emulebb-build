@@ -29,6 +29,9 @@ on:
       replay_workflow_sha:
         description: Exact Builder source SHA of the original debug workflow run
         type: string
+      native_version_code:
+        description: Build an unsigned native APK from rust_sha using this diagnostic Android version code
+        type: string
 
 permissions:
   contents: read
@@ -38,9 +41,20 @@ env:
   DEBUG_APK_REPLAY_REQUESTED: ${{ inputs.replay_run_id != '' || inputs.replay_run_attempt != '' || inputs.replay_artifact_id != '' || inputs.replay_manifest_sha256 != '' || inputs.replay_signer_sha256 != '' || inputs.replay_workflow_sha != '' }}
 
 jobs:
+  native:
+    name: Build native unsigned diagnostic APK
+    if: inputs.native_version_code != ''
+    permissions:
+      contents: read
+    uses: ./.github/workflows/reusable-android-native-unsigned.yml
+    with:
+      rust_sha: ${{ inputs.rust_sha }}
+      version_code: ${{ inputs.native_version_code }}
+      debug_requested: ${{ inputs.tv_development || inputs.replay_run_id != '' || inputs.replay_run_attempt != '' || inputs.replay_artifact_id != '' || inputs.replay_manifest_sha256 != '' || inputs.replay_signer_sha256 != '' || inputs.replay_workflow_sha != '' }}
+
   replay:
     name: Admit retained universal debug APK replay
-    if: inputs.replay_run_id != '' || inputs.replay_run_attempt != '' || inputs.replay_artifact_id != '' || inputs.replay_manifest_sha256 != '' || inputs.replay_signer_sha256 != '' || inputs.replay_workflow_sha != ''
+    if: inputs.native_version_code == '' && (inputs.replay_run_id != '' || inputs.replay_run_attempt != '' || inputs.replay_artifact_id != '' || inputs.replay_manifest_sha256 != '' || inputs.replay_signer_sha256 != '' || inputs.replay_workflow_sha != '')
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -99,7 +113,7 @@ jobs:
 
   package:
     name: Build debug APK
-    if: (github.ref == 'refs/heads/main' || (inputs.tv_development && github.ref == 'refs/heads/feature/distribution-phase-1')) && inputs.replay_run_id == '' && inputs.replay_run_attempt == '' && inputs.replay_artifact_id == '' && inputs.replay_manifest_sha256 == '' && inputs.replay_signer_sha256 == '' && inputs.replay_workflow_sha == ''
+    if: inputs.native_version_code == '' && (github.ref == 'refs/heads/main' || (inputs.tv_development && github.ref == 'refs/heads/feature/distribution-phase-1')) && inputs.replay_run_id == '' && inputs.replay_run_attempt == '' && inputs.replay_artifact_id == '' && inputs.replay_manifest_sha256 == '' && inputs.replay_signer_sha256 == '' && inputs.replay_workflow_sha == ''
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     outputs:

@@ -1,0 +1,179 @@
+name: Build native unsigned Android diagnostic
+
+on:
+  workflow_call:
+    inputs:
+      rust_sha:
+        required: true
+        type: string
+      version_code:
+        required: true
+        type: string
+      debug_requested:
+        required: true
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    env:
+      EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
+      RUST_SHA: ${{ inputs.rust_sha }}
+      VERSION_CODE: ${{ inputs.version_code }}
+    steps:
+      - name: Admit exact unsigned diagnostic
+        shell: bash
+        env:
+          DEBUG_REQUESTED: ${{ inputs.debug_requested }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = emulebb/emulebb-build
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          test "$DEBUG_REQUESTED" = false
+          [[ "$RUST_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$VERSION_CODE" =~ ^[1-9][0-9]{0,9}$ ]]
+          (( VERSION_CODE <= 2100000000 ))
+          printf 'EMULEBB_WORKSPACE_OUTPUT_ROOT=%s/android-native-diagnostic\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: repos/emulebb-build
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: emulebb/emulebb-rust
+          ref: ${{ inputs.rust_sha }}
+          path: repos/emulebb-rust
+          persist-credentials: false
+      - name: Read pinned tools and companions from the exact Rust checkout
+        id: source
+        working-directory: repos/emulebb-rust
+        shell: python
+        run: |
+          from datetime import datetime, UTC
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import subprocess
+          import sys
+          import tomllib
+
+          def git(*args):
+              return subprocess.check_output(["git", *args], text=True).strip()
+
+          sha = os.environ["RUST_SHA"]
+          if git("rev-parse", "HEAD") != sha:
+              raise SystemExit("Checked-out Rust commit differs from the diagnostic input")
+          help_text = subprocess.check_output([sys.executable, "-B", "tools/build_webui.py", "--help"], text=True)
+          if "--output-root" not in help_text:
+              raise SystemExit("Select Rust source with explicit native WebUI staging support")
+
+          tools = json.loads(Path("tools/ci-toolchain.json").read_bytes())
+          cargo = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))
+          rust = tomllib.loads(Path("rust-toolchain.toml").read_text(encoding="utf-8"))
+          base = cargo["workspace"]["package"]["version"]
+          if re.fullmatch(r"\d+\.\d+\.\d+(?:-(?:beta|rc)\.\d+)?", base) is None:
+              raise SystemExit("Unsupported Android diagnostic source version")
+          # Derive the date from the commit so retries keep the same APK identity.
+          date = datetime.fromtimestamp(int(git("show", "-s", "--format=%ct", sha)), UTC).strftime("%Y%m%d")
+          versions = {
+              "python": tools["python"], "node": tools["node"], "npm": tools["npm"],
+              "rust": rust["toolchain"]["channel"],
+          }
+          companions = {
+              "miniupnp": tools["inputs"]["emulebb-miniupnp"],
+              "pcpnatpmp": tools["inputs"]["emulebb-libpcpnatpmp"],
+          }
+          if any(re.fullmatch(r"\d+\.\d+\.\d+", value) is None for value in versions.values()):
+              raise SystemExit("Android diagnostics require exact numeric tool versions")
+          if any(re.fullmatch(r"[0-9a-f]{40}", value) is None for value in companions.values()):
+              raise SystemExit("Android diagnostics require exact companion commits")
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
+              for name, value in (versions | companions | {"version": f"{base}.nightly.{date}.g{sha[:8]}"}).items():
+                  print(f"{name}={value}", file=output)
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: emulebb/emulebb-miniupnp
+          ref: ${{ steps.source.outputs.miniupnp }}
+          path: repos/emulebb-miniupnp
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: emulebb/emulebb-libpcpnatpmp
+          ref: ${{ steps.source.outputs.pcpnatpmp }}
+          path: repos/emulebb-libpcpnatpmp
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ steps.source.outputs.python }}
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ steps.source.outputs.node }}
+          package-manager-cache: false
+      - name: Install the pinned native build tools
+        working-directory: repos/emulebb-build
+        shell: bash
+        env:
+          RUST_VERSION: ${{ steps.source.outputs.rust }}
+          NPM_VERSION: ${{ steps.source.outputs.npm }}
+        run: |
+          set -euo pipefail
+          python -m pip install click==8.4.1 pydantic==2.14.3
+          npm install --global "npm@$NPM_VERSION"
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup target add --toolchain "$RUST_VERSION" aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+          mkdir "$EMULEBB_WORKSPACE_OUTPUT_ROOT"
+          cache="$EMULEBB_WORKSPACE_OUTPUT_ROOT/cache/android-tool-inputs"
+          tools="$EMULEBB_WORKSPACE_OUTPUT_ROOT/tools"
+          python -B -c 'from emule_workspace.android_toolchain import fetch_tool_inputs; fetch_tool_inputs()'
+          python -B -m emule_workspace.android_install --cache "$cache" --destination "$tools"
+          export JAVA_HOME="$tools/jdk" ANDROID_HOME="$tools/sdk" ANDROID_SDK_ROOT="$tools/sdk"
+          export ANDROID_USER_HOME="$EMULEBB_WORKSPACE_OUTPUT_ROOT/android-user"
+          export PATH="$tools/bin:$JAVA_HOME/bin:$PATH"
+          python -B -m emule_workspace.android_sdk --cache "$cache" --tools "$tools"
+      - name: Assemble the unsigned Android 9+ APK and source receipt
+        working-directory: repos/emulebb-build
+        shell: bash
+        env:
+          BUILDER_SHA: ${{ github.sha }}
+          MINIUPNP_SHA: ${{ steps.source.outputs.miniupnp }}
+          PCPNATPMP_SHA: ${{ steps.source.outputs.pcpnatpmp }}
+          RUST_VERSION: ${{ steps.source.outputs.rust }}
+          RELEASE_VERSION: ${{ steps.source.outputs.version }}
+        run: |
+          set -euo pipefail
+          python -B -m emule_workspace.android_native_apk \
+            --rust ../emulebb-rust "$RUST_SHA" \
+            --miniupnp ../emulebb-miniupnp "$MINIUPNP_SHA" \
+            --pcpnatpmp ../emulebb-libpcpnatpmp "$PCPNATPMP_SHA" \
+            --builder-sha "$BUILDER_SHA" \
+            --tools "$EMULEBB_WORKSPACE_OUTPUT_ROOT/tools" \
+            --tool-cache "$EMULEBB_WORKSPACE_OUTPUT_ROOT/cache/android-tool-inputs" \
+            --rust-toolchain "$(rustc "+$RUST_VERSION" --print sysroot)" \
+            --release-version "$RELEASE_VERSION" --version-code "$VERSION_CODE" \
+            --output "$EMULEBB_WORKSPACE_OUTPUT_ROOT/build"
+      - name: Retain the unsigned diagnostic and receipt
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-native-unsigned-diagnostic-${{ github.run_attempt }}
+          path: |
+            ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/build/app-release-unsigned.apk
+            ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/build/build.json
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+      - name: Retain failed assembly diagnostics
+        if: failure() && env.EMULEBB_WORKSPACE_OUTPUT_ROOT != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-native-unsigned-diagnostic-failure-${{ github.run_attempt }}
+          path: |
+            ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/build/build.json
+            ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/build/logs/
+          if-no-files-found: ignore
+          retention-days: 7
