@@ -347,16 +347,20 @@ def test_manual_loongarch_install_is_isolated_from_distribution_qualification():
     root = Path(__file__).resolve().parents[1] / ".github/workflows"
     wrapper = yaml.safe_load((root / "rust-distribution-candidates.yml").read_text(encoding="utf-8"))
     worker = yaml.safe_load((root / "rust-loongarch-install.yml").read_text(encoding="utf-8"))
-    inputs = ("loongarch_iso_sha256", "loongarch_checksums_sha256", "loongarch_harness_sha")
+    inputs = ("loongarch_iso_sha256", "loongarch_checksums_sha256", "loongarch_harness_sha", "loongarch_source_sha")
     jobs = wrapper["jobs"]
     for name in inputs:
         assert f"inputs.{name} != ''" in jobs["loongarch-install"]["if"]
         for job in ("ibm-z-diagnostic", "arch-arm-musl", "qualify"):
             assert f"inputs.{name} == ''" in jobs[job]["if"]
-    assert worker["permissions"] == {"contents": "read"}
+    assert worker["permissions"] == {"actions": "read", "contents": "read"}
+    assert worker["jobs"]["package"]["with"]["target"] == "loongarch64-unknown-linux-gnu"
     steps = worker["jobs"]["install"]["steps"]
     assert "--iso \"$iso\" \"$ISO_SHA256\"" in steps[2]["run"]
     assert "--media-receipt \"$receipt\" \"$receipt_sha\"" in steps[3]["run"]
+    replay = next(step for step in steps if step.get("name") == "Replay the exact package from the newly installed disk")
+    assert replay["if"] == "inputs.source_sha != ''"
+    assert "--hosted-run" in replay["run"] and "--base-disk-sha256" in replay["run"]
     assert steps[-1]["with"]["path"] == "${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/evidence/"
 
 

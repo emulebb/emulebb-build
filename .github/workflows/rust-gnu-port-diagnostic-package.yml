@@ -1,0 +1,179 @@
+name: Rust portable GNU diagnostic package
+
+on:
+  workflow_call:
+    inputs:
+      source_sha:
+        required: true
+        type: string
+      release_version:
+        required: true
+        type: string
+      target:
+        required: true
+        type: string
+      exclusive:
+        required: true
+        type: boolean
+
+    outputs:
+      artifact_id:
+        value: ${{ jobs.package.outputs.artifact_id }}
+      artifact_digest:
+        value: ${{ jobs.package.outputs.artifact_digest }}
+      artifact_name:
+        value: ${{ jobs.package.outputs.artifact_name }}
+      manifest_sha:
+        value: ${{ jobs.package.outputs.manifest_sha }}
+      openapi_sha:
+        value: ${{ jobs.package.outputs.openapi_sha }}
+      tooling:
+        value: ${{ jobs.package.outputs.tooling }}
+
+permissions:
+  contents: read
+
+env:
+  SOURCE_SHA: ${{ inputs.source_sha }}
+  RELEASE_VERSION: ${{ inputs.release_version }}
+  RELEASE_CHANNEL: nightly
+  TARGET: ${{ inputs.target }}
+  OPENAPI_PATH: docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml
+
+jobs:
+  package:
+    name: Build the exact portable GNU archive
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+      artifact_digest: ${{ steps.upload.outputs.artifact-digest }}
+      manifest_sha: ${{ steps.package.outputs.manifest_sha }}
+      openapi_sha: ${{ steps.package.outputs.openapi_sha }}
+      artifact_name: ${{ steps.target.outputs.artifact_name }}
+      tooling: ${{ steps.source.outputs.tooling }}
+    env:
+      EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
+      EMULEBB_RUST_REPO: ${{ github.workspace }}/repos/emulebb-rust
+      EMULEBB_TOOLING_REPO: ${{ github.workspace }}/repos/emulebb-tooling
+      MINIUPNP_ROOT: ${{ github.workspace }}/repos/emulebb-miniupnp
+      PCPNATPMP_ROOT: ${{ github.workspace }}/repos/emulebb-libpcpnatpmp
+    steps:
+      - name: Require the exclusive diagnostic mode and select the portable target
+        id: target
+        env:
+          ALLOWED: ${{ github.repository == 'emulebb/emulebb-build' && github.event_name == 'workflow_dispatch' && inputs.exclusive }}
+        run: |
+          set -euo pipefail
+          test "$ALLOWED" = true
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          case "$TARGET" in
+            s390x-unknown-linux-gnu) cpu=s390x; lane=ibm-z ;;
+            loongarch64-unknown-linux-gnu) cpu=loong64; lane=loongarch ;;
+            *) exit 1 ;;
+          esac
+          printf 'ASSET_CPU=%s\n' "$cpu" >> "$GITHUB_ENV"
+          printf 'artifact_name=%s-diagnostic-package-%s\n' "$lane" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: emulebb/emulebb-rust
+          ref: refs/heads/feature/distribution-phase-3
+          path: repos/emulebb-rust
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.15.2'
+      - run: python -m pip install PyYAML==6.0.4 click==8.4.1 pydantic==2.14.3
+      - name: Verify the Rust revision and select its release inputs
+        id: source
+        working-directory: repos/emulebb-rust
+        shell: python
+        run: |
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import subprocess
+          import tomllib
+          import yaml
+
+          source = os.environ["SOURCE_SHA"]
+          subprocess.run(["git", "merge-base", "--is-ancestor", source, "HEAD"], check=True)
+          subprocess.run(["git", "checkout", "--detach", "--quiet", source], check=True)
+          base = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
+          if re.fullmatch(re.escape(base) + r"\.nightly\.[0-9]{8}\.g" + source[:8], os.environ["RELEASE_VERSION"]) is None:
+              raise SystemExit("Select the exact Nightly-style version for the requested Rust revision")
+          pins = yaml.safe_load(Path(".github/workflows/release.yml").read_bytes())["env"]
+          openapi_sha = json.loads(Path("tools/ci-toolchain.json").read_bytes())["openapi_sha256"]
+          if re.fullmatch(r"[0-9a-f]{64}", openapi_sha) is None:
+              raise SystemExit("Portable guest replay requires the exact OpenAPI digest from the Rust source")
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
+              for name, key in {"tooling": "EMULEBB_TOOLING_REF", "miniupnp": "MINIUPNP_REF", "pcp": "PCPNATPMP_REF"}.items():
+                  value = pins[key]
+                  if re.fullmatch(r"[0-9a-f]{40}", value) is None:
+                      raise SystemExit(f"Missing immutable release pin {key}")
+                  print(f"{name}={value}", file=output)
+              print(f"openapi_sha={openapi_sha}", file=output)
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          path: repos/emulebb-build
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: emulebb/emulebb-tooling
+          ref: ${{ steps.source.outputs.tooling }}
+          path: repos/emulebb-tooling
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: emulebb/emulebb-miniupnp
+          ref: ${{ steps.source.outputs.miniupnp }}
+          path: repos/emulebb-miniupnp
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: emulebb/emulebb-libpcpnatpmp
+          ref: ${{ steps.source.outputs.pcp }}
+          path: repos/emulebb-libpcpnatpmp
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '26.13.0'
+          package-manager-cache: false
+      - run: npm install --global npm@11.20.0
+      - uses: docker/setup-docker-action@3f1ab1ab0e29231562e4db4ca600c1a49653bac6
+        with:
+          version: v29.6.1
+      - name: Build the portable archive with the maintained producer
+        id: package
+        working-directory: repos/emulebb-build
+        env:
+          EMULEBB_WORKSPACE_OUTPUT_ROOT: ${{ runner.temp }}/portable-gnu-build
+          OPENAPI_SHA: ${{ steps.source.outputs.openapi_sha }}
+        run: |
+          set -euo pipefail
+          mkdir "$EMULEBB_WORKSPACE_OUTPUT_ROOT"
+          printf '%s  %s\n' "$OPENAPI_SHA" "$EMULEBB_TOOLING_REPO/$OPENAPI_PATH" | sha256sum --check --strict
+          package="$EMULEBB_WORKSPACE_OUTPUT_ROOT/package"
+          python -B -m emule_workspace package-rust-linux-port-ci --target "$TARGET" \
+            --release-version "$RELEASE_VERSION" --expected-source-sha "$SOURCE_SHA" --artifact-dir "$package"
+          asset="emulebb-rust-v$RELEASE_VERSION-linux-$ASSET_CPU-gnu.tar.zst"
+          manifest_sha="$(sha256sum "$package/$asset.manifest.json" | cut -d ' ' -f 1)"
+          printf 'manifest_sha=%s\nopenapi_sha=%s\n' "$manifest_sha" "$OPENAPI_SHA" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        id: upload
+        with:
+          name: ${{ steps.target.outputs.artifact_name }}
+          path: ${{ runner.temp }}/portable-gnu-build/package/
+          compression-level: 0
+          if-no-files-found: error
+      - name: Retain failed portable producer logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ${{ steps.target.outputs.artifact_name }}-failure
+          path: ${{ runner.temp }}/portable-gnu-build/reports/rust-linux-port/${{ inputs.target }}/
+          retention-days: 7
+          if-no-files-found: ignore

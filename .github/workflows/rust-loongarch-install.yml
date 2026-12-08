@@ -15,19 +15,37 @@ on:
         description: SHA-256 of Debian's signed checksum list for the selected ISO
         type: string
         required: true
+      source_sha:
+        description: Optional exact Rust commit for a same-run GNU package replay
+        type: string
+      release_version:
+        description: Exact version for an optional same-run GNU package replay
+        type: string
+        required: true
       exclusive:
         description: The caller selected no other distribution mode
         type: boolean
         required: true
 
 permissions:
+  actions: read
   contents: read
 
 jobs:
+  package:
+    if: inputs.source_sha != ''
+    uses: ./.github/workflows/rust-gnu-port-diagnostic-package.yml
+    with:
+      source_sha: ${{ inputs.source_sha }}
+      release_version: ${{ inputs.release_version }}
+      target: loongarch64-unknown-linux-gnu
+      exclusive: ${{ inputs.exclusive }}
   install:
-    if: github.repository == 'emulebb/emulebb-build' && github.event_name == 'workflow_dispatch'
+    needs: package
+    if: ${{ !cancelled() && github.repository == 'emulebb/emulebb-build' && github.event_name == 'workflow_dispatch' &&
+      ((inputs.source_sha == '' && needs.package.result == 'skipped') || needs.package.result == 'success') }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 110
+    timeout-minutes: ${{ inputs.source_sha != '' && 210 || 110 }}
     container:
       image: docker.io/library/debian@sha256:ab3b3c8c5159eebfca4376430132d53c4d425f869c765ecbe47177a030da575d
     defaults:
@@ -37,8 +55,11 @@ jobs:
       HARNESS_SHA: ${{ inputs.harness_sha }}
       ISO_SHA256: ${{ inputs.iso_sha256 }}
       CHECKSUMS_SHA256: ${{ inputs.checksums_sha256 }}
+      SOURCE_SHA: ${{ inputs.source_sha }}
+      RELEASE_VERSION: ${{ inputs.release_version }}
       EXCLUSIVE: ${{ inputs.exclusive }}
       EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
+      OPENAPI_PATH: docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml
     steps:
       - name: Install the Debian x64 host tools
         run: |
@@ -52,6 +73,9 @@ jobs:
           apt-get -qq -o APT::Update::Error-Mode=any update
           DEBIAN_FRONTEND=noninteractive apt-get install -qq --yes --no-install-recommends \
             bzip2 ca-certificates curl git gpg gpgv jq procps python3 python3-venv
+          if [[ -n "$SOURCE_SHA" ]]; then
+            DEBIAN_FRONTEND=noninteractive apt-get install -qq --yes --no-install-recommends gh unzip
+          fi
           printf '%s\n' 'deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] https://deb.debian.org/debian trixie-backports main' \
             > /etc/apt/sources.list.d/emulebb-qemu.list
           apt-get -qq -o APT::Update::Error-Mode=any update
@@ -129,6 +153,122 @@ jobs:
             --qemu /usr/bin/qemu-system-loongarch64 --qemu-img /usr/bin/qemu-img \
             --firmware "$inputs/edk2-loongarch64-code.fd" --firmware-vars "$inputs/edk2-loongarch64-vars.fd" \
             --work-dir "$root/guest" --output-dir "$root/evidence/install"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: inputs.source_sha != ''
+        with:
+          repository: emulebb/emulebb-rust
+          ref: ${{ inputs.source_sha }}
+          path: rust
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: inputs.source_sha != ''
+        with:
+          repository: emulebb/emulebb-tooling
+          ref: ${{ needs.package.outputs.tooling }}
+          path: tooling
+          persist-credentials: false
+      - name: Verify the portable package from this workflow attempt
+        if: inputs.source_sha != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ needs.package.outputs.artifact_id }}
+          ARTIFACT_DIGEST: ${{ needs.package.outputs.artifact_digest }}
+          ARTIFACT_NAME: ${{ needs.package.outputs.artifact_name }}
+          MANIFEST_SHA: ${{ needs.package.outputs.manifest_sha }}
+        run: |
+          set -euo pipefail
+          root="$EMULEBB_WORKSPACE_OUTPUT_ROOT"
+          cd "$root"
+          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ && "$ARTIFACT_DIGEST" =~ ^[0-9a-f]{64}$ && "$MANIFEST_SHA" =~ ^[0-9a-f]{64}$ ]]
+          test "$ARTIFACT_NAME" = "loongarch-diagnostic-package-$GITHUB_RUN_ATTEMPT"
+          endpoint="repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID"
+          gh api "$endpoint" > evidence/package-artifact.json
+          jq -e --arg id "$ARTIFACT_ID" --arg digest "sha256:$ARTIFACT_DIGEST" --arg run "$GITHUB_RUN_ID" \
+            --arg name "$ARTIFACT_NAME" '
+            (.id | tostring) == $id and (.workflow_run.id | tostring) == $run and
+            .digest == $digest and .name == $name and .expired == false
+          ' evidence/package-artifact.json > /dev/null
+          gh api "$endpoint/zip" > package.zip
+          printf '%s  package.zip\n' "$ARTIFACT_DIGEST" | sha256sum -c -
+          asset="emulebb-rust-v$RELEASE_VERSION-linux-loong64-gnu.tar.zst"
+          printf '%s\n' SHA256SUMS "$asset" "$asset.manifest.json" "${asset%.tar.zst}.sbom.spdx.json" | sort > expected-files
+          unzip -Z1 package.zip | sort | diff -u expected-files -
+          unzip -q package.zip -d package
+          cd package
+          printf '%s  %s.manifest.json\n' "$MANIFEST_SHA" "$asset" | sha256sum -c -
+          sha256sum -c --strict SHA256SUMS
+      - name: Seal the exact signed Debian guest tools
+        if: inputs.source_sha != ''
+        working-directory: harness
+        run: |
+          set -euo pipefail
+          root="$EMULEBB_WORKSPACE_OUTPUT_ROOT"
+          pins=manifests/loongarch-offline-tools.json
+          snapshot="$(jq -er .snapshot "$pins")"
+          inrelease="$root/forky-InRelease"
+          index="$root/forky-loong64-Packages.xz"
+          plan="$root/evidence/tools-plan.json"
+          fetch() {
+            curl --fail --silent --show-error --location --retry 3 --max-time 600 --max-filesize "$3" --output "$2" "$1"
+          }
+          fetch "${snapshot}dists/forky/InRelease" "$inrelease" 1048576
+          fetch "${snapshot}dists/forky/main/binary-loong64/Packages.xz" "$index" "$(jq -er .indexBytes "$pins")"
+          args=(
+            --inrelease "$inrelease" "$(jq -er .inReleaseSha256 "$pins")"
+            --index "$index" "$(jq -er .indexSha256 "$pins")"
+            --keyring /usr/share/keyrings/debian-archive-keyring.pgp "$(jq -er .keyringSha256 "$pins")"
+          )
+          python="$root/python/bin/python"
+          "$python" -B scripts/prepare-loongarch-tools-media.py "${args[@]}" --plan "$plan"
+          mkdir "$root/debs"
+          jq -er '.packages[] | [.filename, .url, .sha256, .bytes] | @tsv' "$plan" |
+            while IFS=$'\t' read -r filename url checksum bytes; do
+              [[ "$filename" =~ ^[A-Za-z0-9_.+~%-]+\.deb$ && "$checksum" =~ ^[0-9a-f]{64}$ && "$bytes" =~ ^[1-9][0-9]*$ ]]
+              [[ "$url" == "$snapshot"* ]]
+              destination="$root/debs/$filename"
+              fetch "$url" "$destination" "$bytes"
+              test "$(stat -c %s "$destination")" -eq "$bytes"
+              printf '%s  %s\n' "$checksum" "$destination" | sha256sum -c -
+            done
+          "$python" -B scripts/prepare-loongarch-tools-media.py "${args[@]}" \
+            --debs "$root/debs" --output "$root/tools.iso" --receipt "$root/evidence/tools-media.json"
+      - name: Replay the exact package from the newly installed disk
+        if: inputs.source_sha != ''
+        working-directory: harness
+        env:
+          MANIFEST_SHA: ${{ needs.package.outputs.manifest_sha }}
+          OPENAPI_SHA: ${{ needs.package.outputs.openapi_sha }}
+        run: |
+          set -euo pipefail
+          root="$EMULEBB_WORKSPACE_OUTPUT_ROOT"
+          python="$root/python/bin/python"
+          digest() { sha256sum "$1" | cut -d ' ' -f 1; }
+          asset="$root/package/emulebb-rust-v$RELEASE_VERSION-linux-loong64-gnu.tar.zst"
+          contract="$GITHUB_WORKSPACE/tooling/$OPENAPI_PATH"
+          tools_iso="$root/tools.iso"
+          tool_receipt="$root/evidence/qemu-tools.json"
+          proof="$root/evidence/install/installed-proof.json"
+          "$python" -B scripts/prepare-loongarch-runtime-fixture.py \
+            --package "$asset" "$(digest "$asset")" --manifest-sha256 "$MANIFEST_SHA" \
+            --rust-repo "$GITHUB_WORKSPACE/rust" --source-sha "$SOURCE_SHA" \
+            --harness-repo "$PWD" --harness-sha "$HARNESS_SHA" \
+            --contract "$contract" "$OPENAPI_SHA" \
+            --tools-iso "$tools_iso" "$(jq -er '.isoSha256' "$root/evidence/tools-media.json")" \
+            --output "$root/runtime-fixture" --receipt "$root/evidence/runtime-fixture.json" --hosted-run
+          "$python" -B scripts/prepare-loongarch-replay-media.py \
+            --package "$asset" --guest-inputs "$root/runtime-fixture" \
+            --guest-inputs-receipt "$root/evidence/runtime-fixture.json" --tools-iso "$tools_iso" \
+            --output "$root/runtime.iso" --receipt "$root/evidence/runtime-media.json"
+          "$python" -B scripts/smoke-loongarch-guest.py \
+            --qemu /usr/bin/qemu-system-loongarch64 "$(jq -er '.tools.qemu.sha256' "$tool_receipt")" \
+            --qemu-img /usr/bin/qemu-img "$(jq -er '.tools.qemu_img.sha256' "$tool_receipt")" \
+            --firmware "$root/inputs/edk2-loongarch64-code.fd" "$(jq -er '.tools.firmware.sha256' "$tool_receipt")" \
+            --base-disk "$root/guest/guest.qcow2" --base-disk-sha256 "$(jq -er '.baseDiskSha256' "$proof")" \
+            --base-vars "$root/guest/vars.fd" --base-vars-sha256 "$(jq -er '.baseVarsSha256' "$proof")" \
+            --boot-proof "$proof" --boot-proof-sha256 "$(digest "$proof")" --boot-serial "$root/evidence/install/first-boot-serial.log" \
+            --runtime-iso "$root/runtime.iso" --runtime-pins "$root/evidence/runtime-media.json" \
+            --runtime-pins-sha256 "$(digest "$root/evidence/runtime-media.json")" --tools-iso "$tools_iso" \
+            --work-dir "$root/replay" --output-dir "$root/evidence/replay"
       - name: Retain the installer and first-boot evidence
         if: ${{ !cancelled() && env.EMULEBB_WORKSPACE_OUTPUT_ROOT != '' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
