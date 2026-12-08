@@ -33,9 +33,9 @@ on:
         description: Build an unsigned native APK from rust_sha using this diagnostic Android version code
         type: string
       fdroid_recipe:
-        description: Rehearse the F-Droid recipe on Ubuntu (true), scan in Debian 13 (debian), or compare native and Docker unsigned APKs (compare)
+        description: Rehearse the F-Droid recipe (true), scan in Debian 13 (debian), compare unsigned APKs (compare), or check stock VM prerequisites (stock-probe)
         type: choice
-        options: ['false', 'true', debian, compare]
+        options: ['false', 'true', debian, compare, stock-probe]
         default: 'false'
 
 permissions:
@@ -46,9 +46,37 @@ env:
   DEBUG_APK_REPLAY_REQUESTED: ${{ inputs.replay_run_id != '' || inputs.replay_run_attempt != '' || inputs.replay_artifact_id != '' || inputs.replay_manifest_sha256 != '' || inputs.replay_signer_sha256 != '' || inputs.replay_workflow_sha != '' }}
 
 jobs:
+  stock-buildserver-probe:
+    name: Check stock F-Droid VM prerequisites
+    if: ${{ github.repository == 'emulebb/emulebb-build' && inputs.fdroid_recipe == 'stock-probe' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions: {}
+    steps:
+      - name: Check KVM, disk and the distribution's Vagrant libvirt provider
+        shell: bash
+        run: |
+          set -euo pipefail
+          df -h "$RUNNER_TEMP"
+          test -c /dev/kvm
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            vagrant vagrant-libvirt qemu-system-x86 libvirt-clients libvirt-daemon-system \
+            libvirt-daemon-config-network dnsmasq-base
+          sudo systemctl start libvirtd
+          sudo usermod -aG libvirt "$(id -un)"
+          sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+          vagrant --version
+          vagrant plugin list | grep -E '^vagrant-libvirt[[:space:]]'
+          sg libvirt -c 'virsh -c qemu:///system list --all && virsh -c qemu:///system net-info default'
+          printf '%s\n' '{"execute":"qmp_capabilities"}' '{"execute":"query-kvm"}' '{"execute":"quit"}' \
+            | timeout 30 qemu-system-x86_64 -machine accel=kvm -m 128 -display none -nodefaults -S -qmp stdio \
+            | jq -e -s 'any(.[]; .return.enabled == true and .return.present == true)'
+          df -h "$RUNNER_TEMP" /var/lib/libvirt
+
   native:
     name: Build native unsigned diagnostic APK
-    if: inputs.native_version_code != '' || inputs.fdroid_recipe != 'false'
+    if: inputs.fdroid_recipe != 'stock-probe' && (inputs.native_version_code != '' || inputs.fdroid_recipe != 'false')
     permissions:
       contents: read
     uses: ./.github/workflows/reusable-android-native-unsigned.yml
