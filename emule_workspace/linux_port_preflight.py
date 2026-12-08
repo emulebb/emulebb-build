@@ -213,7 +213,8 @@ def preflight_linux_port(layout, *, target: str, build_dependencies: bool) -> Pa
     return receipt
 
 
-def package_linux_port(layout, *, target: str, version: str, expected_source_sha: str) -> Path:
+def package_linux_port(layout, *, target: str, version: str, expected_source_sha: str,
+                       destination: Path | None = None) -> Path:
     """Build the exact GNU port and produce a standard package manifest and SPDX SBOM."""
     port = PORTS[target]
     rust = layout.emulebb_rust_repo_root.resolve()
@@ -235,7 +236,10 @@ def package_linux_port(layout, *, target: str, version: str, expected_source_sha
     run_id = uuid4().hex
     report = _safe_path(output, output / "reports/rust-linux-port" / target / run_id)
     scratch_root = _safe_path(output, output / "tmp/rust-linux-port")
-    final = _safe_path(output, output / "packages/rust-linux-port" / version / port.asset_arch / run_id)
+    final = _safe_path(output, destination.expanduser() if destination is not None else
+                       output / "packages/rust-linux-port" / version / port.asset_arch / run_id)
+    if final.exists():
+        raise RuntimeError("Select a fresh GNU archive staging directory")
     report.mkdir(parents=True)
     scratch_root.mkdir(parents=True, exist_ok=True)
     final.parent.mkdir(parents=True, exist_ok=True)
@@ -324,5 +328,8 @@ def package_linux_port(layout, *, target: str, version: str, expected_source_sha
         }, indent=2) + "\n", encoding="utf-8", newline="\n")
         release._write_sha256sums(bundle / "SHA256SUMS", (asset, manifest, sbom))
         release._assert_emulebb_rust_package_provenance(layout, rust, provenance)
+        if final.exists():
+            raise RuntimeError("GNU archive staging path appeared during packaging")
+        _safe_path(output, final)
         bundle.rename(final)
     return final / asset.name

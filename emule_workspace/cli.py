@@ -51,7 +51,8 @@ from .config import (
 from .campaign_scenario_runner import invoke_campaign_scenario
 from .evidence import build_heavy_evidence_index, print_heavy_evidence_index, write_heavy_evidence_index
 from .config import WORKSPACE_OUTPUT_ROOT_ENV
-from .layout import build_ci_layout, load_layout
+from .freebsd_portable import FREEBSD_PORTS
+from .layout import WorkspaceLayout, build_ci_layout, load_layout
 from .linux_port_preflight import PORTS as GNU_LINUX_PORTS
 from .linux_port_preflight import PORTS as GNU_LINUX_PACKAGE_PORTS
 from .local_hammer_campaign import invoke_local_hammer_campaign
@@ -2891,6 +2892,92 @@ def package_rust_linux_port(*, target: str, release_version: str, expected_sourc
         path = _locked("package Rust Linux port", lambda **kwargs: package_linux_port(
             kwargs["layout"], target=target, version=release_version, expected_source_sha=expected_source_sha,
         ))(workspace_options=workspace_options, layout=layout)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        raise click.ClickException(str(error)) from error
+    click.echo(path)
+
+
+def _portable_port_ci_layout(version: str, source: str) -> tuple[WorkspaceOptions, WorkspaceLayout]:
+    """Resolve the explicit checkouts used by an isolated Nightly producer."""
+    from .release import _emulebb_rust_artifact_origin
+
+    origin = _emulebb_rust_artifact_origin()
+    if origin["origin"] != "github-actions" or os.environ.get("RELEASE_CHANNEL") != "nightly":
+        raise RuntimeError("Portable port CI packaging requires a GitHub Actions Nightly")
+    match = re.fullmatch(r".+\.nightly\.\d{8}\.g([0-9a-f]{7,40})", version)
+    if match is None or re.fullmatch(r"[0-9a-f]{40}", source) is None or not source.startswith(match[1]):
+        raise RuntimeError("Portable port CI packaging requires a Nightly version bound to the exact Rust source")
+    workspace, output = resolve_required_workspace_roots()
+    keys = ("EMULEBB_RUST_REPO", "EMULEBB_TOOLING_REPO", "MINIUPNP_ROOT", "PCPNATPMP_ROOT")
+    missing = [key for key in keys if not os.environ.get(key)]
+    if missing:
+        raise RuntimeError(f"Portable port CI packaging requires inherited values: {', '.join(missing)}")
+    rust, tooling, miniupnp, pcpnatpmp = (Path(os.environ[key]).resolve() for key in keys)
+    if any(not path.is_dir() or not path.is_relative_to(workspace) for path in (rust, tooling, miniupnp, pcpnatpmp)):
+        raise RuntimeError("Portable port CI sources must be existing checkouts inside the workspace")
+    layout = replace(build_ci_layout(output_root=output), emule_workspace_root=workspace,
+                     emulebb_rust_repo_root=rust, tooling_repo_root=tooling)
+    return WorkspaceOptions(workspace_root=workspace, output_root=output, workspace_name="ci"), layout
+
+
+@main.command("package-rust-linux-port-ci")
+@click.option("--target", type=click.Choice(tuple(GNU_LINUX_PACKAGE_PORTS)), required=True)
+@click.option("--release-version", required=True)
+@click.option("--expected-source-sha", required=True)
+@click.option("--artifact-dir", type=click.Path(path_type=Path, file_okay=False), required=True)
+def package_rust_linux_port_ci(*, target: str, release_version: str, expected_source_sha: str,
+                              artifact_dir: Path) -> None:
+    """Build a GNU portable candidate on a minimal GitHub Actions checkout."""
+    from .linux_port_preflight import package_linux_port
+
+    try:
+        options, layout = _portable_port_ci_layout(release_version, expected_source_sha)
+        path = _locked("package Rust Linux port CI", lambda **kwargs: package_linux_port(
+            kwargs["layout"], target=target, version=release_version, expected_source_sha=expected_source_sha,
+            destination=artifact_dir,
+        ))(workspace_options=options, layout=layout)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        raise click.ClickException(str(error)) from error
+    click.echo(path)
+
+
+@main.command("package-rust-freebsd-port")
+@_common_options
+@click.option("--architecture", type=click.Choice(tuple(FREEBSD_PORTS)), required=True)
+@click.option("--release-version", required=True)
+@click.option("--expected-source-sha", required=True)
+@click.option("--artifact-dir", type=click.Path(path_type=Path, file_okay=False), required=True)
+def package_rust_freebsd_port(*, architecture: str, release_version: str, expected_source_sha: str,
+                             artifact_dir: Path, workspace_options: WorkspaceOptions, layout) -> None:
+    """Build an exact FreeBSD portable archive on a Linux host."""
+    from .freebsd_portable import build_freebsd_port
+
+    try:
+        path = _locked("package Rust FreeBSD port", lambda **kwargs: build_freebsd_port(
+            kwargs["layout"], architecture=architecture, version=release_version,
+            expected_source_sha=expected_source_sha, destination=artifact_dir,
+        ))(workspace_options=workspace_options, layout=layout)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        raise click.ClickException(str(error)) from error
+    click.echo(path)
+
+
+@main.command("package-rust-freebsd-port-ci")
+@click.option("--architecture", type=click.Choice(tuple(FREEBSD_PORTS)), required=True)
+@click.option("--release-version", required=True)
+@click.option("--expected-source-sha", required=True)
+@click.option("--artifact-dir", type=click.Path(path_type=Path, file_okay=False), required=True)
+def package_rust_freebsd_port_ci(*, architecture: str, release_version: str, expected_source_sha: str,
+                                artifact_dir: Path) -> None:
+    """Build a FreeBSD portable candidate on a minimal GitHub Actions checkout."""
+    from .freebsd_portable import build_freebsd_port
+
+    try:
+        options, layout = _portable_port_ci_layout(release_version, expected_source_sha)
+        path = _locked("package Rust FreeBSD port CI", lambda **kwargs: build_freebsd_port(
+            kwargs["layout"], architecture=architecture, version=release_version,
+            expected_source_sha=expected_source_sha, destination=artifact_dir,
+        ))(workspace_options=options, layout=layout)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         raise click.ClickException(str(error)) from error
     click.echo(path)
