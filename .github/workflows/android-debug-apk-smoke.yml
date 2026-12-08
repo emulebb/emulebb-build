@@ -84,6 +84,82 @@ jobs:
           test "${RELEASE_VERSION##*.g}" = "${RUST_SHA:0:8}"
           [[ "$VERSION_CODE" =~ ^[1-9][0-9]{0,9}$ ]]
           (( VERSION_CODE <= 2100000000 ))
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: inputs.fdroid_recipe == 'stock-unsigned'
+        with:
+          ref: ${{ github.sha }}
+          path: repos/emulebb-build
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: inputs.fdroid_recipe == 'stock-unsigned'
+        with:
+          ref: ${{ inputs.stock_recipe_builder_sha }}
+          path: repos/emulebb-apk-recipe
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: inputs.fdroid_recipe == 'stock-unsigned'
+        with:
+          repository: emulebb/emulebb-rust
+          ref: ${{ inputs.rust_sha }}
+          path: repos/emulebb-rust
+          persist-credentials: false
+      - name: Select the exact recipe Python on Jammy
+        id: stock_python
+        if: inputs.fdroid_recipe == 'stock-unsigned'
+        working-directory: repos/emulebb-rust
+        shell: python
+        run: |
+          import json
+          import os
+          from pathlib import Path
+          import re
+
+          version = json.loads(Path("tools/ci-toolchain.json").read_bytes())["python"]
+          if re.fullmatch(r"\d+\.\d+\.\d+", version) is None:
+              raise SystemExit("Stock F-Droid requires an exact Python version")
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as outputs:
+              print(f"version={version}", file=outputs)
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: inputs.fdroid_recipe == 'stock-unsigned'
+        with:
+          python-version: ${{ steps.stock_python.outputs.version }}
+      - name: Read the exact Rust source's pinned guest runtimes
+        id: stock_source
+        if: inputs.fdroid_recipe == 'stock-unsigned'
+        working-directory: repos/emulebb-rust
+        shell: python
+        env:
+          RUST_SHA: ${{ inputs.rust_sha }}
+          RELEASE_VERSION: ${{ inputs.stock_release_version }}
+        run: |
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import subprocess
+          import tomllib
+
+          def git(*args):
+              return subprocess.check_output(["git", *args], text=True).strip()
+
+          sha = os.environ["RUST_SHA"]
+          if git("rev-parse", "HEAD") != sha:
+              raise SystemExit("Rust checkout differs from the stock F-Droid source pin")
+          ci = json.loads(Path("tools/ci-toolchain.json").read_bytes())
+          versions = {name: ci[name] for name in ("node", "npm")}
+          versions["rust"] = tomllib.loads(Path("rust-toolchain.toml").read_text())["toolchain"]["channel"]
+          base = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
+          if (any(re.fullmatch(r"\d+\.\d+\.\d+", value) is None for value in versions.values())
+                  or not os.environ["RELEASE_VERSION"].startswith(base + ".nightly.")):
+              raise SystemExit("Stock F-Droid requires exact numeric pinned tools and a source release version")
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as outputs:
+              for name, value in versions.items():
+                  print(f"{name}={value}", file=outputs)
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: inputs.fdroid_recipe == 'stock-unsigned'
+        with:
+          node-version: ${{ steps.stock_source.outputs.node }}
+          package-manager-cache: false
       - name: Check KVM, disk and the distribution's Vagrant libvirt provider
         shell: bash
         run: |
@@ -193,82 +269,6 @@ jobs:
           path: ${{ runner.temp }}/fdroid-stock-box/evidence/
           if-no-files-found: error
           retention-days: 14
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: inputs.fdroid_recipe == 'stock-unsigned'
-        with:
-          ref: ${{ github.sha }}
-          path: repos/emulebb-build
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: inputs.fdroid_recipe == 'stock-unsigned'
-        with:
-          ref: ${{ inputs.stock_recipe_builder_sha }}
-          path: repos/emulebb-apk-recipe
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: inputs.fdroid_recipe == 'stock-unsigned'
-        with:
-          repository: emulebb/emulebb-rust
-          ref: ${{ inputs.rust_sha }}
-          path: repos/emulebb-rust
-          persist-credentials: false
-      - name: Select the exact recipe Python on Jammy
-        id: stock_python
-        if: inputs.fdroid_recipe == 'stock-unsigned'
-        working-directory: repos/emulebb-rust
-        shell: python
-        run: |
-          import json
-          import os
-          from pathlib import Path
-          import re
-
-          version = json.loads(Path("tools/ci-toolchain.json").read_bytes())["python"]
-          if re.fullmatch(r"\d+\.\d+\.\d+", version) is None:
-              raise SystemExit("Stock F-Droid requires an exact Python version")
-          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as outputs:
-              print(f"version={version}", file=outputs)
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        if: inputs.fdroid_recipe == 'stock-unsigned'
-        with:
-          python-version: ${{ steps.stock_python.outputs.version }}
-      - name: Read the exact Rust source's pinned guest runtimes
-        id: stock_source
-        if: inputs.fdroid_recipe == 'stock-unsigned'
-        working-directory: repos/emulebb-rust
-        shell: python
-        env:
-          RUST_SHA: ${{ inputs.rust_sha }}
-          RELEASE_VERSION: ${{ inputs.stock_release_version }}
-        run: |
-          import json
-          import os
-          from pathlib import Path
-          import re
-          import subprocess
-          import tomllib
-
-          def git(*args):
-              return subprocess.check_output(["git", *args], text=True).strip()
-
-          sha = os.environ["RUST_SHA"]
-          if git("rev-parse", "HEAD") != sha:
-              raise SystemExit("Rust checkout differs from the stock F-Droid source pin")
-          ci = json.loads(Path("tools/ci-toolchain.json").read_bytes())
-          versions = {name: ci[name] for name in ("node", "npm")}
-          versions["rust"] = tomllib.loads(Path("rust-toolchain.toml").read_text())["toolchain"]["channel"]
-          base = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
-          if (any(re.fullmatch(r"\d+\.\d+\.\d+", value) is None for value in versions.values())
-                  or not os.environ["RELEASE_VERSION"].startswith(base + ".nightly.")):
-              raise SystemExit("Stock F-Droid requires exact numeric pinned tools and a source release version")
-          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as outputs:
-              for name, value in versions.items():
-                  print(f"{name}={value}", file=outputs)
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        if: inputs.fdroid_recipe == 'stock-unsigned'
-        with:
-          node-version: ${{ steps.stock_source.outputs.node }}
-          package-manager-cache: false
       - name: Stage the pinned Android recipe inputs and run the stock build and scans
         if: inputs.fdroid_recipe == 'stock-unsigned'
         working-directory: repos/emulebb-build
