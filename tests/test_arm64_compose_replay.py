@@ -103,7 +103,8 @@ def test_preflight_rejects_tampered_retained_material(media, tmp_path, offset):
 
 
 @pytest.mark.parametrize("mismatch", [None, "imageConfigDigest", "composeSha256"])
-def test_run_checks_harness_receipts_and_writes_local_replay_index(media, tmp_path, monkeypatch, mismatch):
+@pytest.mark.parametrize("preloaded", [False, True])
+def test_run_checks_harness_receipts_and_writes_local_replay_index(media, tmp_path, monkeypatch, mismatch, preloaded):
     args, _, _, _ = media
     scratch = tmp_path / "scratch"
     output = tmp_path / "output"
@@ -112,9 +113,25 @@ def test_run_checks_harness_receipts_and_writes_local_replay_index(media, tmp_pa
     public = f"{replay.nas.PUBLIC_REPOSITORY}@{authority['ociManifestDigest']}"
     address = "127.0.0.1:12345"
     mirror = f"{address}/{replay.nas.MIRROR_REPOSITORY}@{authority['ociManifestDigest']}"
+    pin = ["helper-receipt.json", "e" * 64] if preloaded else None
+    helpers = {"registry": {"reference": replay.nas.REGISTRY_IMAGE, "configDigest": "sha256:" + "a" * 64}}
+    events = []
+
+    def verify(images, inspect):
+        assert images == helpers
+        assert inspect(replay.nas.REGISTRY_IMAGE) == "expected image metadata"
+
+    def docker(*flags, **_kwargs):
+        events.append(flags[:3])
+        if flags[1] == "version":
+            return "linux/arm64"
+        assert flags == ("docker", "image", "inspect", "--platform", "linux/arm64", replay.nas.REGISTRY_IMAGE)
+        return "expected image metadata"
 
     @contextmanager
-    def registry():
+    def registry(**options):
+        assert options == ({"preloaded_arm64": True} if preloaded else {})
+        assert events == ([("docker", "version", "--format"), ("docker", "image", "inspect")] if preloaded else [])
         yield address
 
     def import_archive(selected_address, selected_archive, index, *, executable):
@@ -124,7 +141,7 @@ def test_run_checks_harness_receipts_and_writes_local_replay_index(media, tmp_pa
         return mirror
 
     def run(command, **kwargs):
-        report = Path(command[-1])
+        report = Path(command[command.index("--report-path") + 1])
         bundle = Path(command[4])
         with ZipFile(bundle) as zipped:
             hashes = {name: hashlib.sha256(zipped.read(name)).hexdigest() for name in zipped.namelist()}
@@ -132,6 +149,11 @@ def test_run_checks_harness_receipts_and_writes_local_replay_index(media, tmp_pa
                 "image": public, "imageManifestDigest": authority["imageManifestDigest"],
                 "imageConfigDigest": authority["imageConfigDigest"], "releaseVersion": authority["version"],
                 "bundleSha256": _sha256(bundle), "cleanup": "passed", "composeSha256": hashes}
+        if preloaded and report.name == "gluetun-smoke.json":
+            assert command[-3:] == ["--preloaded-helpers", *pin]
+            data.update(preloadedHelpers=helpers, preloadedHelpersSha256=pin[1])
+        else:
+            assert "--preloaded-helpers" not in command
         if mismatch:
             data[mismatch] = "changed"
         _write_json(report, data)
@@ -140,14 +162,25 @@ def test_run_checks_harness_receipts_and_writes_local_replay_index(media, tmp_pa
     monkeypatch.setattr(replay.nas, "_registry", registry)
     monkeypatch.setattr(replay.nas, "_mirror", import_archive)
     monkeypatch.setattr(replay.subprocess, "run", run)
+    monkeypatch.setattr(replay, "_helper_receipt", lambda *_args: (helpers, verify))
+    monkeypatch.setattr(replay.nas, "_command", docker)
     if mismatch:
         with pytest.raises(RuntimeError, match="exact bound evidence|required release identity"):
-            replay._run(archive, authority, documents, regctl, scratch, output)
+            replay._run(archive, authority, documents, regctl, scratch, output, helper_pin=pin)
         return
-    assert replay._run(archive, authority, documents, regctl, scratch, output) == 0
+    assert replay._run(archive, authority, documents, regctl, scratch, output, helper_pin=pin) == 0
     index = json.loads((output / "local-compose-index.json").read_text(encoding="utf-8"))
     assert index["publicationEligible"] is False and index["origin"] == "local-development"
     assert index["registryCleanup"] == "passed"
+    if preloaded:
+        assert index["preloadedHelpers"] == helpers and index["preloadedHelpersSha256"] == pin[1]
+    else:
+        assert "preloadedHelpers" not in index
     for lane in ("plain", "gluetun"):
         assert index["stages"][lane] == {"exitCode": 0, "bundleSha256": _sha256(output / f"{lane}-local.zip"),
                                          "reportSha256": _sha256(output / f"{lane}-smoke.json")}
+
+
+def test_archived_harness_without_preloaded_support_fails_clearly(tmp_path):
+    with pytest.raises(RuntimeError, match="exact Harness does not support"):
+        replay._helper_receipt(tmp_path, ["helpers.json", "a" * 64])

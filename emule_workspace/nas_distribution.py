@@ -218,6 +218,8 @@ def _verify_gluetun_guard_modes(receipt: dict, context: CandidateContext, arch: 
     for mode in GLUETUN_GUARD_MODES:
         label = f"{name} (VPN Guard {mode})"
         proof = _object(modes[mode], label)
+        if "preloadedHelpers" in proof:
+            raise RuntimeError(f"{label} requires hosted helper-image qualification")
         _fields(proof, {key: receipt[key] for key in GLUETUN_BOUND_FIELDS}, label)
         _fields(proof, {
             "schema": GLUETUN_CONTROLLED_PROOF, "gluetunImage": GLUETUN_IMAGE,
@@ -332,10 +334,11 @@ def _command(*arguments: str, timeout: int = 120) -> str:
 
 
 @contextmanager
-def _registry():
+def _registry(*, preloaded_arm64: bool = False):
     """Expose a disposable Distribution registry only on an ephemeral IPv4 loopback port."""
     name = "emulebb-nas-registry-" + uuid4().hex
-    container = _command("docker", "run", "--detach", "--rm", "--name", name, "--publish",
+    options = ("--pull", "never", "--platform", "linux/arm64") if preloaded_arm64 else ()
+    container = _command("docker", "run", *options, "--detach", "--rm", "--name", name, "--publish",
                          "127.0.0.1::5000", REGISTRY_IMAGE, timeout=180)
     try:
         address = _command("docker", "port", container, "5000/tcp")

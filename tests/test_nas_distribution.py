@@ -231,7 +231,7 @@ def gluetun_inputs(nas_inputs, tmp_path, monkeypatch):
                                     "wrong-config", "off-tunnel-traffic", "missing-arm64", "foreign-run",
                                     "legacy-controlled", "missing-guard-mode", "wrong-guard-image", "same-ifindex",
                                     "discontinuous-ifindex", "same-ipv4", "discontinuous-ipv4",
-                                    "physical-leak", "no-tcp-lease", "no-kad-restore"])
+                                    "physical-leak", "no-tcp-lease", "no-kad-restore", "preloaded-helpers"])
 def test_gluetun_publication_requires_controlled_and_sanitized_provider_proofs(gluetun_inputs, tmp_path, fault):
     args, context, inputs, reports = gluetun_inputs
     provider = json.loads(args.provider_proof.read_text(encoding="utf-8"))
@@ -244,7 +244,7 @@ def test_gluetun_publication_requires_controlled_and_sanitized_provider_proofs(g
         save(arm64, foreign)
     elif fault in {"legacy-controlled", "missing-guard-mode", "wrong-guard-image", "same-ifindex",
                    "discontinuous-ifindex", "same-ipv4", "discontinuous-ipv4", "physical-leak",
-                   "no-tcp-lease", "no-kad-restore"}:
+                   "no-tcp-lease", "no-kad-restore", "preloaded-helpers"}:
         controlled = json.loads(arm64.read_text(encoding="utf-8"))
         block = controlled["guardModes"]["block"]
         if fault == "legacy-controlled":
@@ -266,6 +266,8 @@ def test_gluetun_publication_requires_controlled_and_sanitized_provider_proofs(g
             block["tunnelResets"][0]["offTunnelPeerDnsPackets"] = 1
         elif fault == "no-tcp-lease":
             del block["tunnelResets"][0]["tcpNatPmp"]
+        elif fault == "preloaded-helpers":
+            block["preloadedHelpers"] = {}
         else:
             block["kadColdRestoreFromSqlite"] = False
         save(arm64, controlled)

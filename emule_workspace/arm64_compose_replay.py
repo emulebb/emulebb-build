@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
 import hashlib
 import json
 from pathlib import Path
@@ -139,7 +140,22 @@ def _write_json(path: Path, data: dict) -> None:
         stream.write(json.dumps(data, indent=2, sort_keys=True) + "\n")
 
 
-def _run(archive: Path, authority: dict, documents: dict[str, bytes], regctl: Path, scratch: Path, output: Path) -> int:
+def _helper_receipt(scratch: Path, helper_pin: list[str]) -> tuple[dict, Callable]:
+    path, digest = helper_pin
+    module = scratch / "harness/emule_test_harness/preloaded_compose_helpers.py"
+    if not module.is_file():
+        raise RuntimeError("This exact Harness does not support the local preloaded helper mode")
+    helpers = runpy.run_path(str(module))
+    images = helpers["read_preloaded_helpers"](Path(path), digest)
+    if images["registry"]["reference"] != nas.REGISTRY_IMAGE:
+        raise RuntimeError("Verified preloaded registry reference differs from the Builder registry")
+    return images, helpers["verify_preloaded_helpers"]
+
+
+def _run(
+    archive: Path, authority: dict, documents: dict[str, bytes], regctl: Path, scratch: Path, output: Path,
+    *, helper_pin: list[str] | None = None,
+) -> int:
     index = authority["ociManifestDigest"]
     public = f"{nas.PUBLIC_REPOSITORY}@{index}"
     client = scratch / "regctl"
@@ -148,7 +164,17 @@ def _run(archive: Path, authority: dict, documents: dict[str, bytes], regctl: Pa
     result = {key: authority[key] for key in ("origin", "publicationEligible", "version", "platform", "sourceSha",
                                             "harnessSha", "archiveSha256", "ociManifestDigest")}
     stages = result["stages"] = {}
-    with nas._registry() as address:
+    preloaded = {}
+    if helper_pin:
+        preloaded, verify = _helper_receipt(scratch, helper_pin)
+        if nas._command("docker", "version", "--format", "{{.Server.Os}}/{{.Server.Arch}}", timeout=30) != PLATFORM:
+            raise RuntimeError("Preloaded helpers require a native Linux ARM64 Docker server")
+        verify(preloaded, lambda reference: nas._command(
+            "docker", "image", "inspect", "--platform", PLATFORM, reference, timeout=30,
+        ))
+        result["preloadedHelpers"] = preloaded
+        result["preloadedHelpersSha256"] = helper_pin[1]
+    with (nas._registry(preloaded_arm64=True) if preloaded else nas._registry()) as address:
         mirror = nas._mirror(address, archive, index, executable=str(client))
         env = f"EMULEBB_IMAGE={public}\n".encode("ascii")
         for lane, (script, bundle_flag, mirror_flag, source_flag) in SMOKES.items():
@@ -168,6 +194,8 @@ def _run(archive: Path, authority: dict, documents: dict[str, bytes], regctl: Pa
                            mirror_flag, mirror, source_flag, authority["sourceSha"], "--image", public,
                            "--platform", PLATFORM, "--release-version", authority["version"],
                            "--scratch-root", str(scratch), "--report-path", str(report)]
+                if lane == "gluetun" and helper_pin:
+                    command.extend(["--preloaded-helpers", *helper_pin])
                 try:
                     status = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, timeout=1800).returncode
                 except subprocess.TimeoutExpired:
@@ -186,6 +214,8 @@ def _run(archive: Path, authority: dict, documents: dict[str, bytes], regctl: Pa
                 }, report.name)
                 _same(evidence.get("composeSha256"), {name: hashlib.sha256(content).hexdigest()
                                                      for name, content in bundle_files.items()}, report.name)
+                if lane == "gluetun" and preloaded:
+                    _fields(evidence, {"preloadedHelpers": preloaded, "preloadedHelpersSha256": helper_pin[1]}, report.name)
     result["registryCleanup"] = "passed"
     _write_json(output / "local-compose-index.json", result)
     return int(not all(stage["exitCode"] == 0 and stage["reportSha256"] for stage in stages.values()))
@@ -200,6 +230,8 @@ def main() -> int:
     parser.add_argument("--compose-tar", type=Path, help="Location of the same pinned Compose tar outside the staged media.")
     parser.add_argument("--harness-tar", type=Path, help="Location of the same pinned Harness tar outside the staged media.")
     parser.add_argument("--regctl", type=Path, help="Location of the same pinned ARM64 regctl outside the staged media.")
+    parser.add_argument("--preloaded-helpers", nargs=2, metavar=("PATH", "SHA256"),
+                        help="Use independently pinned local ARM64 helper images.")
     parser.add_argument("--run", action="store_true", help="Run the two exact local smokes on native Linux ARM64 with Docker.")
     args = parser.parse_args()
     if args.run and (platform.system() != "Linux" or platform.machine() != "aarch64"):
@@ -211,11 +243,14 @@ def main() -> int:
     with TemporaryDirectory(prefix="arm64-compose-", dir=args.output.parent) as directory:
         scratch = Path(directory)
         authority, archive, documents, regctl = _verified_media(args, scratch)
+        if args.preloaded_helpers and not args.run:
+            _helper_receipt(scratch, args.preloaded_helpers)
         args.output.mkdir()
         proof = args.output / "arm64-compose-authority.json"
         _write_json(proof, authority)
         print(proof)
-        return _run(archive, authority, documents, regctl, scratch, args.output) if args.run else 0
+        return _run(archive, authority, documents, regctl, scratch, args.output,
+                    helper_pin=args.preloaded_helpers) if args.run else 0
 
 
 if __name__ == "__main__":
