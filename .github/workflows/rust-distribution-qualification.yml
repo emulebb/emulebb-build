@@ -726,7 +726,7 @@ jobs:
           {"lane":"openwrt","machine":"x86_64","runner":"ubuntu-24.04","pattern":"*linux-amd64-musl.tar.zst*"},
           {"lane":"openwrt-arm64","machine":"aarch64","runner":"ubuntu-24.04","pattern":"*linux-arm64-musl.tar.zst*"}',
           inputs.base_candidate_artifact_id == '' &&
-          ',{"lane":"fdroid","runner":"ubuntu-24.04","pattern":"*android-universal.apk*"}' || '')) }}
+          ',{"lane":"fdroid","runner":"ubuntu-24.04"}' || '')) }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: ${{ matrix.lane == 'arch-arm' && 80 || matrix.lane == 'fdroid' && 25 || 40 }}
     steps:
@@ -742,7 +742,7 @@ jobs:
           merge-multiple: true
           path: ${{ runner.temp }}/base-distribution-linux
       - name: Stage verified inputs and generate recipes
-        if: matrix.lane != 'fdroid' || !inputs.phase1_only
+        if: matrix.lane != 'fdroid'
         env:
           GH_TOKEN: ${{ github.token }}
           PATTERN: ${{ matrix.pattern }}
@@ -764,12 +764,55 @@ jobs:
           python -B - <<'PY'
           from pathlib import Path
           import os
-          from emule_workspace.rust_distribution import prepare_fdroid_candidate, prepare_musl_recipes
+          from emule_workspace.rust_distribution import prepare_musl_recipes
           root = Path(os.environ["RUNNER_TEMP"])
           args = (root, root / "distribution-input", os.environ["RELEASE_VERSION"])
           lane = os.environ["LANE"]
-          print(prepare_fdroid_candidate(*args) if lane == "fdroid" else
-                prepare_musl_recipes(*args, os.environ["MACHINE"], arch_only=lane in {"arch", "arch-arm"}))
+          print(prepare_musl_recipes(*args, os.environ["MACHINE"], arch_only=lane in {"arch", "arch-arm"}))
+          PY
+      - name: Stage disabled F-Droid metadata for the exact published APK
+        if: ${{ matrix.lane == 'fdroid' && !inputs.phase1_only }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_SOURCE: ${{ needs.select-release.outputs.source }}
+          EXPECTED_SUMS_SHA256: ${{ needs.select-release.outputs.sums_sha256 }}
+          # Production certificate pinned in the Rust release workflow.
+          SIGNER_SHA256: 9edc742d7230a714a0149c20eb2afb235b8ad5237166090f10e7ac69e2bb359f
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/distribution-input"
+          mkdir "$root"
+          tag="rust-v$RELEASE_VERSION"
+          apk="emulebb-rust-v$RELEASE_VERSION-android-universal.apk"
+          manifest="$apk.manifest.json"
+          gh api "repos/$RELEASE_REPOSITORY/releases/tags/$tag" > "$root/release.json"
+          asset_digest() {
+            jq -er --arg asset "$1" '
+              [.assets[] | select(.name == $asset and .state == "uploaded") | .digest] |
+              select(length == 1) | .[0] | select(test("^sha256:[0-9a-f]{64}$")) | sub("^sha256:"; "")
+            ' "$root/release.json"
+          }
+          APK_SHA256="$(asset_digest "$apk")"
+          MANIFEST_SHA256="$(asset_digest "$manifest")"
+          test "$(asset_digest SHA256SUMS)" = "$EXPECTED_SUMS_SHA256"
+          gh release download "$tag" --repo "$RELEASE_REPOSITORY" --dir "$root" --pattern "$manifest" --pattern SHA256SUMS
+          printf '%s  %s\n' "$EXPECTED_SUMS_SHA256" "$root/SHA256SUMS" "$MANIFEST_SHA256" "$root/$manifest" |
+            sha256sum --check --strict
+          test "$(awk -v asset="$apk" '$2 == asset {print $1}' "$root/SHA256SUMS")" = "$APK_SHA256"
+          test "$(awk -v asset="$manifest" '$2 == asset {print $1}' "$root/SHA256SUMS")" = "$MANIFEST_SHA256"
+          jq -e --arg source "$EXPECTED_SOURCE" '.buildIdentity.sourceRevision == $source' "$root/$manifest" >/dev/null
+          export APK_SHA256 MANIFEST_SHA256 APK_MANIFEST="$root/$manifest"
+          python -m pip install PyYAML==6.0.4 pydantic==2.14.3 click==8.4.1
+          python -B - <<'PY'
+          import os
+          from pathlib import Path
+          from emule_workspace.fdroid_preparation import prepare_fdroid_candidate
+
+          env = os.environ
+          print(prepare_fdroid_candidate(Path(env["RUNNER_TEMP"]), Path(env["APK_MANIFEST"]), env["RELEASE_VERSION"],
+                                         manifest_sha256=env["MANIFEST_SHA256"], apk_sha256=env["APK_SHA256"],
+                                         signer_sha256=env["SIGNER_SHA256"]))
           PY
       - name: Resolve the exact musl source and SBOM
         id: musl-source
