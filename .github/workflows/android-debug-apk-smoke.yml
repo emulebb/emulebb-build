@@ -35,6 +35,9 @@ on:
       stock_recipe_builder_sha:
         description: Exact APK Builder commit used to generate the stock F-Droid recipe
         type: string
+      stock_release_version:
+        description: Exact APK versionName from the release or unsigned comparison
+        type: string
       fdroid_recipe:
         description: Rehearse F-Droid on Ubuntu (true), Debian OCI (debian), compare APKs (compare), probe KVM (stock-probe), provision a VM (stock-box), or build in it (stock-unsigned)
         type: choice
@@ -68,6 +71,7 @@ jobs:
         env:
           RUST_SHA: ${{ inputs.rust_sha }}
           RECIPE_BUILDER_SHA: ${{ inputs.stock_recipe_builder_sha }}
+          RELEASE_VERSION: ${{ inputs.stock_release_version }}
           VERSION_CODE: ${{ inputs.native_version_code }}
           TV_DEVELOPMENT: ${{ inputs.tv_development }}
         run: |
@@ -76,6 +80,8 @@ jobs:
           test "$DEBUG_APK_REPLAY_REQUESTED" = false
           [[ "$RUST_SHA" =~ ^[0-9a-f]{40}$ ]]
           [[ "$RECIPE_BUILDER_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$RELEASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-(beta|rc)\.[0-9]+)?\.nightly\.[0-9]{8}\.g[0-9a-f]{8}$ ]]
+          test "${RELEASE_VERSION##*.g}" = "${RUST_SHA:0:8}"
           [[ "$VERSION_CODE" =~ ^[1-9][0-9]{0,9}$ ]]
           (( VERSION_CODE <= 2100000000 ))
       - name: Check KVM, disk and the distribution's Vagrant libvirt provider
@@ -233,8 +239,8 @@ jobs:
         shell: python
         env:
           RUST_SHA: ${{ inputs.rust_sha }}
+          RELEASE_VERSION: ${{ inputs.stock_release_version }}
         run: |
-          from datetime import datetime, timezone
           import json
           import os
           from pathlib import Path
@@ -253,11 +259,10 @@ jobs:
           versions["rust"] = tomllib.loads(Path("rust-toolchain.toml").read_text())["toolchain"]["channel"]
           base = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
           if (any(re.fullmatch(r"\d+\.\d+\.\d+", value) is None for value in versions.values())
-                  or re.fullmatch(r"\d+\.\d+\.\d+(?:-(?:beta|rc)\.\d+)?", base) is None):
+                  or not os.environ["RELEASE_VERSION"].startswith(base + ".nightly.")):
               raise SystemExit("Stock F-Droid requires exact numeric pinned tools and a source release version")
-          date = datetime.fromtimestamp(int(git("show", "-s", "--format=%ct")), timezone.utc).strftime("%Y%m%d")
           with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as outputs:
-              for name, value in (versions | {"version": f"{base}.nightly.{date}.g{sha[:8]}"}).items():
+              for name, value in versions.items():
                   print(f"{name}={value}", file=outputs)
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: inputs.fdroid_recipe == 'stock-unsigned'
@@ -273,7 +278,7 @@ jobs:
           RECIPE_BUILDER_SHA: ${{ inputs.stock_recipe_builder_sha }}
           RUST_SHA: ${{ inputs.rust_sha }}
           VERSION_CODE: ${{ inputs.native_version_code }}
-          RELEASE_VERSION: ${{ steps.stock_source.outputs.version }}
+          RELEASE_VERSION: ${{ inputs.stock_release_version }}
           RUST_VERSION: ${{ steps.stock_source.outputs.rust }}
           NPM_VERSION: ${{ steps.stock_source.outputs.npm }}
         run: |
