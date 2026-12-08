@@ -188,9 +188,11 @@ jobs:
           printf '%s\n' 'pycdlib==1.14.0 --hash=sha256:a905827335f0066af3fd416c5cf9b1f29dffaf4d0914b714555213d1809f38d4' > "$RUNNER_TEMP/ibm-z-requirements.txt"
           python -m pip install --require-hashes -r "$RUNNER_TEMP/ibm-z-requirements.txt"
           sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends qemu-system-misc qemu-utils
+          sudo apt-get install --yes --no-install-recommends qemu-system-s390x qemu-utils
           mkdir -p "$RUNNER_TEMP/ibm-z-replay/evidence"
+          dpkg-query -W qemu-system-s390x qemu-utils > "$RUNNER_TEMP/ibm-z-replay/evidence/qemu-packages.txt"
           qemu-system-s390x --version > "$RUNNER_TEMP/ibm-z-replay/evidence/qemu-version.txt"
+          qemu-img --version > "$RUNNER_TEMP/ibm-z-replay/evidence/qemu-img-version.txt"
       - name: Verify the exact package artifact from this run and attempt
         env:
           GH_TOKEN: ${{ github.token }}
