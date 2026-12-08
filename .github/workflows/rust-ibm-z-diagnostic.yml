@@ -231,9 +231,20 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: emulebb/emulebb-build
-          ref: ${{ fromJSON(toJSON(job)).workflow_sha }}
+          ref: ${{ github.repository == 'emulebb/emulebb-build' && github.sha || 'refs/heads/main' }}
           path: builder
+          fetch-depth: 0
           persist-credentials: false
+      - name: Select the same trusted Builder revision as the package job
+        working-directory: builder
+        env:
+          BUILDER_SHA: ${{ needs.package.outputs.builder_sha }}
+          BUILDER_WORKFLOW_SHA: ${{ fromJSON(toJSON(job)).workflow_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$BUILDER_SHA" =~ ^[0-9a-f]{40}$ && "$BUILDER_SHA" == "$BUILDER_WORKFLOW_SHA" ]]
+          git merge-base --is-ancestor "$BUILDER_SHA" HEAD
+          git checkout --detach --quiet "$BUILDER_SHA"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: emulebb/emulebb-build-tests
