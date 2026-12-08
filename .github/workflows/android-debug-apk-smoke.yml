@@ -33,9 +33,10 @@ on:
         description: Build an unsigned native APK from rust_sha using this diagnostic Android version code
         type: string
       fdroid_recipe:
-        description: Use the disabled F-Droid recipe instead of the direct native APK diagnostic
-        type: boolean
-        default: false
+        description: Rehearse the disabled F-Droid recipe on Ubuntu (true) or with fdroidserver in Debian 13 (debian)
+        type: choice
+        options: ['false', 'true', debian]
+        default: 'false'
 
 permissions:
   contents: read
@@ -47,7 +48,7 @@ env:
 jobs:
   native:
     name: Build native unsigned diagnostic APK
-    if: inputs.native_version_code != '' || inputs.fdroid_recipe
+    if: inputs.native_version_code != '' || inputs.fdroid_recipe != 'false'
     permissions:
       contents: read
     uses: ./.github/workflows/reusable-android-native-unsigned.yml
@@ -59,7 +60,7 @@ jobs:
 
   replay:
     name: Admit retained universal debug APK replay
-    if: ${{ !inputs.fdroid_recipe && inputs.native_version_code == '' && (inputs.replay_run_id != '' || inputs.replay_run_attempt != '' || inputs.replay_artifact_id != '' || inputs.replay_manifest_sha256 != '' || inputs.replay_signer_sha256 != '' || inputs.replay_workflow_sha != '') }}
+    if: inputs.fdroid_recipe == 'false' && inputs.native_version_code == '' && (inputs.replay_run_id != '' || inputs.replay_run_attempt != '' || inputs.replay_artifact_id != '' || inputs.replay_manifest_sha256 != '' || inputs.replay_signer_sha256 != '' || inputs.replay_workflow_sha != '')
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -118,7 +119,7 @@ jobs:
 
   package:
     name: Build debug APK
-    if: ${{ !inputs.fdroid_recipe && inputs.native_version_code == '' && (github.ref == 'refs/heads/main' || (inputs.tv_development && github.ref == 'refs/heads/feature/distribution-phase-1')) && inputs.replay_run_id == '' && inputs.replay_run_attempt == '' && inputs.replay_artifact_id == '' && inputs.replay_manifest_sha256 == '' && inputs.replay_signer_sha256 == '' && inputs.replay_workflow_sha == '' }}
+    if: inputs.fdroid_recipe == 'false' && inputs.native_version_code == '' && (github.ref == 'refs/heads/main' || (inputs.tv_development && github.ref == 'refs/heads/feature/distribution-phase-1')) && inputs.replay_run_id == '' && inputs.replay_run_attempt == '' && inputs.replay_artifact_id == '' && inputs.replay_manifest_sha256 == '' && inputs.replay_signer_sha256 == '' && inputs.replay_workflow_sha == ''
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     outputs:

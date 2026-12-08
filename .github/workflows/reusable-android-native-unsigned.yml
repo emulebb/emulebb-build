@@ -14,7 +14,7 @@ on:
         type: boolean
       fdroid_recipe:
         required: true
-        type: boolean
+        type: string
 
 permissions:
   contents: read
@@ -32,11 +32,13 @@ jobs:
         shell: bash
         env:
           DEBUG_REQUESTED: ${{ inputs.debug_requested }}
+          FDROID_RECIPE_MODE: ${{ inputs.fdroid_recipe }}
         run: |
           set -euo pipefail
           test "$GITHUB_REPOSITORY" = emulebb/emulebb-build
           test "$GITHUB_EVENT_NAME" = workflow_dispatch
           test "$DEBUG_REQUESTED" = false
+          case "$FDROID_RECIPE_MODE" in false|true|debian) ;; *) exit 1 ;; esac
           [[ "$RUST_SHA" =~ ^[0-9a-f]{40}$ ]]
           [[ "$VERSION_CODE" =~ ^[1-9][0-9]{0,9}$ ]]
           (( VERSION_CODE <= 2100000000 ))
@@ -132,8 +134,11 @@ jobs:
           rustup target add --toolchain "$RUST_VERSION" aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
           mkdir "$EMULEBB_WORKSPACE_OUTPUT_ROOT"
           python -B -c 'from emule_workspace.android_toolchain import fetch_tool_inputs; fetch_tool_inputs()'
+      - name: Install the F-Droid recipe YAML dependency
+        if: inputs.fdroid_recipe != 'false'
+        run: PYYAML_FORCE_LIBYAML=0 python -m pip install PyYAML==6.0.4
       - name: Install the pinned SDK for direct native assembly
-        if: ${{ !inputs.fdroid_recipe }}
+        if: inputs.fdroid_recipe == 'false'
         working-directory: repos/emulebb-build
         shell: bash
         run: |
@@ -146,7 +151,7 @@ jobs:
           export PATH="$tools/bin:$JAVA_HOME/bin:$PATH"
           python -B -m emule_workspace.android_sdk --cache "$cache" --tools "$tools"
       - name: Assemble the unsigned Android 9+ APK and source receipt
-        if: ${{ !inputs.fdroid_recipe }}
+        if: inputs.fdroid_recipe == 'false'
         working-directory: repos/emulebb-build
         shell: bash
         env:
@@ -168,7 +173,7 @@ jobs:
             --release-version "$RELEASE_VERSION" --version-code "$VERSION_CODE" \
             --output "$EMULEBB_WORKSPACE_OUTPUT_ROOT/build"
       - name: Retain the unsigned diagnostic and receipt
-        if: ${{ !inputs.fdroid_recipe }}
+        if: inputs.fdroid_recipe == 'false'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: android-native-unsigned-diagnostic-${{ github.run_attempt }}
@@ -179,7 +184,7 @@ jobs:
           compression-level: 0
           retention-days: 14
       - name: Retain failed assembly diagnostics
-        if: failure() && !inputs.fdroid_recipe && env.EMULEBB_WORKSPACE_OUTPUT_ROOT != ''
+        if: failure() && inputs.fdroid_recipe == 'false' && env.EMULEBB_WORKSPACE_OUTPUT_ROOT != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: android-native-unsigned-diagnostic-failure-${{ github.run_attempt }}
@@ -189,7 +194,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
       - name: Rehearse the disabled F-Droid metadata commands on Ubuntu
-        if: inputs.fdroid_recipe
+        if: inputs.fdroid_recipe == 'true'
         working-directory: repos/emulebb-build
         shell: bash
         env:
@@ -198,7 +203,6 @@ jobs:
           RELEASE_VERSION: ${{ steps.source.outputs.version }}
         run: |
           set -euo pipefail
-          PYYAML_FORCE_LIBYAML=0 python -m pip install PyYAML==6.0.4
           export FDROID_EMULEBB_ANDROID_CACHE="$EMULEBB_WORKSPACE_OUTPUT_ROOT/cache/android-tool-inputs"
           FDROID_EMULEBB_RUST_TOOLCHAIN="$(rustc "+$RUST_VERSION" --print sysroot)"
           export FDROID_EMULEBB_RUST_TOOLCHAIN
@@ -258,11 +262,57 @@ jobs:
           }, indent=2) + "\n", encoding="utf-8")
           PY
       - name: Retain the hosted F-Droid recipe, unsigned APK and receipt
-        if: ${{ !cancelled() && inputs.fdroid_recipe && env.EMULEBB_WORKSPACE_OUTPUT_ROOT != '' }}
+        if: ${{ !cancelled() && inputs.fdroid_recipe == 'true' && env.EMULEBB_WORKSPACE_OUTPUT_ROOT != '' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: android-fdroid-recipe-rehearsal-${{ github.run_attempt }}
           path: ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/fdroid-rehearsal/
+          if-no-files-found: ignore
+          compression-level: 0
+          retention-days: 14
+      - name: Run F-Droid source and APK scans in Debian 13 OCI
+        if: inputs.fdroid_recipe == 'debian'
+        working-directory: repos/emulebb-build
+        shell: bash
+        env:
+          BUILDER_SHA: ${{ github.sha }}
+          RUST_VERSION: ${{ steps.source.outputs.rust }}
+          RELEASE_VERSION: ${{ steps.source.outputs.version }}
+        run: |
+          set -euo pipefail
+          work="$EMULEBB_WORKSPACE_OUTPUT_ROOT/debian"
+          cache="$EMULEBB_WORKSPACE_OUTPUT_ROOT/cache/android-tool-inputs"
+          mkdir -p "$work/home" "$work/scratch"
+          python_prefix="$(python -c 'import sys; print(sys.base_prefix)')"
+          node_executable="$(node -p 'process.execPath')"
+          node_prefix="${node_executable%/bin/node}"
+          npm_executable="$(command -v npm)"
+          [[ "$npm_executable" == "$node_prefix"/bin/npm ]]
+          rust_sysroot="$(rustc "+$RUST_VERSION" --print sysroot)"
+          image="emulebb-fdroid-debian-oci:$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          docker build --platform linux/amd64 --tag "$image" - \
+            < emule_workspace/release_assets/android/Dockerfile.fdroid-debian
+          docker run --rm --platform linux/amd64 --user "$(id -u):$(id -g)" \
+            --cap-drop ALL --security-opt no-new-privileges \
+            --workdir "$PWD" --env HOME=/rehearsal/home --env TMPDIR=/rehearsal/scratch \
+            --env USER=fdroid --env GIT_OPTIONAL_LOCKS=0 --env EMULEBB_WORKSPACE_ROOT \
+            --env "PATH=$python_prefix/bin:$node_prefix/bin:/usr/local/bin:/usr/bin:/bin" \
+            --mount "type=bind,source=$GITHUB_WORKSPACE,target=$GITHUB_WORKSPACE,readonly" \
+            --mount "type=bind,source=$python_prefix,target=$python_prefix,readonly" \
+            --mount "type=bind,source=$node_prefix,target=$node_prefix,readonly" \
+            --mount "type=bind,source=$rust_sysroot,target=/toolchain,readonly" \
+            --mount "type=bind,source=$cache,target=/android-cache,readonly" \
+            --mount "type=bind,source=$work,target=/rehearsal" \
+            "$image" python -B -m emule_workspace.android_fdroid_debian \
+            --source ../emulebb-rust --rust-sha "$RUST_SHA" --builder-sha "$BUILDER_SHA" \
+            --version "$RELEASE_VERSION" --version-code "$VERSION_CODE" --output /rehearsal \
+            --tool-cache /android-cache --rust-toolchain /toolchain
+      - name: Retain the Debian OCI F-Droid recipe, logs, APK and receipt
+        if: ${{ !cancelled() && inputs.fdroid_recipe == 'debian' && env.EMULEBB_WORKSPACE_OUTPUT_ROOT != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-fdroid-debian-oci-${{ github.run_attempt }}
+          path: ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/debian/fdroid-debian-evidence/
           if-no-files-found: ignore
           compression-level: 0
           retention-days: 14
