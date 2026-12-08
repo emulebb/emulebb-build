@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       release_version:
-        description: Exact published Android 9+ Nightly version from the fixed-path APK producer
+        description: Exact published Android 9+ Nightly version from the qualified APK producer
         required: true
         type: string
 
@@ -17,7 +17,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
-      APK_BUILDER_SHA: 75b7a112c5ca26f1948552c6a420c414cac3a798
+      APK_BUILDER_SHA: 341a5f6f69fd511d3b070df1eac7112ba6e637b8
       APK_SIGNER_SHA256: 9edc742d7230a714a0149c20eb2afb235b8ad5237166090f10e7ac69e2bb359f
       EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
       EMULEBB_RUST_REPO: ${{ github.workspace }}/repos/emulebb-rust
@@ -96,7 +96,7 @@ jobs:
           pins = {name: record.get("source", {}).get(key, {}).get("commit", "") for name, key in materials.items()}
           if (any(re.fullmatch(r"[0-9a-f]{40}", value) is None for value in pins.values())
                   or pins["rust"] != source or pins["builder"] != env["APK_BUILDER_SHA"]):
-              raise SystemExit("This repeat requires a published APK from the fixed-path Builder pin")
+              raise SystemExit("This repeat requires a published APK from the qualified Builder pin")
           code = record.get("versionCode")
           if type(code) is not int or not 1 <= code <= 2_100_000_000:
               raise SystemExit("Published APK lacks a valid version code")
