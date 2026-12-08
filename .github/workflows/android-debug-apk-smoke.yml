@@ -33,9 +33,9 @@ on:
         description: Build an unsigned native APK from rust_sha using this diagnostic Android version code
         type: string
       fdroid_recipe:
-        description: Rehearse the F-Droid recipe (true), scan in Debian 13 (debian), compare APKs (compare), probe KVM (stock-probe), or provision the stock box (stock-box)
+        description: Rehearse F-Droid on Ubuntu (true), Debian OCI (debian), compare APKs (compare), probe KVM (stock-probe), provision a VM (stock-box), or build in it (stock-unsigned)
         type: choice
-        options: ['false', 'true', debian, compare, stock-probe, stock-box]
+        options: ['false', 'true', debian, compare, stock-probe, stock-box, stock-unsigned]
         default: 'false'
 
 permissions:
@@ -47,17 +47,32 @@ env:
 
 jobs:
   stock-buildserver-probe:
-    name: ${{ inputs.fdroid_recipe == 'stock-box' && 'Provision stock F-Droid VM box' || 'Check stock F-Droid VM prerequisites' }}
-    if: ${{ github.repository == 'emulebb/emulebb-build' && (inputs.fdroid_recipe == 'stock-probe' || inputs.fdroid_recipe == 'stock-box') }}
+    name: ${{ inputs.fdroid_recipe == 'stock-unsigned' && 'Build and scan on stock F-Droid VM' || inputs.fdroid_recipe == 'stock-box' && 'Provision stock F-Droid VM box' || 'Check stock F-Droid VM prerequisites' }}
+    if: ${{ github.repository == 'emulebb/emulebb-build' && contains(fromJSON('["stock-probe","stock-box","stock-unsigned"]'), inputs.fdroid_recipe) }}
     # WHY: Noble dropped the distribution Vagrant and libvirt plugin packages.
     runs-on: ubuntu-22.04
-    timeout-minutes: ${{ inputs.fdroid_recipe == 'stock-box' && 120 || 15 }}
-    permissions: {}
+    timeout-minutes: ${{ inputs.fdroid_recipe == 'stock-unsigned' && 245 || inputs.fdroid_recipe == 'stock-box' && 120 || 15 }}
+    permissions:
+      contents: read
     env:
       FDROID_UPSTREAM_SHA: e9dcaa11bccec6c0376563055756f7d96eb45ce5
       FDROID_BASE_BOX: debian/trixie64
       FDROID_BASE_BOX_VERSION: '13.20260519.1'
     steps:
+      - name: Admit the exact stock unsigned APK input
+        if: inputs.fdroid_recipe == 'stock-unsigned'
+        shell: bash
+        env:
+          RUST_SHA: ${{ inputs.rust_sha }}
+          VERSION_CODE: ${{ inputs.native_version_code }}
+          TV_DEVELOPMENT: ${{ inputs.tv_development }}
+        run: |
+          set -euo pipefail
+          test "$TV_DEVELOPMENT" = false
+          test "$DEBUG_APK_REPLAY_REQUESTED" = false
+          [[ "$RUST_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$VERSION_CODE" =~ ^[1-9][0-9]{0,9}$ ]]
+          (( VERSION_CODE <= 2100000000 ))
       - name: Check KVM, disk and the distribution's Vagrant libvirt provider
         shell: bash
         run: |
@@ -80,7 +95,7 @@ jobs:
           df -h "$RUNNER_TEMP" /var/lib/libvirt
       - name: Provision the stock checksummed Trixie libvirt box
         id: stock_box
-        if: inputs.fdroid_recipe == 'stock-box'
+        if: inputs.fdroid_recipe == 'stock-box' || inputs.fdroid_recipe == 'stock-unsigned'
         timeout-minutes: 100
         shell: bash
         run: |
@@ -136,7 +151,7 @@ jobs:
           test -s "$VAGRANT_HOME/boxes/buildserver/0/libvirt/box.img"
           df -h "$RUNNER_TEMP" /var/lib/libvirt | tee "$evidence/disk-after.txt"
       - name: Record stock F-Droid box outcome
-        if: ${{ !cancelled() && inputs.fdroid_recipe == 'stock-box' }}
+        if: ${{ !cancelled() && (inputs.fdroid_recipe == 'stock-box' || inputs.fdroid_recipe == 'stock-unsigned') }}
         shell: bash
         env:
           STOCK_OUTCOME: ${{ steps.stock_box.outcome }}
@@ -160,17 +175,137 @@ jobs:
               appBuild:"not-run", sourceScan:"not-run", binaryScan:"not-run", publicationEligible:false}' \
             > "$evidence/box.json"
       - name: Retain stock box provisioning evidence
-        if: ${{ !cancelled() && inputs.fdroid_recipe == 'stock-box' }}
+        if: ${{ !cancelled() && (inputs.fdroid_recipe == 'stock-box' || inputs.fdroid_recipe == 'stock-unsigned') }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: android-fdroid-stock-box-${{ github.run_attempt }}
           path: ${{ runner.temp }}/fdroid-stock-box/evidence/
           if-no-files-found: error
           retention-days: 14
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: inputs.fdroid_recipe == 'stock-unsigned'
+        with:
+          ref: ${{ github.sha }}
+          path: repos/emulebb-build
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: inputs.fdroid_recipe == 'stock-unsigned'
+        with:
+          repository: emulebb/emulebb-rust
+          ref: ${{ inputs.rust_sha }}
+          path: repos/emulebb-rust
+          persist-credentials: false
+      - name: Select the exact recipe Python on Jammy
+        id: stock_python
+        if: inputs.fdroid_recipe == 'stock-unsigned'
+        working-directory: repos/emulebb-rust
+        shell: python
+        run: |
+          import json
+          import os
+          from pathlib import Path
+          import re
+
+          version = json.loads(Path("tools/ci-toolchain.json").read_bytes())["python"]
+          if re.fullmatch(r"\d+\.\d+\.\d+", version) is None:
+              raise SystemExit("Stock F-Droid requires an exact Python version")
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as outputs:
+              print(f"version={version}", file=outputs)
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: inputs.fdroid_recipe == 'stock-unsigned'
+        with:
+          python-version: ${{ steps.stock_python.outputs.version }}
+      - name: Read the exact Rust source's pinned guest runtimes
+        id: stock_source
+        if: inputs.fdroid_recipe == 'stock-unsigned'
+        working-directory: repos/emulebb-rust
+        shell: python
+        env:
+          RUST_SHA: ${{ inputs.rust_sha }}
+        run: |
+          from datetime import datetime, timezone
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import subprocess
+          import tomllib
+
+          def git(*args):
+              return subprocess.check_output(["git", *args], text=True).strip()
+
+          sha = os.environ["RUST_SHA"]
+          if git("rev-parse", "HEAD") != sha:
+              raise SystemExit("Rust checkout differs from the stock F-Droid source pin")
+          ci = json.loads(Path("tools/ci-toolchain.json").read_bytes())
+          versions = {name: ci[name] for name in ("node", "npm")}
+          versions["rust"] = tomllib.loads(Path("rust-toolchain.toml").read_text())["toolchain"]["channel"]
+          base = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
+          if (any(re.fullmatch(r"\d+\.\d+\.\d+", value) is None for value in versions.values())
+                  or re.fullmatch(r"\d+\.\d+\.\d+(?:-(?:beta|rc)\.\d+)?", base) is None):
+              raise SystemExit("Stock F-Droid requires exact numeric pinned tools and a source release version")
+          date = datetime.fromtimestamp(int(git("show", "-s", "--format=%ct")), timezone.utc).strftime("%Y%m%d")
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as outputs:
+              for name, value in (versions | {"version": f"{base}.nightly.{date}.g{sha[:8]}"}).items():
+                  print(f"{name}={value}", file=outputs)
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: inputs.fdroid_recipe == 'stock-unsigned'
+        with:
+          node-version: ${{ steps.stock_source.outputs.node }}
+          package-manager-cache: false
+      - name: Stage the pinned Android recipe inputs and run the stock build and scans
+        if: inputs.fdroid_recipe == 'stock-unsigned'
+        working-directory: repos/emulebb-build
+        timeout-minutes: 125
+        shell: bash
+        env:
+          BUILDER_SHA: ${{ github.sha }}
+          RUST_SHA: ${{ inputs.rust_sha }}
+          VERSION_CODE: ${{ inputs.native_version_code }}
+          RELEASE_VERSION: ${{ steps.stock_source.outputs.version }}
+          RUST_VERSION: ${{ steps.stock_source.outputs.rust }}
+          NPM_VERSION: ${{ steps.stock_source.outputs.npm }}
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/fdroid-stock-box"
+          mkdir -p "$work/unsigned-evidence"
+          exec > >(tee "$work/unsigned-evidence/controller.log") 2>&1
+          python -m pip install click==8.4.1 pydantic==2.14.3
+          PYYAML_FORCE_LIBYAML=0 python -m pip install PyYAML==6.0.4
+          npm install --global "npm@$NPM_VERSION"
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup target add --toolchain "$RUST_VERSION" aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+          command -v rsync
+          "$work/venv/bin/python" -B -c 'import paramiko'
+          python -B -m emule_workspace.android_toolchain --output-root "$work"
+          sysroot="$(rustc "+$RUST_VERSION" --print sysroot)"
+          python -B -m emule_workspace.android_fdroid_stock --work "$work" --source ../emulebb-rust \
+            --rust-sha "$RUST_SHA" --builder-sha "$BUILDER_SHA" --fdroid-sha "$FDROID_UPSTREAM_SHA" \
+            --version "$RELEASE_VERSION" --version-code "$VERSION_CODE" \
+            --tool-cache "$work/cache/android-tool-inputs" --rust-toolchain "$sysroot"
+      - name: Retain stock unsigned recipe, receipt and logs
+        if: ${{ !cancelled() && inputs.fdroid_recipe == 'stock-unsigned' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-fdroid-stock-unsigned-evidence-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/fdroid-stock-box/unsigned-evidence/
+            !${{ runner.temp }}/fdroid-stock-box/unsigned-evidence/*.apk
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Retain the independently verified unsigned APK
+        if: inputs.fdroid_recipe == 'stock-unsigned'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-fdroid-stock-unsigned-apk-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/fdroid-stock-box/unsigned-evidence/*.apk
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
 
   native:
     name: Build native unsigned diagnostic APK
-    if: inputs.fdroid_recipe != 'stock-probe' && inputs.fdroid_recipe != 'stock-box' && (inputs.native_version_code != '' || inputs.fdroid_recipe != 'false')
+    if: inputs.fdroid_recipe != 'stock-probe' && inputs.fdroid_recipe != 'stock-box' && inputs.fdroid_recipe != 'stock-unsigned' && (inputs.native_version_code != '' || inputs.fdroid_recipe != 'false')
     permissions:
       contents: read
     uses: ./.github/workflows/reusable-android-native-unsigned.yml
