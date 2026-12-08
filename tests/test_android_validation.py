@@ -94,12 +94,41 @@ def test_rust_and_native_compilers_share_api_floor_without_parent_environment_ch
     before = os.environ.copy()
     values = android.compiler_environment(abi)
     compiler = next(value for key, value in values.items() if key.startswith("CARGO_TARGET_"))
+    version = android.tool_inputs()["assets"]["ndk"]["version"]
+    assert compiler.startswith(f"/opt/android-tools/sdk/ndk/{version}/toolchains/llvm/prebuilt/linux-x86_64/bin/")
     assert compiler.endswith(android.TARGETS[abi][0] + "28-clang")
     assert next(value for key, value in values.items() if key.startswith("CC_")) == compiler
     assert next(value for key, value in values.items() if key.startswith("CXX_")) == compiler + "++"
     assert "16384" in values["RUSTFLAGS"]
     assert not {"EMULEBB_WORKSPACE_ROOT", "EMULEBB_WORKSPACE_OUTPUT_ROOT", "CARGO_TARGET_DIR", "X_LOCAL_IP"} & values.keys()
     assert os.environ == before
+
+
+@pytest.mark.parametrize("root_option", ["sdk_root", "ndk_root"])
+def test_android_compiler_uses_alternate_linux_toolchain_root(root_option):
+    root = "/srv/fdroid/android"
+    version = android.tool_inputs()["assets"]["ndk"]["version"]
+    ndk = f"{root}/ndk/{version}" if root_option == "sdk_root" else root
+    tools = f"{ndk}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+    clang = tools + "/armv7a-linux-androideabi28-clang"
+    assert android.compiler_environment("armeabi-v7a", **{root_option: root}) == {
+        "CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER": clang,
+        "CC_armv7_linux_androideabi": clang,
+        "CXX_armv7_linux_androideabi": clang + "++",
+        "AR_armv7_linux_androideabi": tools + "/llvm-ar",
+        "RANLIB_armv7_linux_androideabi": tools + "/llvm-ranlib",
+        "RUSTFLAGS": "-C link-arg=-Wl,-z,max-page-size=4096",
+    }
+
+
+@pytest.mark.parametrize("roots", [
+    {"sdk_root": "/sdk", "ndk_root": "/ndk"},
+    {"sdk_root": "relative-sdk"},
+    {"ndk_root": "relative-ndk"},
+])
+def test_android_compiler_rejects_ambiguous_or_relative_roots(roots):
+    with pytest.raises(ValueError, match="either|absolute Linux path"):
+        android.compiler_environment("arm64-v8a", **roots)
 
 
 def test_unsupported_android_abi_is_rejected():

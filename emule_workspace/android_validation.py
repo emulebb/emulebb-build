@@ -6,7 +6,7 @@ Runtime qualification belongs to the Android package/emulator harness.
 from __future__ import annotations
 
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shutil
 import struct
@@ -86,20 +86,33 @@ def _runtime_dependencies(docker, base: list[str], image: str, output: Path,
     return result
 
 
-def compiler_environment(abi: str, *, min_api: int = MIN_API) -> dict[str, str]:
-    """Use the NDK's API-specific compiler drivers for Rust and native C/C++."""
+def compiler_environment(
+    abi: str, *, min_api: int = MIN_API, sdk_root: str | PurePosixPath | None = None,
+    ndk_root: str | PurePosixPath | None = None,
+) -> dict[str, str]:
+    """Select API-specific NDK drivers in the container or an explicit Linux toolchain."""
     if min_api not in {MIN_API, 31} or abi not in ELF_TARGETS or (abi == X86_ABI and min_api != MIN_API):
         raise ValueError("Unsupported Android ABI or minimum compiler API")
+    if sdk_root is not None and ndk_root is not None:
+        raise ValueError("Specify either the Android SDK root or the Android NDK root")
+    # WHY: the selected roots refer to Linux even when Windows drives the container build.
+    if ndk_root is None:
+        sdk = PurePosixPath("/opt/android-tools/sdk" if sdk_root is None else sdk_root)
+        version = tool_inputs()["assets"]["ndk"]["version"]
+        ndk = sdk / "ndk" / version
+    else:
+        ndk = PurePosixPath(ndk_root)
+    if not ndk.is_absolute():
+        raise ValueError("Android toolchain root must be an absolute Linux path")
     target, _machine = ELF_TARGETS[abi]
     driver = ARMV7_CLANG_TARGET if abi == ARMV7_ABI else target
     page_size = PAGE_SIZE_32 if abi in TARGETS_32 else PAGE_SIZE
-    version = tool_inputs()["assets"]["ndk"]["version"]
-    compiler = f"/opt/android-tools/sdk/ndk/{version}/toolchains/llvm/prebuilt/linux-x86_64/bin/"
+    compiler = ndk / "toolchains/llvm/prebuilt/linux-x86_64/bin"
     key = target.replace("-", "_")
-    clang = compiler + driver + str(min_api) + "-clang"
+    clang = str(compiler / f"{driver}{min_api}-clang")
     return {f"CARGO_TARGET_{key.upper()}_LINKER": clang,
             f"CC_{key}": clang, f"CXX_{key}": clang + "++",
-            f"AR_{key}": compiler + "llvm-ar", f"RANLIB_{key}": compiler + "llvm-ranlib",
+            f"AR_{key}": str(compiler / "llvm-ar"), f"RANLIB_{key}": str(compiler / "llvm-ranlib"),
             "RUSTFLAGS": f"-C link-arg=-Wl,-z,max-page-size={page_size}"}
 
 
