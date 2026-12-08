@@ -14,7 +14,8 @@ from emule_workspace import release, rust_distribution
 VERSION = "0.1.0-beta.3.nightly.20261129.gabcdef1"
 
 
-def test_catalog_candidates_use_exact_asset_identity(tmp_path, monkeypatch):
+@pytest.fixture
+def windows_assets(tmp_path, monkeypatch):
     assets = tmp_path / "inputs"
     assets.mkdir()
     for arch, name in (("x64", "x64"), ("arm64", "ARM64")):
@@ -26,9 +27,13 @@ def test_catalog_candidates_use_exact_asset_identity(tmp_path, monkeypatch):
             "source": {"emulebbRust": {"commit": "a" * 40}},
         }), encoding="utf-8")
     monkeypatch.setattr(release, "_assert_emulebb_rust_package_contents", lambda *_: None)
+    return assets
+
+
+def test_catalog_candidates_use_exact_asset_identity(tmp_path, monkeypatch, windows_assets):
     monkeypatch.setattr(rust_distribution.shutil, "which", lambda _: None)
 
-    folder = rust_distribution.prepare_windows_catalogs(SimpleNamespace(output_root=tmp_path), assets, VERSION)
+    folder = rust_distribution.prepare_windows_catalogs(SimpleNamespace(output_root=tmp_path), windows_assets, VERSION)
 
     installer = yaml.safe_load(next((folder / "winget").glob("*.installer.yaml")).read_text())
     assert [entry["Architecture"] for entry in installer["Installers"]] == ["x64", "arm64"]
@@ -49,9 +54,62 @@ def test_catalog_candidates_use_exact_asset_identity(tmp_path, monkeypatch):
     assert scoop["architecture"]["arm64"]["hash"] == hashlib.sha256(b"arm64").hexdigest()
     assert scoop["extract_dir"] == "emulebb-rust"
     assert "persist" not in scoop
+    report = json.loads((folder / "candidate.json").read_text())
+    assert report["sourceSha"] == "a" * 40 and report["chocolateyPacked"] is False and report["chocolatey"] is None
+    asset = windows_assets / f"emulebb-rust-v{VERSION}-windows-arm64.zip"
     asset.write_bytes(b"changed")
     with pytest.raises(ValueError, match="manifest differs"):
-        rust_distribution.prepare_windows_catalogs(SimpleNamespace(output_root=tmp_path), assets, VERSION)
+        rust_distribution.prepare_windows_catalogs(SimpleNamespace(output_root=tmp_path), windows_assets, VERSION)
+
+
+@pytest.mark.parametrize(("fault", "error"), [
+    (None, None),
+    ("missing", "exact selected nupkg"),
+    ("recipe", "install recipe differs"),
+    ("nuspec", "nuspec differs"),
+    ("duplicate", "unique recipe"),
+    ("payload", "unexpected NuGet package layout"),
+])
+def test_chocolatey_pack_readback_locks_the_recipe_and_exact_candidate(
+        tmp_path, monkeypatch, windows_assets, fault, error):
+    monkeypatch.setattr(rust_distribution.shutil, "which", lambda _: "choco")
+    name = f"emulebb-rust.{VERSION}.nupkg"
+
+    def pack(command, **kwargs):
+        folder = kwargs["cwd"]
+        assert command == ["choco", "pack", "emulebb-rust.nuspec", "--output-directory", str(folder)]
+        if fault == "missing":
+            return
+        nuspec = (folder / "emulebb-rust.nuspec").read_text()
+        # Chocolatey pack rewrites the namespace and fills this unset default.
+        nuspec = nuspec.replace("/2015/06/nuspec.xsd", "/2011/10/nuspec.xsd").replace(
+            "  </metadata>", "    <requireLicenseAcceptance>false</requireLicenseAcceptance>\n  </metadata>",
+        )
+        recipe = (folder / "tools/chocolateyinstall.ps1").read_bytes()
+        with zipfile.ZipFile(folder / name, "w") as package:
+            package.writestr("_rels/.rels", "<Relationships/>")
+            package.writestr("[Content_Types].xml", "<Types/>")
+            package.writestr("package/services/metadata/core-properties/mock.psmdcp", "<coreProperties/>")
+            package.writestr("emulebb-rust.nuspec", nuspec.replace(VERSION, "0.0.0") if fault == "nuspec" else nuspec)
+            package.writestr("tools/chocolateyinstall.ps1", recipe + b"\n# changed" if fault == "recipe" else recipe)
+            if fault == "duplicate":
+                package.writestr("tools/ChocolateyInstall.ps1", recipe)
+            if fault == "payload":
+                package.writestr("tools/unexpected.exe", b"unexpected")
+
+    monkeypatch.setattr(rust_distribution.subprocess, "run", pack)
+    layout = SimpleNamespace(output_root=tmp_path)
+    if error is not None:
+        with pytest.raises(ValueError, match=error):
+            rust_distribution.prepare_windows_catalogs(layout, windows_assets, VERSION)
+        assert not list(tmp_path.rglob("candidate.json"))
+    else:
+        folder = rust_distribution.prepare_windows_catalogs(layout, windows_assets, VERSION)
+        package = folder / "chocolatey" / name
+        report = json.loads((folder / "candidate.json").read_text())
+        assert report["status"] == "candidate" and report["chocolateyPacked"] is True
+        assert report["chocolatey"] == {"name": name, "sizeBytes": package.stat().st_size,
+                                        "sha256": hashlib.sha256(package.read_bytes()).hexdigest()}
 
 
 def test_linux_candidate_versions_and_nas_digest(tmp_path):

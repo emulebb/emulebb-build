@@ -14,6 +14,7 @@ import tempfile
 import zipfile
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
+from xml.etree import ElementTree
 
 import yaml
 
@@ -143,6 +144,45 @@ Write-Host 'Start with emulebb-rust --profile "$env:LOCALAPPDATA\\eMuleBB\\Rust"
 """, encoding="utf-8", newline="\n")
 
 
+def _chocolatey_metadata(document: bytes) -> dict[str, str]:
+    metadata = ElementTree.fromstring(document).find("{*}metadata")
+    if metadata is None:
+        raise ValueError("Chocolatey nuspec metadata is missing.")
+    entries = {entry.tag.rsplit("}", 1)[-1]: entry.text or "" for entry in metadata}
+    if len(entries) != len(metadata) or any(len(entry) or entry.attrib for entry in metadata):
+        raise ValueError("Chocolatey nuspec metadata differs from the generated recipe.")
+    return entries
+
+
+def _read_chocolatey_candidate(directory: Path, version: str) -> dict[str, str | int]:
+    """Bind the packed NuGet archive to the generated, source-selected recipe."""
+    package = directory / f"emulebb-rust.{version}.nupkg"
+    if list(directory.glob("*.nupkg")) != [package] or package.is_symlink() or not package.is_file():
+        raise ValueError("Chocolatey packing must produce the exact selected nupkg.")
+    nuspec = "emulebb-rust.nuspec"
+    recipe = "tools/chocolateyinstall.ps1"
+    expected_recipe = (directory / recipe).read_bytes()
+    expected_metadata = _chocolatey_metadata((directory / nuspec).read_bytes())
+    # NuGet adds this false default and rewrites the namespace and element order.
+    expected_metadata.setdefault("requireLicenseAcceptance", "false")
+    with zipfile.ZipFile(package) as packed:
+        members = packed.namelist()
+        required = {recipe, nuspec, "_rels/.rels", "[Content_Types].xml"}
+        if len({name.casefold() for name in members}) != len(members) or not required.issubset(members):
+            raise ValueError("Chocolatey nupkg requires unique recipe and NuGet metadata entries.")
+        extras = set(members) - required
+        if len(extras) != 1 or re.fullmatch(
+            r"package/services/metadata/core-properties/[A-Za-z0-9._-]+\.psmdcp", next(iter(extras)),
+        ) is None:
+            raise ValueError("Chocolatey nupkg has an unexpected NuGet package layout.")
+        if packed.getinfo(recipe).file_size != len(expected_recipe) or packed.read(recipe) != expected_recipe:
+            raise ValueError("Packed Chocolatey install recipe differs from the generated release recipe.")
+        if (packed.getinfo(nuspec).file_size > 16384
+                or _chocolatey_metadata(packed.read(nuspec)) != expected_metadata):
+            raise ValueError("Packed Chocolatey nuspec differs from the generated package metadata.")
+    return {"name": package.name, "sha256": _sha256(package), "sizeBytes": package.stat().st_size}
+
+
 def prepare_windows_catalogs(layout, release_dir: Path, version: str) -> Path:
     """Write local manifests for a single exact release. Catalog publication is separate."""
     release_dir = release_dir.resolve(strict=True)
@@ -152,12 +192,14 @@ def prepare_windows_catalogs(layout, release_dir: Path, version: str) -> Path:
     _winget(destination / "winget", version, payloads)
     chocolatey = destination / "chocolatey"
     _chocolatey(chocolatey, version, payloads)
+    chocolatey_candidate = None
     if packer := shutil.which("choco"):
         subprocess.run([packer, "pack", "emulebb-rust.nuspec", "--output-directory", str(chocolatey)],
                        cwd=chocolatey, check=True, timeout=120)
+        chocolatey_candidate = _read_chocolatey_candidate(chocolatey, version)
     (destination / "candidate.json").write_text(json.dumps({
-        "version": version, "status": "candidate", "payloads": payloads,
-        "chocolateyPacked": bool(packer),
+        "version": version, "status": "candidate", "sourceSha": payloads[0]["source"], "payloads": payloads,
+        "chocolateyPacked": chocolatey_candidate is not None, "chocolatey": chocolatey_candidate,
     }, indent=2) + "\n", encoding="utf-8")
     return destination
 
