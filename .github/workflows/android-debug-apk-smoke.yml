@@ -33,9 +33,9 @@ on:
         description: Build an unsigned native APK from rust_sha using this diagnostic Android version code
         type: string
       fdroid_recipe:
-        description: Rehearse the F-Droid recipe (true), scan in Debian 13 (debian), compare unsigned APKs (compare), or check stock VM prerequisites (stock-probe)
+        description: Rehearse the F-Droid recipe (true), scan in Debian 13 (debian), compare APKs (compare), probe KVM (stock-probe), or provision the stock box (stock-box)
         type: choice
-        options: ['false', 'true', debian, compare, stock-probe]
+        options: ['false', 'true', debian, compare, stock-probe, stock-box]
         default: 'false'
 
 permissions:
@@ -47,12 +47,16 @@ env:
 
 jobs:
   stock-buildserver-probe:
-    name: Check stock F-Droid VM prerequisites
-    if: ${{ github.repository == 'emulebb/emulebb-build' && inputs.fdroid_recipe == 'stock-probe' }}
+    name: ${{ inputs.fdroid_recipe == 'stock-box' && 'Provision stock F-Droid VM box' || 'Check stock F-Droid VM prerequisites' }}
+    if: ${{ github.repository == 'emulebb/emulebb-build' && (inputs.fdroid_recipe == 'stock-probe' || inputs.fdroid_recipe == 'stock-box') }}
     # WHY: Noble dropped the distribution Vagrant and libvirt plugin packages.
     runs-on: ubuntu-22.04
-    timeout-minutes: 15
+    timeout-minutes: ${{ inputs.fdroid_recipe == 'stock-box' && 120 || 15 }}
     permissions: {}
+    env:
+      FDROID_UPSTREAM_SHA: e9dcaa11bccec6c0376563055756f7d96eb45ce5
+      FDROID_BASE_BOX: debian/trixie64
+      FDROID_BASE_BOX_VERSION: '13.20260519.1'
     steps:
       - name: Check KVM, disk and the distribution's Vagrant libvirt provider
         shell: bash
@@ -74,10 +78,81 @@ jobs:
             | timeout 30 qemu-system-x86_64 -machine accel=kvm -m 128 -display none -nodefaults -S -qmp stdio \
             | jq -e -s 'any(.[]; .return.enabled == true and .return.present == true)'
           df -h "$RUNNER_TEMP" /var/lib/libvirt
+      - name: Provision the stock checksummed Trixie libvirt box
+        id: stock_box
+        if: inputs.fdroid_recipe == 'stock-box'
+        timeout-minutes: 100
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/fdroid-stock-box"
+          evidence="$work/evidence"
+          mkdir -p "$evidence"
+          exec > >(tee "$evidence/provision.log") 2>&1
+          sudo apt-get install -y --no-install-recommends qemu-utils python3-libvirt python3-venv
+
+          git init -q "$work/fdroidserver"
+          cd "$work/fdroidserver"
+          git fetch --depth 1 https://gitlab.com/fdroid/fdroidserver.git "$FDROID_UPSTREAM_SHA"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$FDROID_UPSTREAM_SHA"
+          # Use the upstream host Python dependencies and Jammy's libvirt binding.
+          export FDROID_STOCK_VENV="$work/venv"
+          /usr/bin/python3 -m venv --system-site-packages "$FDROID_STOCK_VENV"
+          "$FDROID_STOCK_VENV/bin/python" -m pip install .
+          printf '%s\n' 'vm_provider: libvirt' 'hwvirtex: "on"' > buildserver/Vagrantfile.yaml
+          export VAGRANT_HOME="$work/vagrant"
+          export VAGRANT_DEFAULT_PROVIDER=libvirt
+          vagrant plugin list | grep -E '^vagrant-libvirt[[:space:]]'
+
+          # The stock libvirt procedure requires the non-root Vagrant user to
+          # read the image during packaging. Use its ownership on this runner.
+          printf 'user = "%s"\ngroup = "libvirt"\ndynamic_ownership = 1\n' "$(id -un)" \
+            | sudo tee -a /etc/libvirt/qemu.conf >/dev/null
+          sudo systemctl restart libvirtd
+          "$FDROID_STOCK_VENV/bin/python" -B -c 'import fdroidserver.vmtools, libvirt, vagrant, yaml'
+          export PATH="$FDROID_STOCK_VENV/bin:/usr/bin:/bin"
+          sg libvirt -c './makebuildserver --verbose'
+          test -z "$(git status --porcelain --untracked-files=no)"
+
+          vagrant box list | tee "$evidence/vagrant-boxes.txt"
+          awk '$1 == "buildserver" && $2 == "(libvirt," && $3 == "0)" {found=1} END {exit !found}' \
+            "$evidence/vagrant-boxes.txt"
+          awk -v box="$FDROID_BASE_BOX" -v version="$FDROID_BASE_BOX_VERSION)" \
+            '$1 == box && $2 == "(libvirt," && $3 == version {found=1} END {exit !found}' "$evidence/vagrant-boxes.txt"
+          test -s "$VAGRANT_HOME/boxes/buildserver/0/libvirt/box.img"
+          df -h "$RUNNER_TEMP" /var/lib/libvirt | tee "$evidence/disk-after.txt"
+      - name: Record stock F-Droid box outcome
+        if: ${{ !cancelled() && inputs.fdroid_recipe == 'stock-box' }}
+        shell: bash
+        env:
+          STOCK_OUTCOME: ${{ steps.stock_box.outcome }}
+        run: |
+          set -euo pipefail
+          evidence="$RUNNER_TEMP/fdroid-stock-box/evidence"
+          mkdir -p "$evidence"
+          vagrant_log="$RUNNER_TEMP/fdroid-stock-box/fdroidserver/buildserver/up.log"
+          if [[ -s "$vagrant_log" ]]; then
+            cp "$vagrant_log" "$evidence/vagrant-provision.log"
+          fi
+          jq -n --arg status "$STOCK_OUTCOME" --arg upstream "$FDROID_UPSTREAM_SHA" \
+            --arg box "$FDROID_BASE_BOX" --arg version "$FDROID_BASE_BOX_VERSION" \
+            '{schema:"emulebb.android.fdroid-stock-box/1", status:$status, upstreamCommit:$upstream,
+              baseBox:$box, baseBoxVersion:$version, provider:"libvirt", runner:"ubuntu-22.04",
+              appBuild:"not-run", sourceScan:"not-run", binaryScan:"not-run", publicationEligible:false}' \
+            > "$evidence/box.json"
+      - name: Retain stock box provisioning evidence
+        if: ${{ !cancelled() && inputs.fdroid_recipe == 'stock-box' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-fdroid-stock-box-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/fdroid-stock-box/evidence/
+          if-no-files-found: error
+          retention-days: 14
 
   native:
     name: Build native unsigned diagnostic APK
-    if: inputs.fdroid_recipe != 'stock-probe' && (inputs.native_version_code != '' || inputs.fdroid_recipe != 'false')
+    if: inputs.fdroid_recipe != 'stock-probe' && inputs.fdroid_recipe != 'stock-box' && (inputs.native_version_code != '' || inputs.fdroid_recipe != 'false')
     permissions:
       contents: read
     uses: ./.github/workflows/reusable-android-native-unsigned.yml
