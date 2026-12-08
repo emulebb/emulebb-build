@@ -52,7 +52,7 @@ def test_workflow_cross_checks_effective_artifact_roles_and_gates():
 
 def test_windows_x86_guest_requires_the_main_only_runner_and_pinned_checkouts():
     workflow = draft_release()
-    workflow["on"]["workflow_dispatch"] = {"inputs": {"require_phase3_ports": {"type": "boolean"}}}
+    workflow["on"]["workflow_call"] = {"inputs": {"require_phase3_ports": {"type": "boolean"}}}
     workflow["env"] = {pin: "a" * 40 for _, pin in WINDOWS_X86_GUEST_CHECKOUTS.values()}
     guest = {
         "if": WINDOWS_X86_GUEST_CONDITION,

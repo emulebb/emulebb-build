@@ -219,11 +219,11 @@ def check_workflow(workflow: dict, *, require_apk_admission: bool = False,
     errors = []
     events = workflow.get("on", workflow.get(True, {}))
     authorities = workflow.get("env", {})
-    dispatch_inputs = ((events.get("workflow_dispatch") or {}).get("inputs") or {})
-    if WINDOWS_X86_GUEST_JOB in jobs or "require_phase3_ports" in dispatch_inputs:
+    call_inputs = ((events.get("workflow_call") or {}).get("inputs") or {})
+    if WINDOWS_X86_GUEST_JOB in jobs or "require_phase3_ports" in call_inputs:
         guest = jobs.get(WINDOWS_X86_GUEST_JOB, {})
         checkouts = {**checkouts, WINDOWS_X86_GUEST_JOB: WINDOWS_X86_GUEST_CHECKOUTS}
-        if (dispatch_inputs.get("require_phase3_ports", {}).get("type") != "boolean"
+        if (call_inputs.get("require_phase3_ports", {}).get("type") != "boolean"
                 or _condition(guest) != WINDOWS_X86_GUEST_CONDITION
                 or set(guest.get("needs", ())) != {"prepare", "verify-source", WINDOWS_X86_CANDIDATE_JOB}
                 or guest.get("runs-on") != {"group": "rust-release-x86", "labels": ["self-hosted", "windows", "x64"]}
@@ -424,6 +424,12 @@ def check_nightly(workflow: dict, *, prepublication_distributions: bool = False)
                 or inputs.get("rehearse_optional_distributions") != "${{ inputs.rehearse_optional_distributions || false }}"
                 or "needs.verify-source.result == 'success'" not in _condition(package)):
             raise RuntimeError("Nightly must forward verified rehearsal and publication inputs")
+        events = workflow.get("on", workflow.get(True, {}))
+        dispatch_inputs = ((events.get("workflow_dispatch") or {}).get("inputs") or {})
+        if ("require_phase3_ports" in dispatch_inputs or "require_phase3_ports" in inputs) and (
+                dispatch_inputs.get("require_phase3_ports", {}).get("type") != "boolean"
+                or inputs.get("require_phase3_ports") != "${{ inputs.require_phase3_ports || false }}"):
+            raise RuntimeError("Nightly must explicitly forward the optional Phase 3 release gate")
         return
     pattern = r"emulebb/emulebb-build/\.github/workflows/rust-distribution-candidates\.yml@([0-9a-f]{40})"
     ref = re.fullmatch(pattern, candidates.get("uses", ""))
