@@ -46,6 +46,7 @@ def test_catalog_candidates_use_exact_asset_identity(tmp_path, monkeypatch, wind
     assert winget_locale["PackageUrl"] == "https://emulebb.org/"
     chocolatey = rust_distribution._chocolatey_metadata((folder / "chocolatey/emulebb-rust.nuspec").read_bytes())
     assert chocolatey["projectUrl"] == "https://emulebb.org/"
+    assert chocolatey["iconUrl"] == "https://emulebb.org/assets/brand/emulebb-logo-256.png"
     assert chocolatey["projectSourceUrl"] == "https://github.com/emulebb/emulebb-rust"
     assert chocolatey["packageSourceUrl"].endswith("/blob/main/emule_workspace/rust_distribution.py")
     assert chocolatey["releaseNotes"].endswith(f"/releases/tag/rust-v{VERSION}")

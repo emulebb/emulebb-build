@@ -124,6 +124,7 @@ def _chocolatey(directory: Path, version: str, payloads: list[dict[str, str]]) -
     <description>Run eMuleBB Rust as a headless file-sharing daemon and manage it from your browser. This package installs the published Windows x64 or ARM64 build for your processor. Keep your profile outside the package directory to retain your settings and library across updates.</description>
     <tags>ed2k kad emule p2p daemon webui</tags>
     <projectUrl>{PRODUCT_HOMEPAGE}</projectUrl>
+    <iconUrl>{PRODUCT_HOMEPAGE}assets/brand/emulebb-logo-256.png</iconUrl>
     <projectSourceUrl>https://github.com/emulebb/emulebb-rust</projectSourceUrl>
     <packageSourceUrl>https://github.com/emulebb/emulebb-build/blob/main/emule_workspace/rust_distribution.py</packageSourceUrl>
     <bugTrackerUrl>https://github.com/emulebb/emulebb-rust/issues</bugTrackerUrl>
