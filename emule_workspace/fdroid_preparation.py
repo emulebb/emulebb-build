@@ -50,6 +50,9 @@ def _source_build(pins: dict, version: str, version_code: int) -> dict:
     return {
         "versionName": version, "versionCode": version_code, "commit": pins["emulebbRust"], "subdir": "android",
         "srclibs": [f"{library}@{pins[name]}" for library, (name, _) in SOURCE_LIBRARIES.items()],
+        # WHY: Cargo links host build scripts and procedural macros with cc;
+        # the Android NDK compilers only cover the target libraries.
+        "sudo": ["apt-get update", "apt-get install -y --no-install-recommends build-essential"],
         # WHY: fdroidserver adds these files before prebuild. Remove them
         # so the native assembler can verify the tree and stage its SDK.
         "prebuild": ["rm -f ../local.properties local.properties"],

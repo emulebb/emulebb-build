@@ -150,6 +150,7 @@ def test_fdroid_source_recipe_stays_disabled_and_binds_all_inputs(tmp_path, reci
     assert build["disable"] and build["output"] == android_fdroid.RECIPE_APK
     assert build["commit"] == pins["emulebbRust"]
     assert build["prebuild"] == ["rm -f ../local.properties local.properties"]
+    assert build["sudo"] == ["apt-get update", "apt-get install -y --no-install-recommends build-essential"]
     command, = build["build"]
     assert ' -m emule_workspace.android_fdroid' in command and "$$VERCODE$$" in command
     receipt = json.loads((folder / "recipe.json").read_bytes())
