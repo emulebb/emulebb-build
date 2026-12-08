@@ -9,6 +9,7 @@ from emule_workspace.release_workflow_contract import (
     APK_PREFLIGHT_ARGUMENTS, APK_PREFLIGHT_CHECKOUTS, CHECKOUTS, RELEASE_PREFLIGHT_CHECKOUTS, RELEASE_PREFLIGHT_COMMAND,
     RELEASE_BASE_INPUTS, REQUIRED_DEPENDENCIES, _check_distribution_jobs, check_nightly,
     WINDOWS_X86_CANDIDATE_CONDITION, WINDOWS_X86_CANDIDATE_JOB, check_workflow,
+    WINDOWS_X86_GUEST_CHECKOUTS, WINDOWS_X86_GUEST_CONDITION, WINDOWS_X86_GUEST_JOB,
 )
 
 
@@ -47,6 +48,30 @@ def test_workflow_cross_checks_effective_artifact_roles_and_gates():
     assert "missing dependencies android-apk-package" in str(error.value)
     assert "expected every Android API" in str(error.value)
     assert "publish-native: publication condition" in str(error.value)
+
+
+def test_windows_x86_guest_requires_the_main_only_runner_and_pinned_checkouts():
+    workflow = draft_release()
+    workflow["on"]["workflow_dispatch"] = {"inputs": {"require_phase3_ports": {"type": "boolean"}}}
+    workflow["env"] = {pin: "a" * 40 for _, pin in WINDOWS_X86_GUEST_CHECKOUTS.values()}
+    guest = {
+        "if": WINDOWS_X86_GUEST_CONDITION,
+        "needs": ["prepare", "verify-source", WINDOWS_X86_CANDIDATE_JOB],
+        "runs-on": {"group": "rust-release-x86", "labels": ["self-hosted", "windows", "x64"]},
+        "permissions": {"actions": "read", "contents": "read"},
+        "steps": [{"uses": "actions/checkout@fixture", "with": {
+            "repository": f"emulebb/{repo}", "path": path, "ref": "${{ env." + pin + " }}",
+            "persist-credentials": False,
+        }} for path, (repo, pin) in WINDOWS_X86_GUEST_CHECKOUTS.items()],
+    }
+    workflow["jobs"][WINDOWS_X86_GUEST_JOB] = guest
+    check_workflow(workflow)
+    guest["if"] = "inputs.require_phase3_ports"
+    guest["steps"][0]["with"]["persist-credentials"] = True
+    with pytest.raises(RuntimeError) as error:
+        check_workflow(workflow)
+    assert "require the dedicated read-only runner" in str(error.value)
+    assert "without persisted credentials" in str(error.value)
 
 
 @pytest.mark.parametrize("mutation", ["none", "wrong-producer", "step-shadow", "wrong-namespace"])

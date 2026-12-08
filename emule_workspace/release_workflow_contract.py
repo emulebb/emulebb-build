@@ -51,6 +51,13 @@ WINDOWS_X86_CANDIDATE_CONDITION = (
     "needs.prepare.outputs.platform_profile == 'full' && "
     "(inputs.publish || inputs.rehearse_optional_distributions)"
 )
+WINDOWS_X86_GUEST_JOB = "windows-x86-guest"
+WINDOWS_X86_GUEST_CHECKOUTS = {"emulebb-build-tests": HARNESS, "emulebb-tooling": TOOLING}
+WINDOWS_X86_GUEST_CONDITION = (
+    "inputs.require_phase3_ports && inputs.publish && inputs.channel == 'nightly' && "
+    "github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && "
+    "needs.prepare.outputs.source_sha == github.sha"
+)
 SMOKE = {".ci/emulebb-build-tests": HARNESS, ".ci/emulebb-tooling": TOOLING}
 APK = {**NATIVE, ".ci/emulebb-build": APK_BUILDER}
 PUBLICATION = {
@@ -212,6 +219,20 @@ def check_workflow(workflow: dict, *, require_apk_admission: bool = False,
     errors = []
     events = workflow.get("on", workflow.get(True, {}))
     authorities = workflow.get("env", {})
+    dispatch_inputs = ((events.get("workflow_dispatch") or {}).get("inputs") or {})
+    if WINDOWS_X86_GUEST_JOB in jobs or "require_phase3_ports" in dispatch_inputs:
+        guest = jobs.get(WINDOWS_X86_GUEST_JOB, {})
+        checkouts = {**checkouts, WINDOWS_X86_GUEST_JOB: WINDOWS_X86_GUEST_CHECKOUTS}
+        if (dispatch_inputs.get("require_phase3_ports", {}).get("type") != "boolean"
+                or _condition(guest) != WINDOWS_X86_GUEST_CONDITION
+                or set(guest.get("needs", ())) != {"prepare", "verify-source", WINDOWS_X86_CANDIDATE_JOB}
+                or guest.get("runs-on") != {"group": "rust-release-x86", "labels": ["self-hosted", "windows", "x64"]}
+                or guest.get("permissions") != {"actions": "read", "contents": "read"}
+                or guest.get("continue-on-error")):
+            errors.append(f"{WINDOWS_X86_GUEST_JOB}: require the dedicated read-only runner, exact main source, and same-run package")
+        for _, pin in WINDOWS_X86_GUEST_CHECKOUTS.values():
+            if not re.fullmatch(r"[0-9a-f]{40}", str(authorities.get(pin, ""))):
+                errors.append(f"{WINDOWS_X86_GUEST_JOB}: expected immutable {pin}")
     split_oci = OCI_PRODUCER[1] in authorities
     x86_candidate = jobs.get(WINDOWS_X86_CANDIDATE_JOB)
     x86_producer = authorities.get(VALIDATOR[1])
@@ -322,8 +343,8 @@ def check_workflow(workflow: dict, *, require_apk_admission: bool = False,
                 ref = "${{ needs.prepare.outputs." + APK_SELECTED_REFS[pin] + " }}"
             if options["repository"] != f"emulebb/{repo}" or options.get("ref") != ref:
                 errors.append(f"{name}: {path} must check out emulebb/{repo} at {pin}")
-            if name == "verify-source" and (step.get("if") or step.get("continue-on-error")
-                                            or options.get("persist-credentials") is not False):
+            if name in {"verify-source", WINDOWS_X86_GUEST_JOB} and (
+                    step.get("if") or step.get("continue-on-error") or options.get("persist-credentials") is not False):
                 errors.append(f"{name}: {path} must be a required checkout without persisted credentials")
             if name == "assemble-candidate" and path in ASSEMBLY_CONDITIONS and (
                     step.get("if") != ASSEMBLY_CONDITIONS[path] or step.get("continue-on-error")
