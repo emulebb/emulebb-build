@@ -70,6 +70,9 @@ jobs:
           ref: ${{ github.sha }}
           path: repos/emulebb-build
           persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.15.2'
       - name: Read pinned tools and companions from the exact Rust checkout
         id: source
         working-directory: repos/emulebb-rust
@@ -81,6 +84,7 @@ jobs:
           import json
           import os
           from pathlib import Path
+          from platform import python_version
           import re
           import subprocess
           import sys
@@ -97,6 +101,8 @@ jobs:
               raise SystemExit("Select Rust source with explicit native WebUI staging support")
 
           tools = json.loads(Path("tools/ci-toolchain.json").read_bytes())
+          if tools["python"] != python_version():
+              raise SystemExit("Android diagnostics require the Rust source and hosted Python pins to match")
           cargo = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))
           rust = tomllib.loads(Path("rust-toolchain.toml").read_text(encoding="utf-8"))
           base = cargo["workspace"]["package"]["version"]
@@ -105,7 +111,7 @@ jobs:
           # Derive the date from the commit so retries keep the same APK identity.
           date = datetime.fromtimestamp(int(git("show", "-s", "--format=%ct", sha)), UTC).strftime("%Y%m%d")
           versions = {
-              "python": tools["python"], "node": tools["node"], "npm": tools["npm"],
+              "node": tools["node"], "npm": tools["npm"],
               "rust": rust["toolchain"]["channel"],
           }
           companions = {
@@ -140,9 +146,6 @@ jobs:
           ref: ${{ steps.source.outputs.pcpnatpmp }}
           path: repos/emulebb-libpcpnatpmp
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: ${{ steps.source.outputs.python }}
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ steps.source.outputs.node }}

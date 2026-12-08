@@ -111,26 +111,10 @@ jobs:
           ref: ${{ github.sha }}
           path: repos/emulebb-build
           persist-credentials: false
-      - name: Select the exact recipe Python on Jammy
-        id: stock_python
-        if: inputs.fdroid_recipe == 'stock-unsigned'
-        working-directory: repos/emulebb-rust
-        shell: python
-        run: |
-          import json
-          import os
-          from pathlib import Path
-          import re
-
-          version = json.loads(Path("tools/ci-toolchain.json").read_bytes())["python"]
-          if re.fullmatch(r"\d+\.\d+\.\d+", version) is None:
-              raise SystemExit("Stock F-Droid requires an exact Python version")
-          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as outputs:
-              print(f"version={version}", file=outputs)
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         if: inputs.fdroid_recipe == 'stock-unsigned'
         with:
-          python-version: ${{ steps.stock_python.outputs.version }}
+          python-version: '3.15.2'
       - name: Read the exact Rust source's pinned guest runtimes
         id: stock_source
         if: inputs.fdroid_recipe == 'stock-unsigned'
@@ -143,6 +127,7 @@ jobs:
           import json
           import os
           from pathlib import Path
+          from platform import python_version
           import re
           import subprocess
           import tomllib
@@ -154,6 +139,8 @@ jobs:
           if git("rev-parse", "HEAD") != sha:
               raise SystemExit("Rust checkout differs from the stock F-Droid source pin")
           ci = json.loads(Path("tools/ci-toolchain.json").read_bytes())
+          if ci["python"] != python_version():
+              raise SystemExit("Stock F-Droid requires the Rust source and hosted Python pins to match")
           versions = {name: ci[name] for name in ("node", "npm")}
           versions["rust"] = tomllib.loads(Path("rust-toolchain.toml").read_text())["toolchain"]["channel"]
           base = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
