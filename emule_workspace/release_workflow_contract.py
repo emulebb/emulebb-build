@@ -122,6 +122,11 @@ RELEASE_BASE_INPUTS = {
     "base_candidate_source_sha": "${{ needs.prepare.outputs.source_sha }}",
 }
 PRODUCTION_API28 = "${{ inputs.channel == 'nightly' && 'true' || 'false' }}"
+_GNU_PORT_WORKFLOWS = {
+    "ibm-z-guest": "rust-ibm-z-diagnostic",
+    "loongarch-guest": "rust-loongarch-install",
+}
+_GNU_PORT_MEDIA = ("loongarch_iso_sha256", "loongarch_checksums_sha256")
 
 
 def _condition(job: dict) -> str:
@@ -129,7 +134,7 @@ def _condition(job: dict) -> str:
 
 
 def _check_distribution_jobs(jobs: dict, validator: str | None, harness: str | None, errors: list[str],
-                             *, split_oci: bool = False) -> None:
+                             *, split_oci: bool = False, gnu_ports: bool = False) -> None:
     producers = {
         "optional-distributions": ("rust-distribution-qualification", None),
         "optional-nas": ("rust-nas-candidate", None),
@@ -159,8 +164,38 @@ def _check_distribution_jobs(jobs: dict, validator: str | None, harness: str | N
             errors.append(f"{name}: require the trusted workflow and exact same-run base candidate")
     seal = jobs.get("seal-distributions", {})
     gluetun = "needs.gluetun-controlled.result == 'success' && " if split_oci else ""
+    ports = ""
+    if gnu_ports:
+        ports = (
+            "(!inputs.require_phase3_ports || needs.windows-x86-guest.result == 'success') && "
+            "(!(inputs.require_phase3_ports || (inputs.rehearse_optional_distributions && inputs.loongarch_iso_sha256 != '')) || "
+            "(needs.ibm-z-guest.result == 'success' && needs.loongarch-guest.result == 'success')) && "
+        )
+        if not set(_GNU_PORT_WORKFLOWS) <= set(seal.get("needs", ())):
+            errors.append("seal-distributions: both GNU verifiers must be upstream dependencies")
+        guard = (
+            "inputs.channel == 'nightly' && github.event_name == 'workflow_dispatch' && "
+            "((inputs.require_phase3_ports && inputs.publish && github.ref == 'refs/heads/main') || "
+            "(!inputs.publish && inputs.rehearse_optional_distributions && "
+            "inputs.loongarch_iso_sha256 != '' && inputs.loongarch_checksums_sha256 != '')) && "
+            "needs.prepare.outputs.source_sha == github.sha"
+        )
+        for name, filename in _GNU_PORT_WORKFLOWS.items():
+            job = jobs.get(name, {})
+            arguments = {
+                "source_sha": "${{ needs.prepare.outputs.source_sha }}",
+                "release_version": "${{ needs.prepare.outputs.release_version }}",
+                "exclusive": False, "builder_sha": validator, "harness_sha": harness,
+            }
+            if name == "loongarch-guest":
+                arguments.update({key.removeprefix("loongarch_"): "${{ inputs." + key + " }}"
+                                  for key in _GNU_PORT_MEDIA})
+            if (job.get("uses") != f"emulebb/emulebb-build/.github/workflows/{filename}.yml@{validator}"
+                    or job.get("with") != arguments or job.get("permissions") != {"actions": "read", "contents": "read"}
+                    or set(job.get("needs", ())) != {"prepare", "verify-source"} or _condition(job) != guard):
+                errors.append(f"{name}: require the pinned read-only exact-source GNU verifier")
     if _condition(seal) != (f"!cancelled() && {_BASE_READY} && "
-                            f"{gluetun}"
+                            f"{gluetun}{ports}"
                             "(inputs.rehearse_optional_distributions || (inputs.channel == 'nightly' && inputs.publish))"):
         errors.append("seal-distributions: require successful base assembly and applicable recovery on an eligible run")
     if seal.get("permissions") != {"actions": "read", "contents": "read"}:
@@ -291,7 +326,9 @@ def check_workflow(workflow: dict, *, require_apk_admission: bool = False,
                                                "optional-fedora", "optional-nas", "optional-scoop"} | required_lanes,
                         "publish-image": dependencies["publish-image"] | {"seal-distributions"}}
         _check_distribution_jobs(jobs, authorities.get(VALIDATOR[1]), authorities.get(HARNESS[1]), errors,
-                                 split_oci=split_oci)
+                                 split_oci=split_oci,
+                                 gnu_ports=any(key in call_inputs for key in _GNU_PORT_MEDIA)
+                                 or any(name in jobs for name in _GNU_PORT_WORKFLOWS))
     pin_names = {pin for roles in checkouts.values() for _, pin in roles.values()}
     for path in ASSEMBLY_CONDITIONS:
         if path not in assembly:
