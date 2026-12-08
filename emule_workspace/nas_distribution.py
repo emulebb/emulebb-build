@@ -373,9 +373,9 @@ def _checked_archive(inputs: Path, archives: Path, harness: Path, identity: dict
     return archive
 
 
-def _mirror(address: str, archive: Path, index: str) -> str:
+def _mirror(address: str, archive: Path, index: str, *, executable: str = "regctl") -> str:
     target = f"{address}/{MIRROR_REPOSITORY}"
-    client = ("regctl", "--host", f"reg={address},tls=disabled", "image")
+    client = (executable, "--host", f"reg={address},tls=disabled", "image")
     _command(*client, "import", f"{target}:admitted", str(archive), timeout=300)
     _same(_command(*client, "digest", f"{target}:admitted"), index, "Mirrored OCI index")
     return f"{target}@{index}"
