@@ -62,6 +62,7 @@ jobs:
     env:
       RUST_SHA: ${{ inputs.arch_arm_source_sha }}
       RELEASE_VERSION: ${{ inputs.release_version }}
+      RELEASE_CHANNEL: nightly
       EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
       EMULEBB_RUST_REPO: ${{ github.workspace }}/repos/emulebb-rust
       EMULEBB_TOOLING_REPO: ${{ github.workspace }}/repos/emulebb-tooling
@@ -162,10 +163,13 @@ jobs:
           stage="$RUNNER_TEMP/arch-arm-diagnostic-input"
           asset="emulebb-rust-v$RELEASE_VERSION-linux-arm64-musl.tar.zst"
           sbom="${asset%.tar.zst}.sbom.spdx.json"
-          jq -e --arg source "$RUST_SHA" --arg version "$RELEASE_VERSION" --arg asset "$asset" \
-            '.schema == "emulebb.rust.package/2" and .sourceDirty == false and .source.emulebbRust.commit == $source
-             and .version == $version and .channel == "nightly" and .asset == $asset
-             and .target == "aarch64-unknown-linux-musl" and .buildExecution == "native"' "$root/$asset.manifest.json" >/dev/null
+          jq -e --arg source "$RUST_SHA" --arg version "$RELEASE_VERSION" --arg asset "$asset" '
+            if .schema == "emulebb.rust.package/2" and .sourceDirty == false and .source.emulebbRust.commit == $source
+                and .version == $version and .channel == "nightly" and .asset == $asset
+                and .target == "aarch64-unknown-linux-musl" and .buildExecution == "native"
+            then true
+            else error("unexpected native musl manifest: \({schema, sourceDirty, version, channel, asset, target, buildExecution})")
+            end' "$root/$asset.manifest.json" >/dev/null
           mkdir "$stage"
           cp "$root/$asset" "$root/$asset.manifest.json" "$root/$sbom" "$stage/"
           cd "$stage"

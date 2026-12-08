@@ -307,6 +307,7 @@ def test_retained_distributions_are_manual_and_arch_replay_is_a_single_guest():
     assert set(modes) == {"workflow_dispatch"}
     assert modes["workflow_dispatch"]["inputs"]["release_version"]["required"] is True
     assert modes["workflow_dispatch"]["inputs"]["arch_arm_only"]["default"] is False
+    assert wrapper["jobs"]["arch-arm-musl"]["env"]["RELEASE_CHANNEL"] == "nightly"
     guest = yaml.safe_load((root / "android-guest.yml").read_text(encoding="utf-8"))
     assert guest[True]["push"]["branches"] == ["main"]
 
