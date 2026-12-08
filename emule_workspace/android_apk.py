@@ -2,8 +2,9 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shutil
 import subprocess
@@ -18,8 +19,8 @@ from .android_apk_notices import (audit_packaged_notices, notice_inventory, spdx
 from .android_toolchain import APK_TOOLCHAIN_IMAGE, APK_X86_TOOLCHAIN_IMAGE
 from .android_toolchain import prepare_apk_toolchain as prepare_toolchain
 from .android_validation import (
-    ARMV7_ABI, ARMV7_RUST_TARGET, MIN_API, TARGETS, X86_ABI, X86_RUST_TARGET,
-    _runtime_dependencies, audit_android_elf, compiler_environment,
+    ARMV7_ABI, ARMV7_RUST_TARGET, ELF_TARGETS, MIN_API, NDK_LLVM_PATH, TARGETS, X86_ABI, X86_RUST_TARGET,
+    _linux_ndk_root, _runtime_dependencies, audit_android_elf, compiler_environment,
 )
 from .linux_containers import LinuxDocker, _builder_user, run_owned_container
 from .workstreams import _safe_path
@@ -72,6 +73,43 @@ def gradle_apk_output(build_root: Path, *, debug: bool = False) -> Path:
     """Locate the APK produced by Gradle before any separate production signing."""
     output = build_root / "app/outputs/apk"
     return output / ("debug/app-debug.apk" if debug else "release/app-release-unsigned.apk")
+
+
+def assemble_apk(
+    abis: tuple[str, ...], *, min_sdk: int, manifest_path: str, target_dir: Path, native_dir: Path,
+    notices_dir: Path, build_root: Path, output_root: Path, native_report: dict[str, dict],
+    run: Callable[..., str], gradle: Callable[[str, str], None], audit_runtime: Callable[[str, Path], dict],
+    execution_path: Callable[[Path], str] = str, ndk_root: str | PurePosixPath | None = None,
+    debug: bool = False,
+) -> Path:
+    """Build and audit the JNI libraries before Gradle assembles the selected APK."""
+    ndk = _linux_ndk_root(tool_inputs()["assets"]["ndk"]["version"], ndk_root=ndk_root)
+    readelf = str(ndk / NDK_LLVM_PATH / "bin/llvm-readelf")
+    for abi in abis:
+        triple = ELF_TARGETS[abi][0]
+        environment = compiler_environment(abi, min_api=min_sdk, ndk_root=ndk)
+        run(abi + "-jni", [
+            "cargo", "build", "--locked", "--offline", "--release",
+            "--manifest-path", manifest_path, "--target", triple, "-p", "emulebb-android",
+        ], environment=environment)
+        library = target_dir / triple / "release/libemulebb_android.so"
+        audit = audit_android_elf(library, abi, shared_library=True)
+        symbols = run(
+            abi + "-jni-exports", [readelf, "--dyn-syms", "--wide", execution_path(library)], capture=True,
+        )
+        if "Java_org_emulebb_android_NativeBridge_request__Ljava_lang_String_2" not in symbols:
+            raise RuntimeError("Android JNI library does not export its application bridge")
+        dependencies = audit_runtime(abi, library)
+        destination = native_dir / abi
+        destination.mkdir()
+        shutil.copy2(library, destination / library.name)
+        for runtime in dependencies["bundled"]:
+            shutil.copy2(output_root / runtime["path"], destination / runtime["name"])
+            shutil.copy2(output_root / runtime["licensePath"], notices_dir / "Android-NDK-NOTICE")
+        native_report[abi] = {"elfAudit": audit, "sha256": release._sha256(library),
+                              "runtimeDependencies": dependencies}
+    gradle("assembleDebug" if debug else "assembleRelease", "gradle")
+    return gradle_apk_output(build_root, debug=debug)
 
 
 def probe_gradle(layout, *, wsl_distro: str = "Ubuntu") -> Path:
@@ -445,30 +483,19 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
                         "image": image, "inputs": tool_inputs(),
                         "cargoHome": env["CARGO_HOME"], "targetDirectory": env["CARGO_TARGET_DIR"],
                     })
+            def run_apk_command(label, command, *, environment=None, capture=False):
+                return execute(label, command, extra=_container_environment(environment or {}), capture=capture)
+
             report["native"] = {}
-            for abi in abis:
-                triple = targets[abi]
-                extra = _container_environment(compiler_environment(abi, min_api=min_sdk))
-                execute(abi + "-jni", ["cargo", "build", "--locked", "--offline", "--release",
-                    "--manifest-path", "/source/Cargo.toml", "--target", triple, "-p", "emulebb-android"], extra=extra)
-                library = target / triple / "release/libemulebb_android.so"
-                audit = audit_android_elf(library, abi, shared_library=True)
-                readelf = "/opt/android-tools/sdk/ndk/" + tool_inputs()["assets"]["ndk"]["version"] + "/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
-                symbols = execute(abi + "-jni-exports", [readelf, "--dyn-syms", "--wide", path(library)], capture=True)
-                if "Java_org_emulebb_android_NativeBridge_request__Ljava_lang_String_2" not in symbols:
-                    raise RuntimeError("Android JNI library does not export its application bridge")
-                dependencies = _runtime_dependencies(docker, base, image, output, report_root, abi, library)
-                destination = native / abi
-                destination.mkdir()
-                shutil.copy2(library, destination / library.name)
-                for runtime in dependencies["bundled"]:
-                    shutil.copy2(output / runtime["path"], destination / runtime["name"])
-                    shutil.copy2(output / runtime["licensePath"], notices / "Android-NDK-NOTICE")
-                report["native"][abi] = {"elfAudit": audit, "sha256": release._sha256(library),
-                                        "runtimeDependencies": dependencies}
-            task = "assembleDebug" if debug else "assembleRelease"
-            gradle(task, "gradle")
-            unsigned = gradle_apk_output(gradle_build_root, debug=debug)
+            unsigned = assemble_apk(
+                abis, min_sdk=min_sdk, manifest_path="/source/Cargo.toml", target_dir=target,
+                native_dir=native, notices_dir=notices, build_root=gradle_build_root, output_root=output,
+                native_report=report["native"], run=run_apk_command, gradle=gradle, execution_path=path,
+                audit_runtime=lambda abi, library: _runtime_dependencies(
+                    docker, base, image, output, report_root, abi, library,
+                ),
+                debug=debug,
+            )
             if reproducibility_input:
                 tools = "/opt/android-tools/sdk/build-tools/" + tool_inputs()["assets"]["build-tools"]["version"]
                 execute("zip-alignment", [tools + "/zipalign", "-c", "-P", "16", "4", path(unsigned)])

@@ -1,4 +1,5 @@
 """APK production must isolate signing secrets and preserve daemon build defaults."""
+import hashlib
 import os
 import inspect
 import json
@@ -62,6 +63,86 @@ def test_gradle_apk_command_uses_explicit_linux_buildserver_paths():
 def test_gradle_apk_output_resolves_the_standard_release_and_debug_artifacts(tmp_path):
     assert apk.gradle_apk_output(tmp_path) == tmp_path / "app/outputs/apk/release/app-release-unsigned.apk"
     assert apk.gradle_apk_output(tmp_path, debug=True) == tmp_path / "app/outputs/apk/debug/app-debug.apk"
+
+
+@pytest.mark.parametrize("missing_export", [False, True])
+def test_apk_assembly_audits_each_jni_library_before_gradle(tmp_path, monkeypatch, missing_export):
+    target, native, notices, build = (tmp_path / name for name in ("target", "native", "notices", "build"))
+    native.mkdir()
+    notices.mkdir()
+    runtime, notice = tmp_path / "libc++_shared.so", tmp_path / "NOTICE.toolchain"
+    runtime.write_bytes(b"C++ runtime")
+    notice.write_bytes(b"runtime notice")
+    abis = ("arm64-v8a", "x86_64", "armeabi-v7a")
+    triples = ("aarch64-linux-android", "x86_64-linux-android", "armv7-linux-androideabi")
+    audit = {"sharedLibrary": True}
+    events = []
+    report = {}
+
+    def binary(abi):
+        return target / triples[abis.index(abi)] / "release/libemulebb_android.so"
+
+    def elf(path, abi, *, shared_library):
+        events.append((abi, "elf"))
+        assert path == binary(abi) and shared_library
+        return audit
+
+    def run(label, argv, *, environment=None, capture=False):
+        abi, stage = label.split("-jni", 1)
+        triple = triples[abis.index(abi)]
+        if stage == "":
+            events.append((abi, "cargo"))
+            assert argv == ["cargo", "build", "--locked", "--offline", "--release",
+                            "--manifest-path", "/srv/fdroid/source/Cargo.toml",
+                            "--target", triple, "-p", "emulebb-android"]
+            linker = environment["CARGO_TARGET_" + triple.upper().replace("-", "_") + "_LINKER"]
+            assert linker.startswith("/srv/fdroid/ndk/") and linker.endswith("28-clang")
+            assert not capture
+            library = binary(abi)
+            library.parent.mkdir(parents=True)
+            library.write_bytes(abi.encode())
+            return ""
+        events.append((abi, "exports"))
+        assert environment is None and capture
+        assert argv == ["/srv/fdroid/ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf",
+                        "--dyn-syms", "--wide", f"/build/target/{triple}/release/libemulebb_android.so"]
+        return "" if missing_export and abi == abis[-1] else (
+            "Java_org_emulebb_android_NativeBridge_request__Ljava_lang_String_2"
+        )
+
+    def runtime_audit(abi, path):
+        events.append((abi, "runtime"))
+        assert path == binary(abi)
+        return {"bundled": [{"path": runtime.name, "name": runtime.name, "licensePath": notice.name}]}
+
+    expected_apk = build / "app/outputs/apk/release/app-release-unsigned.apk"
+
+    def gradle(task, label):
+        events.append((task, label))
+        assert list(report) == list(abis)
+        assert all((native / abi / binary(abi).name).read_bytes() == abi.encode() for abi in abis)
+        assert all((native / abi / runtime.name).read_bytes() == runtime.read_bytes() for abi in abis)
+        assert (notices / "Android-NDK-NOTICE").read_bytes() == notice.read_bytes()
+        expected_apk.parent.mkdir(parents=True)
+        expected_apk.write_bytes(b"unsigned APK")
+
+    monkeypatch.setattr(apk, "audit_android_elf", elf)
+    options = dict(min_sdk=28, manifest_path="/srv/fdroid/source/Cargo.toml", target_dir=target,
+                   native_dir=native, notices_dir=notices, build_root=build, output_root=tmp_path,
+                   native_report=report, run=run, gradle=gradle, audit_runtime=runtime_audit,
+                   execution_path=lambda path: "/build/" + path.relative_to(tmp_path).as_posix(),
+                   ndk_root="/srv/fdroid/ndk")
+    expected = [(abi, stage) for abi in abis for stage in ("cargo", "elf", "exports", "runtime")]
+    if missing_export:
+        with pytest.raises(RuntimeError, match="does not export its application bridge"):
+            apk.assemble_apk(abis, **options)
+        assert events == expected[:-1] and list(report) == list(abis[:-1])
+        assert not expected_apk.exists()
+    else:
+        result = apk.assemble_apk(abis, **options)
+        assert events == [*expected, ("assembleRelease", "gradle")]
+        assert result == expected_apk and result.read_bytes() == b"unsigned APK"
+        assert all(report[abi]["sha256"] == hashlib.sha256(abi.encode()).hexdigest() for abi in abis)
 
 
 def test_apk_api_floor_does_not_change_cli_compilation():
