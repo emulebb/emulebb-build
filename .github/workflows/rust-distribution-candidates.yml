@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       release_version:
-        description: Exact published version, or the exact retained version for Linux smoke
+        description: Exact release version for package diagnostics and qualification, unused by the LoongArch install
         required: true
         type: string
       nas_image:
@@ -25,6 +25,15 @@ on:
       ibm_z_source_sha:
         description: Exact Rust Phase 3 revision for an unpublished IBM Z diagnostic build and guest replay
         required: false
+        type: string
+      loongarch_iso_sha256:
+        description: Run only the LoongArch Debian installer for this independently selected ISO SHA-256
+        type: string
+      loongarch_checksums_sha256:
+        description: Independently selected SHA-256 for the LoongArch ISO's signed checksum list
+        type: string
+      loongarch_harness_sha:
+        description: Exact Build Tests revision for the LoongArch installer and first-boot evidence
         type: string
       chocolatey_only:
         description: Qualify one Chocolatey candidate on native Windows x64 and ARM64
@@ -54,8 +63,20 @@ permissions:
   actions: read
   contents: read
 jobs:
+  loongarch-install:
+    if: inputs.loongarch_iso_sha256 != '' || inputs.loongarch_checksums_sha256 != '' || inputs.loongarch_harness_sha != ''
+    uses: ./.github/workflows/rust-loongarch-install.yml
+    with:
+      harness_sha: ${{ inputs.loongarch_harness_sha }}
+      iso_sha256: ${{ inputs.loongarch_iso_sha256 }}
+      checksums_sha256: ${{ inputs.loongarch_checksums_sha256 }}
+      exclusive: ${{ inputs.ibm_z_source_sha == '' && !inputs.arch_arm_only && inputs.arch_arm_source_sha == '' &&
+        !inputs.nas_only && inputs.nas_image == '' && !inputs.chocolatey_only && !inputs.chocolatey_update_rollback &&
+        !inputs.openwrt_arm64_replay && !inputs.phase1_only && !inputs.retained_linux_smoke && !inputs.servercore_x64_baseline }}
+
   ibm-z-diagnostic:
-    if: inputs.ibm_z_source_sha != ''
+    if: inputs.ibm_z_source_sha != '' && inputs.loongarch_iso_sha256 == '' &&
+      inputs.loongarch_checksums_sha256 == '' && inputs.loongarch_harness_sha == ''
     uses: ./.github/workflows/rust-ibm-z-diagnostic.yml
     with:
       source_sha: ${{ inputs.ibm_z_source_sha }}
@@ -66,7 +87,8 @@ jobs:
 
   arch-arm-musl:
     name: Produce the exact diagnostic ARM64 musl input
-    if: inputs.ibm_z_source_sha == '' && inputs.arch_arm_source_sha != ''
+    if: inputs.ibm_z_source_sha == '' && inputs.arch_arm_source_sha != '' &&
+      inputs.loongarch_iso_sha256 == '' && inputs.loongarch_checksums_sha256 == '' && inputs.loongarch_harness_sha == ''
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     outputs:
@@ -199,7 +221,8 @@ jobs:
 
   qualify:
     needs: arch-arm-musl
-    if: ${{ !cancelled() && inputs.ibm_z_source_sha == '' &&
+    if: ${{ !cancelled() && inputs.ibm_z_source_sha == '' && inputs.loongarch_iso_sha256 == '' &&
+      inputs.loongarch_checksums_sha256 == '' && inputs.loongarch_harness_sha == '' &&
       (needs.arch-arm-musl.result == 'success' || (inputs.arch_arm_source_sha == '' && needs.arch-arm-musl.result == 'skipped')) }}
     uses: ./.github/workflows/rust-distribution-qualification.yml
     with:

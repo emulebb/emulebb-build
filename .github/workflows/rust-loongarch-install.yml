@@ -1,0 +1,139 @@
+name: LoongArch64 Debian guest installation
+
+on:
+  workflow_call:
+    inputs:
+      harness_sha:
+        description: Exact Build Tests commit containing both LoongArch install commands
+        type: string
+        required: true
+      iso_sha256:
+        description: Independently selected Debian Testing LoongArch netinst ISO SHA-256
+        type: string
+        required: true
+      checksums_sha256:
+        description: SHA-256 of Debian's signed checksum list for the selected ISO
+        type: string
+        required: true
+      exclusive:
+        description: The caller selected no other distribution mode
+        type: boolean
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    if: github.repository == 'emulebb/emulebb-build' && github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 110
+    container:
+      image: docker.io/library/debian@sha256:ab3b3c8c5159eebfca4376430132d53c4d425f869c765ecbe47177a030da575d
+    defaults:
+      run:
+        shell: bash
+    env:
+      HARNESS_SHA: ${{ inputs.harness_sha }}
+      ISO_SHA256: ${{ inputs.iso_sha256 }}
+      CHECKSUMS_SHA256: ${{ inputs.checksums_sha256 }}
+      EXCLUSIVE: ${{ inputs.exclusive }}
+      EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
+    steps:
+      - name: Install the Debian x64 host tools
+        run: |
+          set -euo pipefail
+          test "$EXCLUSIVE" = true
+          [[ "$HARNESS_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$ISO_SHA256" =~ ^[0-9a-f]{64}$ && "$CHECKSUMS_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          export EMULEBB_WORKSPACE_OUTPUT_ROOT="$RUNNER_TEMP/loongarch-install"
+          mkdir -p "$EMULEBB_WORKSPACE_OUTPUT_ROOT/evidence"
+          printf 'EMULEBB_WORKSPACE_OUTPUT_ROOT=%s\n' "$EMULEBB_WORKSPACE_OUTPUT_ROOT" >> "$GITHUB_ENV"
+          apt-get -qq -o APT::Update::Error-Mode=any update
+          DEBIAN_FRONTEND=noninteractive apt-get install -qq --yes --no-install-recommends \
+            bzip2 ca-certificates curl git gpg gpgv jq procps python3 python3-venv
+          printf '%s\n' 'deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] https://deb.debian.org/debian trixie-backports main' \
+            > /etc/apt/sources.list.d/emulebb-qemu.list
+          apt-get -qq -o APT::Update::Error-Mode=any update
+          version=1:11.1.3+ds-2~bpo13+1
+          DEBIAN_FRONTEND=noninteractive apt-get install -qq --yes --no-install-recommends -t trixie-backports \
+            "qemu-system-misc=$version" "qemu-utils=$version" "qemu-system-common=$version" "qemu-system-data=$version"
+          dpkg-query -W qemu-system-misc qemu-utils qemu-system-common qemu-system-data \
+            > "$EMULEBB_WORKSPACE_OUTPUT_ROOT/evidence/qemu-packages.txt"
+          python3 -m venv "$EMULEBB_WORKSPACE_OUTPUT_ROOT/python"
+          printf '%s\n' 'pycdlib==1.14.0 --hash=sha256:a905827335f0066af3fd416c5cf9b1f29dffaf4d0914b714555213d1809f38d4' \
+            > "$EMULEBB_WORKSPACE_OUTPUT_ROOT/requirements.txt"
+          "$EMULEBB_WORKSPACE_OUTPUT_ROOT/python/bin/python" -m pip install --require-hashes --no-deps \
+            -r "$EMULEBB_WORKSPACE_OUTPUT_ROOT/requirements.txt"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: emulebb/emulebb-build-tests
+          ref: ${{ inputs.harness_sha }}
+          path: harness
+          persist-credentials: false
+      - name: Fetch the selected signed Debian media and pinned firmware
+        working-directory: harness
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$HARNESS_SHA"
+          root="$EMULEBB_WORKSPACE_OUTPUT_ROOT"
+          inputs="$root/inputs"
+          mkdir "$inputs" "$root/gnupg"
+          chmod 700 "$root/gnupg"
+          cd "$inputs"
+          fetch() {
+            curl --fail --silent --show-error --location --retry 3 --max-time 720 \
+              --max-filesize "$3" --output "$2" "$1"
+          }
+          base=https://cdimage.debian.org/cdimage/weekly-builds/loong64/iso-cd
+          iso=debian-testing-loong64-netinst.iso
+          fetch "$base/SHA256SUMS" SHA256SUMS 1048576
+          fetch "$base/SHA256SUMS.sign" SHA256SUMS.sign 1048576
+          printf '%s  SHA256SUMS\n' "$CHECKSUMS_SHA256" | sha256sum -c -
+          fingerprint=F41D30342F3546695F65C66942468F4009EA8AC3
+          fetch "https://keyring.debian.org/pks/lookup?op=get&search=0x$fingerprint" testing-cd.asc 1048576
+          gpg --homedir "$root/gnupg" --batch --dearmor --output testing-cd.gpg testing-cd.asc
+          gpgv --status-fd 1 --keyring "$inputs/testing-cd.gpg" SHA256SUMS.sign SHA256SUMS > "$root/evidence/cd-signature.txt"
+          grep -Fq "[GNUPG:] VALIDSIG $fingerprint " "$root/evidence/cd-signature.txt"
+          test "$(grep -Fxc "$ISO_SHA256  $iso" SHA256SUMS)" -eq 1
+          pins="$GITHUB_WORKSPACE/harness/manifests/loongarch-linux-host-tools.json"
+          for role in firmware firmware_vars; do
+            filename="$(jq -er --arg role "$role" '.tools[$role].filename' "$pins")"
+            url="$(jq -er --arg role "$role" '.tools[$role].compressedUrl' "$pins")"
+            expected="$(jq -er --arg role "$role" '.tools[$role].compressedSha256' "$pins")"
+            fetch "$url" "$filename.bz2" 67108864
+            printf '%s  %s.bz2\n' "$expected" "$filename" | sha256sum -c -
+            bzip2 -dc "$filename.bz2" > "$filename"
+          done
+          "$root/python/bin/python" -B "$GITHUB_WORKSPACE/harness/scripts/verify-loongarch-linux-tools.py" \
+            --firmware "$inputs/edk2-loongarch64-code.fd" --firmware-vars "$inputs/edk2-loongarch64-vars.fd" \
+            --receipt "$root/evidence/qemu-tools.json"
+          fetch "$base/$iso" "$iso" 1073741824
+          printf '%s  %s\n' "$ISO_SHA256" "$iso" | sha256sum -c -
+          digest() { sha256sum "$1" | cut -d ' ' -f 1; }
+          "$root/python/bin/python" -B "$GITHUB_WORKSPACE/harness/scripts/prepare-loongarch-installer-media.py" \
+            --iso "$iso" "$ISO_SHA256" --checksums SHA256SUMS "$CHECKSUMS_SHA256" \
+            --signature SHA256SUMS.sign "$(digest SHA256SUMS.sign)" --keyring testing-cd.gpg "$(digest testing-cd.gpg)" \
+            --output "$root/installer" --receipt "$root/evidence/installer-media.json"
+      - name: Install Debian offline and boot the installed UEFI disk
+        working-directory: harness
+        run: |
+          set -euo pipefail
+          root="$EMULEBB_WORKSPACE_OUTPUT_ROOT"
+          inputs="$root/inputs"
+          receipt="$root/evidence/installer-media.json"
+          receipt_sha="$(sha256sum "$receipt" | cut -d ' ' -f 1)"
+          "$root/python/bin/python" -B scripts/run-loongarch-install.py \
+            --iso "$inputs/debian-testing-loong64-netinst.iso" --media-dir "$root/installer" \
+            --media-receipt "$receipt" "$receipt_sha" \
+            --qemu /usr/bin/qemu-system-loongarch64 --qemu-img /usr/bin/qemu-img \
+            --firmware "$inputs/edk2-loongarch64-code.fd" --firmware-vars "$inputs/edk2-loongarch64-vars.fd" \
+            --work-dir "$root/guest" --output-dir "$root/evidence/install"
+      - name: Retain the installer and first-boot evidence
+        if: ${{ !cancelled() && env.EMULEBB_WORKSPACE_OUTPUT_ROOT != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: loongarch-debian-install-evidence-${{ github.run_attempt }}
+          path: ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/evidence/
+          if-no-files-found: error
+          retention-days: 14
