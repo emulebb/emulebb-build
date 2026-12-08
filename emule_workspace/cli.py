@@ -965,7 +965,8 @@ def prepare_rust_android_apk_peer(*, abi: str, peer_artifacts: Path, release_ver
 @click.option("--expected-cert-sha256", required=True)
 @click.option("--report-dir", required=True, type=click.Path(path_type=Path, file_okay=False))
 @click.option("--universal-api28", is_flag=True, help="Select the signed universal Android 9 and newer APK.")
-@click.option("--execute", is_flag=True, help="Perform the bounded owned-installation runtime smoke.")
+@click.option("--execute", is_flag=True, help="Perform the selected check on an owned installation.")
+@click.option("--tv-dpad", is_flag=True, help="Check only the Leanback launch and service status using D-pad navigation.")
 @click.option("--reset-owned-profile", is_flag=True,
               help="Reset only the verified owned app using the supplied installation receipt.")
 @click.option("--verify-fresh-defaults", is_flag=True, help="Verify defaults on a proven fresh owned profile.")
@@ -991,7 +992,8 @@ def prepare_rust_android_apk_peer(*, abi: str, peer_artifacts: Path, release_ver
 @_common_options
 def probe_rust_android_apk_device(*, adb: Path, serial: str, server_port: int, apk_payload: Path,
         apk_manifest_name: str, apk_manifest_sha256: str, apk_source_sha: str, expected_cert_sha256: str,
-        report_dir: Path, execute: bool, universal_api28: bool, reset_owned_profile: bool, verify_fresh_defaults: bool,
+        report_dir: Path, execute: bool, universal_api28: bool, tv_dpad: bool,
+        reset_owned_profile: bool, verify_fresh_defaults: bool,
         check_system_theme: bool, installation_receipt: Path | None,
         installation_receipt_sha256: str | None, dwell_seconds: int, render_webui: bool,
         configure_storage: bool, probe_local_listeners: bool, allow_owned_compatible_update: bool, compatibility_receipt: Path | None,
@@ -1000,7 +1002,16 @@ def probe_rust_android_apk_device(*, adb: Path, serial: str, server_port: int, a
         cleanup_transfer_report_sha256: str | None, cleanup_transfer_fixture_sha256: str | None,
         peer_payload: Path | None, peer_manifest_sha256: str | None, peer_abi: str | None, rust_source: Path | None,
         workspace_options, layout) -> None:
-    """Use the persisted physical-device owner with one explicit connected phone."""
+    """Use the maintained physical-device owner with one explicit Android device."""
+    if tv_dpad:
+        if not (execute and universal_api28):
+            raise click.UsageError("--tv-dpad requires --execute and --universal-api28")
+        if (render_webui or configure_storage or reset_owned_profile or verify_fresh_defaults or check_system_theme
+                or allow_owned_compatible_update or probe_local_listeners or any(value is not None for value in (
+                    configuration_receipt, configuration_receipt_sha256, compatibility_receipt,
+                    compatibility_receipt_sha256, cleanup_transfer_report, cleanup_transfer_report_sha256,
+                    cleanup_transfer_fixture_sha256, peer_payload, peer_manifest_sha256, peer_abi, rust_source))):
+            raise click.UsageError("--tv-dpad conflicts with daemon, profile, storage, and peer checks")
     if (reset_owned_profile or verify_fresh_defaults or check_system_theme) and not execute:
         raise click.UsageError("--reset-owned-profile, --verify-fresh-defaults and --check-system-theme require --execute")
     if reset_owned_profile:
@@ -1038,6 +1049,7 @@ def probe_rust_android_apk_device(*, adb: Path, serial: str, server_port: int, a
             if value is not None:
                 arguments.extend(("--" + name, str(value)))
         arguments.extend(flag for flag, enabled in (("--execute", execute), ("--universal-api28", universal_api28),
+            ("--tv-dpad", tv_dpad),
             ("--render-webui", render_webui),
             ("--reset-owned-profile", reset_owned_profile), ("--verify-fresh-defaults", verify_fresh_defaults),
             ("--check-system-theme", check_system_theme),
