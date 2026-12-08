@@ -356,12 +356,40 @@ def test_manual_loongarch_install_is_isolated_from_distribution_qualification():
     assert worker["permissions"] == {"actions": "read", "contents": "read"}
     assert worker["jobs"]["package"]["with"]["target"] == "loongarch64-unknown-linux-gnu"
     steps = worker["jobs"]["install"]["steps"]
-    assert "--iso \"$iso\" \"$ISO_SHA256\"" in steps[2]["run"]
-    assert "--media-receipt \"$receipt\" \"$receipt_sha\"" in steps[3]["run"]
+    stage = next(step for step in steps if step.get("name") == "Fetch the selected signed Debian media and pinned firmware")
+    install = next(step for step in steps if step.get("name") == "Install Debian offline and boot the installed UEFI disk")
+    assert "--iso \"$iso\" \"$ISO_SHA256\"" in stage["run"]
+    assert "--media-receipt \"$receipt\" \"$receipt_sha\"" in install["run"]
     replay = next(step for step in steps if step.get("name") == "Replay the exact package from the newly installed disk")
     assert replay["if"] == "inputs.source_sha != ''"
     assert "--hosted-run" in replay["run"] and "--base-disk-sha256" in replay["run"]
     assert steps[-1]["with"]["path"] == "${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/evidence/"
+
+
+def test_retained_loongarch_intake_is_main_only_and_keeps_media_signature_gates():
+    root = Path(__file__).resolve().parents[1] / ".github/workflows"
+    intake = yaml.safe_load((root / "rust-loongarch-media-intake.yml").read_text(encoding="utf-8"))
+    worker = yaml.safe_load((root / "rust-loongarch-install.yml").read_text(encoding="utf-8"))
+    job = intake["jobs"]["intake"]
+    assert intake[True] == {"workflow_dispatch": None}
+    assert job["runs-on"] == {"group": "rust-release-loongarch-media", "labels": ["self-hosted", "windows", "x64"]}
+    assert intake["permissions"] == {"contents": "read"}
+    assert "github.ref == 'refs/heads/main'" in job["if"] and "github.event_name == 'workflow_dispatch'" in job["if"]
+    assert "emulebb/emulebb-build/.github/workflows/rust-loongarch-media-intake.yml@refs/heads/main" in job["if"]
+    upload = next(step for step in job["steps"] if step.get("id") == "artifact")
+    assert upload["with"]["path"].splitlines() == ["${{ env.LOONGARCH_MEDIA_ROOT }}/" + name for name in (
+        "debian-testing-loong64-netinst.iso", "SHA256SUMS", "SHA256SUMS.sign",
+    )]
+    steps = worker["jobs"]["install"]["steps"]
+    retained = next(step for step in steps if step.get("name") == "Verify and retrieve the selected retained Builder media")
+    signed = next(step for step in steps if step.get("name") == "Fetch the selected signed Debian media and pinned firmware")
+    assert worker[True]["workflow_call"]["secrets"] == {"retained_media_read_token": {"required": False}}
+    assert retained["env"] == {"GH_TOKEN": "${{ secrets.retained_media_read_token || github.token }}"}
+    assert retained["if"] == "inputs.media_artifact_id != ''"
+    assert 'if [[ -z "$MEDIA_ARTIFACT_ID" ]]; then' in signed["run"]
+    assert 'gpgv --status-fd 1' in signed["run"] and "sha256sum -c -" in signed["run"]
+    readback = next(step for step in worker["jobs"]["verify"]["steps"] if step.get("id") == "readback")
+    assert 'media_member = "retained-media.json"' in readback["run"] and "verify-loongarch-guest.py" in readback["run"]
 
 
 def test_manual_chocolatey_qualification_reuses_one_catalog_on_both_native_runners():

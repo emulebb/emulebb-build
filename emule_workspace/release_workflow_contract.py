@@ -126,7 +126,11 @@ _GNU_PORT_WORKFLOWS = {
     "ibm-z-guest": "rust-ibm-z-diagnostic",
     "loongarch-guest": "rust-loongarch-install",
 }
-_GNU_PORT_MEDIA = ("loongarch_iso_sha256", "loongarch_checksums_sha256")
+_GNU_PORT_MEDIA = (
+    "loongarch_iso_sha256", "loongarch_checksums_sha256", "loongarch_media_run_id",
+    "loongarch_media_artifact_id", "loongarch_media_artifact_digest",
+)
+_LOONGARCH_MEDIA_SECRET = {"retained_media_read_token": "${{ secrets.EMULEBB_LOONGARCH_MEDIA_READ_TOKEN }}"}
 
 
 def _condition(job: dict) -> str:
@@ -169,7 +173,8 @@ def _check_distribution_jobs(jobs: dict, validator: str | None, harness: str | N
         ports = (
             "(!inputs.require_phase3_ports || needs.windows-x86-guest.result == 'success') && "
             "(!(inputs.require_phase3_ports || inputs.rehearse_optional_distributions) || needs.ibm-z-guest.result == 'success') && "
-            "(!(inputs.rehearse_optional_distributions && inputs.loongarch_iso_sha256 != '') || needs.loongarch-guest.result == 'success') && "
+            "(!(inputs.require_phase3_ports || (inputs.rehearse_optional_distributions && inputs.loongarch_iso_sha256 != '')) || "
+            "needs.loongarch-guest.result == 'success') && "
         )
         if not set(_GNU_PORT_WORKFLOWS) <= set(seal.get("needs", ())):
             errors.append("seal-distributions: both GNU verifiers must be upstream dependencies")
@@ -178,12 +183,10 @@ def _check_distribution_jobs(jobs: dict, validator: str | None, harness: str | N
         rehearsal = "!inputs.publish && inputs.rehearse_optional_distributions"
         for name, filename in _GNU_PORT_WORKFLOWS.items():
             job = jobs.get(name, {})
-            scope = (
-                rehearsal + " && inputs.loongarch_iso_sha256 != '' && inputs.loongarch_checksums_sha256 != ''"
-                if name == "loongarch-guest" else
-                "((inputs.require_phase3_ports && inputs.publish && github.ref == 'refs/heads/main') || ("
-                + rehearsal + "))"
-            )
+            scope = ("((inputs.require_phase3_ports && inputs.publish && github.ref == 'refs/heads/main') || ("
+                     + rehearsal + "))")
+            if name == "loongarch-guest":
+                scope += " && inputs.loongarch_iso_sha256 != '' && inputs.loongarch_checksums_sha256 != ''"
             guard = exact_dispatch + scope + exact_source
             arguments = {
                 "source_sha": "${{ needs.prepare.outputs.source_sha }}",
@@ -193,6 +196,8 @@ def _check_distribution_jobs(jobs: dict, validator: str | None, harness: str | N
             if name == "loongarch-guest":
                 arguments.update({key.removeprefix("loongarch_"): "${{ inputs." + key + " }}"
                                   for key in _GNU_PORT_MEDIA})
+                if job.get("secrets") != _LOONGARCH_MEDIA_SECRET:
+                    errors.append(f"{name}: pass only the optional Builder media reader credential")
             if (job.get("uses") != f"emulebb/emulebb-build/.github/workflows/{filename}.yml@{validator}"
                     or job.get("with") != arguments or job.get("permissions") != {"actions": "read", "contents": "read"}
                     or set(job.get("needs", ())) != {"prepare", "verify-source"} or _condition(job) != guard):
@@ -470,6 +475,20 @@ def check_nightly(workflow: dict, *, prepublication_distributions: bool = False)
                 dispatch_inputs.get("require_phase3_ports", {}).get("type") != "boolean"
                 or inputs.get("require_phase3_ports") != "${{ inputs.require_phase3_ports || false }}"):
             raise RuntimeError("Nightly must explicitly forward the optional Phase 3 release gate")
+        if any(key in dispatch_inputs or key in inputs for key in _GNU_PORT_MEDIA):
+            if any(dispatch_inputs.get(key, {}).get("type") != "string"
+                   or inputs.get(key) != "${{ inputs." + key + " || '' }}" for key in _GNU_PORT_MEDIA):
+                raise RuntimeError("Nightly must explicitly forward each selected LoongArch media authority")
+            media_steps = [step for step in jobs.get("prepare", {}).get("steps", ())
+                           if step.get("name") == "Validate LoongArch64 media for expanded publication or unpublished rehearsal"]
+            if (len(media_steps) != 1 or media_steps[0].get("continue-on-error")
+                    or any(media_steps[0].get("env", {}).get(key.removeprefix("loongarch_").upper())
+                           != "${{ inputs." + key + " }}" for key in _GNU_PORT_MEDIA)
+                    or 'if [[ "$PUBLISH_PORTS" == true || -n "$MEDIA_RUN_ID$MEDIA_ARTIFACT_ID$MEDIA_ARTIFACT_DIGEST" ]]; then'
+                       not in media_steps[0].get("run", "")
+                    or '[[ "$MEDIA_RUN_ID" =~ ^[1-9][0-9]*$ && "$MEDIA_ARTIFACT_ID" =~ ^[1-9][0-9]*$ && '
+                       '"$MEDIA_ARTIFACT_DIGEST" =~ ^[0-9a-f]{64}$ ]]' not in media_steps[0].get("run", "")):
+                raise RuntimeError("Nightly must require all retained LoongArch media selectors for expanded publication")
         return
     pattern = r"emulebb/emulebb-build/\.github/workflows/rust-distribution-candidates\.yml@([0-9a-f]{40})"
     ref = re.fullmatch(pattern, candidates.get("uses", ""))

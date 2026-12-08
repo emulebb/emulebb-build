@@ -1,0 +1,85 @@
+name: Retain signed LoongArch Debian media
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-loongarch-media-intake
+  cancel-in-progress: false
+
+jobs:
+  intake:
+    if: >-
+      ${{ github.repository == 'emulebb/emulebb-build' && github.event_name == 'workflow_dispatch' &&
+          github.ref == 'refs/heads/main' &&
+          github.workflow_ref == 'emulebb/emulebb-build/.github/workflows/rust-loongarch-media-intake.yml@refs/heads/main' }}
+    runs-on:
+      group: rust-release-loongarch-media
+      labels: [self-hosted, windows, x64]
+    timeout-minutes: 25
+    steps:
+      - name: Verify the approved locally retained November media
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = $env:EMULEBB_LOONGARCH_MEDIA_INPUT_ROOT
+          if (-not $root -or $root -notmatch '^[a-zA-Z]:[\\/]' -or $root -match '[\r\n]') {
+              throw 'The restricted runner needs its local LoongArch media directory'
+          }
+          Write-Output "::add-mask::$root"
+          $directory = Get-Item -LiteralPath $root -Force
+          $path = $directory.FullName
+          Write-Output "::add-mask::$path"
+          if (-not $directory.PSIsContainer -or ($directory.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+              throw 'The approved LoongArch input directory must be a regular directory'
+          }
+          $pins = [ordered]@{
+              'debian-testing-loong64-netinst.iso' = '971bd671f5b55bfd36901ec18d729ca457c213127308f759f34907e7f56e79b3'
+              'SHA256SUMS' = '61ee4785e5fe88ce71e79695464b46c66918a6b76035af59121c0c3001d43c42'
+              'SHA256SUMS.sign' = '51afd23e5f75edf3a78463a9959098542b2ff7b40806c977bb9b0bfcfcde8107'
+          }
+          if (@(Get-ChildItem -LiteralPath $path -Force).Count -ne $pins.Count) {
+              throw 'The LoongArch input directory must contain the exact approved media inventory'
+          }
+          foreach ($name in $pins.Keys) {
+              $file = Get-Item -LiteralPath (Join-Path $path $name) -Force
+              if ($file.Name -cne $name -or $file.PSIsContainer -or
+                  ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+                  (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant() -cne $pins[$name]) {
+                  throw "The approved LoongArch media differs for $name"
+              }
+          }
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "LOONGARCH_MEDIA_ROOT=$path" -Encoding utf8
+      - name: Retain the exact ISO and Debian signature materials
+        id: artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: loongarch-debian-media-${{ github.run_attempt }}
+          path: |
+            ${{ env.LOONGARCH_MEDIA_ROOT }}/debian-testing-loong64-netinst.iso
+            ${{ env.LOONGARCH_MEDIA_ROOT }}/SHA256SUMS
+            ${{ env.LOONGARCH_MEDIA_ROOT }}/SHA256SUMS.sign
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
+      - name: Record the immutable artifact selectors
+        shell: pwsh
+        env:
+          MEDIA_ID: ${{ steps.artifact.outputs.artifact-id }}
+          MEDIA_DIGEST: ${{ steps.artifact.outputs.artifact-digest }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:MEDIA_ID -notmatch '^[1-9][0-9]*$' -or $env:MEDIA_DIGEST -cnotmatch '^[0-9a-f]{64}$') {
+              throw 'The artifact upload did not record an immutable media identity'
+          }
+          $lines = @(
+              '### LoongArch media artifact',
+              '',
+              ("- loongarch_media_run_id=" + $env:GITHUB_RUN_ID),
+              ("- loongarch_media_artifact_id=" + $env:MEDIA_ID),
+              ("- loongarch_media_artifact_digest=" + $env:MEDIA_DIGEST)
+          )
+          Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value $lines -Encoding utf8
