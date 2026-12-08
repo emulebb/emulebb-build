@@ -59,6 +59,14 @@ def prepare_fdroid_candidate(output: Path, manifest: Path, version: str, *, mani
     metadata_name = f"{APPLICATION_ID}.yml"
     metadata = {
         "Categories": ["Internet"], "License": "GPL-2.0-only", "WebSite": PRODUCT_HOMEPAGE,
+        "Name": "eMuleBB",
+        "Summary": "Open-source eD2K and Kad file sharing with a browser interface",
+        "Description": (
+            "Run the eMuleBB Rust daemon on Android to find, download and share files over eD2K and Kad. "
+            "Start the daemon from the app, then use the WebUI in a browser to manage transfers and sharing.\n\n"
+            "The Android app provides a foreground service and a launcher for phones and Android TV. "
+            "It can use app-managed storage. On devices that grant all-files access, it can also use shared folders."
+        ),
         "SourceCode": "https://github.com/emulebb/emulebb-rust", "IssueTracker": "https://github.com/emulebb/emulebb-rust/issues",
         "RepoType": "git", "Repo": "https://github.com/emulebb/emulebb-rust.git",
         "AllowedAPKSigningKeys": [signer_sha256],

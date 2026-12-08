@@ -61,6 +61,9 @@ def test_fdroid_draft_records_exact_build_and_always_stays_disabled(inputs, apk)
     assert build["commit"] == inputs.data["buildIdentity"]["sourceRevision"]
     assert build["versionCode"] == inputs.data["versionCode"]
     assert build["binary"].endswith(f"/rust-v{VERSION}/{inputs.apk.name}")
+    assert metadata["Name"] == "eMuleBB"
+    assert "eD2K and Kad" in metadata["Summary"] and len(metadata["Summary"]) <= 80
+    assert "Android TV" in metadata["Description"]
     assert metadata["AllowedAPKSigningKeys"] == [SIGNER]
     assert metadata["AutoUpdateMode"] == metadata["UpdateCheckMode"] == "None"
     receipt = json.loads((output / "candidate.json").read_text(encoding="utf-8"))
