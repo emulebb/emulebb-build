@@ -2774,6 +2774,29 @@ def prepare_rust_release_distribution(
     _locked("prepare-rust-release-distribution", prepare)(workspace_options=workspace_options, layout=layout)
 
 
+@main.command("prepare-rust-fdroid-candidate")
+@click.option("--release-version", required=True)
+@click.option("--manifest", required=True, type=click.Path(path_type=Path, exists=True, dir_okay=False))
+@click.option("--manifest-sha256", required=True, help="Trusted SHA-256 of the published APK manifest.")
+@click.option("--apk-sha256", required=True, help="Trusted SHA-256 of the published signed APK.")
+@click.option("--signer-sha256", required=True, help="Approved SHA-256 of the production signing certificate.")
+@click.option("--apk", type=click.Path(path_type=Path, exists=True, dir_okay=False),
+              help="Optional local copy of the published APK for byte verification.")
+@_common_options
+def prepare_rust_fdroid_candidate(*, release_version: str, manifest: Path, manifest_sha256: str,
+                                  apk_sha256: str, signer_sha256: str, apk: Path | None,
+                                  workspace_options: WorkspaceOptions, layout) -> None:
+    """Stage disabled metadata for one pinned production APK."""
+    from .fdroid_preparation import prepare_fdroid_candidate
+
+    def prepare(**kwargs: Any) -> None:
+        print(prepare_fdroid_candidate(kwargs["layout"].output_root, manifest, release_version,
+                                       manifest_sha256=manifest_sha256, apk_sha256=apk_sha256,
+                                       signer_sha256=signer_sha256, apk=apk))
+
+    _locked("prepare-rust-fdroid-candidate", prepare)(workspace_options=workspace_options, layout=layout)
+
+
 @main.command("verify-rust-android-reproduction")
 @click.option("--unsigned", required=True, type=click.Path(path_type=Path, exists=True, dir_okay=False))
 @click.option("--upstream", type=click.Path(path_type=Path, exists=True, dir_okay=False),

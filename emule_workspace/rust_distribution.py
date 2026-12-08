@@ -583,48 +583,6 @@ def _sha512(path: Path) -> str:
         return hashlib.file_digest(stream, "sha512").hexdigest()
 
 
-def prepare_fdroid_candidate(output: Path, release_dir: Path, version: str) -> Path:
-    """Stage disabled F-Droid metadata bound to an existing signed release APK."""
-    from .android_apk import APPLICATION_ID, public_names
-    from .release import _is_release_version
-
-    if not _is_release_version(version):
-        raise ValueError("Select an exact immutable Rust release version.")
-    names = public_names(version)
-    apk = release_dir / names["apk"]
-    manifest = json.loads((release_dir / names["manifest"]).read_text(encoding="utf-8"))
-    identity = manifest["buildIdentity"]
-    signer = manifest["signerSha256"]
-    code = manifest["versionCode"]
-    if (manifest["applicationId"] != APPLICATION_ID or manifest["status"] != "passed" or manifest["debug"]
-            or identity["version"] != version or manifest["apk"]["path"] != apk.name
-            or manifest["apk"]["sha256"] != _sha256(apk) or type(code) is not int
-            or not 1 <= code <= 2_100_000_000 or not re.fullmatch(r"[0-9a-f]{64}", signer)
-            or not re.fullmatch(r"[0-9a-f]{40}", identity["sourceRevision"])):
-        raise ValueError("Signed Android package does not match the requested production identity.")
-    folder = _candidate_directory(output, version, "fdroid")
-    metadata = {
-        "Categories": ["Internet"], "License": "GPL-2.0-only",
-        "WebSite": PRODUCT_HOMEPAGE,
-        "SourceCode": "https://github.com/emulebb/emulebb-rust",
-        "IssueTracker": "https://github.com/emulebb/emulebb-rust/issues",
-        "RepoType": "git", "Repo": "https://github.com/emulebb/emulebb-rust.git",
-        "Binaries": f"{RELEASES}/download/rust-v{version}/{apk.name}",
-        "AllowedAPKSigningKeys": [signer],
-        "Builds": [{"versionName": version, "versionCode": code,
-                    "commit": identity["sourceRevision"],
-                    "disable": "Pending independent native payload build and signer reproduction on F-Droid infrastructure"}],
-        "AutoUpdateMode": "None", "UpdateCheckMode": "None",
-    }
-    (folder / f"{APPLICATION_ID}.yml").write_text(yaml.safe_dump(metadata, sort_keys=False), encoding="utf-8")
-    (folder / "candidate.json").write_text(json.dumps({
-        "status": "candidate", "source": manifest["source"], "toolInputs": manifest["toolInputs"],
-        "buildIdentity": identity, "versionCode": code, "signerSha256": signer,
-        "apkSha256": manifest["apk"]["sha256"],
-    }, indent=2) + "\n", encoding="utf-8")
-    return folder
-
-
 def prepare_nas_template(output: Path, version: str, image: str) -> Path:
     """Stage a digest-pinned Compose template for appliance qualification."""
     if not re.fullmatch(r"ghcr\.io/emulebb/emulebb-rust@sha256:[0-9a-f]{64}", image):
