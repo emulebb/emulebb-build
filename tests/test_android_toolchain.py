@@ -104,6 +104,24 @@ def test_fetch_records_actual_bytes_and_rechecks_offline_cache(cache):
     download.assert_not_called()
 
 
+def test_fetch_stages_verified_cache_with_only_an_explicit_output(cache, monkeypatch):
+    root, _inputs, payload, _download = cache
+    workspace, output = root / "workspace", root / "buildserver"
+    workspace.mkdir()
+    output.mkdir()
+    monkeypatch.setenv("EMULEBB_WORKSPACE_ROOT", str(workspace))
+    monkeypatch.delenv("EMULEBB_WORKSPACE_OUTPUT_ROOT", raising=False)
+    monkeypatch.setattr(config, "resolve_required_workspace_roots", Mock(side_effect=AssertionError))
+
+    receipt = android.fetch_tool_inputs(external_output=output)
+    assert receipt == output / "cache/android-tool-inputs/verified-inputs.json"
+    for item in json.loads(receipt.read_bytes())["assets"].values():
+        assert (output / item["path"]).read_bytes() == payload
+    with pytest.raises(ValueError, match="outside source directories"):
+        android.fetch_tool_inputs(external_output=workspace)
+    assert not list(workspace.iterdir())
+
+
 def test_corrupt_cache_does_not_refresh_receipt_or_download_over_it(cache):
     output, _inputs, _payload, download = cache
     receipt = android.fetch_tool_inputs()
@@ -159,7 +177,7 @@ def test_external_cache_directory_is_rejected(cache, tmp_path):
     external.mkdir()
     (output / "cache").mkdir()
     (output / "cache/android-tool-inputs").symlink_to(external, target_is_directory=True)
-    with pytest.raises(RuntimeError, match="inherited output root"):
+    with pytest.raises(RuntimeError, match="selected output root"):
         android.fetch_tool_inputs()
     assert not list(external.iterdir())
     download.assert_not_called()

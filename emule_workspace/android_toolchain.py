@@ -5,6 +5,7 @@ compilation and release signing belong to subsequent explicit operations.
 """
 from __future__ import annotations
 
+import argparse
 from collections.abc import Callable
 from dataclasses import dataclass
 import json
@@ -304,9 +305,20 @@ def author_apk_guest_inputs(layout, *, images: tuple[str, ...] = ()) -> Path:
     return report
 
 
-def fetch_tool_inputs() -> Path:
+def fetch_tool_inputs(*, external_output: Path | None = None) -> Path:
     """Cache exact archives and record verified bytes without running SDK tools."""
-    return _fetch_inputs(tool_inputs(), "android-tool-inputs", "emulebb.android-tool-cache/1")
+    if external_output is not None:
+        # WHY: Catalog buildservers have a scratch volume without a managed
+        # workspace. Keep the same verified cache without editing host state.
+        external_output = external_output.expanduser().resolve(strict=True)
+        if not external_output.is_dir():
+            raise ValueError("Choose an existing directory for the Android tool cache")
+        protected = [Path(__file__).resolve().parents[1]]
+        if workspace := os.environ.get("EMULEBB_WORKSPACE_ROOT"):
+            protected.append(Path(workspace).expanduser().resolve(strict=True))
+        if any(external_output.is_relative_to(path) for path in protected):
+            raise ValueError("Android tool cache output must be outside source directories")
+    return _fetch_inputs(tool_inputs(), "android-tool-inputs", "emulebb.android-tool-cache/1", external_output)
 
 
 def fetch_emulator_inputs(*, images: tuple[str, ...] = ()) -> Path:
@@ -315,13 +327,14 @@ def fetch_emulator_inputs(*, images: tuple[str, ...] = ()) -> Path:
     return _fetch_inputs(selected, "android-emulator-inputs", "emulebb.android-emulator-cache/1")
 
 
-def _fetch_inputs(inputs: dict, cache_name: str, schema: str) -> Path:
+def _fetch_inputs(inputs: dict, cache_name: str, schema: str, output: Path | None = None) -> Path:
     from .config import resolve_required_workspace_roots
 
-    _workspace, output = resolve_required_workspace_roots()
+    if output is None:
+        _workspace, output = resolve_required_workspace_roots()
     cache = output / "cache" / cache_name
     if not cache.resolve().is_relative_to(output):
-        raise RuntimeError("Android tool cache must remain within the inherited output root")
+        raise RuntimeError("Android tool cache must remain within the selected output root")
     records = {}
     for role, item in sorted(inputs["assets"].items()):
         filename = urlsplit(item["url"]).path.rsplit("/", 1)[-1]
@@ -1112,3 +1125,9 @@ def probe_emulator_guest(layout, *, image: str, wsl_distro: str = "Ubuntu", tls_
     finally:
         report.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return report
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Stage verified Android SDK inputs outside the source checkout.")
+    parser.add_argument("--output-root", type=Path, required=True)
+    print(fetch_tool_inputs(external_output=parser.parse_args().output_root))
