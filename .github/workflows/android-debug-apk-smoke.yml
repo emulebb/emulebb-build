@@ -49,7 +49,8 @@ jobs:
   stock-buildserver-probe:
     name: Check stock F-Droid VM prerequisites
     if: ${{ github.repository == 'emulebb/emulebb-build' && inputs.fdroid_recipe == 'stock-probe' }}
-    runs-on: ubuntu-24.04
+    # WHY: Noble dropped the distribution Vagrant and libvirt plugin packages.
+    runs-on: ubuntu-22.04
     timeout-minutes: 15
     permissions: {}
     steps:
