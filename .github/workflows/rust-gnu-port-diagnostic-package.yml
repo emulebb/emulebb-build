@@ -80,27 +80,29 @@ jobs:
       - name: Admit the caller and select the portable target
         id: target
         env:
-          DIAGNOSTIC: ${{ github.repository == 'emulebb/emulebb-build' && github.event_name == 'workflow_dispatch' && inputs.exclusive }}
+          DIAGNOSTIC: >-
+            ${{ github.repository == 'emulebb/emulebb-build' && github.event_name == 'workflow_dispatch' &&
+                github.ref_type == 'branch' && github.ref != 'refs/heads/main' &&
+                github.ref_name != github.event.repository.default_branch && inputs.exclusive }}
           NIGHTLY: >-
             ${{ github.repository == 'emulebb/emulebb-rust' && !inputs.exclusive &&
                 (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
                 startsWith(github.workflow_ref, 'emulebb/emulebb-rust/.github/workflows/nightly.yml@refs/heads/') }}
           BUILDER_PIN: ${{ inputs.builder_sha }}
           HARNESS_PIN: ${{ inputs.harness_sha }}
+          # The resolved reusable workflow revision supplies the Builder checkout authority.
+          BUILDER_WORKFLOW_SHA: ${{ fromJSON(toJSON(job)).workflow_sha }}
         run: |
           set -euo pipefail
           [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$BUILDER_WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]]
           if [[ "$DIAGNOSTIC" == true ]]; then
-            [[ -z "$BUILDER_PIN" && -z "$HARNESS_PIN" ]]
+            [[ -z "$BUILDER_PIN" && -z "$HARNESS_PIN" && "$BUILDER_WORKFLOW_SHA" == "$GITHUB_SHA" ]]
             mode=diagnostic
-            builder_sha="$GITHUB_SHA"
-            rust_ref=refs/heads/feature/distribution-phase-3
           elif [[ "$NIGHTLY" == true ]]; then
             [[ "$SOURCE_SHA" == "$GITHUB_SHA" && "$SOURCE_SHA" == "$GITHUB_WORKFLOW_SHA" ]]
-            [[ "$BUILDER_PIN" =~ ^[0-9a-f]{40}$ && "$HARNESS_PIN" =~ ^[0-9a-f]{40}$ ]]
+            [[ "$BUILDER_PIN" == "$BUILDER_WORKFLOW_SHA" && "$HARNESS_PIN" =~ ^[0-9a-f]{40}$ ]]
             mode=nightly
-            builder_sha="$BUILDER_PIN"
-            rust_ref="$SOURCE_SHA"
           else
             echo '::error::Select an exclusive Builder diagnostic or the exact Rust Nightly caller'
             exit 1
@@ -111,12 +113,12 @@ jobs:
             *) exit 1 ;;
           esac
           printf 'ASSET_CPU=%s\n' "$cpu" >> "$GITHUB_ENV"
-          printf 'artifact_name=%s-%s-package-%s\nbuilder_sha=%s\nrust_ref=%s\n' \
-            "$lane" "$mode" "$GITHUB_RUN_ATTEMPT" "$builder_sha" "$rust_ref" >> "$GITHUB_OUTPUT"
+          printf 'artifact_name=%s-%s-package-%s\nbuilder_sha=%s\n' \
+            "$lane" "$mode" "$GITHUB_RUN_ATTEMPT" "$BUILDER_WORKFLOW_SHA" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: emulebb/emulebb-rust
-          ref: ${{ steps.target.outputs.rust_ref }}
+          ref: ${{ github.repository == 'emulebb/emulebb-rust' && github.sha || 'refs/heads/main' }}
           path: repos/emulebb-rust
           fetch-depth: 0
           persist-credentials: false
@@ -141,8 +143,14 @@ jobs:
           import yaml
 
           source = os.environ["SOURCE_SHA"]
-          subprocess.run(["git", "merge-base", "--is-ancestor", source, "HEAD"], check=True)
-          subprocess.run(["git", "checkout", "--detach", "--quiet", source], check=True)
+          if os.environ["GITHUB_REPOSITORY"] == "emulebb/emulebb-build":
+              ancestry = ["git", "merge-base", "--is-ancestor", source]
+              if subprocess.run([*ancestry, "HEAD"], capture_output=True).returncode != 0:
+                  subprocess.run(["git", "fetch", "--no-tags", "origin", "refs/heads/feature/distribution-phase-3"], check=True)
+                  subprocess.run([*ancestry, "FETCH_HEAD"], check=True)
+              subprocess.run(["git", "checkout", "--detach", "--quiet", source], check=True)
+          if subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip() != source:
+              raise SystemExit("Portable packaging requires the exact selected Rust checkout")
           base = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
           if re.fullmatch(re.escape(base) + r"\.nightly\.[0-9]{8}\.g" + source[:8], os.environ["RELEASE_VERSION"]) is None:
               raise SystemExit("Select the exact Nightly-style version for the requested Rust revision")
@@ -164,7 +172,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: emulebb/emulebb-build
-          ref: ${{ steps.target.outputs.builder_sha }}
+          ref: ${{ fromJSON(toJSON(job)).workflow_sha }}
           path: repos/emulebb-build
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1

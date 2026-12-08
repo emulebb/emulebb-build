@@ -587,21 +587,26 @@ jobs:
         with:
           python-version: "3.15.2"
           architecture: ${{ matrix.arch }}
-      - name: Select the original release OpenAPI contract
+      - name: Fetch and verify the original release OpenAPI document
         id: contract
+        env:
+          OPENAPI_DOCUMENT: ${{ runner.temp }}/chocolatey-openapi/REST-API-OPENAPI.yaml
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           $pins = Get-Content .ci/rust/tools/ci-toolchain.json -Raw | ConvertFrom-Json
           $tooling = $pins.inputs.'emulebb-tooling'
           if ($tooling -cnotmatch '^[a-f0-9]{40}$' -or $pins.openapi_sha256 -cnotmatch '^[a-f0-9]{64}$') { throw 'Missing OpenAPI pins' }
+          # WHY: Only the digest-bound contract is needed from the release-selected Tooling revision.
+          $document = $env:OPENAPI_DOCUMENT
+          New-Item -ItemType Directory -Path (Split-Path -Parent $document) | Out-Null
+          $uri = "https://raw.githubusercontent.com/emulebb/emulebb-tooling/$tooling/docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml"
+          Invoke-WebRequest -Uri $uri -OutFile $document -TimeoutSec 30
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath $document).Hash.ToLowerInvariant() -cne $pins.openapi_sha256) {
+            throw 'OpenAPI differs from the release source pin'
+          }
           "tooling_sha=$tooling" >> $env:GITHUB_OUTPUT
           "openapi_sha256=$($pins.openapi_sha256)" >> $env:GITHUB_OUTPUT
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          repository: emulebb/emulebb-tooling
-          ref: ${{ steps.contract.outputs.tooling_sha }}
-          path: .ci/tooling
-          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           artifact-ids: ${{ needs.windows-catalogs.outputs.chocolatey_id }}
@@ -665,7 +670,7 @@ jobs:
           OPENAPI_SHA256: ${{ steps.contract.outputs.openapi_sha256 }}
           PYTHONPATH: ${{ github.workspace }}/.ci/harness
           PYTHONDONTWRITEBYTECODE: "1"
-          EMULEBB_REST_OPENAPI_CONTRACT_PATH: ${{ github.workspace }}/.ci/tooling/docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml
+          EMULEBB_REST_OPENAPI_CONTRACT_PATH: ${{ runner.temp }}/chocolatey-openapi/REST-API-OPENAPI.yaml
         shell: python
         run: |
           from argparse import Namespace
@@ -733,7 +738,7 @@ jobs:
                                expected_payload_sha256=payloads[arch], expected_source_sha=source,
                                release_dir=release, release_version=version, rust_repo=rust_repo, platform=arch)
 
-          for repo, name in ((rust, "SOURCE_SHA"), (harness, "HARNESS_SHA"), (Path(".ci/tooling"), "TOOLING_SHA")):
+          for repo, name in ((rust, "SOURCE_SHA"), (harness, "HARNESS_SHA")):
               if require_clean_git_source(repo, label=name).revision != env[name]:
                   raise SystemExit(f"Source checkout differs from {name}")
           if digest(contract) != env["OPENAPI_SHA256"]:

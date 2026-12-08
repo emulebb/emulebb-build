@@ -74,8 +74,17 @@ jobs:
           RELEASE_VERSION: ${{ inputs.stock_release_version }}
           VERSION_CODE: ${{ inputs.native_version_code }}
           TV_DEVELOPMENT: ${{ inputs.tv_development }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          GIT_TERMINAL_PROMPT: "0"
         run: |
           set -euo pipefail
+          # WHY: The selected diagnostic commits must run outside the default branch cache scope.
+          if [[ "$REF_TYPE" != branch || -z "$DEFAULT_BRANCH" || "$REF_NAME" == "$DEFAULT_BRANCH" ]]; then
+            echo 'Select a non-default Builder branch for the stock unsigned APK diagnostic.' >&2
+            exit 1
+          fi
           test "$TV_DEVELOPMENT" = false
           test "$DEBUG_APK_REPLAY_REQUESTED" = false
           [[ "$RUST_SHA" =~ ^[0-9a-f]{40}$ ]]
@@ -84,24 +93,23 @@ jobs:
           test "${RELEASE_VERSION##*.g}" = "${RUST_SHA:0:8}"
           [[ "$VERSION_CODE" =~ ^[1-9][0-9]{0,9}$ ]]
           (( VERSION_CODE <= 2100000000 ))
+          fetch_snapshot() {
+            local directory="$1" repository="$2" revision="$3"
+            mkdir -p -- "$directory"
+            test -z "$(ls -A -- "$directory")"
+            git -C "$directory" init --quiet
+            git -C "$directory" -c fetch.fsckObjects=true fetch --depth=1 --no-tags --no-recurse-submodules \
+              "https://github.com/emulebb/$repository.git" "$revision"
+            test "$(git -C "$directory" rev-parse --verify 'FETCH_HEAD^{commit}')" = "$revision"
+            git -C "$directory" -c core.hooksPath=/dev/null switch --detach FETCH_HEAD
+          }
+          fetch_snapshot repos/emulebb-apk-recipe emulebb-build "$RECIPE_BUILDER_SHA"
+          fetch_snapshot repos/emulebb-rust emulebb-rust "$RUST_SHA"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: inputs.fdroid_recipe == 'stock-unsigned'
         with:
           ref: ${{ github.sha }}
           path: repos/emulebb-build
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: inputs.fdroid_recipe == 'stock-unsigned'
-        with:
-          ref: ${{ inputs.stock_recipe_builder_sha }}
-          path: repos/emulebb-apk-recipe
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: inputs.fdroid_recipe == 'stock-unsigned'
-        with:
-          repository: emulebb/emulebb-rust
-          ref: ${{ inputs.rust_sha }}
-          path: repos/emulebb-rust
           persist-credentials: false
       - name: Select the exact recipe Python on Jammy
         id: stock_python

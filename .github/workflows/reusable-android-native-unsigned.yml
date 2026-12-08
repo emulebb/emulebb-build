@@ -38,26 +38,37 @@ jobs:
         env:
           DEBUG_REQUESTED: ${{ inputs.debug_requested }}
           FDROID_RECIPE_MODE: ${{ inputs.fdroid_recipe }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          GIT_TERMINAL_PROMPT: "0"
         run: |
           set -euo pipefail
           test "$GITHUB_REPOSITORY" = emulebb/emulebb-build
           test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          # WHY: The selected diagnostic commits must run outside the default branch cache scope.
+          if [[ "$REF_TYPE" != branch || -z "$DEFAULT_BRANCH" || "$REF_NAME" == "$DEFAULT_BRANCH" ]]; then
+            echo 'Select a non-default Builder branch for the native unsigned APK diagnostic.' >&2
+            exit 1
+          fi
           test "$DEBUG_REQUESTED" = false
           case "$FDROID_RECIPE_MODE" in false|true|debian|compare) ;; *) exit 1 ;; esac
           [[ "$RUST_SHA" =~ ^[0-9a-f]{40}$ ]]
           [[ "$VERSION_CODE" =~ ^[1-9][0-9]{0,9}$ ]]
           (( VERSION_CODE <= 2100000000 ))
           printf 'EMULEBB_WORKSPACE_OUTPUT_ROOT=%s/android-native-diagnostic\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+          directory=repos/emulebb-rust
+          mkdir -p -- "$directory"
+          test -z "$(ls -A -- "$directory")"
+          git -C "$directory" init --quiet
+          git -C "$directory" -c fetch.fsckObjects=true fetch --depth=1 --no-tags --no-recurse-submodules \
+            https://github.com/emulebb/emulebb-rust.git "$RUST_SHA"
+          test "$(git -C "$directory" rev-parse --verify 'FETCH_HEAD^{commit}')" = "$RUST_SHA"
+          git -C "$directory" -c core.hooksPath=/dev/null switch --detach FETCH_HEAD
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           path: repos/emulebb-build
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: emulebb/emulebb-rust
-          ref: ${{ inputs.rust_sha }}
-          path: repos/emulebb-rust
           persist-credentials: false
       - name: Read pinned tools and companions from the exact Rust checkout
         id: source
