@@ -15,6 +15,13 @@ from .release_candidate import HASH, _fields, _object, _positive, _read, _regula
 from .rust_distribution import PRODUCT_HOMEPAGE, RELEASES, _candidate_directory
 
 
+class _FdroidMetadataDumper(yaml.SafeDumper):
+    """Indent sequence entries to match the F-Droid metadata linter."""
+
+    def increase_indent(self, flow=False, indentless=False):
+        return super().increase_indent(flow, indentless=False)
+
+
 def prepare_fdroid_candidate(output: Path, manifest: Path, version: str, *, manifest_sha256: str,
                              apk_sha256: str, signer_sha256: str, apk: Path | None = None) -> Path:
     """Record a production APK identity and leave its exact F-Droid build disabled."""
@@ -58,7 +65,7 @@ def prepare_fdroid_candidate(output: Path, manifest: Path, version: str, *, mani
     folder = _candidate_directory(output, version, "fdroid")
     metadata_name = f"{APPLICATION_ID}.yml"
     metadata = {
-        "Categories": ["Internet"], "License": "GPL-2.0-only", "WebSite": PRODUCT_HOMEPAGE,
+        "Categories": ["File Transfer"], "License": "GPL-2.0-only", "WebSite": PRODUCT_HOMEPAGE,
         "Name": "eMuleBB",
         "Summary": "Open-source eD2K and Kad file sharing with a browser interface",
         "Description": (
@@ -74,7 +81,9 @@ def prepare_fdroid_candidate(output: Path, manifest: Path, version: str, *, mani
                     "binary": binary, "disable": "Pending F-Droid source build and upstream signer reproduction"}],
         "AutoUpdateMode": "None", "UpdateCheckMode": "None",
     }
-    (folder / metadata_name).write_text(yaml.safe_dump(metadata, sort_keys=False), encoding="utf-8", newline="\n")
+    (folder / metadata_name).write_text(
+        yaml.dump(metadata, Dumper=_FdroidMetadataDumper, sort_keys=False), encoding="utf-8", newline="\n",
+    )
     (folder / "candidate.json").write_text(json.dumps({
         "schema": "emulebb.android.fdroid-candidate/1", "status": "disabled-draft", "origin": "local-development",
         "publicationEligible": False,

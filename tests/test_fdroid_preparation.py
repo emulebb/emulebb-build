@@ -55,12 +55,16 @@ def inputs(tmp_path):
 def test_fdroid_draft_records_exact_build_and_always_stays_disabled(inputs, apk):
     output = inputs.prepare(apk=apk)
     draft_file = output / f"{APPLICATION_ID}.yml"
-    metadata = yaml.safe_load(draft_file.read_text(encoding="utf-8"))
+    document = draft_file.read_text(encoding="utf-8")
+    metadata = yaml.safe_load(document)
     build, = metadata["Builds"]
     assert build["disable"] and build["subdir"] == "android"
     assert build["commit"] == inputs.data["buildIdentity"]["sourceRevision"]
     assert build["versionCode"] == inputs.data["versionCode"]
     assert build["binary"].endswith(f"/rust-v{VERSION}/{inputs.apk.name}")
+    assert metadata["Categories"] == ["File Transfer"]
+    assert "Categories:\n  - File Transfer\n" in document
+    assert "Builds:\n  - versionName:" in document
     assert metadata["Name"] == "eMuleBB"
     assert "eD2K and Kad" in metadata["Summary"] and len(metadata["Summary"]) <= 80
     assert "Android TV" in metadata["Description"]
