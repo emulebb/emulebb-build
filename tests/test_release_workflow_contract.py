@@ -343,6 +343,23 @@ def test_retained_distributions_are_manual_and_arch_replay_is_a_single_guest():
     assert tooling["with"]["ref"] == "${{ steps.musl-source.outputs.tooling }}"
 
 
+def test_manual_loongarch_install_is_isolated_from_distribution_qualification():
+    root = Path(__file__).resolve().parents[1] / ".github/workflows"
+    wrapper = yaml.safe_load((root / "rust-distribution-candidates.yml").read_text(encoding="utf-8"))
+    worker = yaml.safe_load((root / "rust-loongarch-install.yml").read_text(encoding="utf-8"))
+    inputs = ("loongarch_iso_sha256", "loongarch_checksums_sha256", "loongarch_harness_sha")
+    jobs = wrapper["jobs"]
+    for name in inputs:
+        assert f"inputs.{name} != ''" in jobs["loongarch-install"]["if"]
+        for job in ("ibm-z-diagnostic", "arch-arm-musl", "qualify"):
+            assert f"inputs.{name} == ''" in jobs[job]["if"]
+    assert worker["permissions"] == {"contents": "read"}
+    steps = worker["jobs"]["install"]["steps"]
+    assert "--iso \"$iso\" \"$ISO_SHA256\"" in steps[2]["run"]
+    assert "--media-receipt \"$receipt\" \"$receipt_sha\"" in steps[3]["run"]
+    assert steps[-1]["with"]["path"] == "${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/evidence/"
+
+
 def test_manual_chocolatey_qualification_reuses_one_catalog_on_both_native_runners():
     from ast import FunctionDef, Module, parse
     import re
