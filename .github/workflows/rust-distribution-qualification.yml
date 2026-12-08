@@ -59,7 +59,7 @@ env:
   MACOS_SMOKE_HARNESS_SHA: c9b3f413a18780e62d0f385d23d39d08528e509b
   MUSL_RECIPE_HARNESS_SHA: c9b3f413a18780e62d0f385d23d39d08528e509b
   # The direct-boot smoke keeps the signed kernel and records guest stage timings.
-  ARCH_ARM_HARNESS_SHA: d2703e5657af20e2647ed977ddc499a7b66fb72a
+  ARCH_ARM_HARNESS_SHA: 2fc08c88bf164da255a1e3fb6452d58c60882059
   P2P_SMOKE_HARNESS_SHA: 905eb395237430127ddb59e09189de3fdc93c88f
 jobs:
   retained-linux-smoke:
