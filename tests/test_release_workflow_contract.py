@@ -340,3 +340,43 @@ def test_retained_distributions_are_manual_and_arch_replay_is_a_single_guest():
     assert '--openapi-contract "$contract" --openapi-sha256 "$contract_sha"' in guest["run"]
     tooling = next(step for step in steps if step.get("name") == "Checkout the Arch ARM fixture contract at the package Tooling source")
     assert tooling["with"]["ref"] == "${{ steps.musl-source.outputs.tooling }}"
+
+
+def test_manual_chocolatey_qualification_reuses_one_catalog_on_both_native_runners():
+    from ast import parse
+
+    root = Path(__file__).resolve().parents[1] / ".github/workflows"
+    wrapper = yaml.safe_load((root / "rust-distribution-candidates.yml").read_text(encoding="utf-8"))
+    worker = yaml.safe_load((root / "rust-distribution-qualification.yml").read_text(encoding="utf-8"))
+    option = {"type": "boolean", "default": False}
+    for definition in (wrapper[True]["workflow_dispatch"], worker[True]["workflow_call"]):
+        choice = definition["inputs"]["chocolatey_only"]
+        assert {key: choice[key] for key in option} == option
+    assert wrapper["jobs"]["qualify"]["with"]["chocolatey_only"] == "${{ inputs.chocolatey_only || false }}"
+
+    jobs = worker["jobs"]
+    job = jobs["chocolatey-native"]
+    assert "inputs.chocolatey_only && github.repository == 'emulebb/emulebb-build'" in job["if"]
+    assert "github.event_name == 'workflow_dispatch'" in job["if"]
+    assert job["needs"] == ["select-release", "windows-catalogs"]
+    assert job["strategy"] == {"fail-fast": False, "matrix": {"include": [
+        {"arch": "x64", "runner": "windows-2025"}, {"arch": "arm64", "runner": "windows-11-arm"},
+    ]}}
+    assert job["runs-on"] == "${{ matrix.runner }}"
+    assert job["env"]["CHOCOLATEY_ARCH"] == "${{ matrix.arch }}"
+    assert job["env"]["CATALOG_SHA256"] == "${{ needs.windows-catalogs.outputs.chocolatey_catalog_sha256 }}"
+    assert next(step for step in job["steps"] if step.get("uses", "").startswith("actions/setup-python"))[
+        "with"]["architecture"] == "${{ matrix.arch }}"
+    assert next(step for step in job["steps"] if step.get("uses", "").startswith("actions/download-artifact"))[
+        "with"]["artifact-ids"] == "${{ needs.windows-catalogs.outputs.chocolatey_id }}"
+    assert next(step for step in job["steps"] if step.get("uses", "").startswith("actions/upload-artifact"))[
+        "with"]["name"] == "chocolatey-${{ matrix.arch }}-proof-${{ github.run_attempt }}"
+
+    stage = next(step for step in jobs["windows-catalogs"]["steps"] if step.get("id") == "chocolatey-inputs")
+    assert "foreach ($arch in @('x64', 'arm64'))" in stage["run"]
+    assert '"$stem.zip", "$stem.zip.manifest.json", "$stem.sbom.spdx.json"' in stage["run"]
+    command = next(step["run"] for step in job["steps"] if step.get("shell") == "python")
+    parse(command)
+    assert 'smoke.WINDOWS_MACHINES[arch]' in command
+    assert '"--platform", arch' in command
+    assert '"packageSha256": package_sha, "payloadSha256": payloads[arch]' in command

@@ -18,8 +18,8 @@ on:
         description: Exercise only the Arch Linux ARM64 package and stock-kernel guest
         type: boolean
         default: false
-      chocolatey_arm64_only:
-        description: Qualify only the exact published Chocolatey candidate on native Windows ARM64
+      chocolatey_only:
+        description: Qualify one Chocolatey candidate on native Windows x64 and ARM64
         type: boolean
         default: false
       openwrt_arm64_replay:
@@ -49,7 +49,7 @@ jobs:
       nas_image: ${{ inputs.nas_image || '' }}
       nas_only: ${{ inputs.nas_only || false }}
       arch_arm_only: ${{ inputs.arch_arm_only || false }}
-      chocolatey_arm64_only: ${{ inputs.chocolatey_arm64_only || false }}
+      chocolatey_only: ${{ inputs.chocolatey_only || false }}
       openwrt_arm64_replay: ${{ inputs.openwrt_arm64_replay || false }}
       phase1_only: ${{ inputs.phase1_only || false }}
       retained_linux_smoke: ${{ inputs.retained_linux_smoke || false }}
