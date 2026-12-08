@@ -1,0 +1,202 @@
+name: Android unsigned APK reproduction
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_version:
+        description: Exact published Android 9+ Nightly version from the fixed-path APK producer
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  unsigned:
+    if: github.repository == 'emulebb/emulebb-build'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      APK_BUILDER_SHA: 75b7a112c5ca26f1948552c6a420c414cac3a798
+      APK_SIGNER_SHA256: 9edc742d7230a714a0149c20eb2afb235b8ad5237166090f10e7ac69e2bb359f
+      EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
+      EMULEBB_RUST_REPO: ${{ github.workspace }}/repos/emulebb-rust
+      EMULEBB_TOOLING_REPO: ${{ github.workspace }}/repos/emulebb-tooling
+      MINIUPNP_ROOT: ${{ github.workspace }}/repos/emulebb-miniupnp
+      PCPNATPMP_ROOT: ${{ github.workspace }}/repos/emulebb-libpcpnatpmp
+    steps:
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.15.2'
+      - name: Verify the exact published APK identity and select source inputs
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ inputs.release_version }}
+          EMULEBB_WORKSPACE_OUTPUT_ROOT: ${{ runner.temp }}/android-unsigned-out
+        shell: python
+        run: |
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import subprocess
+
+          env = os.environ
+          version = env["RELEASE_VERSION"]
+          if re.fullmatch(r"\d+\.\d+\.\d+(?:-(?:beta|rc)\.\d+)?\.nightly\.\d{8}\.g[0-9a-f]{7,40}", version) is None:
+              raise SystemExit("Select an exact published Nightly version")
+          tag = "rust-v" + version
+          repository = "emulebb/emulebb-rust"
+          release = json.loads(subprocess.check_output(["gh", "api", f"repos/{repository}/releases/tags/{tag}"]))
+          if release["draft"] or release["tag_name"] != tag:
+              raise SystemExit("Select an existing public release")
+          apk = f"emulebb-rust-v{version}-android-universal.apk"
+          manifest = apk + ".manifest.json"
+
+          def asset(name):
+              matches = [item for item in release["assets"] if item["name"] == name and item["state"] == "uploaded"]
+              if len(matches) != 1 or not re.fullmatch(r"sha256:[0-9a-f]{64}", matches[0].get("digest") or ""):
+                  raise SystemExit(f"Expected one published digest for {name}")
+              return matches[0]
+
+          def download(name):
+              selected = asset(name)
+              if not 0 < selected["size"] <= 1024 * 1024:
+                  raise SystemExit(f"Unexpected metadata size for {name}")
+              raw = subprocess.check_output(["gh", "release", "download", tag, "--repo", repository,
+                                             "--pattern", name, "--output", "-"])
+              if len(raw) != selected["size"] or "sha256:" + hashlib.sha256(raw).hexdigest() != selected["digest"]:
+                  raise SystemExit(f"Published metadata differs from its digest: {name}")
+              return raw
+
+          sums = download("SHA256SUMS").decode("ascii").splitlines()
+          for name in (apk, manifest):
+              digest = asset(name)["digest"].removeprefix("sha256:")
+              if [line for line in sums if line.split()[1:] == [name]] != [f"{digest}  {name}"]:
+                  raise SystemExit(f"Published release checksums differ for {name}")
+          manifest_bytes = download(manifest)
+          record = json.loads(manifest_bytes)
+          source = json.loads(subprocess.check_output(["gh", "api", f"repos/{repository}/commits/{tag}"]))["sha"]
+          if (record.get("schema") != "emulebb.android.apk-package/2" or record.get("status") != "passed"
+                  or record.get("debug") is not False or record.get("sourceDirty") is not False
+                  or record.get("origin") != "github-actions"
+                  or record.get("workflow", {}).get("repository") != repository
+                  or record.get("applicationId") != "org.emulebb.android" or record.get("minSdk") != 28
+                  or record.get("abis") != ["arm64-v8a", "x86_64", "armeabi-v7a"]
+                  or record.get("signerSha256") != env["APK_SIGNER_SHA256"]
+                  or record.get("buildIdentity") != {"version": version, "sourceRevision": source, "channel": "nightly"}
+                  or record.get("apk", {}).get("path") != apk
+                  or record["apk"].get("sha256") != asset(apk)["digest"].removeprefix("sha256:")
+                  or record["apk"].get("sizeBytes") != asset(apk)["size"]):
+              raise SystemExit("Published APK does not match the selected signed Android 9+ release")
+          materials = {"rust": "emulebbRust", "builder": "emulebbBuild", "tooling": "emulebbTooling",
+                       "miniupnp": "emulebbMiniupnp", "pcp": "emulebbLibpcpnatpmp"}
+          pins = {name: record.get("source", {}).get(key, {}).get("commit", "") for name, key in materials.items()}
+          if (any(re.fullmatch(r"[0-9a-f]{40}", value) is None for value in pins.values())
+                  or pins["rust"] != source or pins["builder"] != env["APK_BUILDER_SHA"]):
+              raise SystemExit("This repeat requires a published APK from the fixed-path Builder pin")
+          code = record.get("versionCode")
+          if type(code) is not int or not 1 <= code <= 2_100_000_000:
+              raise SystemExit("Published APK lacks a valid version code")
+          output = Path(env["EMULEBB_WORKSPACE_OUTPUT_ROOT"])
+          output.mkdir()
+          (output / "published-apk.json").write_bytes(manifest_bytes)
+          with Path(env["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as values:
+              for name, sha in pins.items():
+                  print(f"{name}={sha}", file=values)
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.release.outputs.builder }}
+          path: repos/emulebb-build
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: emulebb/emulebb-rust
+          ref: ${{ steps.release.outputs.rust }}
+          path: repos/emulebb-rust
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: emulebb/emulebb-tooling
+          ref: ${{ steps.release.outputs.tooling }}
+          path: repos/emulebb-tooling
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: emulebb/emulebb-miniupnp
+          ref: ${{ steps.release.outputs.miniupnp }}
+          path: repos/emulebb-miniupnp
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: emulebb/emulebb-libpcpnatpmp
+          ref: ${{ steps.release.outputs.pcp }}
+          path: repos/emulebb-libpcpnatpmp
+          persist-credentials: false
+      - run: python -m pip install click==8.4.1 pydantic==2.14.3
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '26.13.0'
+          package-manager-cache: false
+      - run: npm install --global npm@11.20.0
+      - uses: docker/setup-docker-action@3f1ab1ab0e29231562e4db4ca600c1a49653bac6 # v5.7.0
+        with:
+          version: v29.6.1
+          daemon-config: '{"features":{"containerd-snapshotter":true}}'
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
+        with:
+          version: v0.35.0
+          driver: docker
+          use: false
+      - name: Build one independent unsigned release APK
+        id: unsigned
+        working-directory: repos/emulebb-build
+        env:
+          EMULEBB_WORKSPACE_OUTPUT_ROOT: ${{ runner.temp }}/android-unsigned-out
+          CARGO_TARGET_DIR: ${{ runner.temp }}/android-unsigned-out/builds/rust/target
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$CARGO_TARGET_DIR"
+          python -B - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          from emule_workspace.android_apk import package_apk
+          from emule_workspace.android_inputs import tool_inputs
+          from emule_workspace.cli import _android_ci_layout
+          from emule_workspace.release import _emulebb_rust_package_provenance, _sha256
+
+          _, layout = _android_ci_layout()
+          output = layout.output_root
+          release = json.loads((output / "published-apk.json").read_bytes())
+          source = _emulebb_rust_package_provenance(layout, layout.emulebb_rust_repo_root)["source"]
+          commits = {name: row["commit"] for name, row in source.items()}
+          if commits != {name: row["commit"] for name, row in release["source"].items()} or tool_inputs() != release["toolInputs"]:
+              raise SystemExit("Unsigned Builder checkouts or tool inputs differ from the published APK")
+          identity = release["buildIdentity"]
+          apk = package_apk(layout, release_version=identity["version"], channel="nightly",
+                            expected_source_sha=identity["sourceRevision"], version_code=release["versionCode"],
+                            universal_api28=True, reproducibility_input=True)
+          receipt = output / "reports/android-apk" / apk.parent.name / "build.json"
+          data = json.loads(receipt.read_bytes())
+          if (data["schema"], data["status"], data["scope"], data["source"], data["unsignedSha256"], data["versionCode"]) != (
+                  "emulebb.android.apk-build/1", "passed", "unsigned-reproduction-input", source, _sha256(apk), release["versionCode"]):
+              raise SystemExit("Unsigned APK and build receipt differ from the selected release inputs")
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as values:
+              print(f"apk={apk}\nreceipt={receipt}", file=values)
+          PY
+      - name: Retain only the unsigned APK and its build receipt
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-unsigned-reproduction-${{ github.run_attempt }}
+          path: |
+            ${{ steps.unsigned.outputs.apk }}
+            ${{ steps.unsigned.outputs.receipt }}
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
