@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import struct
+import hashlib
 import json
 from io import BytesIO
 from types import SimpleNamespace
@@ -154,6 +155,69 @@ def test_armv7_rust_target_uses_the_distinct_ndk_driver():
     assert values["CC_armv7_linux_androideabi"] == compiler
     assert values["CXX_armv7_linux_androideabi"] == compiler + "++"
     assert values["RUSTFLAGS"] == "-C link-arg=-Wl,-z,max-page-size=4096"
+
+
+@pytest.mark.parametrize("container", [False, True])
+def test_runtime_dependency_audit_uses_the_selected_runner_and_ndk(tmp_path, monkeypatch, container):
+    output = tmp_path / "output"
+    report = output / "reports"
+    report.mkdir(parents=True)
+    binary = elf(output, shared=True)
+    runtime = elf(tmp_path, shared=True).read_bytes()
+    notice = b"NDK toolchain notice\n"
+    inputs = android.tool_inputs()["assets"]["ndk"]
+    ndk = f"/opt/android-tools/sdk/ndk/{inputs['version']}" if container else "/srv/fdroid/ndk"
+    execution_root = "/output" if container else "/srv/fdroid/output"
+    llvm = ndk + "/toolchains/llvm/prebuilt/linux-x86_64"
+    readelf = llvm + "/bin/llvm-readelf"
+    source = llvm + "/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so"
+    abi = "arm64-v8a"
+    destination = f"{execution_root}/reports/runtime-libs/{abi}"
+    needed_runtime = "Dynamic section\n(NEEDED) Shared library: [libc.so]\n"
+    needed_binary = needed_runtime + "(NEEDED) Shared library: [libc++_shared.so]\n"
+    calls = []
+
+    def run(command, log):
+        calls.append((command, log.name))
+        if command[0] == "cp":
+            content = runtime if command[1] == source else notice
+            target = output / command[2].removeprefix(execution_root + "/")
+            target.write_bytes(content)
+            log.write_text("", encoding="utf-8")
+        else:
+            log.write_text(needed_runtime if command[-1] == source else needed_binary, encoding="utf-8")
+
+    if container:
+        docker = object()
+
+        def run_container(owner, command, log, *, timeout):
+            assert owner is docker and timeout == 120
+            assert command[:4] == ["--rm", "--network", "none", "pinned-toolchain"]
+            run(command[4:], log)
+
+        monkeypatch.setattr(android, "run_owned_container", run_container)
+        result = android._runtime_dependencies(docker, ["--rm"], "pinned-toolchain", output, report, abi, binary)
+    else:
+        result = android.audit_android_runtime_dependencies(
+            output, report, abi, binary, ndk_root=ndk, run=run,
+            execution_path=lambda path: f"{execution_root}/{path.relative_to(output).as_posix()}",
+        )
+
+    assert calls == [
+        ([readelf, "--dynamic", "--wide", f"{execution_root}/native-elf"], f"{abi}-daemon-needed.txt"),
+        (["cp", source, f"{destination}/libc++_shared.so"], f"{abi}-libc++_shared.so-copy.log"),
+        (["cp", f"{ndk}/NOTICE.toolchain", f"{destination}/NOTICE.toolchain"], f"{abi}-NOTICE.toolchain-copy.log"),
+        ([readelf, "--dynamic", "--wide", source], f"{abi}-libcxx-needed.txt"),
+    ]
+    assert result["needed"] == ["libc++_shared.so", "libc.so"]
+    assert result["readelf"] == needed_binary
+    [bundled] = result["bundled"]
+    assert bundled["sha256"] == hashlib.sha256(runtime).hexdigest()
+    assert bundled["licenseSha256"] == hashlib.sha256(notice).hexdigest()
+    assert (bundled["ndkVersion"], bundled["ndkArchiveSha256"]) == (inputs["version"], inputs["sha256"])
+    assert bundled["needed"] == ["libc.so"] and bundled["elfAudit"]["sharedLibrary"]
+    assert bundled["path"] == f"reports/runtime-libs/{abi}/libc++_shared.so"
+    assert bundled["licensePath"] == f"reports/runtime-libs/{abi}/NOTICE.toolchain"
 
 
 def test_checks_remain_locked_offline_and_include_canonical_target_lints(tmp_path, monkeypatch):
