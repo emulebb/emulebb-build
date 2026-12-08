@@ -34,6 +34,36 @@ def test_tools_probe_rejects_floating_or_prerelease_plugin_pins(tmp_path, versio
         apk.gradle_plugin_version(tmp_path)
 
 
+def test_gradle_apk_command_uses_explicit_linux_buildserver_paths():
+    command = apk.gradle_apk_command(
+        "assembleRelease", gradle_executable="/srv/tools/gradle/bin/gradle",
+        project_dir="/srv/fdroid/source/android", project_cache_dir="/srv/fdroid/cache/gradle project",
+        build_root="/srv/fdroid/output/build", native_dir="/srv/fdroid/output/jni",
+        webui_dir="/srv/fdroid/output/webui", notices_dir="/srv/fdroid/output/notices",
+        runtime_inventory_dir="/srv/fdroid/output/runtime", release_version="0.1.0", version_code=123,
+        universal_api28=True, reproducibility_input=True,
+    )
+    assert command == [
+        "/srv/tools/gradle/bin/gradle", "--no-daemon", "--console=plain",
+        "--project-dir", "/srv/fdroid/source/android",
+        "--project-cache-dir", "/srv/fdroid/cache/gradle project",
+        "--dependency-verification", "strict", "--no-build-cache",
+        "-PandroidBuildRoot=/srv/fdroid/output/build",
+        "-PemulebbNativeDir=/srv/fdroid/output/jni",
+        "-PemulebbWebuiDir=/srv/fdroid/output/webui",
+        "-PemulebbNoticesDir=/srv/fdroid/output/notices",
+        "-PemulebbRuntimeInventoryDir=/srv/fdroid/output/runtime",
+        "-PemulebbRuntimeVariant=release",
+        "-PemulebbUniversalApi28=true", "-PemulebbVersionName=0.1.0", "-PemulebbVersionCode=123",
+        ":app:assembleRelease",
+    ]
+
+
+def test_gradle_apk_output_resolves_the_standard_release_and_debug_artifacts(tmp_path):
+    assert apk.gradle_apk_output(tmp_path) == tmp_path / "app/outputs/apk/release/app-release-unsigned.apk"
+    assert apk.gradle_apk_output(tmp_path, debug=True) == tmp_path / "app/outputs/apk/debug/app-debug.apk"
+
+
 def test_apk_api_floor_does_not_change_cli_compilation():
     for abi in ("arm64-v8a", "x86_64"):
         assert any("android28-clang" in value for value in compiler_environment(abi).values())

@@ -42,6 +42,38 @@ def gradle_plugin_version(rust: Path) -> str:
     return versions[0]
 
 
+def gradle_apk_command(
+    task: str, *, project_dir: str, project_cache_dir: str, build_root: str, native_dir: str,
+    webui_dir: str, notices_dir: str, runtime_inventory_dir: str, release_version: str, version_code: int,
+    gradle_executable: str = "gradle", debug: bool = False, author_gradle_verification: bool = False,
+    reproducibility_input: bool = False, tv_development: bool = False, universal_api28: bool = False,
+    x86_diagnostic: bool = False,
+) -> list[str]:
+    """Build the APK Gradle command with paths in the process's Linux filesystem."""
+    verification = ("--write-verification-metadata", "sha256") if author_gradle_verification else (
+        "--dependency-verification", "strict",
+    )
+    return [
+        gradle_executable, "--no-daemon", "--console=plain", "--project-dir", project_dir,
+        "--project-cache-dir", project_cache_dir, *verification,
+        *(["--no-build-cache"] if reproducibility_input else []),
+        f"-PandroidBuildRoot={build_root}",
+        f"-PemulebbNativeDir={native_dir}", f"-PemulebbWebuiDir={webui_dir}",
+        f"-PemulebbNoticesDir={notices_dir}", f"-PemulebbRuntimeInventoryDir={runtime_inventory_dir}",
+        "-PemulebbRuntimeVariant=" + ("debug" if debug else "release"),
+        *(["-PemulebbTvDevelopment=true"] if tv_development else []),
+        *(["-PemulebbUniversalApi28=true"] if universal_api28 else []),
+        *(["-PemulebbX86Diagnostic=true"] if x86_diagnostic else []),
+        f"-PemulebbVersionName={release_version}", f"-PemulebbVersionCode={version_code}", f":app:{task}",
+    ]
+
+
+def gradle_apk_output(build_root: Path, *, debug: bool = False) -> Path:
+    """Locate the APK produced by Gradle before any separate production signing."""
+    output = build_root / "app/outputs/apk"
+    return output / ("debug/app-debug.apk" if debug else "release/app-release-unsigned.apk")
+
+
 def probe_gradle(layout, *, wsl_distro: str = "Ubuntu") -> Path:
     """Resolve the exact APK plugin with the pinned Gradle/JDK before native compilation."""
     prepare_toolchain(layout, wsl_distro=wsl_distro)
@@ -346,22 +378,20 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
             notices = scratch / "notices"
             notices.mkdir()
             runtime_inventory = scratch / "runtime-inventory"
-            verification = ["--write-verification-metadata", "sha256"] if author_gradle_verification else ["--dependency-verification", "strict"]
+            gradle_build_root = scratch / "gradle-build"
+
             def gradle(task, label):
                 try:
-                    execute(label, ["gradle", "--no-daemon", "--console=plain", "--project-dir", path(project),
-                        "--project-cache-dir", "/apk-home/gradle-project-cache", *verification,
-                        *(["--no-build-cache"] if reproducibility_input else []),
-                        "-PandroidBuildRoot=" + path(scratch / "gradle-build"),
-                        "-PemulebbNativeDir=" + path(native), "-PemulebbWebuiDir=" + path(webui),
-                        "-PemulebbNoticesDir=" + path(notices),
-                        "-PemulebbRuntimeInventoryDir=" + path(runtime_inventory),
-                        "-PemulebbRuntimeVariant=" + ("debug" if debug else "release"),
-                        *(["-PemulebbTvDevelopment=true"] if tv_development else []),
-                        *(["-PemulebbUniversalApi28=true"] if universal_api28 else []),
-                        *(["-PemulebbX86Diagnostic=true"] if x86_diagnostic else []),
-                        "-PemulebbVersionName=" + release_version, "-PemulebbVersionCode=" + str(version_code),
-                        ":app:" + task], network="bridge")
+                    command = gradle_apk_command(
+                        task, project_dir=path(project), project_cache_dir="/apk-home/gradle-project-cache",
+                        build_root=path(gradle_build_root), native_dir=path(native), webui_dir=path(webui),
+                        notices_dir=path(notices), runtime_inventory_dir=path(runtime_inventory),
+                        release_version=release_version, version_code=version_code, debug=debug,
+                        author_gradle_verification=author_gradle_verification,
+                        reproducibility_input=reproducibility_input, tv_development=tv_development,
+                        universal_api28=universal_api28, x86_diagnostic=x86_diagnostic,
+                    )
+                    execute(label, command, network="bridge")
                 finally:
                     metadata = project / "gradle/verification-metadata.xml"
                     if author_gradle_verification and metadata.is_file():
@@ -370,7 +400,7 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
                     if task == "emulebbRuntimeInventory" and inventory_report.is_file():
                         shutil.copy2(inventory_report, report_root / "runtime-classpath-inputs.json")
                     if task.startswith("lint"):
-                        for lint_report in (scratch / "gradle-build/app/reports").glob("lint-results-*"):
+                        for lint_report in (gradle_build_root / "app/reports").glob("lint-results-*"):
                             if lint_report.is_file() and not lint_report.is_symlink():
                                 destination = report_root / "lint" / lint_report.name
                                 destination.parent.mkdir(exist_ok=True)
@@ -438,8 +468,7 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
                                         "runtimeDependencies": dependencies}
             task = "assembleDebug" if debug else "assembleRelease"
             gradle(task, "gradle")
-            flavor = "debug" if debug else "release"
-            unsigned = scratch / "gradle-build/app/outputs/apk" / flavor / ("app-debug.apk" if debug else "app-release-unsigned.apk")
+            unsigned = gradle_apk_output(gradle_build_root, debug=debug)
             if reproducibility_input:
                 tools = "/opt/android-tools/sdk/build-tools/" + tool_inputs()["assets"]["build-tools"]["version"]
                 execute("zip-alignment", [tools + "/zipalign", "-c", "-P", "16", "4", path(unsigned)])
