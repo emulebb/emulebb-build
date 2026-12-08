@@ -12,6 +12,9 @@ on:
       debug_requested:
         required: true
         type: boolean
+      fdroid_recipe:
+        required: true
+        type: boolean
 
 permissions:
   contents: read
@@ -115,7 +118,7 @@ jobs:
         with:
           node-version: ${{ steps.source.outputs.node }}
           package-manager-cache: false
-      - name: Install the pinned native build tools
+      - name: Fetch the pinned native build tools
         working-directory: repos/emulebb-build
         shell: bash
         env:
@@ -128,15 +131,22 @@ jobs:
           rustup toolchain install "$RUST_VERSION" --profile minimal
           rustup target add --toolchain "$RUST_VERSION" aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
           mkdir "$EMULEBB_WORKSPACE_OUTPUT_ROOT"
+          python -B -c 'from emule_workspace.android_toolchain import fetch_tool_inputs; fetch_tool_inputs()'
+      - name: Install the pinned SDK for direct native assembly
+        if: ${{ !inputs.fdroid_recipe }}
+        working-directory: repos/emulebb-build
+        shell: bash
+        run: |
+          set -euo pipefail
           cache="$EMULEBB_WORKSPACE_OUTPUT_ROOT/cache/android-tool-inputs"
           tools="$EMULEBB_WORKSPACE_OUTPUT_ROOT/tools"
-          python -B -c 'from emule_workspace.android_toolchain import fetch_tool_inputs; fetch_tool_inputs()'
           python -B -m emule_workspace.android_install --cache "$cache" --destination "$tools"
           export JAVA_HOME="$tools/jdk" ANDROID_HOME="$tools/sdk" ANDROID_SDK_ROOT="$tools/sdk"
           export ANDROID_USER_HOME="$EMULEBB_WORKSPACE_OUTPUT_ROOT/android-user"
           export PATH="$tools/bin:$JAVA_HOME/bin:$PATH"
           python -B -m emule_workspace.android_sdk --cache "$cache" --tools "$tools"
       - name: Assemble the unsigned Android 9+ APK and source receipt
+        if: ${{ !inputs.fdroid_recipe }}
         working-directory: repos/emulebb-build
         shell: bash
         env:
@@ -158,6 +168,7 @@ jobs:
             --release-version "$RELEASE_VERSION" --version-code "$VERSION_CODE" \
             --output "$EMULEBB_WORKSPACE_OUTPUT_ROOT/build"
       - name: Retain the unsigned diagnostic and receipt
+        if: ${{ !inputs.fdroid_recipe }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: android-native-unsigned-diagnostic-${{ github.run_attempt }}
@@ -168,7 +179,7 @@ jobs:
           compression-level: 0
           retention-days: 14
       - name: Retain failed assembly diagnostics
-        if: failure() && env.EMULEBB_WORKSPACE_OUTPUT_ROOT != ''
+        if: failure() && !inputs.fdroid_recipe && env.EMULEBB_WORKSPACE_OUTPUT_ROOT != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: android-native-unsigned-diagnostic-failure-${{ github.run_attempt }}
@@ -177,3 +188,80 @@ jobs:
             ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/build/logs/
           if-no-files-found: ignore
           retention-days: 7
+      - name: Rehearse the disabled F-Droid metadata commands on Ubuntu
+        if: inputs.fdroid_recipe
+        working-directory: repos/emulebb-build
+        shell: bash
+        env:
+          BUILDER_SHA: ${{ github.sha }}
+          RUST_VERSION: ${{ steps.source.outputs.rust }}
+          RELEASE_VERSION: ${{ steps.source.outputs.version }}
+        run: |
+          set -euo pipefail
+          PYYAML_FORCE_LIBYAML=0 python -m pip install PyYAML==6.0.4
+          export FDROID_EMULEBB_ANDROID_CACHE="$EMULEBB_WORKSPACE_OUTPUT_ROOT/cache/android-tool-inputs"
+          export FDROID_EMULEBB_RUST_TOOLCHAIN="$(rustc "+$RUST_VERSION" --print sysroot)"
+          python -B - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import shutil
+          import subprocess
+          import sys
+
+          import yaml
+
+          from emule_workspace.android_apk import APPLICATION_ID
+          from emule_workspace.fdroid_preparation import prepare_fdroid_source_recipe
+          from emule_workspace.release import _sha256
+
+          builder = Path.cwd()
+          rust = builder.with_name("emulebb-rust")
+          version, code = os.environ["RELEASE_VERSION"], int(os.environ["VERSION_CODE"])
+          evidence = Path(os.environ["EMULEBB_WORKSPACE_OUTPUT_ROOT"]) / "fdroid-rehearsal"
+          evidence.mkdir()
+          recipe = prepare_fdroid_source_recipe(
+              evidence, rust, version, version_code=code,
+              rust_sha=os.environ["RUST_SHA"], builder_sha=os.environ["BUILDER_SHA"],
+          )
+          metadata = yaml.safe_load((recipe / "metadata" / f"{APPLICATION_ID}.yml").read_bytes())
+          build, = metadata["Builds"]
+          if not build["disable"] or "binary" in build or "AllowedAPKSigningKeys" in metadata:
+              raise SystemExit("Select the disabled unsigned F-Droid recipe")
+          variables = {
+              "COMMIT": build["commit"], "VERSION": version, "VERCODE": str(code),
+              "EmulebbBuild": str(builder), "EmulebbMiniupnp": str(builder.with_name("emulebb-miniupnp")),
+              "EmulebbLibpcpnatpmp": str(builder.with_name("emulebb-libpcpnatpmp")),
+          }
+          project = rust / build["subdir"]
+          # Match the SDK properties fdroidserver creates before prebuild.
+          for local_properties in (rust / "local.properties", project / "local.properties"):
+              with local_properties.open("x", encoding="utf-8") as properties:
+                  properties.write("sdk.dir=/opt/fdroid/android-sdk\n")
+          env = {**os.environ, "FDROID_EMULEBB_PYTHON": sys.executable}
+          for phase in ("prebuild", "build"):
+              command = "; ".join(build[phase])
+              for name, value in variables.items():
+                  command = command.replace(f"$${name}$$", value)
+              subprocess.run(["bash", "-e", "-u", "-o", "pipefail", "-c", command], cwd=project, env=env, check=True)
+          apk = project / build["output"]
+          apk_digest = _sha256(apk)
+          exported = evidence / apk.name
+          shutil.copyfile(apk, exported)
+          if _sha256(exported) != apk_digest:
+              raise SystemExit("Retained F-Droid rehearsal APK differs from the verified adapter output")
+          (evidence / "rehearsal.json").write_text(json.dumps({
+              "schema": "emulebb.android.fdroid-hosted-rehearsal/1", "status": "passed",
+              "scope": "github-ubuntu-metadata-commands", "fdroidBuildserver": "not-run", "publicationEligible": False,
+              "version": version, "versionCode": code, "unsignedSha256": apk_digest,
+          }, indent=2) + "\n", encoding="utf-8")
+          PY
+      - name: Retain the hosted F-Droid recipe, unsigned APK and receipt
+        if: ${{ !cancelled() && inputs.fdroid_recipe && env.EMULEBB_WORKSPACE_OUTPUT_ROOT != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-fdroid-recipe-rehearsal-${{ github.run_attempt }}
+          path: ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/fdroid-rehearsal/
+          if-no-files-found: ignore
+          compression-level: 0
+          retention-days: 14
