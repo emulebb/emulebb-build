@@ -54,8 +54,8 @@ env:
   BASE_MANIFEST_SHA: ${{ inputs.base_candidate_manifest_sha256 }}
   MACOS_SMOKE_HARNESS_SHA: c9b3f413a18780e62d0f385d23d39d08528e509b
   MUSL_RECIPE_HARNESS_SHA: c9b3f413a18780e62d0f385d23d39d08528e509b
-  # Integration advances this pin to the reviewed ARM64 and x64 readiness harness revision.
-  ARCH_ARM_HARNESS_SHA: 6f3a55575bba8bee3f14d0ae152d2ceeec9a92f1
+  # The direct-boot smoke keeps the signed kernel and records guest stage timings.
+  ARCH_ARM_HARNESS_SHA: 20050cc397015d1a921b1f49b93f2f0a81b8cccc
   P2P_SMOKE_HARNESS_SHA: 905eb395237430127ddb59e09189de3fdc93c88f
 jobs:
   retained-linux-smoke:
