@@ -44,6 +44,19 @@ def _activate_local_recipe(recipe: Path, run: Path, source: Path) -> None:
         definition["Repo"] = BUILDER.with_name(checkout).as_uri()
         (run / "srclibs" / path).write_text(yaml.safe_dump(definition), encoding="utf-8")
 
+    # fdroidserver 2.4.2 reads the metadata commit date before the first app checkout.
+    timestamp = subprocess.check_output(
+        ["git", "show", "-s", "--format=%cI", build["commit"]], cwd=source, text=True, timeout=30,
+    ).strip()
+    subprocess.run(["git", "init", "--quiet", str(run)], check=True, timeout=30)
+    subprocess.run(["git", "add", "--", "metadata", "srclibs"], cwd=run, check=True, timeout=30)
+    subprocess.run(
+        ["git", "-c", "user.name=eMuleBB F-Droid rehearsal", "-c", "user.email=rehearsal@emulebb.org",
+         "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "Stage pinned F-Droid rehearsal metadata"],
+        cwd=run, env={**os.environ, "GIT_AUTHOR_DATE": timestamp, "GIT_COMMITTER_DATE": timestamp},
+        check=True, timeout=30,
+    )
+
 
 def _scanner_build_tools(cache: Path, destination: Path) -> Path:
     """Stage the same reviewed dexdump as the native APK toolchain."""

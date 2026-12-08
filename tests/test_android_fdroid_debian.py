@@ -12,6 +12,14 @@ from emule_workspace import android_fdroid_debian as debian
 def test_local_recipe_activation_keeps_the_shareable_metadata_disabled(tmp_path, monkeypatch):
     source = tmp_path / "emulebb-rust"
     source.mkdir()
+    subprocess.run(["git", "init", "--quiet"], cwd=source, check=True)
+    subprocess.run(
+        ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.com",
+         "-c", "commit.gpgsign=false", "commit", "--quiet", "--allow-empty", "-m", "Source fixture"],
+        cwd=source, check=True,
+    )
+    source_commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=source, text=True).strip()
+    source_epoch = subprocess.check_output(["git", "show", "-s", "--format=%ct"], cwd=source, text=True).strip()
     builder = tmp_path / "emulebb-build"
     builder.mkdir()
     monkeypatch.setattr(debian, "BUILDER", builder)
@@ -20,7 +28,7 @@ def test_local_recipe_activation_keeps_the_shareable_metadata_disabled(tmp_path,
     (recipe / "metadata").mkdir(parents=True)
     (recipe / "srclibs").mkdir()
     metadata = {"Repo": "https://github.com/emulebb/emulebb-rust.git",
-                "Builds": [{"disable": "rehearsal", "commit": "a" * 40, "output": debian.RECIPE_APK}]}
+                "Builds": [{"disable": "rehearsal", "commit": source_commit, "output": debian.RECIPE_APK}]}
     draft = recipe / "metadata" / app
     draft.write_text(yaml.safe_dump(metadata), encoding="utf-8")
     for name in debian.SOURCE_LIBRARIES:
@@ -28,7 +36,11 @@ def test_local_recipe_activation_keeps_the_shareable_metadata_disabled(tmp_path,
     debian._activate_local_recipe(recipe, ephemeral, source)
     active = yaml.safe_load((ephemeral / "metadata" / app).read_bytes())
     assert active["Repo"] == source.as_uri()
-    assert active["Builds"] == [{"commit": "a" * 40, "output": debian.RECIPE_APK}]
+    assert active["Builds"] == [{"commit": source_commit, "output": debian.RECIPE_APK}]
+    scratch_epoch = subprocess.check_output(
+        ["git", "log", "-n1", "--pretty=%ct", "--", f"metadata/{app}"], cwd=ephemeral, text=True,
+    ).strip()
+    assert scratch_epoch == source_epoch
     assert yaml.safe_load(draft.read_bytes()) == metadata
     for name, (_, checkout) in debian.SOURCE_LIBRARIES.items():
         active_srclib = yaml.safe_load((ephemeral / "srclibs" / f"{name}.yml").read_bytes())
