@@ -89,7 +89,9 @@ jobs:
           evidence="$work/evidence"
           mkdir -p "$evidence"
           exec > >(tee "$evidence/provision.log") 2>&1
-          sudo apt-get install -y --no-install-recommends qemu-utils python3-libvirt python3-venv
+          # Vagrant's libvirt package action calls virt-sysprep and virt-sparsify.
+          sudo apt-get install -y --no-install-recommends libguestfs-tools qemu-utils python3-libvirt python3-venv
+          command -v virt-sysprep virt-sparsify qemu-img
 
           git init -q "$work/fdroidserver"
           cd "$work/fdroidserver"
