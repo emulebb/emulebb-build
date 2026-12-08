@@ -29,6 +29,10 @@ on:
         value: ${{ jobs.package.outputs.openapi_sha }}
       tooling:
         value: ${{ jobs.package.outputs.tooling }}
+      miniupnp:
+        value: ${{ jobs.package.outputs.miniupnp }}
+      pcp:
+        value: ${{ jobs.package.outputs.pcp }}
 
 permissions:
   contents: read
@@ -52,6 +56,8 @@ jobs:
       openapi_sha: ${{ steps.package.outputs.openapi_sha }}
       artifact_name: ${{ steps.target.outputs.artifact_name }}
       tooling: ${{ steps.source.outputs.tooling }}
+      miniupnp: ${{ steps.source.outputs.miniupnp }}
+      pcp: ${{ steps.source.outputs.pcp }}
     env:
       EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
       EMULEBB_RUST_REPO: ${{ github.workspace }}/repos/emulebb-rust

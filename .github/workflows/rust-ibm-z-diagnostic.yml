@@ -38,6 +38,9 @@ jobs:
     needs: package
     runs-on: ubuntu-24.04
     timeout-minutes: 95
+    outputs:
+      artifact_id: ${{ steps.evidence.outputs.artifact-id }}
+      artifact_digest: ${{ steps.evidence.outputs.artifact-digest }}
     env:
       EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
     steps:
@@ -157,9 +160,122 @@ jobs:
             --source "$SOURCE_SHA" --harness "$HARNESS_SHA" --package "$package_sha" --manifest "$MANIFEST_SHA" \
             --work-dir "$root/overlay" --output-dir "$root/evidence/runtime"
       - name: Retain nonpublishing IBM Z evidence
+        id: evidence
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: ibm-z-diagnostic-evidence-${{ github.run_attempt }}
           path: ${{ runner.temp }}/ibm-z-replay/evidence/
+          if-no-files-found: error
+
+  verify:
+    name: Verify IBM Z package and guest independently
+    needs: [package, guest]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          path: builder
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: emulebb/emulebb-build-tests
+          ref: ${{ env.HARNESS_SHA }}
+          path: harness
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.15.2'
+      - name: Install the pinned Builder validation dependencies
+        env:
+          PIP_DISABLE_PIP_VERSION_CHECK: '1'
+        run: python -m pip install PyYAML==6.0.4 click==8.4.1 pydantic==2.14.3
+      - name: Verify the package and reconstruct the retained guest console
+        working-directory: builder
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PACKAGE_ID: ${{ needs.package.outputs.artifact_id }}
+          PACKAGE_DIGEST: ${{ needs.package.outputs.artifact_digest }}
+          GUEST_ID: ${{ needs.guest.outputs.artifact_id }}
+          GUEST_DIGEST: ${{ needs.guest.outputs.artifact_digest }}
+          TOOLING_SHA: ${{ needs.package.outputs.tooling }}
+          MINIUPNP_SHA: ${{ needs.package.outputs.miniupnp }}
+          PCP_SHA: ${{ needs.package.outputs.pcp }}
+        shell: python
+        run: |
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import shutil
+          import subprocess
+          import sys
+          from zipfile import ZipFile
+
+          sys.path.insert(0, str(Path.cwd()))
+          from emule_workspace.ibm_z_evidence import verify_hosted_s390x_package
+          from emule_workspace.release_candidate import CandidateContext, package_sbom
+
+          env = os.environ
+          harness = Path(env["GITHUB_WORKSPACE"]) / "harness"
+          if subprocess.check_output(["git", "-C", harness, "rev-parse", "HEAD"], text=True).strip() != env["HARNESS_SHA"]:
+              raise SystemExit("The IBM Z verifier requires the selected Harness revision")
+          sys.path.insert(0, str(harness))
+          from emule_test_harness.portable_guest_receipt import read_serial_evidence
+
+          workflow = {field: env[name] for field, name in {
+              "repository": "GITHUB_REPOSITORY", "runId": "GITHUB_RUN_ID", "runAttempt": "GITHUB_RUN_ATTEMPT",
+              "workflowSha": "GITHUB_WORKFLOW_SHA",
+          }.items()}
+          source = {field: env[name] for field, name in {
+              "emulebbRust": "SOURCE_SHA", "emulebbBuild": "GITHUB_SHA", "emulebbBuildTests": "HARNESS_SHA",
+              "emulebbTooling": "TOOLING_SHA", "emulebbMiniupnp": "MINIUPNP_SHA", "emulebbLibpcpnatpmp": "PCP_SHA",
+          }.items()}
+          context = CandidateContext(env["RELEASE_VERSION"], "nightly", source, workflow).checked()
+          root = Path(env["RUNNER_TEMP"]) / "ibm-z-readback"
+          package = root / "package"
+          package.mkdir(parents=True)
+
+          def download(role, artifact_name):
+              artifact_id, digest = env[f"{role}_ID"], env[f"{role}_DIGEST"]
+              if re.fullmatch(r"[1-9][0-9]*", artifact_id) is None or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+                  raise SystemExit(f"Missing verified {role} artifact identity")
+              endpoint = f"repos/{workflow['repository']}/actions/artifacts/{artifact_id}"
+              metadata = json.loads(subprocess.check_output(["gh", "api", endpoint], timeout=45))
+              expected = (int(artifact_id), artifact_name, f"sha256:{digest}", int(workflow["runId"]), False)
+              if (metadata["id"], metadata["name"], metadata["digest"], metadata["workflow_run"]["id"], metadata["expired"]) != expected:
+                  raise SystemExit(f"{role} artifact does not belong to this run and attempt")
+              output = root / f"{role.lower()}.zip"
+              with output.open("xb") as stream:
+                  subprocess.run(["gh", "api", f"{endpoint}/zip"], stdout=stream, check=True, timeout=180)
+              with output.open("rb") as stream:
+                  if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+                      raise SystemExit(f"{role} artifact bytes differ from the verified digest")
+              return output
+
+          attempt = workflow["runAttempt"]
+          package_zip = download("PACKAGE", f"ibm-z-diagnostic-package-{attempt}")
+          guest_zip = download("GUEST", f"ibm-z-diagnostic-evidence-{attempt}")
+          asset = f"{context.stem}-linux-s390x-gnu.tar.zst"
+          members = [asset, asset + ".manifest.json", package_sbom(asset), "SHA256SUMS"]
+          with ZipFile(package_zip) as archive:
+              if sorted(archive.namelist()) != sorted(members):
+                  raise SystemExit("Unexpected IBM Z package artifact inventory")
+              for name in members:
+                  with archive.open(name) as source_file, (package / name).open("xb") as destination:
+                      shutil.copyfileobj(source_file, destination)
+          base = json.loads((harness / "manifests/portable-s390x-tools.json").read_bytes())["baseSha256"]
+          result = verify_hosted_s390x_package(
+              package, guest_zip, context=context, package_artifact_id=int(env["PACKAGE_ID"]),
+              package_artifact_sha256=env["PACKAGE_DIGEST"], guest_archive_sha256=env["GUEST_DIGEST"],
+              base_sha256=base, read_serial_evidence=read_serial_evidence,
+          )
+          (root / "verified-guest.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ibm-z-diagnostic-verified-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ibm-z-readback/verified-guest.json
           if-no-files-found: error
