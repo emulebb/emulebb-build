@@ -14,7 +14,7 @@ import yaml
 
 from .android_apk import APPLICATION_ID
 from .android_fdroid_debian import _scanner_build_tools, _verify_dex_reader
-from .fdroid_preparation import prepare_fdroid_source_recipe
+from .android_inputs import tool_inputs
 from .release import _sha256
 
 
@@ -117,7 +117,7 @@ def _stage_vm(project: Path, work: Path, cache: Path, rust: Path, scanner_sdk: P
 
 def rehearse(
     *, work: Path, source: Path, version: str, version_code: int, rust_sha: str,
-    builder_sha: str, fdroid_sha: str, tool_cache: Path, rust_toolchain: Path,
+    recipe_builder: Path, builder_sha: str, fdroid_sha: str, tool_cache: Path, rust_toolchain: Path,
 ) -> Path:
     work, source, tool_cache, rust_toolchain = (path.resolve(strict=True) for path in (
         work, source, tool_cache, rust_toolchain,
@@ -131,17 +131,26 @@ def rehearse(
         raise RuntimeError("Stock F-Droid controller requires its own installed Android SDK")
     evidence = work / "unsigned-evidence"
     evidence.mkdir(exist_ok=True)
-    recipe = prepare_fdroid_source_recipe(
-        evidence, source, version, version_code=version_code, rust_sha=rust_sha, builder_sha=builder_sha,
-    )
+    # WHY: Pin the metadata and APK source recipe independently of the stock
+    # VM controller, which can change without changing the published APK build.
+    path = subprocess.check_output([
+        sys.executable, "-B", "-m", "emule_workspace.fdroid_preparation",
+        "--output", str(evidence), "--source", str(source), "--version", version,
+        "--version-code", str(version_code), "--rust-sha", rust_sha, "--builder-sha", builder_sha,
+    ], cwd=recipe_builder.resolve(strict=True), text=True, timeout=120)
+    recipe = Path(path.strip()).resolve(strict=True)
+    if not recipe.is_relative_to(evidence):
+        raise RuntimeError("The stock APK recipe must stay inside the evidence directory")
     receipt = recipe / "recipe.json"
-    tools = json.loads(receipt.read_bytes())["tools"]
+    recipe_input = json.loads(receipt.read_bytes())
+    if recipe_input["androidToolInputs"] != tool_inputs():
+        raise RuntimeError("The stock scanner does not support the selected recipe's Android tool inputs")
     project = work / "fdroiddata"
     _activate_recipe(recipe, project)
     (project / "config.yml").write_text(yaml.safe_dump({"sdk_path": str(sdk)}), encoding="utf-8")
     scanner_sdk = work / "scanner-tools"
     scanner = _scanner_build_tools(tool_cache, scanner_sdk)
-    guest = _stage_vm(project, work, tool_cache, rust_toolchain, scanner_sdk, tools)
+    guest = _stage_vm(project, work, tool_cache, rust_toolchain, scanner_sdk, recipe_input["tools"])
     guest["FDROID_GUEST_BUILD_SERVER_SHA"] = fdroid_sha
     command = [str(upstream / "fdroid"), "build", "--server", "--test", "--scan-binary", "--stop", "--verbose",
                f"{APPLICATION_ID}:{version_code}"]
@@ -172,6 +181,7 @@ def rehearse(
         "schema": "emulebb.android.fdroid-stock-unsigned/1", "status": "passed",
         "scope": "debian-13-stock-libvirt-buildserver", "upstreamCommit": fdroid_sha,
         "version": version, "versionCode": version_code, "recipeSha256": _sha256(receipt),
+        "sourceCommits": recipe_input["sourceCommits"],
         "sourceSha": rust_sha, "builderSha": builder_sha,
         "sourceScan": "passed", "binaryScan": "passed", "unsignedSha256": digest,
         "sourceArchiveSha256": source_digest, "publicationEligible": False,
@@ -181,7 +191,7 @@ def rehearse(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("work", "source", "tool-cache", "rust-toolchain"):
+    for name in ("work", "source", "recipe-builder", "tool-cache", "rust-toolchain"):
         parser.add_argument(f"--{name}", type=Path, required=True)
     for name in ("version", "rust-sha", "builder-sha", "fdroid-sha"):
         parser.add_argument(f"--{name}", required=True)

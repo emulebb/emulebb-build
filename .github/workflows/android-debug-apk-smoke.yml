@@ -32,6 +32,9 @@ on:
       native_version_code:
         description: Build an unsigned native APK from rust_sha using this diagnostic Android version code
         type: string
+      stock_recipe_builder_sha:
+        description: Exact APK Builder commit used to generate the stock F-Droid recipe
+        type: string
       fdroid_recipe:
         description: Rehearse F-Droid on Ubuntu (true), Debian OCI (debian), compare APKs (compare), probe KVM (stock-probe), provision a VM (stock-box), or build in it (stock-unsigned)
         type: choice
@@ -64,6 +67,7 @@ jobs:
         shell: bash
         env:
           RUST_SHA: ${{ inputs.rust_sha }}
+          RECIPE_BUILDER_SHA: ${{ inputs.stock_recipe_builder_sha }}
           VERSION_CODE: ${{ inputs.native_version_code }}
           TV_DEVELOPMENT: ${{ inputs.tv_development }}
         run: |
@@ -71,6 +75,7 @@ jobs:
           test "$TV_DEVELOPMENT" = false
           test "$DEBUG_APK_REPLAY_REQUESTED" = false
           [[ "$RUST_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$RECIPE_BUILDER_SHA" =~ ^[0-9a-f]{40}$ ]]
           [[ "$VERSION_CODE" =~ ^[1-9][0-9]{0,9}$ ]]
           (( VERSION_CODE <= 2100000000 ))
       - name: Check KVM, disk and the distribution's Vagrant libvirt provider
@@ -191,6 +196,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: inputs.fdroid_recipe == 'stock-unsigned'
         with:
+          ref: ${{ inputs.stock_recipe_builder_sha }}
+          path: repos/emulebb-apk-recipe
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: inputs.fdroid_recipe == 'stock-unsigned'
+        with:
           repository: emulebb/emulebb-rust
           ref: ${{ inputs.rust_sha }}
           path: repos/emulebb-rust
@@ -259,7 +270,7 @@ jobs:
         timeout-minutes: 125
         shell: bash
         env:
-          BUILDER_SHA: ${{ github.sha }}
+          RECIPE_BUILDER_SHA: ${{ inputs.stock_recipe_builder_sha }}
           RUST_SHA: ${{ inputs.rust_sha }}
           VERSION_CODE: ${{ inputs.native_version_code }}
           RELEASE_VERSION: ${{ steps.stock_source.outputs.version }}
@@ -277,10 +288,14 @@ jobs:
           rustup target add --toolchain "$RUST_VERSION" aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
           command -v rsync
           "$work/venv/bin/python" -B -c 'import paramiko'
-          python -B -m emule_workspace.android_toolchain --output-root "$work"
+          (
+            cd ../emulebb-apk-recipe
+            python -B -m emule_workspace.android_toolchain --output-root "$work"
+          )
           sysroot="$(rustc "+$RUST_VERSION" --print sysroot)"
           python -B -m emule_workspace.android_fdroid_stock --work "$work" --source ../emulebb-rust \
-            --rust-sha "$RUST_SHA" --builder-sha "$BUILDER_SHA" --fdroid-sha "$FDROID_UPSTREAM_SHA" \
+            --rust-sha "$RUST_SHA" --recipe-builder ../emulebb-apk-recipe --builder-sha "$RECIPE_BUILDER_SHA" \
+            --fdroid-sha "$FDROID_UPSTREAM_SHA" \
             --version "$RELEASE_VERSION" --version-code "$VERSION_CODE" \
             --tool-cache "$work/cache/android-tool-inputs" --rust-toolchain "$sysroot"
       - name: Retain stock unsigned recipe, receipt and logs
