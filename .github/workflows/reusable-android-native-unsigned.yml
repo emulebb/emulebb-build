@@ -200,7 +200,8 @@ jobs:
           set -euo pipefail
           PYYAML_FORCE_LIBYAML=0 python -m pip install PyYAML==6.0.4
           export FDROID_EMULEBB_ANDROID_CACHE="$EMULEBB_WORKSPACE_OUTPUT_ROOT/cache/android-tool-inputs"
-          export FDROID_EMULEBB_RUST_TOOLCHAIN="$(rustc "+$RUST_VERSION" --print sysroot)"
+          FDROID_EMULEBB_RUST_TOOLCHAIN="$(rustc "+$RUST_VERSION" --print sysroot)"
+          export FDROID_EMULEBB_RUST_TOOLCHAIN
           python -B - <<'PY'
           import json
           import os
