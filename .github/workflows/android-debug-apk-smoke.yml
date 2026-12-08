@@ -107,7 +107,12 @@ jobs:
 
           # The stock libvirt procedure requires the non-root Vagrant user to
           # read the image during packaging. Use its ownership on this runner.
-          printf 'user = "%s"\ngroup = "libvirt"\ndynamic_ownership = 1\n' "$(id -un)" \
+          # WHY: The direct QEMU probe uses the host ACL. The libvirt domain
+          # also needs access through the device group in its own namespace.
+          sudo chgrp kvm /dev/kvm
+          sudo setfacl -m g::rw /dev/kvm
+          stat -c 'KVM device: %U:%G %a' /dev/kvm
+          printf 'user = "%s"\ngroup = "kvm"\ndynamic_ownership = 1\n' "$(id -un)" \
             | sudo tee -a /etc/libvirt/qemu.conf >/dev/null
           sudo systemctl restart libvirtd
           "$FDROID_STOCK_VENV/bin/python" -B -c 'import fdroidserver.vmtools, libvirt, vagrant, yaml'
@@ -140,6 +145,11 @@ jobs:
           vagrant_log="$RUNNER_TEMP/fdroid-stock-box/fdroidserver/buildserver/up.log"
           if [[ -s "$vagrant_log" ]]; then
             cp "$vagrant_log" "$evidence/vagrant-provision.log"
+          fi
+          if [[ "$STOCK_OUTCOME" == failure ]]; then
+            sudo journalctl -u libvirtd --no-pager -n 60 | tee "$evidence/libvirt.log" >/dev/null || true
+            sudo journalctl -k --no-pager --grep='apparmor="DENIED".*(qemu|libvirt)|/dev/kvm' -n 30 \
+              | tee "$evidence/kvm-kernel.log" >/dev/null || true
           fi
           jq -n --arg status "$STOCK_OUTCOME" --arg upstream "$FDROID_UPSTREAM_SHA" \
             --arg box "$FDROID_BASE_BOX" --arg version "$FDROID_BASE_BOX_VERSION" \
