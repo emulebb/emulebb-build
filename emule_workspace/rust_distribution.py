@@ -14,6 +14,7 @@ import tempfile
 import zipfile
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
+from xml.etree import ElementTree
 
 import yaml
 
@@ -118,8 +119,16 @@ def _chocolatey(directory: Path, version: str, payloads: list[dict[str, str]]) -
 <package xmlns="http://schemas.microsoft.com/packaging/2015/06/nuspec.xsd">
   <metadata>
     <id>emulebb-rust</id><version>{version}</version><title>eMuleBB Rust</title>
-    <authors>eMuleBB</authors><description>Headless eD2K and Kad client with a browser console.</description>
+    <authors>eMuleBB</authors>
+    <summary>Open-source eD2K and Kad client with a browser-based interface</summary>
+    <description>Run eMuleBB Rust as a headless file-sharing daemon and manage it from your browser. This package installs the published Windows x64 or ARM64 build for your processor. Keep your profile outside the package directory to retain your settings and library across updates.</description>
+    <tags>ed2k kad emule p2p daemon webui</tags>
     <projectUrl>{PRODUCT_HOMEPAGE}</projectUrl>
+    <iconUrl>{PRODUCT_HOMEPAGE}assets/brand/emulebb-logo-256.png</iconUrl>
+    <projectSourceUrl>https://github.com/emulebb/emulebb-rust</projectSourceUrl>
+    <packageSourceUrl>https://github.com/emulebb/emulebb-build/blob/main/emule_workspace/rust_distribution.py</packageSourceUrl>
+    <bugTrackerUrl>https://github.com/emulebb/emulebb-rust/issues</bugTrackerUrl>
+    <releaseNotes>{RELEASES}/tag/rust-v{version}</releaseNotes>
     <licenseUrl>https://www.gnu.org/licenses/old-licenses/gpl-2.0.html</licenseUrl>
   </metadata>
   <files><file src="tools/*" target="tools" /></files>
@@ -143,6 +152,45 @@ Write-Host 'Start with emulebb-rust --profile "$env:LOCALAPPDATA\\eMuleBB\\Rust"
 """, encoding="utf-8", newline="\n")
 
 
+def _chocolatey_metadata(document: bytes) -> dict[str, str]:
+    metadata = ElementTree.fromstring(document).find("{*}metadata")
+    if metadata is None:
+        raise ValueError("Chocolatey nuspec metadata is missing.")
+    entries = {entry.tag.rsplit("}", 1)[-1]: entry.text or "" for entry in metadata}
+    if len(entries) != len(metadata) or any(len(entry) or entry.attrib for entry in metadata):
+        raise ValueError("Chocolatey nuspec metadata differs from the generated recipe.")
+    return entries
+
+
+def _read_chocolatey_candidate(directory: Path, version: str) -> dict[str, str | int]:
+    """Bind the packed NuGet archive to the generated, source-selected recipe."""
+    package = directory / f"emulebb-rust.{version}.nupkg"
+    if list(directory.glob("*.nupkg")) != [package] or package.is_symlink() or not package.is_file():
+        raise ValueError("Chocolatey packing must produce the exact selected nupkg.")
+    nuspec = "emulebb-rust.nuspec"
+    recipe = "tools/chocolateyinstall.ps1"
+    expected_recipe = (directory / recipe).read_bytes()
+    expected_metadata = _chocolatey_metadata((directory / nuspec).read_bytes())
+    # NuGet adds this false default and rewrites the namespace and element order.
+    expected_metadata.setdefault("requireLicenseAcceptance", "false")
+    with zipfile.ZipFile(package) as packed:
+        members = packed.namelist()
+        required = {recipe, nuspec, "_rels/.rels", "[Content_Types].xml"}
+        if len({name.casefold() for name in members}) != len(members) or not required.issubset(members):
+            raise ValueError("Chocolatey nupkg requires unique recipe and NuGet metadata entries.")
+        extras = set(members) - required
+        if len(extras) != 1 or re.fullmatch(
+            r"package/services/metadata/core-properties/[A-Za-z0-9._-]+\.psmdcp", next(iter(extras)),
+        ) is None:
+            raise ValueError("Chocolatey nupkg has an unexpected NuGet package layout.")
+        if packed.getinfo(recipe).file_size != len(expected_recipe) or packed.read(recipe) != expected_recipe:
+            raise ValueError("Packed Chocolatey install recipe differs from the generated release recipe.")
+        if (packed.getinfo(nuspec).file_size > 16384
+                or _chocolatey_metadata(packed.read(nuspec)) != expected_metadata):
+            raise ValueError("Packed Chocolatey nuspec differs from the generated package metadata.")
+    return {"name": package.name, "sha256": _sha256(package), "sizeBytes": package.stat().st_size}
+
+
 def prepare_windows_catalogs(layout, release_dir: Path, version: str) -> Path:
     """Write local manifests for a single exact release. Catalog publication is separate."""
     release_dir = release_dir.resolve(strict=True)
@@ -152,12 +200,14 @@ def prepare_windows_catalogs(layout, release_dir: Path, version: str) -> Path:
     _winget(destination / "winget", version, payloads)
     chocolatey = destination / "chocolatey"
     _chocolatey(chocolatey, version, payloads)
+    chocolatey_candidate = None
     if packer := shutil.which("choco"):
         subprocess.run([packer, "pack", "emulebb-rust.nuspec", "--output-directory", str(chocolatey)],
                        cwd=chocolatey, check=True, timeout=120)
+        chocolatey_candidate = _read_chocolatey_candidate(chocolatey, version)
     (destination / "candidate.json").write_text(json.dumps({
-        "version": version, "status": "candidate", "payloads": payloads,
-        "chocolateyPacked": bool(packer),
+        "version": version, "status": "candidate", "sourceSha": payloads[0]["source"], "payloads": payloads,
+        "chocolateyPacked": chocolatey_candidate is not None, "chocolatey": chocolatey_candidate,
     }, indent=2) + "\n", encoding="utf-8")
     return destination
 
@@ -541,48 +591,6 @@ def _sha512(path: Path) -> str:
         return hashlib.file_digest(stream, "sha512").hexdigest()
 
 
-def prepare_fdroid_candidate(output: Path, release_dir: Path, version: str) -> Path:
-    """Stage disabled F-Droid metadata bound to an existing signed release APK."""
-    from .android_apk import APPLICATION_ID, public_names
-    from .release import _is_release_version
-
-    if not _is_release_version(version):
-        raise ValueError("Select an exact immutable Rust release version.")
-    names = public_names(version)
-    apk = release_dir / names["apk"]
-    manifest = json.loads((release_dir / names["manifest"]).read_text(encoding="utf-8"))
-    identity = manifest["buildIdentity"]
-    signer = manifest["signerSha256"]
-    code = manifest["versionCode"]
-    if (manifest["applicationId"] != APPLICATION_ID or manifest["status"] != "passed" or manifest["debug"]
-            or identity["version"] != version or manifest["apk"]["path"] != apk.name
-            or manifest["apk"]["sha256"] != _sha256(apk) or type(code) is not int
-            or not 1 <= code <= 2_100_000_000 or not re.fullmatch(r"[0-9a-f]{64}", signer)
-            or not re.fullmatch(r"[0-9a-f]{40}", identity["sourceRevision"])):
-        raise ValueError("Signed Android package does not match the requested production identity.")
-    folder = _candidate_directory(output, version, "fdroid")
-    metadata = {
-        "Categories": ["Internet"], "License": "GPL-2.0-only",
-        "WebSite": PRODUCT_HOMEPAGE,
-        "SourceCode": "https://github.com/emulebb/emulebb-rust",
-        "IssueTracker": "https://github.com/emulebb/emulebb-rust/issues",
-        "RepoType": "git", "Repo": "https://github.com/emulebb/emulebb-rust.git",
-        "Binaries": f"{RELEASES}/download/rust-v{version}/{apk.name}",
-        "AllowedAPKSigningKeys": [signer],
-        "Builds": [{"versionName": version, "versionCode": code,
-                    "commit": identity["sourceRevision"],
-                    "disable": "Pending independent native payload build and signer reproduction on F-Droid infrastructure"}],
-        "AutoUpdateMode": "None", "UpdateCheckMode": "None",
-    }
-    (folder / f"{APPLICATION_ID}.yml").write_text(yaml.safe_dump(metadata, sort_keys=False), encoding="utf-8")
-    (folder / "candidate.json").write_text(json.dumps({
-        "status": "candidate", "source": manifest["source"], "toolInputs": manifest["toolInputs"],
-        "buildIdentity": identity, "versionCode": code, "signerSha256": signer,
-        "apkSha256": manifest["apk"]["sha256"],
-    }, indent=2) + "\n", encoding="utf-8")
-    return folder
-
-
 def prepare_nas_template(output: Path, version: str, image: str) -> Path:
     """Stage a digest-pinned Compose template for appliance qualification."""
     if not re.fullmatch(r"ghcr\.io/emulebb/emulebb-rust@sha256:[0-9a-f]{64}", image):
@@ -857,4 +865,123 @@ def verify_apk_reproduction(unsigned: Path, upstream: Path, report_dir: Path,
     report = report_dir / "reproduction.json"
     report.write_text(json.dumps({"status": "passed", "signedSha256": digest,
                                   "unsignedSha256": _sha256(unsigned)}, indent=2) + "\n", encoding="utf-8")
+    return report
+
+
+_UNSIGNED_APK_SOURCES = {"emulebbBuild", "emulebbLibpcpnatpmp", "emulebbMiniupnp", "emulebbRust", "emulebbTooling"}
+_UNSIGNED_APK_ISOLATION = {"cargoTarget": "fresh", "cargoHome": "fresh", "gradleUserHome": "fresh",
+                           "gradleBuildCache": "disabled"}
+_UNSIGNED_APK_NOTICE = "assets/licenses/libpcpnatpmp-COPYING"
+
+
+def _unsigned_apk_receipt(apk: Path, receipt: Path) -> dict:
+    from .android_apk import UNIVERSAL_API28_ABIS
+
+    run_id = receipt.parent.name
+    if receipt.name != "build.json" or apk.parent.name != run_id or not re.fullmatch(r"[0-9a-f]{32}", run_id):
+        raise ValueError("Each APK and its build.json must identify the same Builder run.")
+    record = json.loads(receipt.read_text(encoding="utf-8"))
+    if not isinstance(record, dict) or (record.get("schema"), record.get("status"), record.get("scope")) != (
+            "emulebb.android.apk-build/1", "passed", "unsigned-reproduction-input"):
+        raise ValueError("Expected a passed Builder receipt for an unsigned reproduction input.")
+    source = record.get("source")
+    if (not isinstance(source, dict) or set(source) != _UNSIGNED_APK_SOURCES
+            or any(not isinstance(row, dict) or set(row) != {"branch", "commit", "remote"}
+                   or not all(isinstance(value, str) and value for value in row.values())
+                   or not re.fullmatch(r"[0-9a-f]{40}", row["commit"]) for row in source.values())):
+        raise ValueError("Unsigned APK receipt is missing complete source identity.")
+    version = record.get("versionCode")
+    if type(version) is not int or version <= 0:
+        raise ValueError("Unsigned APK receipt requires a positive integer version code.")
+    isolation = record.get("reproducibility")
+    if (not isinstance(isolation, dict) or set(isolation) != {"toolchainImage", *_UNSIGNED_APK_ISOLATION}
+            or not isinstance(isolation["toolchainImage"], str) or not isolation["toolchainImage"]
+            or any(isolation[key] != value for key, value in _UNSIGNED_APK_ISOLATION.items())):
+        raise ValueError("Each unsigned APK requires a fresh Cargo and Gradle build receipt.")
+    if record.get("unsignedSha256") != _sha256(apk):
+        raise ValueError("Unsigned APK does not match its Builder receipt SHA-256.")
+    native = record.get("native")
+    if (not isinstance(native, dict) or set(native) != set(UNIVERSAL_API28_ABIS)
+            or any(not isinstance(row, dict) or not isinstance(row.get("sha256"), str)
+                   or not re.fullmatch(r"[0-9a-f]{64}", row["sha256"]) for row in native.values())):
+        raise ValueError("Unsigned APK receipt must identify all three universal JNI ABIs.")
+    return record
+
+
+def _unsigned_apk_inventory(apk: Path, record: dict) -> tuple[dict[str, str], dict[str, tuple]]:
+    with zipfile.ZipFile(apk) as package:
+        members = package.infolist()
+        names = {entry.filename for entry in members}
+        if len(names) != len(members):
+            raise ValueError("Unsigned APK contains duplicate ZIP member names.")
+        expected_jni = {f"lib/{abi}/libemulebb_android.so": evidence["sha256"]
+                        for abi, evidence in record["native"].items()}
+        actual_jni = {name for name in names if name.startswith("lib/") and name.endswith("/libemulebb_android.so")}
+        if actual_jni != set(expected_jni) or _UNSIGNED_APK_NOTICE not in names:
+            raise ValueError("Unsigned APK has a missing or unexpected Rust JNI slice or a missing dependency notice.")
+        digests = {}
+        metadata = {}
+        for entry in members:
+            name = entry.filename
+            with package.open(entry) as stream:
+                digests[name] = hashlib.file_digest(stream, "sha256").hexdigest()
+            metadata[name] = (entry.file_size, entry.compress_type, entry.compress_size, entry.date_time,
+                              entry.flag_bits, entry.extra, entry.header_offset, entry.external_attr,
+                              entry.internal_attr, entry.create_system, entry.comment)
+        for name, expected_digest in expected_jni.items():
+            if digests[name] != expected_digest:
+                raise ValueError(f"Packaged Rust JNI does not match the Builder receipt: {name}")
+    return digests, metadata
+
+
+def _first_different_byte(first: Path, second: Path) -> int | None:
+    offset = 0
+    with first.open("rb") as left, second.open("rb") as right:
+        while True:
+            previous, current = left.read(1024 * 1024), right.read(1024 * 1024)
+            if previous != current:
+                return offset + next((i for i, (a, b) in enumerate(zip(previous, current)) if a != b),
+                                     min(len(previous), len(current)))
+            if not previous:
+                return None
+            offset += len(previous)
+
+
+def compare_unsigned_apk_reproduction(unsigned: Path, unsigned_receipt: Path, compared: Path,
+                                      compared_receipt: Path, report_dir: Path) -> Path:
+    """Verify two independently produced universal unsigned APKs and retain ZIP differences."""
+    run_ids = [unsigned_receipt.parent.name, compared_receipt.parent.name]
+    if run_ids[0] == run_ids[1] or unsigned.samefile(compared) or unsigned_receipt.samefile(compared_receipt):
+        raise ValueError("Independent APK comparison requires two distinct Builder runs and files.")
+    first = _unsigned_apk_receipt(unsigned, unsigned_receipt)
+    second = _unsigned_apk_receipt(compared, compared_receipt)
+    if first["source"] != second["source"] or first["versionCode"] != second["versionCode"]:
+        raise ValueError("Unsigned APK comparison requires the same complete source identity and version code.")
+    if first["reproducibility"] != second["reproducibility"]:
+        raise ValueError("Unsigned APK comparison requires the same recorded build environment.")
+    first_entries, first_metadata = _unsigned_apk_inventory(unsigned, first)
+    second_entries, second_metadata = _unsigned_apk_inventory(compared, second)
+    identical = first["unsignedSha256"] == second["unsignedSha256"]
+    report_dir.mkdir(parents=True, exist_ok=False)
+    report = report_dir / "unsigned-reproduction.json"
+    report.write_text(json.dumps({
+        "schema": "emulebb.android.unsigned-reproduction/1",
+        "status": "passed" if identical else "failed",
+        "isolatedRunIds": run_ids,
+        "versionCode": first["versionCode"],
+        "sourceCommits": {name: evidence["commit"] for name, evidence in first["source"].items()},
+        "buildIsolation": first["reproducibility"],
+        "apks": [{"sha256": receipt["unsignedSha256"], "sizeBytes": apk.stat().st_size, "entryCount": len(entries)}
+                 for receipt, apk, entries in ((first, unsigned, first_entries), (second, compared, second_entries))],
+        "byteIdentical": identical,
+        "firstDifferentByte": None if identical else _first_different_byte(unsigned, compared),
+        "sameEntryOrder": list(first_entries) == list(second_entries),
+        "payloadDifferences": [name for name in sorted(first_entries.keys() | second_entries.keys())
+                               if first_entries.get(name) != second_entries.get(name)],
+        "entryMetadataDifferences": [name for name in sorted(first_metadata.keys() & second_metadata.keys())
+                                     if first_metadata[name] != second_metadata[name]
+                                     and first_entries[name] == second_entries[name]],
+    }, indent=2) + "\n", encoding="utf-8", newline="\n")
+    if not identical:
+        raise RuntimeError(f"The independent unsigned APKs differ. See {report}.")
     return report

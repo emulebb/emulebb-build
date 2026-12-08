@@ -825,6 +825,54 @@ def test_windows_x86_seal_admits_exact_native_proof_and_publishes_checksum_inven
     candidate._sums(core, "SHA256SUMS", (candidate.public_names(context) | new_names) - {"SHA256SUMS"})
 
 
+@pytest.mark.parametrize("lane", ["gnu-s390x", "gnu-loong64"])
+@pytest.mark.parametrize("fault", [None, "stale-attempt", "wrong-archive", "wrong-receipt-digest"])
+def test_gnu_port_seals_only_same_run_verified_bytes(windows_x86_seal_inputs, tmp_path, lane, fault):
+    core, base_manifest, _, _, _, options, context = windows_x86_seal_inputs
+    cpu, target, schema = candidate._GNU_NIGHTLY_PORTS[lane]
+    package = tmp_path / "gnu-package"
+    package.mkdir()
+    platform = f"linux-{cpu}-gnu"
+    asset = f"{STEM}-{platform}.tar.zst"
+    manifest = package / (asset + ".manifest.json")
+    sbom = candidate.package_sbom(asset)
+    (package / asset).write_bytes(b"exact hosted GNU archive")
+    (package / sbom).write_text('{"spdxVersion":"SPDX-2.3"}', encoding="utf-8")
+    package_sha, sbom_sha = _sha256(package / asset), _sha256(package / sbom)
+    materials = {**context.materials, "emulebbBuild": options["validator_build_sha"]}
+    manifest.write_text(json.dumps({
+        "schema": "emulebb.rust.package/2", "package": "emulebb-rust", "version": VERSION, "origin": "github-actions",
+        "workflow": context.workflow, "sourceDirty": False, "platform": platform, "libc": "gnu", "target": target,
+        "asset": asset, "sha256": package_sha, "sbom": sbom, "sbomSha256": sbom_sha, "channel": "nightly",
+        "source": {name: {"commit": revision} for name, revision in materials.items()},
+    }), encoding="utf-8")
+    proof = tmp_path / "verified-guest.json"
+    workflow = {**context.workflow, "runAttempt": "1"} if fault == "stale-attempt" else context.workflow
+    proof.write_text(json.dumps({
+        "schema": schema, "status": "passed", "workflow": workflow, "asset": asset, "target": cpu,
+        "sourceSha": context.source["emulebbRust"], "harnessSha": context.source["emulebbBuildTests"],
+        "packageSha256": "b" * 64 if fault == "wrong-archive" else package_sha,
+        "manifestSha256": _sha256(manifest), "sbomSha256": sbom_sha,
+        "serialSha256": "a" * 64, "guestArchiveSha256": "c" * 64, "baseSha256": "e" * 64,
+        "publicationEligible": False,
+    }), encoding="utf-8")
+    bundle = tmp_path / "incoming" / (candidate.DISTRIBUTION_ARTIFACT_PREFIX + lane)
+    proof_sha = "d" * 64 if fault == "wrong-receipt-digest" else _sha256(proof)
+    if fault:
+        with pytest.raises(RuntimeError, match="required release identity|verifier output digest"):
+            candidate.write_qualified_gnu_port(bundle, core, package, proof, lane=lane, proof_sha256=proof_sha, **options)
+        assert not bundle.exists()
+        return
+    receipt = candidate.write_qualified_gnu_port(bundle, core, package, proof, lane=lane, proof_sha256=proof_sha, **options)
+    base_manifest.unlink()
+    result = candidate.admit_optional_distributions(core, bundle.parent, context, base_manifest_sha256=options["digest"])
+    assert result[lane] == "admitted"
+    admitted, new_names = candidate._included_distributions(core, context)
+    assert admitted[lane]["receipt"] == receipt.name and asset in new_names
+    assert _sha256(core / asset) == package_sha
+    candidate._sums(core, "SHA256SUMS", (candidate.public_names(context) | new_names) - {"SHA256SUMS"})
+
+
 @pytest.mark.parametrize("fault,match", [
     ("other-run", "required release identity"),
     ("wrong-builder", "source"),

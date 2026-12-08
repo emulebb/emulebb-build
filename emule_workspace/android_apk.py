@@ -2,8 +2,9 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shutil
 import subprocess
@@ -18,8 +19,9 @@ from .android_apk_notices import (audit_packaged_notices, notice_inventory, spdx
 from .android_toolchain import APK_TOOLCHAIN_IMAGE, APK_X86_TOOLCHAIN_IMAGE
 from .android_toolchain import prepare_apk_toolchain as prepare_toolchain
 from .android_validation import (
-    ARMV7_ABI, ARMV7_RUST_TARGET, MIN_API, TARGETS, X86_ABI, X86_RUST_TARGET,
-    _runtime_dependencies, audit_android_elf, compiler_environment,
+    ARMV7_ABI, ARMV7_RUST_TARGET, ELF_TARGETS, MIN_API, NDK_LLVM_PATH, TARGETS, X86_ABI, X86_RUST_TARGET,
+    AndroidSourcePaths,
+    _linux_ndk_root, _runtime_dependencies, audit_android_elf, compiler_environment,
 )
 from .linux_containers import LinuxDocker, _builder_user, run_owned_container
 from .workstreams import _safe_path
@@ -40,6 +42,85 @@ def gradle_plugin_version(rust: Path) -> str:
     if len(versions) != 1:
         raise RuntimeError("APK project requires exactly one explicit stable Android Gradle plugin pin")
     return versions[0]
+
+
+def gradle_apk_command(
+    task: str, *, project_dir: str, project_cache_dir: str, build_root: str, native_dir: str,
+    webui_dir: str, notices_dir: str, runtime_inventory_dir: str, release_version: str, version_code: int,
+    gradle_executable: str = "gradle", debug: bool = False, author_gradle_verification: bool = False,
+    reproducibility_input: bool = False, tv_development: bool = False, universal_api28: bool = False,
+    x86_diagnostic: bool = False,
+) -> list[str]:
+    """Build the APK Gradle command with paths in the process's Linux filesystem."""
+    verification = ("--write-verification-metadata", "sha256") if author_gradle_verification else (
+        "--dependency-verification", "strict",
+    )
+    return [
+        gradle_executable, "--no-daemon", "--console=plain", "--project-dir", project_dir,
+        "--project-cache-dir", project_cache_dir, *verification,
+        *(["--no-build-cache"] if reproducibility_input else []),
+        f"-PandroidBuildRoot={build_root}",
+        f"-PemulebbNativeDir={native_dir}", f"-PemulebbWebuiDir={webui_dir}",
+        f"-PemulebbNoticesDir={notices_dir}", f"-PemulebbRuntimeInventoryDir={runtime_inventory_dir}",
+        "-PemulebbRuntimeVariant=" + ("debug" if debug else "release"),
+        *(["-PemulebbTvDevelopment=true"] if tv_development else []),
+        *(["-PemulebbUniversalApi28=true"] if universal_api28 else []),
+        *(["-PemulebbX86Diagnostic=true"] if x86_diagnostic else []),
+        f"-PemulebbVersionName={release_version}", f"-PemulebbVersionCode={version_code}", f":app:{task}",
+    ]
+
+
+def gradle_apk_output(build_root: Path, *, debug: bool = False) -> Path:
+    """Locate the APK produced by Gradle before any separate production signing."""
+    output = build_root / "app/outputs/apk"
+    return output / ("debug/app-debug.apk" if debug else "release/app-release-unsigned.apk")
+
+
+def prepare_apk_notices(
+    *, source: Path, miniupnp: Path, pcpnatpmp: Path, notices: Path, runtime_inventory: Path, cache: Path,
+    gradle: Callable[[str, str], None], variant: str,
+) -> dict:
+    """Stage the source and resolved Gradle runtime notices that will be packaged."""
+    stage_source_notices(source, miniupnp, pcpnatpmp, notices)
+    gradle("emulebbRuntimeInventory", "runtime-classpath")
+    return stage_runtime_notices(runtime_inventory, notices, cache, variant=variant)
+
+
+def assemble_apk(
+    abis: tuple[str, ...], *, min_sdk: int, manifest_path: str, target_dir: Path, native_dir: Path,
+    notices_dir: Path, build_root: Path, output_root: Path, native_report: dict[str, dict],
+    run: Callable[..., str], gradle: Callable[[str, str], None], audit_runtime: Callable[[str, Path], dict],
+    execution_path: Callable[[Path], str] = str, ndk_root: str | PurePosixPath | None = None,
+    source_paths: AndroidSourcePaths | None = None, debug: bool = False,
+) -> Path:
+    """Build and audit the JNI libraries before Gradle assembles the selected APK."""
+    ndk = _linux_ndk_root(tool_inputs()["assets"]["ndk"]["version"], ndk_root=ndk_root)
+    readelf = str(ndk / NDK_LLVM_PATH / "bin/llvm-readelf")
+    for abi in abis:
+        triple = ELF_TARGETS[abi][0]
+        environment = compiler_environment(abi, min_api=min_sdk, ndk_root=ndk, source_paths=source_paths)
+        run(abi + "-jni", [
+            "cargo", "build", "--locked", "--offline", "--release",
+            "--manifest-path", manifest_path, "--target", triple, "-p", "emulebb-android",
+        ], environment=environment)
+        library = target_dir / triple / "release/libemulebb_android.so"
+        audit = audit_android_elf(library, abi, shared_library=True)
+        symbols = run(
+            abi + "-jni-exports", [readelf, "--dyn-syms", "--wide", execution_path(library)], capture=True,
+        )
+        if "Java_org_emulebb_android_NativeBridge_request__Ljava_lang_String_2" not in symbols:
+            raise RuntimeError("Android JNI library does not export its application bridge")
+        dependencies = audit_runtime(abi, library)
+        destination = native_dir / abi
+        destination.mkdir()
+        shutil.copy2(library, destination / library.name)
+        for runtime in dependencies["bundled"]:
+            shutil.copy2(output_root / runtime["path"], destination / runtime["name"])
+            shutil.copy2(output_root / runtime["licensePath"], notices_dir / "Android-NDK-NOTICE")
+        native_report[abi] = {"elfAudit": audit, "sha256": release._sha256(library),
+                              "runtimeDependencies": dependencies}
+    gradle("assembleDebug" if debug else "assembleRelease", "gradle")
+    return gradle_apk_output(build_root, debug=debug)
 
 
 def probe_gradle(layout, *, wsl_distro: str = "Ubuntu") -> Path:
@@ -346,22 +427,28 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
             notices = scratch / "notices"
             notices.mkdir()
             runtime_inventory = scratch / "runtime-inventory"
-            verification = ["--write-verification-metadata", "sha256"] if author_gradle_verification else ["--dependency-verification", "strict"]
+            gradle_build_root = scratch / "gradle-build"
+            # WHY: Production and independent F-Droid builds need the same
+            # compiler path normalization and Gradle build-cache policy.
+            source_paths = None
+            if universal_api28:
+                source_paths = AndroidSourcePaths(
+                    "/source", env["MINIUPNP_ROOT"], env["PCPNATPMP_ROOT"],
+                    env["CARGO_HOME"], env["CARGO_TARGET_DIR"],
+                )
+
             def gradle(task, label):
                 try:
-                    execute(label, ["gradle", "--no-daemon", "--console=plain", "--project-dir", path(project),
-                        "--project-cache-dir", "/apk-home/gradle-project-cache", *verification,
-                        *(["--no-build-cache"] if reproducibility_input else []),
-                        "-PandroidBuildRoot=" + path(scratch / "gradle-build"),
-                        "-PemulebbNativeDir=" + path(native), "-PemulebbWebuiDir=" + path(webui),
-                        "-PemulebbNoticesDir=" + path(notices),
-                        "-PemulebbRuntimeInventoryDir=" + path(runtime_inventory),
-                        "-PemulebbRuntimeVariant=" + ("debug" if debug else "release"),
-                        *(["-PemulebbTvDevelopment=true"] if tv_development else []),
-                        *(["-PemulebbUniversalApi28=true"] if universal_api28 else []),
-                        *(["-PemulebbX86Diagnostic=true"] if x86_diagnostic else []),
-                        "-PemulebbVersionName=" + release_version, "-PemulebbVersionCode=" + str(version_code),
-                        ":app:" + task], network="bridge")
+                    command = gradle_apk_command(
+                        task, project_dir=path(project), project_cache_dir="/apk-home/gradle-project-cache",
+                        build_root=path(gradle_build_root), native_dir=path(native), webui_dir=path(webui),
+                        notices_dir=path(notices), runtime_inventory_dir=path(runtime_inventory),
+                        release_version=release_version, version_code=version_code, debug=debug,
+                        author_gradle_verification=author_gradle_verification,
+                        reproducibility_input=reproducibility_input or universal_api28, tv_development=tv_development,
+                        universal_api28=universal_api28, x86_diagnostic=x86_diagnostic,
+                    )
+                    execute(label, command, network="bridge")
                 finally:
                     metadata = project / "gradle/verification-metadata.xml"
                     if author_gradle_verification and metadata.is_file():
@@ -370,7 +457,7 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
                     if task == "emulebbRuntimeInventory" and inventory_report.is_file():
                         shutil.copy2(inventory_report, report_root / "runtime-classpath-inputs.json")
                     if task.startswith("lint"):
-                        for lint_report in (scratch / "gradle-build/app/reports").glob("lint-results-*"):
+                        for lint_report in (gradle_build_root / "app/reports").glob("lint-results-*"):
                             if lint_report.is_file() and not lint_report.is_symlink():
                                 destination = report_root / "lint" / lint_report.name
                                 destination.parent.mkdir(exist_ok=True)
@@ -382,10 +469,11 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
                 release._assert_emulebb_rust_package_provenance(layout, rust, provenance)
                 report.update(status="passed", scope="kotlin-compilation", applicationQualification="not-run")
                 return report_root / "build.json"
-            stage_source_notices(rust, mini, pcp, notices)
             flavor = "debug" if debug else "release"
-            gradle("emulebbRuntimeInventory", "runtime-classpath")
-            runtime = stage_runtime_notices(runtime_inventory, notices, output / "cache/android-apk-notices", variant=flavor)
+            runtime = prepare_apk_notices(
+                source=rust, miniupnp=mini, pcpnatpmp=pcp, notices=notices, runtime_inventory=runtime_inventory,
+                cache=output / "cache/android-apk-notices", gradle=gradle, variant=flavor,
+            )
             report["runtimeClasspath"] = runtime
             _write_json(report_root / "runtime-classpath.json", runtime)
             gradle("lintDebug" if debug else "lintRelease", "gradle-lint")
@@ -415,31 +503,19 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
                         "image": image, "inputs": tool_inputs(),
                         "cargoHome": env["CARGO_HOME"], "targetDirectory": env["CARGO_TARGET_DIR"],
                     })
+            def run_apk_command(label, command, *, environment=None, capture=False):
+                return execute(label, command, extra=_container_environment(environment or {}), capture=capture)
+
             report["native"] = {}
-            for abi in abis:
-                triple = targets[abi]
-                extra = _container_environment(compiler_environment(abi, min_api=min_sdk))
-                execute(abi + "-jni", ["cargo", "build", "--locked", "--offline", "--release",
-                    "--manifest-path", "/source/Cargo.toml", "--target", triple, "-p", "emulebb-android"], extra=extra)
-                library = target / triple / "release/libemulebb_android.so"
-                audit = audit_android_elf(library, abi, shared_library=True)
-                readelf = "/opt/android-tools/sdk/ndk/" + tool_inputs()["assets"]["ndk"]["version"] + "/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
-                symbols = execute(abi + "-jni-exports", [readelf, "--dyn-syms", "--wide", path(library)], capture=True)
-                if "Java_org_emulebb_android_NativeBridge_request__Ljava_lang_String_2" not in symbols:
-                    raise RuntimeError("Android JNI library does not export its application bridge")
-                dependencies = _runtime_dependencies(docker, base, image, output, report_root, abi, library)
-                destination = native / abi
-                destination.mkdir()
-                shutil.copy2(library, destination / library.name)
-                for runtime in dependencies["bundled"]:
-                    shutil.copy2(output / runtime["path"], destination / runtime["name"])
-                    shutil.copy2(output / runtime["licensePath"], notices / "Android-NDK-NOTICE")
-                report["native"][abi] = {"elfAudit": audit, "sha256": release._sha256(library),
-                                        "runtimeDependencies": dependencies}
-            task = "assembleDebug" if debug else "assembleRelease"
-            gradle(task, "gradle")
-            flavor = "debug" if debug else "release"
-            unsigned = scratch / "gradle-build/app/outputs/apk" / flavor / ("app-debug.apk" if debug else "app-release-unsigned.apk")
+            unsigned = assemble_apk(
+                abis, min_sdk=min_sdk, manifest_path="/source/Cargo.toml", target_dir=target,
+                native_dir=native, notices_dir=notices, build_root=gradle_build_root, output_root=output,
+                native_report=report["native"], run=run_apk_command, gradle=gradle, execution_path=path,
+                audit_runtime=lambda abi, library: _runtime_dependencies(
+                    docker, base, image, output, report_root, abi, library,
+                ),
+                source_paths=source_paths, debug=debug,
+            )
             if reproducibility_input:
                 tools = "/opt/android-tools/sdk/build-tools/" + tool_inputs()["assets"]["build-tools"]["version"]
                 execute("zip-alignment", [tools + "/zipalign", "-c", "-P", "16", "4", path(unsigned)])
@@ -450,7 +526,8 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
                 candidate = root / "app-release-unsigned.apk"
                 shutil.copy2(unsigned, candidate)
                 report.update(status="passed", scope="unsigned-reproduction-input",
-                              unsignedSha256=release._sha256(candidate), versionCode=version_code)
+                              unsignedSha256=release._sha256(candidate), version=release_version,
+                              versionCode=version_code)
                 return candidate
             names = _apk_names(release_version, x86_diagnostic=x86_diagnostic)
             signed = root / names["apk"]

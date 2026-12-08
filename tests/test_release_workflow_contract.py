@@ -9,6 +9,7 @@ from emule_workspace.release_workflow_contract import (
     APK_PREFLIGHT_ARGUMENTS, APK_PREFLIGHT_CHECKOUTS, CHECKOUTS, RELEASE_PREFLIGHT_CHECKOUTS, RELEASE_PREFLIGHT_COMMAND,
     RELEASE_BASE_INPUTS, REQUIRED_DEPENDENCIES, _check_distribution_jobs, check_nightly,
     WINDOWS_X86_CANDIDATE_CONDITION, WINDOWS_X86_CANDIDATE_JOB, check_workflow,
+    WINDOWS_X86_GUEST_CHECKOUTS, WINDOWS_X86_GUEST_CONDITION, WINDOWS_X86_GUEST_JOB,
 )
 
 
@@ -47,6 +48,30 @@ def test_workflow_cross_checks_effective_artifact_roles_and_gates():
     assert "missing dependencies android-apk-package" in str(error.value)
     assert "expected every Android API" in str(error.value)
     assert "publish-native: publication condition" in str(error.value)
+
+
+def test_windows_x86_guest_requires_the_main_only_runner_and_pinned_checkouts():
+    workflow = draft_release()
+    workflow["on"]["workflow_call"] = {"inputs": {"require_phase3_ports": {"type": "boolean"}}}
+    workflow["env"] = {pin: "a" * 40 for _, pin in WINDOWS_X86_GUEST_CHECKOUTS.values()}
+    guest = {
+        "if": WINDOWS_X86_GUEST_CONDITION,
+        "needs": ["prepare", "verify-source", WINDOWS_X86_CANDIDATE_JOB],
+        "runs-on": {"group": "rust-release-x86", "labels": ["self-hosted", "windows", "x64"]},
+        "permissions": {"actions": "read", "contents": "read"},
+        "steps": [{"uses": "actions/checkout@fixture", "with": {
+            "repository": f"emulebb/{repo}", "path": path, "ref": "${{ env." + pin + " }}",
+            "persist-credentials": False,
+        }} for path, (repo, pin) in WINDOWS_X86_GUEST_CHECKOUTS.items()],
+    }
+    workflow["jobs"][WINDOWS_X86_GUEST_JOB] = guest
+    check_workflow(workflow)
+    guest["if"] = "inputs.require_phase3_ports"
+    guest["steps"][0]["with"]["persist-credentials"] = True
+    with pytest.raises(RuntimeError) as error:
+        check_workflow(workflow)
+    assert "require the dedicated read-only runner" in str(error.value)
+    assert "without persisted credentials" in str(error.value)
 
 
 @pytest.mark.parametrize("mutation", ["none", "wrong-producer", "step-shadow", "wrong-namespace"])
@@ -282,6 +307,7 @@ def test_retained_distributions_are_manual_and_arch_replay_is_a_single_guest():
     assert set(modes) == {"workflow_dispatch"}
     assert modes["workflow_dispatch"]["inputs"]["release_version"]["required"] is True
     assert modes["workflow_dispatch"]["inputs"]["arch_arm_only"]["default"] is False
+    assert wrapper["jobs"]["arch-arm-musl"]["env"]["RELEASE_CHANNEL"] == "nightly"
     guest = yaml.safe_load((root / "android-guest.yml").read_text(encoding="utf-8"))
     assert guest[True]["push"]["branches"] == ["main"]
 
@@ -315,3 +341,126 @@ def test_retained_distributions_are_manual_and_arch_replay_is_a_single_guest():
     assert '--openapi-contract "$contract" --openapi-sha256 "$contract_sha"' in guest["run"]
     tooling = next(step for step in steps if step.get("name") == "Checkout the Arch ARM fixture contract at the package Tooling source")
     assert tooling["with"]["ref"] == "${{ steps.musl-source.outputs.tooling }}"
+
+
+def test_manual_loongarch_install_is_isolated_from_distribution_qualification():
+    root = Path(__file__).resolve().parents[1] / ".github/workflows"
+    wrapper = yaml.safe_load((root / "rust-distribution-candidates.yml").read_text(encoding="utf-8"))
+    worker = yaml.safe_load((root / "rust-loongarch-install.yml").read_text(encoding="utf-8"))
+    inputs = ("loongarch_iso_sha256", "loongarch_checksums_sha256", "loongarch_harness_sha", "loongarch_source_sha")
+    jobs = wrapper["jobs"]
+    for name in inputs:
+        assert f"inputs.{name} != ''" in jobs["loongarch-install"]["if"]
+        for job in ("ibm-z-diagnostic", "arch-arm-musl", "qualify"):
+            assert f"inputs.{name} == ''" in jobs[job]["if"]
+    assert worker["permissions"] == {"actions": "read", "contents": "read"}
+    assert worker["jobs"]["package"]["with"]["target"] == "loongarch64-unknown-linux-gnu"
+    steps = worker["jobs"]["install"]["steps"]
+    stage = next(step for step in steps if step.get("name") == "Fetch the selected signed Debian media and pinned firmware")
+    install = next(step for step in steps if step.get("name") == "Install Debian offline and boot the installed UEFI disk")
+    assert "--iso \"$iso\" \"$ISO_SHA256\"" in stage["run"]
+    assert "--media-receipt \"$receipt\" \"$receipt_sha\"" in install["run"]
+    replay = next(step for step in steps if step.get("name") == "Replay the exact package from the newly installed disk")
+    assert replay["if"] == "inputs.source_sha != ''"
+    assert "--hosted-run" in replay["run"] and "--base-disk-sha256" in replay["run"]
+    assert steps[-1]["with"]["path"] == "${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/evidence/"
+
+
+def test_retained_loongarch_intake_is_main_only_and_keeps_media_signature_gates():
+    root = Path(__file__).resolve().parents[1] / ".github/workflows"
+    intake = yaml.safe_load((root / "rust-loongarch-media-intake.yml").read_text(encoding="utf-8"))
+    worker = yaml.safe_load((root / "rust-loongarch-install.yml").read_text(encoding="utf-8"))
+    job = intake["jobs"]["intake"]
+    assert intake[True] == {"workflow_dispatch": None}
+    assert job["runs-on"] == {"group": "rust-release-loongarch-media", "labels": ["self-hosted", "windows", "x64"]}
+    assert intake["permissions"] == {"contents": "read"}
+    assert "github.ref == 'refs/heads/main'" in job["if"] and "github.event_name == 'workflow_dispatch'" in job["if"]
+    assert "emulebb/emulebb-build/.github/workflows/rust-loongarch-media-intake.yml@refs/heads/main" in job["if"]
+    upload = next(step for step in job["steps"] if step.get("id") == "artifact")
+    assert upload["with"]["path"].splitlines() == ["${{ env.LOONGARCH_MEDIA_ROOT }}/" + name for name in (
+        "debian-testing-loong64-netinst.iso", "SHA256SUMS", "SHA256SUMS.sign",
+    )]
+    steps = worker["jobs"]["install"]["steps"]
+    retained = next(step for step in steps if step.get("name") == "Verify and retrieve the selected retained Builder media")
+    signed = next(step for step in steps if step.get("name") == "Fetch the selected signed Debian media and pinned firmware")
+    assert worker[True]["workflow_call"]["secrets"] == {"retained_media_read_token": {"required": False}}
+    assert retained["env"] == {"GH_TOKEN": "${{ secrets.retained_media_read_token || github.token }}"}
+    assert retained["if"] == "inputs.media_artifact_id != ''"
+    assert 'if [[ -z "$MEDIA_ARTIFACT_ID" ]]; then' in signed["run"]
+    assert 'gpgv --status-fd 1' in signed["run"] and "sha256sum -c -" in signed["run"]
+    readback = next(step for step in worker["jobs"]["verify"]["steps"] if step.get("id") == "readback")
+    assert 'media_member = "retained-media.json"' in readback["run"] and "verify-loongarch-guest.py" in readback["run"]
+
+
+def test_manual_chocolatey_qualification_reuses_one_catalog_on_both_native_runners():
+    from ast import FunctionDef, Module, parse
+    import re
+
+    root = Path(__file__).resolve().parents[1] / ".github/workflows"
+    wrapper = yaml.safe_load((root / "rust-distribution-candidates.yml").read_text(encoding="utf-8"))
+    worker = yaml.safe_load((root / "rust-distribution-qualification.yml").read_text(encoding="utf-8"))
+    option = {"type": "boolean", "default": False}
+    for definition in (wrapper[True]["workflow_dispatch"], worker[True]["workflow_call"]):
+        for name in ("chocolatey_only", "chocolatey_update_rollback"):
+            choice = definition["inputs"][name]
+            assert {key: choice[key] for key in option} == option
+    assert wrapper["jobs"]["qualify"]["with"]["chocolatey_only"] == "${{ inputs.chocolatey_only || false }}"
+    assert wrapper["jobs"]["qualify"]["with"]["chocolatey_update_rollback"] == (
+        "${{ inputs.chocolatey_update_rollback || false }}"
+    )
+
+    jobs = worker["jobs"]
+    guard = next(step for step in jobs["select-release"]["steps"] if step.get("name") ==
+                 "Require manual published-release Chocolatey mode")
+    assert guard["if"] == "${{ inputs.chocolatey_only || inputs.chocolatey_update_rollback }}"
+    assert 'test "$CHOCOLATEY_ONLY" = true' in guard["run"]
+    job = jobs["chocolatey-native"]
+    assert "inputs.chocolatey_only && github.repository == 'emulebb/emulebb-build'" in job["if"]
+    assert "github.event_name == 'workflow_dispatch'" in job["if"]
+    assert job["needs"] == ["select-release", "windows-catalogs"]
+    assert job["strategy"] == {"fail-fast": False, "matrix": {"include": [
+        {"arch": "x64", "runner": "windows-2025"}, {"arch": "arm64", "runner": "windows-11-arm"},
+    ]}}
+    assert job["runs-on"] == "${{ matrix.runner }}"
+    assert job["env"]["CHOCOLATEY_ARCH"] == "${{ matrix.arch }}"
+    assert job["env"]["CATALOG_SHA256"] == "${{ needs.windows-catalogs.outputs.chocolatey_catalog_sha256 }}"
+    assert next(step for step in job["steps"] if step.get("uses", "").startswith("actions/setup-python"))[
+        "with"]["architecture"] == "${{ matrix.arch }}"
+    assert next(step for step in job["steps"] if step.get("uses", "").startswith("actions/download-artifact"))[
+        "with"]["artifact-ids"] == "${{ needs.windows-catalogs.outputs.chocolatey_id }}"
+    baseline = next(step for step in job["steps"] if step.get("name") == "Download the exact qualified baseline package and payloads")
+    assert baseline["if"] == "${{ inputs.chocolatey_update_rollback }}"
+    assert baseline["with"]["run-id"] == "${{ env.CHOCOLATEY_BASELINE_RUN }}"
+    assert baseline["with"]["artifact-ids"] == "${{ env.CHOCOLATEY_BASELINE_ARTIFACT }}"
+    assert job["env"]["CHOCOLATEY_BASELINE_WORKFLOW"] == "434718126"
+    assert job["env"]["CHOCOLATEY_BASELINE_ARTIFACT"] == "16150743593"
+    assert job["env"]["CHOCOLATEY_BASELINE_PACKAGE_SHA256"] == (
+        "e857b11ddc68c9b280479f0b8050a779a4bad3f6877d9b66a0537bcad873f204"
+    )
+    assert next(step for step in job["steps"] if step.get("uses", "").startswith("actions/upload-artifact"))[
+        "with"]["name"] == ("chocolatey-${{ matrix.arch }}-"
+                           "${{ inputs.chocolatey_update_rollback && 'update-rollback-proof' || 'proof' }}-"
+                           "${{ github.run_attempt }}")
+
+    stage = next(step for step in jobs["windows-catalogs"]["steps"] if step.get("id") == "chocolatey-inputs")
+    assert "foreach ($arch in @('x64', 'arm64'))" in stage["run"]
+    assert '"$stem.zip", "$stem.zip.manifest.json", "$stem.sbom.spdx.json"' in stage["run"]
+    command = next(step["run"] for step in job["steps"] if step.get("shell") == "python")
+    parsed = parse(command)
+    ordering = next(node for node in parsed.body if isinstance(node, FunctionDef) and node.name == "nightly_order")
+    namespace = {"re": re}
+    exec(compile(Module(body=[ordering], type_ignores=[]), "Chocolatey workflow ordering", "exec"), namespace)
+    order = namespace["nightly_order"]
+    baseline_version = job["env"]["CHOCOLATEY_BASELINE_VERSION"]
+    assert order("0.1.0-beta.2.nightly.20261209.g0000000") > order(baseline_version)
+    assert order("0.1.0-beta.2.nightly.20261208.g9ffffff") < order(baseline_version)
+    assert order("0.1.0-beta.10.nightly.20261208.g0000000") > order(baseline_version)
+    assert order("0.1.0-rc.1.nightly.20261208.g0000000") > order(baseline_version)
+    with pytest.raises(SystemExit, match="canonical Nightly"):
+        order("0.1.0-rc.1")
+    assert 'smoke.WINDOWS_MACHINES[arch]' in command
+    assert '"--platform", arch' in command
+    assert '"packageSha256": candidate.expected_package_sha256' in command
+    assert 'fixture_args = ["--update-fixture", str(fixture)]' in command
+    assert '"--release-version", initial.release_version' in command
+    assert '(("update", candidate), ("rollback", initial))' in command

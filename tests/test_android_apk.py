@@ -1,4 +1,5 @@
 """APK production must isolate signing secrets and preserve daemon build defaults."""
+import hashlib
 import os
 import inspect
 import json
@@ -8,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from emule_workspace import android_apk as apk
-from emule_workspace.android_validation import compiler_environment
+from emule_workspace.android_validation import AndroidSourcePaths, compiler_environment
 
 
 def test_readonly_apk_container_selects_installed_rust_toolchain_explicitly():
@@ -32,6 +33,121 @@ def test_tools_probe_rejects_floating_or_prerelease_plugin_pins(tmp_path, versio
     (project / "build.gradle.kts").write_text(f'plugins {{ id("com.android.application") version "{version}" apply false }}')
     with pytest.raises(RuntimeError, match="pin"):
         apk.gradle_plugin_version(tmp_path)
+
+
+def test_gradle_apk_command_uses_explicit_linux_buildserver_paths():
+    command = apk.gradle_apk_command(
+        "assembleRelease", gradle_executable="/srv/tools/gradle/bin/gradle",
+        project_dir="/srv/fdroid/source/android", project_cache_dir="/srv/fdroid/cache/gradle project",
+        build_root="/srv/fdroid/output/build", native_dir="/srv/fdroid/output/jni",
+        webui_dir="/srv/fdroid/output/webui", notices_dir="/srv/fdroid/output/notices",
+        runtime_inventory_dir="/srv/fdroid/output/runtime", release_version="0.1.0", version_code=123,
+        universal_api28=True, reproducibility_input=True,
+    )
+    assert command == [
+        "/srv/tools/gradle/bin/gradle", "--no-daemon", "--console=plain",
+        "--project-dir", "/srv/fdroid/source/android",
+        "--project-cache-dir", "/srv/fdroid/cache/gradle project",
+        "--dependency-verification", "strict", "--no-build-cache",
+        "-PandroidBuildRoot=/srv/fdroid/output/build",
+        "-PemulebbNativeDir=/srv/fdroid/output/jni",
+        "-PemulebbWebuiDir=/srv/fdroid/output/webui",
+        "-PemulebbNoticesDir=/srv/fdroid/output/notices",
+        "-PemulebbRuntimeInventoryDir=/srv/fdroid/output/runtime",
+        "-PemulebbRuntimeVariant=release",
+        "-PemulebbUniversalApi28=true", "-PemulebbVersionName=0.1.0", "-PemulebbVersionCode=123",
+        ":app:assembleRelease",
+    ]
+
+
+def test_gradle_apk_output_resolves_the_standard_release_and_debug_artifacts(tmp_path):
+    assert apk.gradle_apk_output(tmp_path) == tmp_path / "app/outputs/apk/release/app-release-unsigned.apk"
+    assert apk.gradle_apk_output(tmp_path, debug=True) == tmp_path / "app/outputs/apk/debug/app-debug.apk"
+
+
+@pytest.mark.parametrize("missing_export", [False, True])
+def test_apk_assembly_audits_each_jni_library_before_gradle(tmp_path, monkeypatch, missing_export):
+    target, native, notices, build = (tmp_path / name for name in ("target", "native", "notices", "build"))
+    native.mkdir()
+    notices.mkdir()
+    runtime, notice = tmp_path / "libc++_shared.so", tmp_path / "NOTICE.toolchain"
+    runtime.write_bytes(b"C++ runtime")
+    notice.write_bytes(b"runtime notice")
+    abis = ("arm64-v8a", "x86_64", "armeabi-v7a")
+    triples = ("aarch64-linux-android", "x86_64-linux-android", "armv7-linux-androideabi")
+    audit = {"sharedLibrary": True}
+    events = []
+    report = {}
+
+    def binary(abi):
+        return target / triples[abis.index(abi)] / "release/libemulebb_android.so"
+
+    def elf(path, abi, *, shared_library):
+        events.append((abi, "elf"))
+        assert path == binary(abi) and shared_library
+        return audit
+
+    def run(label, argv, *, environment=None, capture=False):
+        abi, stage = label.split("-jni", 1)
+        triple = triples[abis.index(abi)]
+        if stage == "":
+            events.append((abi, "cargo"))
+            assert argv == ["cargo", "build", "--locked", "--offline", "--release",
+                            "--manifest-path", "/srv/fdroid/source/Cargo.toml",
+                            "--target", triple, "-p", "emulebb-android"]
+            linker = environment["CARGO_TARGET_" + triple.upper().replace("-", "_") + "_LINKER"]
+            assert linker.startswith("/srv/fdroid/ndk/") and linker.endswith("28-clang")
+            flags = environment["CARGO_ENCODED_RUSTFLAGS"].split("\x1f")
+            assert "--remap-path-prefix=/srv/fdroid/source=/source" in flags
+            assert not capture
+            library = binary(abi)
+            library.parent.mkdir(parents=True)
+            library.write_bytes(abi.encode())
+            return ""
+        events.append((abi, "exports"))
+        assert environment is None and capture
+        assert argv == ["/srv/fdroid/ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf",
+                        "--dyn-syms", "--wide", f"/build/target/{triple}/release/libemulebb_android.so"]
+        return "" if missing_export and abi == abis[-1] else (
+            "Java_org_emulebb_android_NativeBridge_request__Ljava_lang_String_2"
+        )
+
+    def runtime_audit(abi, path):
+        events.append((abi, "runtime"))
+        assert path == binary(abi)
+        return {"bundled": [{"path": runtime.name, "name": runtime.name, "licensePath": notice.name}]}
+
+    expected_apk = build / "app/outputs/apk/release/app-release-unsigned.apk"
+
+    def gradle(task, label):
+        events.append((task, label))
+        assert list(report) == list(abis)
+        assert all((native / abi / binary(abi).name).read_bytes() == abi.encode() for abi in abis)
+        assert all((native / abi / runtime.name).read_bytes() == runtime.read_bytes() for abi in abis)
+        assert (notices / "Android-NDK-NOTICE").read_bytes() == notice.read_bytes()
+        expected_apk.parent.mkdir(parents=True)
+        expected_apk.write_bytes(b"unsigned APK")
+
+    monkeypatch.setattr(apk, "audit_android_elf", elf)
+    options = dict(min_sdk=28, manifest_path="/srv/fdroid/source/Cargo.toml", target_dir=target,
+                   native_dir=native, notices_dir=notices, build_root=build, output_root=tmp_path,
+                   native_report=report, run=run, gradle=gradle, audit_runtime=runtime_audit,
+                   execution_path=lambda path: "/build/" + path.relative_to(tmp_path).as_posix(),
+                   ndk_root="/srv/fdroid/ndk", source_paths=AndroidSourcePaths(
+                       "/srv/fdroid/source", "/srv/fdroid/mini", "/srv/fdroid/pcp",
+                       "/srv/fdroid/cargo-home", "/build/target",
+                   ))
+    expected = [(abi, stage) for abi in abis for stage in ("cargo", "elf", "exports", "runtime")]
+    if missing_export:
+        with pytest.raises(RuntimeError, match="does not export its application bridge"):
+            apk.assemble_apk(abis, **options)
+        assert events == expected[:-1] and list(report) == list(abis[:-1])
+        assert not expected_apk.exists()
+    else:
+        result = apk.assemble_apk(abis, **options)
+        assert events == [*expected, ("assembleRelease", "gradle")]
+        assert result == expected_apk and result.read_bytes() == b"unsigned APK"
+        assert all(report[abi]["sha256"] == hashlib.sha256(abi.encode()).hexdigest() for abi in abis)
 
 
 def test_apk_api_floor_does_not_change_cli_compilation():
@@ -254,7 +370,8 @@ def test_bad_keystore_and_alias_fail_before_signing(tmp_path):
 
 @pytest.mark.parametrize("scope,fail_task", [("kotlin", None), ("kotlin", "compileDebugKotlin"),
                                            ("lint", None), ("lint", "lintDebug"),
-                                           ("reproduction", "compileReleaseKotlin")])
+                                           ("reproduction", "compileReleaseKotlin"),
+                                           ("production", None)])
 @pytest.mark.parametrize("user", ["1000:1000", "1001:1001"])
 def test_gradle_preflight_never_compiles_native_or_claims_an_apk(tmp_path, monkeypatch, scope, fail_task, user):
     rust, output = tmp_path / "rust", tmp_path / "output"
@@ -263,6 +380,8 @@ def test_gradle_preflight_never_compiles_native_or_claims_an_apk(tmp_path, monke
     (rust / "android/gradle").mkdir()
     (rust / "android/gradle/verification-metadata.xml").write_text("synthetic verification metadata")
     reproduction = scope == "reproduction"
+    production = scope == "production"
+    debug = not (reproduction or production)
     license_text = "Synthetic License\nCopyright Synthetic Authors\n" + "redistribution permitted " * 4
     (rust / "LICENSE").write_text(license_text)
     mini, pcp = tmp_path / "mini", tmp_path / "pcp"
@@ -283,6 +402,9 @@ def test_gradle_preflight_never_compiles_native_or_claims_an_apk(tmp_path, monke
     monkeypatch.setattr(apk.release, "_emulebb_rust_native_source_roots", lambda *_args: (mini, pcp))
     monkeypatch.setattr(apk, "prepare_toolchain", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(apk, "_builder_user", lambda _docker: user)
+    if production:
+        monkeypatch.setattr(apk, "signing_inputs", lambda _environment: None)
+        monkeypatch.setattr(apk, "_expected_certificate", lambda _certificate: "a" * 64)
     monkeypatch.setenv("EMULEBB_ANDROID_KEYSTORE_PASSWORD", "synthetic-build-secret")
     def webui(arguments, **kwargs):
         assert not set(apk.SIGNING_ENV).intersection(kwargs["env"])
@@ -318,7 +440,7 @@ def test_gradle_preflight_never_compiles_native_or_claims_an_apk(tmp_path, monke
                 f"type=bind,source={output / 'cache/cargo-android-apk' / owner},target=/apk-cargo-home",
                 f"type=bind,source={output / 'builds/rust' / ('target-android-apk-' + owner)},target=/apk-cargo-target",
             } <= set(arguments)
-            assert "--no-build-cache" not in arguments
+            assert ("--no-build-cache" in arguments) == production
         assert arguments[arguments.index("--project-cache-dir") + 1] == "/apk-home/gradle-project-cache"
         task = arguments[-1].removeprefix(":app:")
         assert task in {"compileDebugKotlin", "lintDebug", "emulebbRuntimeInventory", "compileReleaseKotlin"}
@@ -334,16 +456,16 @@ def test_gradle_preflight_never_compiles_native_or_claims_an_apk(tmp_path, monke
     monkeypatch.setattr(apk, "run_owned_container", execute)
     layout = SimpleNamespace(output_root=output, emulebb_rust_repo_root=rust)
     parameters = dict(release_version=version, channel="nightly", expected_source_sha=source,
-                      version_code=1, debug=not reproduction, author_gradle_verification=not reproduction,
-                      kotlin_only=scope == "kotlin", lint_only=scope == "lint",
-                      reproducibility_input=reproduction)
+                      version_code=1, debug=debug, author_gradle_verification=debug,
+                      kotlin_only=scope in {"kotlin", "production"}, lint_only=scope == "lint",
+                      reproducibility_input=reproduction, universal_api28=not debug)
     if fail_task:
         with pytest.raises(RuntimeError, match="Gradle"):
             apk.package_apk(layout, **parameters)
     else:
         report_path = apk.package_apk(layout, **parameters)
         report = json.loads(report_path.read_text())
-        assert report["scope"] == ("kotlin-compilation" if scope == "kotlin" else "gradle-lint")
+        assert report["scope"] == ("gradle-lint" if scope == "lint" else "kotlin-compilation")
         assert report["runtimeExecution"] == "not-run"
         assert "manifest" not in report
     if scope == "lint":

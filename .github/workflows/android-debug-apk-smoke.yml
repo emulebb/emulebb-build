@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       rust_sha:
-        description: Exact Rust main SHA, or a Phase 1 Rust SHA for the TV development smoke
+        description: Exact Rust source commit for the selected APK smoke or diagnostic mode
         required: true
         type: string
       tv_development:
@@ -29,6 +29,20 @@ on:
       replay_workflow_sha:
         description: Exact Builder source SHA of the original debug workflow run
         type: string
+      native_version_code:
+        description: Build an unsigned native APK from rust_sha using this diagnostic Android version code
+        type: string
+      stock_recipe_builder_sha:
+        description: Exact APK Builder commit used to generate the stock F-Droid recipe
+        type: string
+      stock_release_version:
+        description: Exact APK versionName from the release or unsigned comparison
+        type: string
+      fdroid_recipe:
+        description: Rehearse F-Droid on Ubuntu (true), Debian OCI (debian), compare APKs (compare), probe KVM (stock-probe), provision a VM (stock-box), or build in it (stock-unsigned)
+        type: choice
+        options: ['false', 'true', debian, compare, stock-probe, stock-box, stock-unsigned]
+        default: 'false'
 
 permissions:
   contents: read
@@ -38,9 +52,287 @@ env:
   DEBUG_APK_REPLAY_REQUESTED: ${{ inputs.replay_run_id != '' || inputs.replay_run_attempt != '' || inputs.replay_artifact_id != '' || inputs.replay_manifest_sha256 != '' || inputs.replay_signer_sha256 != '' || inputs.replay_workflow_sha != '' }}
 
 jobs:
+  stock-buildserver-probe:
+    name: ${{ inputs.fdroid_recipe == 'stock-unsigned' && 'Build and scan on stock F-Droid VM' || inputs.fdroid_recipe == 'stock-box' && 'Provision stock F-Droid VM box' || 'Check stock F-Droid VM prerequisites' }}
+    if: ${{ github.repository == 'emulebb/emulebb-build' && contains(fromJSON('["stock-probe","stock-box","stock-unsigned"]'), inputs.fdroid_recipe) }}
+    # WHY: Noble dropped the distribution Vagrant and libvirt plugin packages.
+    runs-on: ubuntu-22.04
+    timeout-minutes: ${{ inputs.fdroid_recipe == 'stock-unsigned' && 245 || inputs.fdroid_recipe == 'stock-box' && 120 || 15 }}
+    permissions:
+      contents: read
+    env:
+      FDROID_UPSTREAM_SHA: e9dcaa11bccec6c0376563055756f7d96eb45ce5
+      FDROID_BASE_BOX: debian/trixie64
+      FDROID_BASE_BOX_VERSION: '13.20260519.1'
+    steps:
+      - name: Admit the exact stock unsigned APK input
+        if: inputs.fdroid_recipe == 'stock-unsigned'
+        shell: bash
+        env:
+          RUST_SHA: ${{ inputs.rust_sha }}
+          RECIPE_BUILDER_SHA: ${{ inputs.stock_recipe_builder_sha }}
+          RELEASE_VERSION: ${{ inputs.stock_release_version }}
+          VERSION_CODE: ${{ inputs.native_version_code }}
+          TV_DEVELOPMENT: ${{ inputs.tv_development }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          set -euo pipefail
+          # WHY: The selected diagnostic commits must run outside the default branch cache scope.
+          if [[ "$REF_TYPE" != branch || -z "$DEFAULT_BRANCH" || "$REF_NAME" == "$DEFAULT_BRANCH" ]]; then
+            echo 'Select a non-default Builder branch for the stock unsigned APK diagnostic.' >&2
+            exit 1
+          fi
+          test "$TV_DEVELOPMENT" = false
+          test "$DEBUG_APK_REPLAY_REQUESTED" = false
+          [[ "$RUST_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$RECIPE_BUILDER_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$RELEASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-(beta|rc)\.[0-9]+)?\.nightly\.[0-9]{8}\.g[0-9a-f]{8}$ ]]
+          test "${RELEASE_VERSION##*.g}" = "${RUST_SHA:0:8}"
+          [[ "$VERSION_CODE" =~ ^[1-9][0-9]{0,9}$ ]]
+          (( VERSION_CODE <= 2100000000 ))
+          fetch_snapshot() {
+            local directory="$1" repository="$2" revision="$3"
+            mkdir -p -- "$directory"
+            test -z "$(ls -A -- "$directory")"
+            git -C "$directory" init --quiet
+            git -C "$directory" -c fetch.fsckObjects=true fetch --depth=1 --no-tags --no-recurse-submodules \
+              "https://github.com/emulebb/$repository.git" "$revision"
+            test "$(git -C "$directory" rev-parse --verify 'FETCH_HEAD^{commit}')" = "$revision"
+            git -C "$directory" -c core.hooksPath=/dev/null switch --detach FETCH_HEAD
+          }
+          fetch_snapshot repos/emulebb-apk-recipe emulebb-build "$RECIPE_BUILDER_SHA"
+          fetch_snapshot repos/emulebb-rust emulebb-rust "$RUST_SHA"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: inputs.fdroid_recipe == 'stock-unsigned'
+        with:
+          ref: ${{ github.sha }}
+          path: repos/emulebb-build
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: inputs.fdroid_recipe == 'stock-unsigned'
+        with:
+          python-version: '3.15.2'
+      - name: Read the exact Rust source's pinned guest runtimes
+        id: stock_source
+        if: inputs.fdroid_recipe == 'stock-unsigned'
+        working-directory: repos/emulebb-rust
+        shell: python
+        env:
+          RUST_SHA: ${{ inputs.rust_sha }}
+          RELEASE_VERSION: ${{ inputs.stock_release_version }}
+        run: |
+          import json
+          import os
+          from pathlib import Path
+          from platform import python_version
+          import re
+          import subprocess
+          import tomllib
+
+          def git(*args):
+              return subprocess.check_output(["git", *args], text=True).strip()
+
+          sha = os.environ["RUST_SHA"]
+          if git("rev-parse", "HEAD") != sha:
+              raise SystemExit("Rust checkout differs from the stock F-Droid source pin")
+          ci = json.loads(Path("tools/ci-toolchain.json").read_bytes())
+          if ci["python"] != python_version():
+              raise SystemExit("Stock F-Droid requires the Rust source and hosted Python pins to match")
+          versions = {name: ci[name] for name in ("node", "npm")}
+          versions["rust"] = tomllib.loads(Path("rust-toolchain.toml").read_text())["toolchain"]["channel"]
+          base = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
+          if (any(re.fullmatch(r"\d+\.\d+\.\d+", value) is None for value in versions.values())
+                  or not os.environ["RELEASE_VERSION"].startswith(base + ".nightly.")):
+              raise SystemExit("Stock F-Droid requires exact numeric pinned tools and a source release version")
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as outputs:
+              for name, value in versions.items():
+                  print(f"{name}={value}", file=outputs)
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: inputs.fdroid_recipe == 'stock-unsigned'
+        with:
+          node-version: ${{ steps.stock_source.outputs.node }}
+          package-manager-cache: false
+      - name: Check KVM, disk and the distribution's Vagrant libvirt provider
+        shell: bash
+        run: |
+          set -euo pipefail
+          df -h "$RUNNER_TEMP"
+          test -c /dev/kvm
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            vagrant vagrant-libvirt qemu-system-x86 libvirt-clients libvirt-daemon-system \
+            libvirt-daemon-config-network dnsmasq-base
+          sudo systemctl start libvirtd
+          sudo usermod -aG libvirt "$(id -un)"
+          sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+          vagrant --version
+          vagrant plugin list | grep -E '^vagrant-libvirt[[:space:]]'
+          sg libvirt -c 'virsh -c qemu:///system list --all && virsh -c qemu:///system net-info default'
+          printf '%s\n' '{"execute":"qmp_capabilities"}' '{"execute":"query-kvm"}' '{"execute":"quit"}' \
+            | timeout 30 qemu-system-x86_64 -machine accel=kvm -m 128 -display none -nodefaults -S -qmp stdio \
+            | jq -e -s 'any(.[]; .return.enabled == true and .return.present == true)'
+          df -h "$RUNNER_TEMP" /var/lib/libvirt
+      - name: Provision the stock checksummed Trixie libvirt box
+        id: stock_box
+        if: inputs.fdroid_recipe == 'stock-box' || inputs.fdroid_recipe == 'stock-unsigned'
+        timeout-minutes: 100
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/fdroid-stock-box"
+          evidence="$work/evidence"
+          mkdir -p "$evidence"
+          exec > >(tee "$evidence/provision.log") 2>&1
+          # Vagrant's libvirt package action calls virt-sysprep and virt-sparsify.
+          sudo apt-get install -y --no-install-recommends libguestfs-tools qemu-utils python3-libvirt python3-venv
+          command -v virt-sysprep virt-sparsify qemu-img
+
+          git init -q "$work/fdroidserver"
+          cd "$work/fdroidserver"
+          git fetch --depth 1 https://gitlab.com/fdroid/fdroidserver.git "$FDROID_UPSTREAM_SHA"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$FDROID_UPSTREAM_SHA"
+          # Use the upstream host Python dependencies and Jammy's libvirt binding.
+          export FDROID_STOCK_VENV="$work/venv"
+          /usr/bin/python3 -m venv --system-site-packages "$FDROID_STOCK_VENV"
+          "$FDROID_STOCK_VENV/bin/python" -m pip install .
+          printf '%s\n' 'vm_provider: libvirt' 'hwvirtex: "on"' > buildserver/Vagrantfile.yaml
+          export VAGRANT_HOME="$work/vagrant"
+          export VAGRANT_DEFAULT_PROVIDER=libvirt
+          vagrant plugin list | grep -E '^vagrant-libvirt[[:space:]]'
+
+          # The stock libvirt procedure requires the non-root Vagrant user to
+          # read the image during packaging. Use its ownership on this runner.
+          # WHY: The direct QEMU probe uses the host ACL. The libvirt domain
+          # also needs access through the device group in its own namespace.
+          sudo chgrp kvm /dev/kvm
+          sudo setfacl -m g::rw /dev/kvm
+          stat -c 'KVM device: %U:%G %a' /dev/kvm
+          printf 'user = "%s"\ngroup = "kvm"\ndynamic_ownership = 1\n' "$(id -un)" \
+            | sudo tee -a /etc/libvirt/qemu.conf >/dev/null
+          sudo systemctl restart libvirtd
+          "$FDROID_STOCK_VENV/bin/python" -B -c 'import fdroidserver.vmtools, libvirt, vagrant, yaml'
+          export PATH="$FDROID_STOCK_VENV/bin:/usr/bin:/bin"
+          # Upstream checks traversal of each ancestor of its shared cache.
+          stock_runner_home=$(getent passwd "$(id -un)" | cut -d: -f6)
+          test -d "$stock_runner_home"
+          stock_runner_home_mode=$(stat -c '%a' -- "$stock_runner_home")
+          trap 'chmod "$stock_runner_home_mode" -- "$stock_runner_home"' EXIT
+          chmod a+X -- "$stock_runner_home"
+          sg libvirt -c './makebuildserver --verbose'
+          test -z "$(git status --porcelain --untracked-files=no)"
+
+          vagrant box list | tee "$evidence/vagrant-boxes.txt"
+          awk '$1 == "buildserver" && $2 == "(libvirt," && $3 == "0)" {found=1} END {exit !found}' \
+            "$evidence/vagrant-boxes.txt"
+          awk -v box="$FDROID_BASE_BOX" -v version="$FDROID_BASE_BOX_VERSION)" \
+            '$1 == box && $2 == "(libvirt," && $3 == version {found=1} END {exit !found}' "$evidence/vagrant-boxes.txt"
+          test -s "$VAGRANT_HOME/boxes/buildserver/0/libvirt/box.img"
+          df -h "$RUNNER_TEMP" /var/lib/libvirt | tee "$evidence/disk-after.txt"
+      - name: Record stock F-Droid box outcome
+        if: ${{ !cancelled() && (inputs.fdroid_recipe == 'stock-box' || inputs.fdroid_recipe == 'stock-unsigned') }}
+        shell: bash
+        env:
+          STOCK_OUTCOME: ${{ steps.stock_box.outcome }}
+        run: |
+          set -euo pipefail
+          evidence="$RUNNER_TEMP/fdroid-stock-box/evidence"
+          mkdir -p "$evidence"
+          vagrant_log="$RUNNER_TEMP/fdroid-stock-box/fdroidserver/buildserver/up.log"
+          if [[ -s "$vagrant_log" ]]; then
+            cp "$vagrant_log" "$evidence/vagrant-provision.log"
+          fi
+          if [[ "$STOCK_OUTCOME" == failure ]]; then
+            sudo journalctl -u libvirtd --no-pager -n 60 | tee "$evidence/libvirt.log" >/dev/null || true
+            sudo journalctl -k --no-pager --grep='apparmor="DENIED".*(qemu|libvirt)|/dev/kvm' -n 30 \
+              | tee "$evidence/kvm-kernel.log" >/dev/null || true
+          fi
+          jq -n --arg status "$STOCK_OUTCOME" --arg upstream "$FDROID_UPSTREAM_SHA" \
+            --arg box "$FDROID_BASE_BOX" --arg version "$FDROID_BASE_BOX_VERSION" \
+            '{schema:"emulebb.android.fdroid-stock-box/1", status:$status, upstreamCommit:$upstream,
+              baseBox:$box, baseBoxVersion:$version, provider:"libvirt", runner:"ubuntu-22.04",
+              appBuild:"not-run", sourceScan:"not-run", binaryScan:"not-run", publicationEligible:false}' \
+            > "$evidence/box.json"
+      - name: Retain stock box provisioning evidence
+        if: ${{ !cancelled() && (inputs.fdroid_recipe == 'stock-box' || inputs.fdroid_recipe == 'stock-unsigned') }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-fdroid-stock-box-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/fdroid-stock-box/evidence/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Stage the pinned Android recipe inputs and run the stock build and scans
+        if: inputs.fdroid_recipe == 'stock-unsigned'
+        working-directory: repos/emulebb-build
+        timeout-minutes: 125
+        shell: bash
+        env:
+          RECIPE_BUILDER_SHA: ${{ inputs.stock_recipe_builder_sha }}
+          RUST_SHA: ${{ inputs.rust_sha }}
+          VERSION_CODE: ${{ inputs.native_version_code }}
+          RELEASE_VERSION: ${{ inputs.stock_release_version }}
+          RUST_VERSION: ${{ steps.stock_source.outputs.rust }}
+          NPM_VERSION: ${{ steps.stock_source.outputs.npm }}
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/fdroid-stock-box"
+          mkdir -p "$work/unsigned-evidence"
+          exec > >(tee "$work/unsigned-evidence/controller.log") 2>&1
+          python -m pip install click==8.4.1 pydantic==2.14.3
+          PYYAML_FORCE_LIBYAML=0 python -m pip install PyYAML==6.0.4
+          npm install --global "npm@$NPM_VERSION"
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup target add --toolchain "$RUST_VERSION" aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+          command -v rsync
+          "$work/venv/bin/python" -B -c 'import paramiko'
+          (
+            cd ../emulebb-apk-recipe
+            python -B -m emule_workspace.android_toolchain --output-root "$work"
+          )
+          sysroot="$(rustc "+$RUST_VERSION" --print sysroot)"
+          python -B -m emule_workspace.android_fdroid_stock --work "$work" --source ../emulebb-rust \
+            --rust-sha "$RUST_SHA" --recipe-builder ../emulebb-apk-recipe --builder-sha "$RECIPE_BUILDER_SHA" \
+            --fdroid-sha "$FDROID_UPSTREAM_SHA" \
+            --version "$RELEASE_VERSION" --version-code "$VERSION_CODE" \
+            --tool-cache "$work/cache/android-tool-inputs" --rust-toolchain "$sysroot"
+      - name: Retain stock unsigned recipe, receipt and logs
+        if: ${{ !cancelled() && inputs.fdroid_recipe == 'stock-unsigned' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-fdroid-stock-unsigned-evidence-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/fdroid-stock-box/unsigned-evidence/
+            !${{ runner.temp }}/fdroid-stock-box/unsigned-evidence/*.apk
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Retain the independently verified unsigned APK
+        if: inputs.fdroid_recipe == 'stock-unsigned'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-fdroid-stock-unsigned-apk-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/fdroid-stock-box/unsigned-evidence/*.apk
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+  native:
+    name: Build native unsigned diagnostic APK
+    if: inputs.fdroid_recipe != 'stock-probe' && inputs.fdroid_recipe != 'stock-box' && inputs.fdroid_recipe != 'stock-unsigned' && (inputs.native_version_code != '' || inputs.fdroid_recipe != 'false')
+    permissions:
+      contents: read
+    uses: ./.github/workflows/reusable-android-native-unsigned.yml
+    with:
+      rust_sha: ${{ inputs.rust_sha }}
+      version_code: ${{ inputs.native_version_code }}
+      fdroid_recipe: ${{ inputs.fdroid_recipe }}
+      debug_requested: ${{ inputs.tv_development || inputs.replay_run_id != '' || inputs.replay_run_attempt != '' || inputs.replay_artifact_id != '' || inputs.replay_manifest_sha256 != '' || inputs.replay_signer_sha256 != '' || inputs.replay_workflow_sha != '' }}
+
   replay:
     name: Admit retained universal debug APK replay
-    if: inputs.replay_run_id != '' || inputs.replay_run_attempt != '' || inputs.replay_artifact_id != '' || inputs.replay_manifest_sha256 != '' || inputs.replay_signer_sha256 != '' || inputs.replay_workflow_sha != ''
+    if: inputs.fdroid_recipe == 'false' && inputs.native_version_code == '' && (inputs.replay_run_id != '' || inputs.replay_run_attempt != '' || inputs.replay_artifact_id != '' || inputs.replay_manifest_sha256 != '' || inputs.replay_signer_sha256 != '' || inputs.replay_workflow_sha != '')
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -99,7 +391,7 @@ jobs:
 
   package:
     name: Build debug APK
-    if: (github.ref == 'refs/heads/main' || (inputs.tv_development && github.ref == 'refs/heads/feature/distribution-phase-1')) && inputs.replay_run_id == '' && inputs.replay_run_attempt == '' && inputs.replay_artifact_id == '' && inputs.replay_manifest_sha256 == '' && inputs.replay_signer_sha256 == '' && inputs.replay_workflow_sha == ''
+    if: inputs.fdroid_recipe == 'false' && inputs.native_version_code == '' && (github.ref == 'refs/heads/main' || (inputs.tv_development && github.ref == 'refs/heads/feature/distribution-phase-1')) && inputs.replay_run_id == '' && inputs.replay_run_attempt == '' && inputs.replay_artifact_id == '' && inputs.replay_manifest_sha256 == '' && inputs.replay_signer_sha256 == '' && inputs.replay_workflow_sha == ''
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     outputs:

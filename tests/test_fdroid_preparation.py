@@ -1,0 +1,280 @@
+"""F-Droid drafts bind production inputs and require separate publishing proof."""
+
+from dataclasses import dataclass
+import json
+from pathlib import Path
+
+import pytest
+import yaml
+
+from emule_workspace import android_fdroid
+from emule_workspace.android_apk import APPLICATION_ID, public_names
+from emule_workspace.android_inputs import tool_inputs
+from emule_workspace.fdroid_preparation import prepare_fdroid_candidate, prepare_fdroid_source_recipe
+from emule_workspace.release import _sha256
+
+VERSION = "0.1.0-beta.2.nightly.20261208.gaaaaaaa"
+SIGNER = "b" * 64
+
+
+@dataclass
+class Inputs:
+    output: Path
+    apk: Path
+    manifest: Path
+    data: dict
+
+    def write(self):
+        self.manifest.write_text(json.dumps(self.data), encoding="utf-8")
+
+    def prepare(self, *, apk=False, source_checkout=None, **pins):
+        expected = {"manifest_sha256": _sha256(self.manifest), "apk_sha256": self.data["apk"]["sha256"],
+                    "signer_sha256": SIGNER, **pins}
+        return prepare_fdroid_candidate(self.output, self.manifest, VERSION, apk=self.apk if apk else None,
+                                        source_checkout=source_checkout, **expected)
+
+
+@pytest.fixture
+def inputs(tmp_path):
+    names = public_names(VERSION)
+    apk = tmp_path / names["apk"]
+    apk.write_bytes(b"APK bytes")
+    fixture = Inputs(tmp_path, apk, tmp_path / names["manifest"], {
+        "schema": "emulebb.android.apk-package/2", "status": "passed", "applicationId": APPLICATION_ID,
+        "debug": False, "origin": "github-actions", "workflow": {"repository": "emulebb/emulebb-rust"},
+        "buildIdentity": {"version": VERSION, "sourceRevision": "a" * 40, "channel": "nightly"},
+        "signerSha256": SIGNER, "versionCode": 218862629, "minSdk": 28, "targetSdk": 37,
+        "abis": ["arm64-v8a", "x86_64", "armeabi-v7a"],
+        "source": {name: {"commit": "a" * 40} for name in (
+            "emulebbRust", "emulebbBuild", "emulebbLibpcpnatpmp", "emulebbMiniupnp", "emulebbTooling")},
+        "toolInputs": {"schema": "emulebb.android-tool-inputs/1", "assets": {"ndk": {"version": "30.0.16248370"}}},
+        "apk": {"path": apk.name, "sha256": _sha256(apk), "sizeBytes": apk.stat().st_size},
+    })
+    fixture.write()
+    return fixture
+
+
+@pytest.mark.parametrize("apk", [False, True])
+def test_fdroid_draft_records_exact_build_and_always_stays_disabled(inputs, apk):
+    output = inputs.prepare(apk=apk)
+    draft_file = output / f"{APPLICATION_ID}.yml"
+    document = draft_file.read_text(encoding="utf-8")
+    metadata = yaml.safe_load(document)
+    build, = metadata["Builds"]
+    assert build["disable"] and build["subdir"] == "android"
+    assert build["commit"] == inputs.data["buildIdentity"]["sourceRevision"]
+    assert build["versionCode"] == inputs.data["versionCode"]
+    assert build["binary"].endswith(f"/rust-v{VERSION}/{inputs.apk.name}")
+    assert metadata["Categories"] == ["File Transfer"]
+    assert "Categories:\n  - File Transfer\n" in document
+    assert "Builds:\n  - versionName:" in document
+    assert metadata["Name"] == "eMuleBB"
+    assert "eD2K and Kad" in metadata["Summary"] and len(metadata["Summary"]) <= 80
+    assert "Android TV" in metadata["Description"]
+    assert metadata["AllowedAPKSigningKeys"] == [SIGNER]
+    assert metadata["AutoUpdateMode"] == metadata["UpdateCheckMode"] == "None"
+    receipt = json.loads((output / "candidate.json").read_text(encoding="utf-8"))
+    assert receipt["status"] == "disabled-draft" and receipt["publicationEligible"] is False
+    assert receipt["apk"]["localBytesVerified"] is apk
+    assert receipt["metadata"]["sha256"] == _sha256(draft_file)
+    assert receipt["manifest"]["sha256"] == _sha256(inputs.manifest)
+    assert any("signature reuse" in item for item in receipt["remainingChecks"])
+    assert any("downloaded production APK" in item for item in receipt["remainingChecks"]) is not apk
+
+
+@pytest.mark.parametrize("pin", ["manifest_sha256", "apk_sha256", "signer_sha256"])
+def test_fdroid_draft_requires_independent_pins(inputs, pin):
+    with pytest.raises(RuntimeError, match="trusted pin|required release identity"):
+        inputs.prepare(**{pin: "0" * 64})
+    assert not (inputs.output / "artifacts").exists()
+
+
+@pytest.mark.parametrize(("field", "value"), [("debug", True), ("origin", "local-development"),
+                                            ("applicationId", "org.emulebb.debug"), ("versionCode", True),
+                                            ("abis", ["arm64-v8a"])])
+def test_fdroid_draft_rejects_wrong_production_identity(inputs, field, value):
+    inputs.data[field] = value
+    inputs.write()
+    with pytest.raises(RuntimeError, match="required release identity|positive integer"):
+        inputs.prepare()
+    assert not (inputs.output / "artifacts").exists()
+
+
+def test_fdroid_draft_rejects_changed_local_apk(inputs):
+    inputs.apk.write_bytes(b"bad bytes")
+    with pytest.raises(ValueError, match="Local APK differs"):
+        inputs.prepare(apk=True)
+
+
+@pytest.fixture
+def recipe(tmp_path, monkeypatch):
+    root = tmp_path / "buildserver"
+    root.mkdir()
+    paths = {name: root / name for name in ("source", "builder", "miniupnp", "pcpnatpmp", "tool_cache", "rust_toolchain")}
+    for path in paths.values():
+        path.mkdir()
+    source = paths["source"]
+    (source / "android").mkdir()
+    (source / "tools").mkdir()
+    (source / "tools/build_webui.py").write_text('parser.add_argument("--output-root")\n', encoding="utf-8")
+    (source / "Cargo.toml").write_text('[workspace.package]\nversion = "0.1.0-beta.2"\n', encoding="utf-8")
+    (source / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.98.1"\n', encoding="utf-8")
+    pins = {"emulebbRust": "a" * 40, "emulebbBuild": "b" * 40, "emulebbMiniupnp": "c" * 40,
+            "emulebbLibpcpnatpmp": "d" * 40}
+    tools = {"python": "3.15.2", "node": "26.13.0", "npm": "11.20.0"}
+    settings = {**tools, "inputs": {"emulebb-miniupnp": pins["emulebbMiniupnp"],
+                                   "emulebb-libpcpnatpmp": pins["emulebbLibpcpnatpmp"]}}
+    (source / "tools/ci-toolchain.json").write_text(json.dumps(settings), encoding="utf-8")
+    expected_pins = dict(zip(("source", "builder", "miniupnp", "pcpnatpmp"), pins.values()))
+
+    def exact_checkout(path, sha):
+        if expected_pins[path.name] != sha:
+            raise RuntimeError("Native APK needs a clean exact checkout")
+        return sha
+
+    monkeypatch.setattr(android_fdroid, "BUILDER", paths.pop("builder"))
+    monkeypatch.setattr(android_fdroid, "_source", exact_checkout)
+    arguments = {**paths, "version": VERSION, "version_code": 218862629, "rust_sha": pins["emulebbRust"],
+                 "builder_sha": pins["emulebbBuild"]}
+    return arguments, pins, {**tools, "rust": "1.98.1"}
+
+
+def test_fdroid_source_recipe_stays_disabled_and_binds_all_inputs(tmp_path, recipe):
+    args, pins, tools = recipe
+    metadata_args = {name: args[name] for name in ("source", "version", "version_code", "rust_sha", "builder_sha")}
+    folder = prepare_fdroid_source_recipe(tmp_path, **metadata_args)
+    metadata_path = folder / "metadata" / f"{APPLICATION_ID}.yml"
+    metadata = yaml.safe_load(metadata_path.read_text(encoding="utf-8"))
+    build, = metadata["Builds"]
+    assert "AllowedAPKSigningKeys" not in metadata and "binary" not in build
+    assert build["disable"] and build["output"] == android_fdroid.RECIPE_APK
+    assert build["commit"] == pins["emulebbRust"]
+    assert build["prebuild"] == ["rm -f ../local.properties local.properties"]
+    assert build["sudo"] == ["apt-get update", "apt-get install -y --no-install-recommends build-essential"]
+    command, = build["build"]
+    assert ' -m emule_workspace.android_fdroid' in command and "$$VERCODE$$" in command
+    receipt = json.loads((folder / "recipe.json").read_bytes())
+    assert receipt["publicationEligible"] is False and receipt["status"] == "disabled-draft"
+    assert receipt["sourceCommits"] == pins and receipt["tools"] == tools
+    assert receipt["metadata"]["sha256"] == _sha256(metadata_path)
+    for library, revision in (entry.split("@") for entry in build["srclibs"]):
+        identity, repo = android_fdroid.SOURCE_LIBRARIES[library]
+        assert revision == pins[identity]
+        path = folder / "srclibs" / f"{library}.yml"
+        assert yaml.safe_load(path.read_text(encoding="utf-8")) == {
+            "RepoType": "git", "Repo": f"https://github.com/emulebb/{repo}.git",
+        }
+        assert receipt["sourceLibraries"][library]["sha256"] == _sha256(path)
+
+
+@pytest.mark.parametrize("fault", [None, "missing-apk", "source-pin", "sdk-pin"])
+def test_complete_catalog_draft_reuses_recipe_and_binds_published_apk(inputs, recipe, fault):
+    args, pins, tools = recipe
+    inputs.data["source"].update({name: {"commit": sha} for name, sha in pins.items()})
+    inputs.data["toolInputs"] = tool_inputs()
+    if fault == "source-pin":
+        inputs.data["source"]["emulebbMiniupnp"]["commit"] = "f" * 40
+    if fault == "sdk-pin":
+        inputs.data["toolInputs"]["assets"]["ndk"]["sha256"] = "f" * 64
+    inputs.write()
+    if fault:
+        with pytest.raises((RuntimeError, ValueError), match="local production APK|source pins|tool inputs"):
+            inputs.prepare(apk=fault != "missing-apk", source_checkout=args["source"])
+        assert not (inputs.output / "artifacts").exists()
+        return
+
+    folder = inputs.prepare(apk=True, source_checkout=args["source"])
+    receipt = json.loads((folder / "candidate.json").read_bytes())
+    metadata_path = folder / receipt["metadata"]["path"]
+    metadata = yaml.safe_load(metadata_path.read_bytes())
+    build, = metadata["Builds"]
+    assert metadata["AllowedAPKSigningKeys"] == [SIGNER]
+    assert build["disable"] and build["output"] == android_fdroid.RECIPE_APK
+    assert build["binary"].endswith(f"/rust-v{VERSION}/{inputs.apk.name}")
+    assert receipt["tools"] == tools and receipt["publicationEligible"] is False
+    assert receipt["metadata"]["sha256"] == _sha256(metadata_path)
+    assert receipt["apk"]["localBytesVerified"] is True
+    for library, (identity, _) in android_fdroid.SOURCE_LIBRARIES.items():
+        assert f"{library}@{pins[identity]}" in build["srclibs"]
+        assert receipt["sourceLibraries"][library]["sha256"] == _sha256(folder / "srclibs" / f"{library}.yml")
+
+
+def test_fdroid_source_recipe_rejects_wrong_checkout_pin(tmp_path, recipe):
+    args, _, _ = recipe
+    metadata_args = {name: args[name] for name in ("source", "version", "version_code", "rust_sha")}
+    with pytest.raises(RuntimeError, match="exact checkout"):
+        prepare_fdroid_source_recipe(tmp_path, **metadata_args, builder_sha="0" * 40)
+    assert not (tmp_path / "artifacts").exists()
+
+
+def test_fdroid_source_recipe_requires_native_webui_support(tmp_path, recipe):
+    args, _, _ = recipe
+    (args["source"] / "tools/build_webui.py").unlink()
+    metadata_args = {name: args[name] for name in ("source", "version", "version_code", "rust_sha", "builder_sha")}
+    with pytest.raises(ValueError, match="external WebUI staging"):
+        prepare_fdroid_source_recipe(tmp_path, **metadata_args)
+    assert not (tmp_path / "artifacts").exists()
+
+
+@pytest.mark.parametrize("outcome", ["verified", "invalid-receipt", "cargo-failed"])
+def test_fdroid_exports_only_the_verified_unsigned_apk(recipe, monkeypatch, outcome):
+    args, pins, tools = recipe
+    monkeypatch.setattr(android_fdroid.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(android_fdroid.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(android_fdroid.platform, "python_version", lambda: tools["python"])
+    monkeypatch.setattr(android_fdroid.os, "getuid", lambda: 1000, raising=False)
+    monkeypatch.delenv("EMULEBB_WORKSPACE_ROOT", raising=False)
+    calls = []
+
+    def install(cache, tools):
+        assert cache == args["tool_cache"]
+        assert not tools.is_relative_to(args["source"])
+        tools.mkdir()
+        calls.append("install")
+
+    def register(command, **options):
+        assert command[3] == "emule_workspace.android_sdk"
+        assert options["env"]["JAVA_HOME"].endswith("/jdk") or options["env"]["JAVA_HOME"].endswith("\\jdk")
+        calls.append("register")
+
+    def build(**options):
+        assert options["miniupnp"] == (args["miniupnp"], pins["emulebbMiniupnp"])
+        assert options["pcpnatpmp"] == (args["pcpnatpmp"], pins["emulebbLibpcpnatpmp"])
+        assert options["rust_toolchain"] == args["rust_toolchain"]
+        stage = options["output"]
+        stage.mkdir()
+        calls.append("build")
+        if outcome == "cargo-failed":
+            logs = stage / "logs"
+            logs.mkdir()
+            (logs / "arm64-v8a-jni.log").write_bytes(b"discarded prefix\n" + 8192 * b"x" + b"\nsynthetic compiler error")
+            raise android_fdroid.subprocess.CalledProcessError(101, ["cargo", "build"])
+        apk = stage / "app-release-unsigned.apk"
+        apk.write_bytes(b"unsigned fixture")
+        (stage / "build.json").write_text(json.dumps({
+            "schema": "emulebb.android.native-source-build/1", "status": "passed", "sourceCommits": pins,
+            "unsignedSha256": _sha256(apk) if outcome == "verified" else "0" * 64,
+            "version": VERSION, "versionCode": args["version_code"], "publicationEligible": False,
+        }), encoding="utf-8")
+        return apk
+
+    monkeypatch.setattr(android_fdroid, "install_inputs", install)
+    monkeypatch.setattr(android_fdroid.subprocess, "run", register)
+    monkeypatch.setattr(android_fdroid, "build_native_apk", build)
+    destination = args["source"] / "android" / android_fdroid.RECIPE_APK
+    if outcome == "verified":
+        assert android_fdroid.build_recipe_apk(**args) == destination
+        assert destination.read_bytes() == b"unsigned fixture"
+        assert list(destination.parent.iterdir()) == [destination]
+    elif outcome == "invalid-receipt":
+        with pytest.raises(RuntimeError, match="source build receipt"):
+            android_fdroid.build_recipe_apk(**args)
+        assert not destination.parent.exists()
+    else:
+        with pytest.raises(android_fdroid.subprocess.CalledProcessError) as failure:
+            android_fdroid.build_recipe_apk(**args)
+        note, = failure.value.__notes__
+        assert note.startswith("arm64-v8a-jni.log") and note.endswith("synthetic compiler error")
+        assert "discarded prefix" not in note
+        assert not destination.parent.exists()
+    assert calls == ["install", "register", "build"]

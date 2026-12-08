@@ -1,6 +1,7 @@
 """Fresh OCI lifecycle, per-platform SBOM, and vulnerability release gates."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 import json
 import hashlib
 import platform
@@ -19,6 +20,14 @@ from .rust_images import archive_digest, smoke_image, verified_smoke_platforms, 
 from .git import git_output
 
 TRIVY_IMAGE = "docker.io/aquasec/trivy:0.75.0@sha256:af6acf9a6b85dfe389a1941505c0ce9efef52a4719635e1a962f022a3d855daa"
+
+
+@dataclass(frozen=True)
+class StaticScanPins:
+    source_sha: str
+    archive_sha256: str
+    index_digest: str
+    child_digest: str
 
 
 def _verify_spdx_architecture(path: Path, architecture: str, variant: str = "debian") -> None:
@@ -65,10 +74,18 @@ def verify_platform_export(path: Path, *, architecture: str, expected_config: st
             raise RuntimeError("Docker export revision, version or variant labels do not match the candidate")
 
 
+def _static_platform_identity(archive: Path, harness: Path, architecture: str, expected_child: str) -> dict:
+    identities = runpy.run_path(str(harness / "scripts/smoke-rust-container.py"))["oci_platform_identities"]
+    identity = identities(archive).get(f"linux/{architecture}")
+    if identity is None or identity["manifestDigest"] != expected_child:
+        raise RuntimeError("OCI archive does not contain the selected platform child digest")
+    return {"imageManifestDigest": identity["manifestDigest"], "imageConfigDigest": identity["configDigest"]}
+
+
 def validate_image(layout, *, archive: Path, image: str, architectures: tuple[str, ...],
                    security_dir: Path | None = None, wsl_distro: str = "Ubuntu",
-                   control_rust_root: Path | None = None) -> Path:
-    """Run all image gates on fresh evidence; never accept a prior pass receipt."""
+                   control_rust_root: Path | None = None, static_pins: StaticScanPins | None = None) -> Path:
+    """Run fresh image security gates or a local scan of one explicitly pinned child."""
     from .release import (_is_release_version, _sha256, _write_sha256sums,
                           _emulebb_rust_artifact_origin, _assert_emulebb_rust_hosted_artifact)
 
@@ -82,6 +99,8 @@ def validate_image(layout, *, archive: Path, image: str, architectures: tuple[st
     variant = manifest.get("variant")
     recipe = image_recipe(variant)
     origin = _emulebb_rust_artifact_origin()
+    if static_pins is not None and (origin["origin"] != "local-development" or len(architectures) != 1):
+        raise RuntimeError("Static image scanning is local and requires one selected CPU")
     source_sha = git_output(layout.emulebb_rust_repo_root, "rev-parse", "HEAD").strip()
     builder_sha = git_output(Path(__file__).resolve().parents[1], "rev-parse", "HEAD").strip()
     if (manifest.get("schema") != "emulebb.rust.image/2" or manifest.get("sourceDirty") is not False
@@ -101,6 +120,17 @@ def validate_image(layout, *, archive: Path, image: str, architectures: tuple[st
     root_digest = archive_digest(layout.emulebb_rust_repo_root, archive, control_rust_root=control_rust_root)
     if root_digest != manifest.get("ociManifestDigest"):
         raise RuntimeError("Image OCI manifest digest does not match the verified archive")
+    if static_pins is not None:
+        if (re.fullmatch(r"[0-9a-f]{40}", static_pins.source_sha) is None
+                or re.fullmatch(r"[0-9a-f]{64}", static_pins.archive_sha256) is None
+                or any(re.fullmatch(r"sha256:[0-9a-f]{64}", value) is None
+                       for value in (static_pins.index_digest, static_pins.child_digest))
+                or (source_sha, manifest["archiveSha256"], root_digest)
+                != (static_pins.source_sha, static_pins.archive_sha256, static_pins.index_digest)):
+            raise RuntimeError("Static scan requires the selected source, archive SHA-256, and OCI index digest")
+        if any(git_output(repo, "status", "--porcelain").strip()
+               for repo in (layout.emulebb_rust_repo_root, layout.tests_repo_root)):
+            raise RuntimeError("Static scan requires clean Rust and Harness checkouts")
     version = manifest.get("version")
     if not isinstance(version, str) or not _is_release_version(version):
         raise RuntimeError("Image validation requires an explicitly versioned archive manifest")
@@ -114,13 +144,17 @@ def validate_image(layout, *, archive: Path, image: str, architectures: tuple[st
     if origin["origin"] == "github-actions":
         for item in inputs:
             _assert_emulebb_rust_hosted_artifact(item)
-    root = security_dir.resolve() if security_dir else output / "reports/rust-image-security" / uuid4().hex
+    report_dir = "rust-image-static-scan" if static_pins is not None else "rust-image-security"
+    root = security_dir.resolve() if security_dir else output / "reports" / report_dir / uuid4().hex
     if not root.is_relative_to(output) or (root.exists() and any(root.iterdir())):
         raise RuntimeError("Image security evidence requires a fresh empty directory below the output root")
     root.mkdir(parents=True, exist_ok=True)
     suffix = architectures[0] if len(architectures) == 1 else "multiarch"
     stem = image_prefix(version, variant) + "-image"
-    metadata = root / f"{stem}-{suffix}-security.json"
+    if static_pins is not None:
+        stem += "-static"
+    evidence_kind = "scan" if static_pins is not None else "security"
+    metadata = root / f"{stem}-{suffix}-{evidence_kind}.json"
     report = {"schema": "emulebb.rust.image-security/2", "status": "running", "image": image,
               "version": version, "variant": variant, **origin, "producerWorkflow": manifest.get("workflow"),
               "sourceSha": source_sha, "sourceDirty": False, "inputs": inputs,
@@ -129,14 +163,21 @@ def validate_image(layout, *, archive: Path, image: str, architectures: tuple[st
               "archiveSha256": manifest.get("archiveSha256"), "scannerImage": TRIVY_IMAGE, "platforms": [],
               "validatorSha": builder_sha,
               "harnessSha": git_output(layout.tests_repo_root, "rev-parse", "HEAD").strip()}
-    print(f"Image security evidence: {root}", flush=True)
+    if static_pins is not None:
+        report.update(schema="emulebb.rust.image-static-scan/1", publicationEligible=False, runtimeExecution="not-run")
+    print(f"Image {evidence_kind} evidence: {root}", flush=True)
     try:
-        fresh_smoke = smoke_image(layout, archive=archive, image=image, architectures=architectures, wsl_distro=wsl_distro)
-        smoke_copy = root / f"{stem}-{suffix}-smoke.json"
-        shutil.copy2(fresh_smoke, smoke_copy)
-        smoke = json.loads(smoke_copy.read_text(encoding="utf-8"))
-        identities = verified_smoke_platforms(smoke, manifest=manifest, architectures=architectures)
-        report.update(smoke=smoke_copy.name, smokeSha256=_sha256(smoke_copy))
+        if static_pins is not None:
+            arch, = architectures
+            identities = {f"linux/{arch}": _static_platform_identity(archive, layout.tests_repo_root, arch,
+                                                                     static_pins.child_digest)}
+        else:
+            fresh_smoke = smoke_image(layout, archive=archive, image=image, architectures=architectures, wsl_distro=wsl_distro)
+            smoke_copy = root / f"{stem}-{suffix}-smoke.json"
+            shutil.copy2(fresh_smoke, smoke_copy)
+            smoke = json.loads(smoke_copy.read_text(encoding="utf-8"))
+            identities = verified_smoke_platforms(smoke, manifest=manifest, architectures=architectures)
+            report.update(smoke=smoke_copy.name, smokeSha256=_sha256(smoke_copy))
         scratch_root = output / "tmp/image-scans"
         if not scratch_root.resolve().is_relative_to(output):
             raise RuntimeError("Image scanner scratch must remain below the output root")
@@ -167,17 +208,17 @@ def validate_image(layout, *, archive: Path, image: str, architectures: tuple[st
             (root / f"{stem}-{suffix}-scanner.txt").write_text(scanner, encoding="utf-8")
             for arch in architectures:
                 platform = f"linux/{arch}"
-                entry = {"platform": platform, "status": "failed", "runtimeExecution": "native" if host == arch else "qemu",
+                runtime = "not-run" if static_pins is not None else ("native" if host == arch else "qemu")
+                entry = {"platform": platform, "status": "failed", "runtimeExecution": runtime,
                          "imageManifestDigest": identities[platform]["imageManifestDigest"],
                          "imageConfigDigest": identities[platform]["imageConfigDigest"]}
                 report["platforms"].append(entry)
                 try:
-                    # Recheck the selected tag immediately before scanning. The
-                    # expected digest comes only from this invocation's smoke.
+                    # Recheck the loaded tag against this invocation's bound OCI child.
                     descriptor = json.loads(docker.run("image", "inspect", "--platform", platform, "--format",
                                                        "{{json .Descriptor}}", image, capture=True, timeout=30).stdout)
                     if descriptor.get("digest") != entry["imageManifestDigest"]:
-                        raise RuntimeError(f"Loaded {platform} image changed after OCI lifecycle validation")
+                        raise RuntimeError(f"Loaded {platform} image does not match the verified OCI child")
                     exported = scratch / f"{arch}.tar"
                     docker.run("image", "save", "--platform", platform, "--output", docker.path(scratch) + f"/{arch}.tar",
                                image, capture=True, timeout=180)
@@ -219,7 +260,7 @@ def validate_image(layout, *, archive: Path, image: str, architectures: tuple[st
         # Diagnostic logs have a separate artifact; public inventories cover only
         # the evidence that the candidate actually retains.
         files = tuple(sorted((path for path in root.iterdir() if path.is_file() and path.suffix in {".json", ".txt"}), key=lambda path: path.name))
-        _write_sha256sums(root / f"{stem}-{suffix}-security-SHA256SUMS", files)
+        _write_sha256sums(root / f"{stem}-{suffix}-{evidence_kind}-SHA256SUMS", files)
     return metadata
 
 

@@ -6,8 +6,11 @@ Runtime qualification belongs to the Android package/emulator harness.
 from __future__ import annotations
 
 import json
-from pathlib import Path
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
 import re
+import shlex
 import shutil
 import struct
 from uuid import uuid4
@@ -30,6 +33,38 @@ PAGE_SIZE_32 = 4096
 MIN_API = 28
 PAGE_SIZE = 16384
 SYSTEM_LIBRARIES = frozenset({"libc.so", "libm.so", "libdl.so", "liblog.so", "libandroid.so", "libz.so"})
+NDK_LLVM_PATH = "toolchains/llvm/prebuilt/linux-x86_64"
+
+
+@dataclass(frozen=True)
+class AndroidSourcePaths:
+    """Actual build roots for optional path normalization across Android builds."""
+    source: str | PurePosixPath
+    miniupnp: str | PurePosixPath
+    pcpnatpmp: str | PurePosixPath
+    cargo_home: str | PurePosixPath
+    cargo_target: str | PurePosixPath
+
+
+def _android_path_remaps(paths: AndroidSourcePaths, ndk: PurePosixPath, version: str) -> list[str]:
+    mapping = {}
+    for root, canonical in (
+        (paths.source, "/source"),
+        (paths.miniupnp, "/native/miniupnp"),
+        (paths.pcpnatpmp, "/native/pcpnatpmp"),
+        (paths.cargo_home, "/apk-cargo-home"),
+        (paths.cargo_target, "/apk-cargo-target"),
+        (ndk, str(_linux_ndk_root(version))),
+    ):
+        actual = PurePosixPath(root)
+        if (not actual.is_absolute() or len(actual.parts) < 2 or ".." in actual.parts
+                or any(character in str(actual) for character in "=\0\r\n\x1f")):
+            raise ValueError("Android remap roots must be absolute Linux subdirectories without flag separators")
+        if actual in mapping:
+            raise ValueError("Android remap roots must be distinct")
+        mapping[actual] = canonical
+    # WHY: rustc uses the last matching prefix. Nested actual roots must override their ancestors.
+    return [f"{root}={mapping[root]}" for root in sorted(mapping, key=lambda path: (len(path.parts), str(path)))]
 
 
 def needed_libraries(readelf: str) -> list[str]:
@@ -42,21 +77,40 @@ def needed_libraries(readelf: str) -> list[str]:
     return sorted(names)
 
 
-def _runtime_dependencies(docker, base: list[str], image: str, output: Path,
-                          report_root: Path, abi: str, binary: Path) -> dict:
-    """Audit NDK dependency closure and retain its pinned C++ runtime when required."""
+def _linux_ndk_root(
+    version: str, *, sdk_root: str | PurePosixPath | None = None, ndk_root: str | PurePosixPath | None = None,
+) -> PurePosixPath:
+    if sdk_root is not None and ndk_root is not None:
+        raise ValueError("Specify either the Android SDK root or the Android NDK root")
+    # WHY: the selected roots refer to Linux even when Windows drives the container build.
+    if ndk_root is None:
+        sdk = PurePosixPath("/opt/android-tools/sdk" if sdk_root is None else sdk_root)
+        ndk = sdk / "ndk" / version
+    else:
+        ndk = PurePosixPath(ndk_root)
+    if not ndk.is_absolute():
+        raise ValueError("Android toolchain root must be an absolute Linux path")
+    return ndk
+
+
+def audit_android_runtime_dependencies(
+    output: Path, report_root: Path, abi: str, binary: Path, *,
+    run: Callable[[list[str], Path], None], execution_path: Callable[[Path], str] = str,
+    ndk_root: str | PurePosixPath | None = None,
+) -> dict:
+    """Audit and retain runtime dependencies using the caller's verified Linux NDK and command logs."""
     from .release import _sha256
     inputs = tool_inputs()["assets"]["ndk"]
-    ndk = "/opt/android-tools/sdk/ndk/" + inputs["version"]
-    readelf = ndk + "/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+    ndk = _linux_ndk_root(inputs["version"], ndk_root=ndk_root)
+    llvm = ndk / NDK_LLVM_PATH
+    readelf = str(llvm / "bin/llvm-readelf")
 
     def dynamic(path: str, name: str) -> str:
         log = report_root / (abi + "-" + name + "-needed.txt")
-        run_owned_container(docker, [*base, "--network", "none", image, readelf, "--dynamic", "--wide", path],
-                            log, timeout=120)
+        run([readelf, "--dynamic", "--wide", path], log)
         return log.read_text(encoding="utf-8")
 
-    text = dynamic("/output/" + binary.relative_to(output).as_posix(), "daemon")
+    text = dynamic(execution_path(binary), "daemon")
     needed = needed_libraries(text)
     if set(needed) - SYSTEM_LIBRARIES - {"libc++_shared.so"}:
         raise RuntimeError("Android executable has unresolved non-system dependencies")
@@ -65,12 +119,11 @@ def _runtime_dependencies(docker, base: list[str], image: str, output: Path,
         root = report_root / "runtime-libs" / abi
         root.mkdir(parents=True)
         sysroot_target = ARMV7_SYSROOT_TARGET if abi == ARMV7_ABI else ELF_TARGETS[abi][0]
-        source = ndk + "/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/" + sysroot_target + "/libc++_shared.so"
+        source = str(llvm / "sysroot/usr/lib" / sysroot_target / "libc++_shared.so")
         library, notice = root / "libc++_shared.so", root / "NOTICE.toolchain"
-        for src, target in ((source, library), (ndk + "/NOTICE.toolchain", notice)):
+        for src, target in ((source, library), (str(ndk / "NOTICE.toolchain"), notice)):
             log = report_root / (abi + "-" + target.name + "-copy.log")
-            run_owned_container(docker, [*base, "--network", "none", image, "cp", src,
-                                         "/output/" + target.relative_to(output).as_posix()], log, timeout=120)
+            run(["cp", src, execution_path(target)], log)
         library_text = dynamic(source, "libcxx")
         dependencies = needed_libraries(library_text)
         if set(dependencies) - SYSTEM_LIBRARIES:
@@ -86,21 +139,45 @@ def _runtime_dependencies(docker, base: list[str], image: str, output: Path,
     return result
 
 
-def compiler_environment(abi: str, *, min_api: int = MIN_API) -> dict[str, str]:
-    """Use the NDK's API-specific compiler drivers for Rust and native C/C++."""
+def _runtime_dependencies(docker, base: list[str], image: str, output: Path,
+                          report_root: Path, abi: str, binary: Path) -> dict:
+    def run(command: list[str], log: Path) -> None:
+        run_owned_container(docker, [*base, "--network", "none", image, *command], log, timeout=120)
+
+    return audit_android_runtime_dependencies(
+        output, report_root, abi, binary, run=run,
+        execution_path=lambda path: "/output/" + path.relative_to(output).as_posix(),
+    )
+
+
+def compiler_environment(
+    abi: str, *, min_api: int = MIN_API, sdk_root: str | PurePosixPath | None = None,
+    ndk_root: str | PurePosixPath | None = None, source_paths: AndroidSourcePaths | None = None,
+) -> dict[str, str]:
+    """Select API-specific NDK drivers in the container or an explicit Linux toolchain."""
     if min_api not in {MIN_API, 31} or abi not in ELF_TARGETS or (abi == X86_ABI and min_api != MIN_API):
         raise ValueError("Unsupported Android ABI or minimum compiler API")
+    version = tool_inputs()["assets"]["ndk"]["version"]
+    ndk = _linux_ndk_root(version, sdk_root=sdk_root, ndk_root=ndk_root)
     target, _machine = ELF_TARGETS[abi]
     driver = ARMV7_CLANG_TARGET if abi == ARMV7_ABI else target
     page_size = PAGE_SIZE_32 if abi in TARGETS_32 else PAGE_SIZE
-    version = tool_inputs()["assets"]["ndk"]["version"]
-    compiler = f"/opt/android-tools/sdk/ndk/{version}/toolchains/llvm/prebuilt/linux-x86_64/bin/"
+    compiler = ndk / NDK_LLVM_PATH / "bin"
     key = target.replace("-", "_")
-    clang = compiler + driver + str(min_api) + "-clang"
-    return {f"CARGO_TARGET_{key.upper()}_LINKER": clang,
-            f"CC_{key}": clang, f"CXX_{key}": clang + "++",
-            f"AR_{key}": compiler + "llvm-ar", f"RANLIB_{key}": compiler + "llvm-ranlib",
-            "RUSTFLAGS": f"-C link-arg=-Wl,-z,max-page-size={page_size}"}
+    clang = str(compiler / f"{driver}{min_api}-clang")
+    env = {f"CARGO_TARGET_{key.upper()}_LINKER": clang,
+           f"CC_{key}": clang, f"CXX_{key}": clang + "++",
+           f"AR_{key}": str(compiler / "llvm-ar"), f"RANLIB_{key}": str(compiler / "llvm-ranlib")}
+    link = f"link-arg=-Wl,-z,max-page-size={page_size}"
+    if source_paths is None:
+        env["RUSTFLAGS"] = f"-C {link}"
+    else:
+        remaps = _android_path_remaps(source_paths, ndk, version)
+        env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(["-C", link, *(f"--remap-path-prefix={entry}" for entry in remaps)])
+        # WHY: cc-rs otherwise splits C flags on spaces in the actual source paths.
+        cflags = shlex.join(f"-ffile-prefix-map={entry}" for entry in remaps)
+        env.update({f"CFLAGS_{key}": cflags, f"CXXFLAGS_{key}": cflags, "CC_SHELL_ESCAPED_FLAGS": "1"})
+    return env
 
 
 def audit_android_elf(binary: Path, abi: str, *, shared_library: bool = False) -> dict:

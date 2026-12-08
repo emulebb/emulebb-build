@@ -48,10 +48,12 @@ GLUETUN_BOUND_FIELDS = (
     "imageConfigDigest", "platform", "runtimeExecution", "runtimeImage", "cleanup",
 )
 GLUETUN_PROVIDER_AUTHORITY = "emulebb.rust.gluetun-provider-authority/1"
-GLUETUN_PROVIDER_PROOF = "emulebb.rust.gluetun-provider-smoke/1"
+GLUETUN_PROVIDER_PROOF = "emulebb.rust.gluetun-provider-smoke/2"
 GLUETUN_PROVIDER_CHECKS = (
     "authenticatedRestAndWebui", "freshProfileDns", "routedTraffic",
     "tunnelIsolation", "tunnelRecovery", "cleanTeardown",
+    "sameDaemon", "tunnelInterfaceRecreated", "authenticatedRestContinuous",
+    "ed2kHighId", "kadOpen", "tcpNatPmp", "udpNatPmp",
 )
 
 
@@ -218,6 +220,8 @@ def _verify_gluetun_guard_modes(receipt: dict, context: CandidateContext, arch: 
     for mode in GLUETUN_GUARD_MODES:
         label = f"{name} (VPN Guard {mode})"
         proof = _object(modes[mode], label)
+        if "preloadedHelpers" in proof:
+            raise RuntimeError(f"{label} requires hosted helper-image qualification")
         _fields(proof, {key: receipt[key] for key in GLUETUN_BOUND_FIELDS}, label)
         _fields(proof, {
             "schema": GLUETUN_CONTROLLED_PROOF, "gluetunImage": GLUETUN_IMAGE,
@@ -332,10 +336,11 @@ def _command(*arguments: str, timeout: int = 120) -> str:
 
 
 @contextmanager
-def _registry():
+def _registry(*, preloaded_arm64: bool = False):
     """Expose a disposable Distribution registry only on an ephemeral IPv4 loopback port."""
     name = "emulebb-nas-registry-" + uuid4().hex
-    container = _command("docker", "run", "--detach", "--rm", "--name", name, "--publish",
+    options = ("--pull", "never", "--platform", "linux/arm64") if preloaded_arm64 else ()
+    container = _command("docker", "run", *options, "--detach", "--rm", "--name", name, "--publish",
                          "127.0.0.1::5000", REGISTRY_IMAGE, timeout=180)
     try:
         address = _command("docker", "port", container, "5000/tcp")
@@ -373,9 +378,9 @@ def _checked_archive(inputs: Path, archives: Path, harness: Path, identity: dict
     return archive
 
 
-def _mirror(address: str, archive: Path, index: str) -> str:
+def _mirror(address: str, archive: Path, index: str, *, executable: str = "regctl") -> str:
     target = f"{address}/{MIRROR_REPOSITORY}"
-    client = ("regctl", "--host", f"reg={address},tls=disabled", "image")
+    client = (executable, "--host", f"reg={address},tls=disabled", "image")
     _command(*client, "import", f"{target}:admitted", str(archive), timeout=300)
     _same(_command(*client, "digest", f"{target}:admitted"), index, "Mirrored OCI index")
     return f"{target}@{index}"
@@ -502,7 +507,7 @@ def seal(inputs: Path, reports: Path, destination: Path, args: argparse.Namespac
     """Retain the ZIP and both exact native receipts in one public admission envelope."""
     provider = getattr(args, "provider_proof", None)
     if lane == "gluetun" and provider is None:
-        raise RuntimeError("Gluetun sealing requires a separately admitted provider receipt")
+        raise RuntimeError("Gluetun sealing requires a separately admitted same-daemon provider recovery receipt")
     variant = "debian" if lane in DEBIAN_TEMPLATES else "alpine"
     context, identity = _base_inputs(inputs / "core", args, variant)
     bundle = f"{context.stem}-{BUNDLE_SUFFIXES[lane]}.zip"

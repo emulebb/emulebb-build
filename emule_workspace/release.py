@@ -719,16 +719,12 @@ def _write_emulebb_rust_portable_archive(stage: Path, archive: Path) -> None:
                 bundle.addfile(info)
 
 
-def _stage_emulebb_rust_linux_portable(
-    layout: WorkspaceLayout, *, rust_root: Path, stage: Path, executable: Path,
-    webui: Path, version: str, architecture: str, libc: str,
+def _stage_portable_payload(
+    layout: WorkspaceLayout, *, rust_root: Path, stage: Path, executable: Path, webui: Path,
 ) -> None:
-    """Stage the shared Linux portable archive layout."""
-    if not (webui / "index.html").is_file():
-        raise RuntimeError("Linux portable packaging requires built WebUI assets")
+    """Stage the daemon, WebUI, bootstrap, and notices shared by portable archives."""
     stage.mkdir(parents=True)
     shutil.copy2(executable, stage / "emulebb-rust")
-    shutil.copy2(executable.with_name("emulebb-profile-init"), stage / "emulebb-profile-init")
     shutil.copytree(webui, stage / "webui")
     shutil.copy2(rust_root / "LICENSE", stage / "LICENSE")
     _stage_emulebb_rust_bootstrap(rust_root, stage)
@@ -738,6 +734,17 @@ def _stage_emulebb_rust_linux_portable(
     shutil.copy2(miniupnp / "miniupnpc/LICENSE", notices / "MiniUPnPc-LICENSE")
     shutil.copy2(pcpnatpmp / "COPYING", notices / "libpcpnatpmp-COPYING")
     shutil.copy2(layout.tooling_repo_root / "docs/products/emulebb-rust/RELEASE-SCOPE.md", stage / "RELEASE-SCOPE.md")
+
+
+def _stage_emulebb_rust_linux_portable(
+    layout: WorkspaceLayout, *, rust_root: Path, stage: Path, executable: Path,
+    webui: Path, version: str, architecture: str, libc: str,
+) -> None:
+    """Stage the Linux portable archive layout, including its profile initializer."""
+    if not (webui / "index.html").is_file():
+        raise RuntimeError("Linux portable packaging requires built WebUI assets")
+    _stage_portable_payload(layout, rust_root=rust_root, stage=stage, executable=executable, webui=webui)
+    shutil.copy2(executable.with_name("emulebb-profile-init"), stage / "emulebb-profile-init")
     (stage / "README.txt").write_text(
         f"eMuleBB Rust {version}, Linux {architecture} {libc}.\n"
         "Run ./emulebb-rust: its executable directory is the default profile, independent of the shell working directory.\n"

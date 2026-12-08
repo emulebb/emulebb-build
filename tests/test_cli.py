@@ -324,10 +324,11 @@ def physical_apk_arguments(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("flags", [
     ["--universal-api28"],
+    ["--universal-api28", "--tv-dpad"],
     ["--reset-owned-profile", "--verify-fresh-defaults", "--check-system-theme"],
     ["--verify-fresh-defaults"], ["--check-system-theme"],
 ])
-def test_physical_android_fresh_profile_flags_keep_selected_owner_context(physical_apk_arguments, monkeypatch, flags):
+def test_physical_android_opt_ins_keep_selected_owner_context(physical_apk_arguments, monkeypatch, flags):
     import os
     arguments, receipt, _, layout, options = physical_apk_arguments
     events = []
@@ -358,6 +359,13 @@ def test_physical_android_fresh_profile_flags_keep_selected_owner_context(physic
 
 
 @pytest.mark.parametrize("flags, error", [
+    (["--tv-dpad", "--universal-api28"], "requires --execute and --universal-api28"),
+    (["--tv-dpad", "--execute"], "requires --execute and --universal-api28"),
+    (["--tv-dpad", "--execute", "--universal-api28", "--render-webui"], "conflicts"),
+    (["--tv-dpad", "--execute", "--universal-api28", "--reset-owned-profile"], "conflicts"),
+    (["--tv-dpad", "--execute", "--universal-api28", "--configuration-receipt-sha256", "e" * 64], "conflicts"),
+    (["--tv-dpad", "--execute", "--universal-api28", "--cleanup-transfer-report-sha256", "e" * 64], "conflicts"),
+    (["--tv-dpad", "--execute", "--universal-api28", "--peer-abi", "arm64-v8a"], "conflicts"),
     (["--reset-owned-profile"], "require --execute"),
     (["--verify-fresh-defaults"], "require --execute"),
     (["--check-system-theme"], "require --execute"),
@@ -373,7 +381,7 @@ def test_physical_android_fresh_profile_flags_keep_selected_owner_context(physic
     (["--execute", "--verify-fresh-defaults", "--configuration-receipt-sha256", "e" * 64], "conflicts"),
     (["--execute", "--verify-fresh-defaults", "--cleanup-transfer-report-sha256", "e" * 64], "conflicts"),
 ])
-def test_physical_android_fresh_profile_conflicts_fail_before_lock(physical_apk_arguments, monkeypatch, flags, error):
+def test_physical_android_opt_in_conflicts_fail_before_lock(physical_apk_arguments, monkeypatch, flags, error):
     arguments, receipt, _, _, _ = physical_apk_arguments
     def forbidden(*args, **kwargs):
         pytest.fail("Invalid flags must fail before locking or device operations")

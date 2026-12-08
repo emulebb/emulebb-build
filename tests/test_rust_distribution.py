@@ -14,7 +14,8 @@ from emule_workspace import release, rust_distribution
 VERSION = "0.1.0-beta.3.nightly.20261129.gabcdef1"
 
 
-def test_catalog_candidates_use_exact_asset_identity(tmp_path, monkeypatch):
+@pytest.fixture
+def windows_assets(tmp_path, monkeypatch):
     assets = tmp_path / "inputs"
     assets.mkdir()
     for arch, name in (("x64", "x64"), ("arm64", "ARM64")):
@@ -26,9 +27,13 @@ def test_catalog_candidates_use_exact_asset_identity(tmp_path, monkeypatch):
             "source": {"emulebbRust": {"commit": "a" * 40}},
         }), encoding="utf-8")
     monkeypatch.setattr(release, "_assert_emulebb_rust_package_contents", lambda *_: None)
+    return assets
+
+
+def test_catalog_candidates_use_exact_asset_identity(tmp_path, monkeypatch, windows_assets):
     monkeypatch.setattr(rust_distribution.shutil, "which", lambda _: None)
 
-    folder = rust_distribution.prepare_windows_catalogs(SimpleNamespace(output_root=tmp_path), assets, VERSION)
+    folder = rust_distribution.prepare_windows_catalogs(SimpleNamespace(output_root=tmp_path), windows_assets, VERSION)
 
     installer = yaml.safe_load(next((folder / "winget").glob("*.installer.yaml")).read_text())
     assert [entry["Architecture"] for entry in installer["Installers"]] == ["x64", "arm64"]
@@ -39,9 +44,13 @@ def test_catalog_candidates_use_exact_asset_identity(tmp_path, monkeypatch):
     assert (folder / "chocolatey/tools/chocolateyinstall.ps1").is_file()
     winget_locale = yaml.safe_load(next((folder / "winget").glob("*.locale.en-US.yaml")).read_text())
     assert winget_locale["PackageUrl"] == "https://emulebb.org/"
-    assert "<projectUrl>https://emulebb.org/</projectUrl>" in (
-        folder / "chocolatey/emulebb-rust.nuspec"
-    ).read_text()
+    chocolatey = rust_distribution._chocolatey_metadata((folder / "chocolatey/emulebb-rust.nuspec").read_bytes())
+    assert chocolatey["projectUrl"] == "https://emulebb.org/"
+    assert chocolatey["iconUrl"] == "https://emulebb.org/assets/brand/emulebb-logo-256.png"
+    assert chocolatey["projectSourceUrl"] == "https://github.com/emulebb/emulebb-rust"
+    assert chocolatey["packageSourceUrl"].endswith("/blob/main/emule_workspace/rust_distribution.py")
+    assert chocolatey["releaseNotes"].endswith(f"/releases/tag/rust-v{VERSION}")
+    assert "ed2k" in chocolatey["tags"].split()
     scoop = json.loads((folder / "scoop/emulebb-rust.json").read_text())
     assert scoop["homepage"] == "https://emulebb.org/"
     assert scoop["version"] == VERSION
@@ -49,9 +58,62 @@ def test_catalog_candidates_use_exact_asset_identity(tmp_path, monkeypatch):
     assert scoop["architecture"]["arm64"]["hash"] == hashlib.sha256(b"arm64").hexdigest()
     assert scoop["extract_dir"] == "emulebb-rust"
     assert "persist" not in scoop
+    report = json.loads((folder / "candidate.json").read_text())
+    assert report["sourceSha"] == "a" * 40 and report["chocolateyPacked"] is False and report["chocolatey"] is None
+    asset = windows_assets / f"emulebb-rust-v{VERSION}-windows-arm64.zip"
     asset.write_bytes(b"changed")
     with pytest.raises(ValueError, match="manifest differs"):
-        rust_distribution.prepare_windows_catalogs(SimpleNamespace(output_root=tmp_path), assets, VERSION)
+        rust_distribution.prepare_windows_catalogs(SimpleNamespace(output_root=tmp_path), windows_assets, VERSION)
+
+
+@pytest.mark.parametrize(("fault", "error"), [
+    (None, None),
+    ("missing", "exact selected nupkg"),
+    ("recipe", "install recipe differs"),
+    ("nuspec", "nuspec differs"),
+    ("duplicate", "unique recipe"),
+    ("payload", "unexpected NuGet package layout"),
+])
+def test_chocolatey_pack_readback_locks_the_recipe_and_exact_candidate(
+        tmp_path, monkeypatch, windows_assets, fault, error):
+    monkeypatch.setattr(rust_distribution.shutil, "which", lambda _: "choco")
+    name = f"emulebb-rust.{VERSION}.nupkg"
+
+    def pack(command, **kwargs):
+        folder = kwargs["cwd"]
+        assert command == ["choco", "pack", "emulebb-rust.nuspec", "--output-directory", str(folder)]
+        if fault == "missing":
+            return
+        nuspec = (folder / "emulebb-rust.nuspec").read_text()
+        # Chocolatey pack rewrites the namespace and fills this unset default.
+        nuspec = nuspec.replace("/2015/06/nuspec.xsd", "/2011/10/nuspec.xsd").replace(
+            "  </metadata>", "    <requireLicenseAcceptance>false</requireLicenseAcceptance>\n  </metadata>",
+        )
+        recipe = (folder / "tools/chocolateyinstall.ps1").read_bytes()
+        with zipfile.ZipFile(folder / name, "w") as package:
+            package.writestr("_rels/.rels", "<Relationships/>")
+            package.writestr("[Content_Types].xml", "<Types/>")
+            package.writestr("package/services/metadata/core-properties/mock.psmdcp", "<coreProperties/>")
+            package.writestr("emulebb-rust.nuspec", nuspec.replace(VERSION, "0.0.0") if fault == "nuspec" else nuspec)
+            package.writestr("tools/chocolateyinstall.ps1", recipe + b"\n# changed" if fault == "recipe" else recipe)
+            if fault == "duplicate":
+                package.writestr("tools/ChocolateyInstall.ps1", recipe)
+            if fault == "payload":
+                package.writestr("tools/unexpected.exe", b"unexpected")
+
+    monkeypatch.setattr(rust_distribution.subprocess, "run", pack)
+    layout = SimpleNamespace(output_root=tmp_path)
+    if error is not None:
+        with pytest.raises(ValueError, match=error):
+            rust_distribution.prepare_windows_catalogs(layout, windows_assets, VERSION)
+        assert not list(tmp_path.rglob("candidate.json"))
+    else:
+        folder = rust_distribution.prepare_windows_catalogs(layout, windows_assets, VERSION)
+        package = folder / "chocolatey" / name
+        report = json.loads((folder / "candidate.json").read_text())
+        assert report["status"] == "candidate" and report["chocolateyPacked"] is True
+        assert report["chocolatey"] == {"name": name, "sizeBytes": package.stat().st_size,
+                                        "sha256": hashlib.sha256(package.read_bytes()).hexdigest()}
 
 
 def test_linux_candidate_versions_and_nas_digest(tmp_path):
@@ -379,3 +441,90 @@ def test_apk_reproduction_requires_exact_signed_bytes(tmp_path, monkeypatch):
     assert json.loads(report.read_text())["signedSha256"] == digest
     with pytest.raises(ValueError, match="expected release"):
         rust_distribution.verify_apk_reproduction(unsigned, upstream, tmp_path / "other", expected_sha256="wrong")
+
+
+def _unsigned_apk_fixture(root, run_id, *, content=b"dex", moved_notice=False):
+    apk = root / "packages" / run_id / "app-release-unsigned.apk"
+    receipt = root / "reports" / run_id / "build.json"
+    apk.parent.mkdir(parents=True)
+    receipt.parent.mkdir(parents=True)
+    abis = ("arm64-v8a", "armeabi-v7a", "x86_64")
+    notice = zipfile.ZipInfo("assets/licenses/libpcpnatpmp-COPYING")
+    if moved_notice:
+        notice.date_time = (2001, 1, 1, 0, 0, 0)
+    with zipfile.ZipFile(apk, "w") as archive:
+        archive.writestr(notice, b"license")
+        archive.writestr(zipfile.ZipInfo("classes.dex"), content)
+        for abi in abis:
+            archive.writestr(zipfile.ZipInfo(f"lib/{abi}/libemulebb_android.so"), abi.encode())
+    receipt.write_text(json.dumps({
+        "schema": "emulebb.android.apk-build/1", "status": "passed", "scope": "unsigned-reproduction-input",
+        "versionCode": 1234, "unsignedSha256": hashlib.sha256(apk.read_bytes()).hexdigest(),
+        "source": {repo: {"branch": "main", "commit": "1" * 40, "remote": "https://example.com/" + repo}
+                   for repo in ("emulebbBuild", "emulebbLibpcpnatpmp", "emulebbMiniupnp", "emulebbRust", "emulebbTooling")},
+        "native": {abi: {"sha256": hashlib.sha256(abi.encode()).hexdigest()} for abi in abis},
+        "reproducibility": {"toolchainImage": "toolchain:reviewed", "cargoTarget": "fresh", "cargoHome": "fresh",
+                            "gradleUserHome": "fresh", "gradleBuildCache": "disabled"},
+    }), encoding="utf-8")
+    return apk, receipt
+
+
+def test_unsigned_apk_reproduction_records_identical_independent_builds(tmp_path):
+    first = _unsigned_apk_fixture(tmp_path, "a" * 32)
+    second = _unsigned_apk_fixture(tmp_path, "b" * 32)
+    report = rust_distribution.compare_unsigned_apk_reproduction(*first, *second, tmp_path / "comparison")
+    record = json.loads(report.read_text(encoding="utf-8"))
+    assert record["status"] == "passed"
+    assert record["byteIdentical"] and record["sameEntryOrder"]
+    assert record["firstDifferentByte"] is None
+    assert record["isolatedRunIds"] == ["a" * 32, "b" * 32]
+    assert record["apks"][0] == record["apks"][1]
+    assert record["payloadDifferences"] == record["entryMetadataDifferences"] == []
+
+
+def test_unsigned_apk_reproduction_retains_zip_differences(tmp_path):
+    first = _unsigned_apk_fixture(tmp_path, "a" * 32)
+    second = _unsigned_apk_fixture(tmp_path, "b" * 32, content=b"bad", moved_notice=True)
+    output = tmp_path / "comparison"
+    with pytest.raises(RuntimeError, match="unsigned APKs differ"):
+        rust_distribution.compare_unsigned_apk_reproduction(*first, *second, output)
+    record = json.loads((output / "unsigned-reproduction.json").read_text(encoding="utf-8"))
+    assert record["status"] == "failed"
+    assert not record["byteIdentical"]
+    assert record["sameEntryOrder"]
+    assert record["firstDifferentByte"] == next(i for i, (a, b) in enumerate(zip(
+        first[0].read_bytes(), second[0].read_bytes())) if a != b)
+    assert record["payloadDifferences"] == ["classes.dex"]
+    assert record["entryMetadataDifferences"] == ["assets/licenses/libpcpnatpmp-COPYING"]
+
+
+@pytest.mark.parametrize(("key", "value", "message"), [
+    (("scope",), "debug", "unsigned reproduction input"),
+    (("unsignedSha256",), "0" * 64, "Builder receipt SHA-256"),
+    (("native", "armeabi-v7a", "sha256"), "0" * 64, "Packaged Rust JNI"),
+    (("source", "emulebbBuild", "commit"), "0" * 40, "same complete source identity"),
+    (("versionCode",), 321, "same complete source identity and version code"),
+    (("reproducibility", "cargoHome"), "shared", "fresh Cargo and Gradle"),
+    (("reproducibility", "toolchainImage"), "another:reviewed", "same recorded build environment"),
+])
+def test_unsigned_apk_reproduction_rejects_unqualified_inputs(tmp_path, key, value, message):
+    first = _unsigned_apk_fixture(tmp_path, "a" * 32)
+    second = _unsigned_apk_fixture(tmp_path, "b" * 32)
+    record = json.loads(second[1].read_text(encoding="utf-8"))
+    field = record
+    for part in key[:-1]:
+        field = field[part]
+    field[key[-1]] = value
+    second[1].write_text(json.dumps(record), encoding="utf-8")
+    with pytest.raises(ValueError, match=message):
+        rust_distribution.compare_unsigned_apk_reproduction(*first, *second, tmp_path / "comparison")
+
+
+def test_unsigned_apk_reproduction_rejects_reuse_and_mismatched_run(tmp_path):
+    first = _unsigned_apk_fixture(tmp_path, "a" * 32)
+    second = _unsigned_apk_fixture(tmp_path, "b" * 32)
+    third = _unsigned_apk_fixture(tmp_path, "c" * 32)
+    with pytest.raises(ValueError, match="distinct Builder runs"):
+        rust_distribution.compare_unsigned_apk_reproduction(*first, *first, tmp_path / "comparison")
+    with pytest.raises(ValueError, match="same Builder run"):
+        rust_distribution.compare_unsigned_apk_reproduction(*first, second[0], third[1], tmp_path / "comparison")

@@ -1,0 +1,564 @@
+name: LoongArch64 Debian guest installation
+
+on:
+  workflow_call:
+    inputs:
+      harness_sha:
+        description: Exact Build Tests commit containing both LoongArch install commands
+        type: string
+        required: true
+      iso_sha256:
+        description: Independently selected Debian Testing LoongArch netinst ISO SHA-256
+        type: string
+        required: true
+      checksums_sha256:
+        description: SHA-256 of Debian's signed checksum list for the selected ISO
+        type: string
+        required: true
+      source_sha:
+        description: Optional exact Rust commit for a same-run GNU package replay
+        type: string
+      release_version:
+        description: Exact version for an optional same-run GNU package replay
+        type: string
+        required: true
+      exclusive:
+        description: The caller selected no other distribution mode
+        type: boolean
+        required: true
+      builder_sha:
+        type: string
+        default: ''
+      media_run_id:
+        type: string
+        default: ''
+      media_artifact_id:
+        type: string
+        default: ''
+      media_artifact_digest:
+        type: string
+        default: ''
+    secrets:
+      retained_media_read_token:
+        required: false
+    outputs:
+      package_artifact_id:
+        value: ${{ jobs.package.outputs.artifact_id }}
+      package_artifact_digest:
+        value: ${{ jobs.package.outputs.artifact_digest }}
+      package_artifact_name:
+        value: ${{ jobs.package.outputs.artifact_name }}
+      package_sha:
+        value: ${{ jobs.package.outputs.package_sha }}
+      manifest_sha:
+        value: ${{ jobs.package.outputs.manifest_sha }}
+      openapi_sha:
+        value: ${{ jobs.package.outputs.openapi_sha }}
+      verified_artifact_id:
+        value: ${{ jobs.verify.outputs.artifact_id }}
+      verified_artifact_digest:
+        value: ${{ jobs.verify.outputs.artifact_digest }}
+      verified_artifact_name:
+        value: ${{ jobs.verify.outputs.artifact_name }}
+      verified_receipt_sha:
+        value: ${{ jobs.verify.outputs.receipt_sha }}
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  package:
+    if: inputs.source_sha != ''
+    uses: ./.github/workflows/rust-gnu-port-diagnostic-package.yml
+    with:
+      source_sha: ${{ inputs.source_sha }}
+      release_version: ${{ inputs.release_version }}
+      target: loongarch64-unknown-linux-gnu
+      exclusive: ${{ inputs.exclusive }}
+      builder_sha: ${{ inputs.builder_sha }}
+      harness_sha: ${{ github.repository == 'emulebb/emulebb-rust' && inputs.harness_sha || '' }}
+  install:
+    needs: package
+    if: >-
+      ${{ !cancelled() &&
+          ((github.repository == 'emulebb/emulebb-build' && github.event_name == 'workflow_dispatch' && inputs.exclusive &&
+            ((inputs.source_sha == '' && needs.package.result == 'skipped') || needs.package.result == 'success')) ||
+           (github.repository == 'emulebb/emulebb-rust' && needs.package.result == 'success')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ inputs.source_sha != '' && 210 || 110 }}
+    container:
+      image: docker.io/library/debian@sha256:ab3b3c8c5159eebfca4376430132d53c4d425f869c765ecbe47177a030da575d
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      artifact_id: ${{ steps.evidence.outputs.artifact-id }}
+      artifact_digest: ${{ steps.evidence.outputs.artifact-digest }}
+      base_sha: ${{ steps.install.outputs.base_sha }}
+    env:
+      HARNESS_SHA: ${{ inputs.harness_sha }}
+      ISO_SHA256: ${{ inputs.iso_sha256 }}
+      CHECKSUMS_SHA256: ${{ inputs.checksums_sha256 }}
+      MEDIA_RUN_ID: ${{ inputs.media_run_id }}
+      MEDIA_ARTIFACT_ID: ${{ inputs.media_artifact_id }}
+      MEDIA_ARTIFACT_DIGEST: ${{ inputs.media_artifact_digest }}
+      SOURCE_SHA: ${{ inputs.source_sha }}
+      RELEASE_VERSION: ${{ inputs.release_version }}
+      PORT_MODE: ${{ github.repository == 'emulebb/emulebb-rust' && 'nightly' || 'diagnostic' }}
+      EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
+      OPENAPI_PATH: docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml
+    steps:
+      - name: Install the Debian x64 host tools
+        run: |
+          set -euo pipefail
+          [[ "$HARNESS_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$ISO_SHA256" =~ ^[0-9a-f]{64}$ && "$CHECKSUMS_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          if [[ -n "$MEDIA_RUN_ID$MEDIA_ARTIFACT_ID$MEDIA_ARTIFACT_DIGEST" ]]; then
+            [[ "$MEDIA_RUN_ID" =~ ^[1-9][0-9]*$ && "$MEDIA_ARTIFACT_ID" =~ ^[1-9][0-9]*$ && "$MEDIA_ARTIFACT_DIGEST" =~ ^[0-9a-f]{64}$ ]]
+          fi
+          export EMULEBB_WORKSPACE_OUTPUT_ROOT="$RUNNER_TEMP/loongarch-install"
+          mkdir -p "$EMULEBB_WORKSPACE_OUTPUT_ROOT/evidence" "$EMULEBB_WORKSPACE_OUTPUT_ROOT/inputs"
+          printf 'EMULEBB_WORKSPACE_OUTPUT_ROOT=%s\n' "$EMULEBB_WORKSPACE_OUTPUT_ROOT" >> "$GITHUB_ENV"
+          apt-get -qq -o APT::Update::Error-Mode=any update
+          DEBIAN_FRONTEND=noninteractive apt-get install -qq --yes --no-install-recommends \
+            bzip2 ca-certificates curl git gpg gpgv jq procps python3 python3-venv
+          if [[ -n "$SOURCE_SHA$MEDIA_ARTIFACT_ID" ]]; then
+            DEBIAN_FRONTEND=noninteractive apt-get install -qq --yes --no-install-recommends gh unzip
+          fi
+          printf '%s\n' 'deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] https://deb.debian.org/debian trixie-backports main' \
+            > /etc/apt/sources.list.d/emulebb-qemu.list
+          apt-get -qq -o APT::Update::Error-Mode=any update
+          version=1:11.1.3+ds-2~bpo13+1
+          DEBIAN_FRONTEND=noninteractive apt-get install -qq --yes --no-install-recommends -t trixie-backports \
+            "qemu-system-misc=$version" "qemu-utils=$version" "qemu-system-common=$version" "qemu-system-data=$version"
+          dpkg-query -W qemu-system-misc qemu-utils qemu-system-common qemu-system-data \
+            > "$EMULEBB_WORKSPACE_OUTPUT_ROOT/evidence/qemu-packages.txt"
+          python3 -m venv "$EMULEBB_WORKSPACE_OUTPUT_ROOT/python"
+          printf '%s\n' 'pycdlib==1.14.0 --hash=sha256:a905827335f0066af3fd416c5cf9b1f29dffaf4d0914b714555213d1809f38d4' \
+            > "$EMULEBB_WORKSPACE_OUTPUT_ROOT/requirements.txt"
+          "$EMULEBB_WORKSPACE_OUTPUT_ROOT/python/bin/python" -m pip install --require-hashes --no-deps \
+            -r "$EMULEBB_WORKSPACE_OUTPUT_ROOT/requirements.txt"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: emulebb/emulebb-build-tests
+          ref: ${{ inputs.harness_sha }}
+          path: harness
+          persist-credentials: false
+      - name: Verify and retrieve the selected retained Builder media
+        if: inputs.media_artifact_id != ''
+        env:
+          GH_TOKEN: ${{ secrets.retained_media_read_token || github.token }}
+        run: |
+          python3 -B - <<'PYTHON'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import shutil
+          import subprocess
+          from zipfile import ZipFile
+
+          env = os.environ
+          repository = "emulebb/emulebb-build"
+          workflow = ".github/workflows/rust-loongarch-media-intake.yml"
+          run_id, artifact_id, digest = (env[key] for key in ("MEDIA_RUN_ID", "MEDIA_ARTIFACT_ID", "MEDIA_ARTIFACT_DIGEST"))
+          root = Path(env["EMULEBB_WORKSPACE_OUTPUT_ROOT"])
+
+          def metadata(endpoint):
+              return json.loads(subprocess.check_output(["gh", "api", endpoint], timeout=45))
+
+          run = metadata(f"repos/{repository}/actions/runs/{run_id}")
+          head_sha, attempt = run["head_sha"], run["run_attempt"]
+          expected = (int(run_id), workflow, "workflow_dispatch", "main", repository, repository, "completed", "success")
+          actual = (run["id"], run["path"], run["event"], run["head_branch"], run["repository"]["full_name"],
+                    run["head_repository"]["full_name"], run["status"], run["conclusion"])
+          if actual != expected or re.fullmatch(r"[0-9a-f]{40}", head_sha) is None or not 0 < attempt:
+              raise SystemExit("Retained media requires a successful Builder main intake run")
+          endpoint = f"repos/{repository}/actions/artifacts/{artifact_id}"
+          artifact = metadata(endpoint)
+          name = f"loongarch-debian-media-{attempt}"
+          size = artifact["size_in_bytes"]
+          expected = (int(artifact_id), name, f"sha256:{digest}", int(run_id), "main", head_sha, False)
+          actual = (artifact["id"], artifact["name"], artifact["digest"], artifact["workflow_run"]["id"],
+                    artifact["workflow_run"]["head_branch"], artifact["workflow_run"]["head_sha"], artifact["expired"])
+          if actual != expected or not 0 < size <= 1024**3:
+              raise SystemExit("Retained media does not match the selected Builder artifact and attempt")
+          path = root / "retained-media.zip"
+          with path.open("xb") as stream:
+              response = subprocess.run(["gh", "api", f"{endpoint}/zip"], stdout=stream, stderr=subprocess.PIPE, timeout=720)
+          if response.returncode:
+              raise SystemExit("Retained Builder artifact download failed. Check Builder Actions read access.")
+          with path.open("rb") as stream:
+              if path.stat().st_size != size or hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+                  raise SystemExit("Downloaded retained media differs from its immutable artifact identity")
+          members = {"debian-testing-loong64-netinst.iso": 1024**3, "SHA256SUMS": 1024**2, "SHA256SUMS.sign": 1024**2}
+          with ZipFile(path) as archive:
+              if sorted(archive.namelist()) != sorted(members):
+                  raise SystemExit("Unexpected retained LoongArch media inventory")
+              for member, limit in members.items():
+                  if not 0 < archive.getinfo(member).file_size <= limit:
+                      raise SystemExit(f"Unexpected retained media member size: {member}")
+                  with archive.open(member) as source, (root / "inputs" / member).open("xb") as target:
+                      shutil.copyfileobj(source, target)
+          path.unlink()
+          receipt = {"repository": repository, "workflow": workflow, "ref": "refs/heads/main",
+                     "workflowSha": head_sha, "runId": run_id, "runAttempt": str(attempt), "artifactId": artifact_id,
+                     "artifactDigest": digest, "artifactName": name}
+          with (root / "evidence" / "retained-media.json").open("x", encoding="utf-8") as stream:
+              json.dump(receipt, stream, indent=2)
+          PYTHON
+      - name: Fetch the selected signed Debian media and pinned firmware
+        working-directory: harness
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$HARNESS_SHA"
+          root="$EMULEBB_WORKSPACE_OUTPUT_ROOT"
+          inputs="$root/inputs"
+          mkdir "$root/gnupg"
+          chmod 700 "$root/gnupg"
+          cd "$inputs"
+          fetch() {
+            curl --fail --silent --show-error --location --retry 3 --max-time 720 \
+              --max-filesize "$3" --output "$2" "$1"
+          }
+          base=https://cdimage.debian.org/cdimage/weekly-builds/loong64/iso-cd
+          iso=debian-testing-loong64-netinst.iso
+          if [[ -z "$MEDIA_ARTIFACT_ID" ]]; then
+            fetch "$base/SHA256SUMS" SHA256SUMS 1048576
+            fetch "$base/SHA256SUMS.sign" SHA256SUMS.sign 1048576
+          fi
+          printf '%s  SHA256SUMS\n' "$CHECKSUMS_SHA256" | sha256sum -c -
+          fingerprint=F41D30342F3546695F65C66942468F4009EA8AC3
+          fetch "https://keyring.debian.org/pks/lookup?op=get&search=0x$fingerprint" testing-cd.asc 1048576
+          gpg --homedir "$root/gnupg" --batch --dearmor --output testing-cd.gpg testing-cd.asc
+          gpgv --status-fd 1 --keyring "$inputs/testing-cd.gpg" SHA256SUMS.sign SHA256SUMS > "$root/evidence/cd-signature.txt"
+          grep -Fq "[GNUPG:] VALIDSIG $fingerprint " "$root/evidence/cd-signature.txt"
+          test "$(grep -Fxc "$ISO_SHA256  $iso" SHA256SUMS)" -eq 1
+          pins="$GITHUB_WORKSPACE/harness/manifests/loongarch-linux-host-tools.json"
+          for role in firmware firmware_vars; do
+            filename="$(jq -er --arg role "$role" '.tools[$role].filename' "$pins")"
+            url="$(jq -er --arg role "$role" '.tools[$role].compressedUrl' "$pins")"
+            expected="$(jq -er --arg role "$role" '.tools[$role].compressedSha256' "$pins")"
+            fetch "$url" "$filename.bz2" 67108864
+            printf '%s  %s.bz2\n' "$expected" "$filename" | sha256sum -c -
+            bzip2 -dc "$filename.bz2" > "$filename"
+          done
+          "$root/python/bin/python" -B "$GITHUB_WORKSPACE/harness/scripts/verify-loongarch-linux-tools.py" \
+            --firmware "$inputs/edk2-loongarch64-code.fd" --firmware-vars "$inputs/edk2-loongarch64-vars.fd" \
+            --receipt "$root/evidence/qemu-tools.json"
+          if [[ -z "$MEDIA_ARTIFACT_ID" ]]; then
+            fetch "$base/$iso" "$iso" 1073741824
+          fi
+          printf '%s  %s\n' "$ISO_SHA256" "$iso" | sha256sum -c -
+          digest() { sha256sum "$1" | cut -d ' ' -f 1; }
+          "$root/python/bin/python" -B "$GITHUB_WORKSPACE/harness/scripts/prepare-loongarch-installer-media.py" \
+            --iso "$iso" "$ISO_SHA256" --checksums SHA256SUMS "$CHECKSUMS_SHA256" \
+            --signature SHA256SUMS.sign "$(digest SHA256SUMS.sign)" --keyring testing-cd.gpg "$(digest testing-cd.gpg)" \
+            --output "$root/installer" --receipt "$root/evidence/installer-media.json"
+      - name: Install Debian offline and boot the installed UEFI disk
+        id: install
+        working-directory: harness
+        run: |
+          set -euo pipefail
+          root="$EMULEBB_WORKSPACE_OUTPUT_ROOT"
+          inputs="$root/inputs"
+          receipt="$root/evidence/installer-media.json"
+          receipt_sha="$(sha256sum "$receipt" | cut -d ' ' -f 1)"
+          "$root/python/bin/python" -B scripts/run-loongarch-install.py \
+            --iso "$inputs/debian-testing-loong64-netinst.iso" --media-dir "$root/installer" \
+            --media-receipt "$receipt" "$receipt_sha" \
+            --qemu /usr/bin/qemu-system-loongarch64 --qemu-img /usr/bin/qemu-img \
+            --firmware "$inputs/edk2-loongarch64-code.fd" --firmware-vars "$inputs/edk2-loongarch64-vars.fd" \
+            --work-dir "$root/guest" --output-dir "$root/evidence/install"
+          base_sha="$(jq -er '.baseDiskSha256' "$root/evidence/install/installed-proof.json")"
+          [[ "$base_sha" =~ ^[0-9a-f]{64}$ ]]
+          printf 'base_sha=%s\n' "$base_sha" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: inputs.source_sha != ''
+        with:
+          repository: emulebb/emulebb-rust
+          ref: ${{ inputs.source_sha }}
+          path: rust
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: inputs.source_sha != ''
+        with:
+          repository: emulebb/emulebb-tooling
+          ref: ${{ needs.package.outputs.tooling }}
+          path: tooling
+          persist-credentials: false
+      - name: Verify the portable package from this workflow attempt
+        if: inputs.source_sha != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ needs.package.outputs.artifact_id }}
+          ARTIFACT_DIGEST: ${{ needs.package.outputs.artifact_digest }}
+          ARTIFACT_NAME: ${{ needs.package.outputs.artifact_name }}
+          PACKAGE_SHA: ${{ needs.package.outputs.package_sha }}
+          MANIFEST_SHA: ${{ needs.package.outputs.manifest_sha }}
+        run: |
+          set -euo pipefail
+          root="$EMULEBB_WORKSPACE_OUTPUT_ROOT"
+          cd "$root"
+          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ && "$ARTIFACT_DIGEST" =~ ^[0-9a-f]{64}$ ]]
+          [[ "$PACKAGE_SHA" =~ ^[0-9a-f]{64}$ && "$MANIFEST_SHA" =~ ^[0-9a-f]{64}$ ]]
+          test "$ARTIFACT_NAME" = "loongarch-$PORT_MODE-package-$GITHUB_RUN_ATTEMPT"
+          endpoint="repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID"
+          gh api "$endpoint" > evidence/package-artifact.json
+          jq -e --arg id "$ARTIFACT_ID" --arg digest "sha256:$ARTIFACT_DIGEST" --arg run "$GITHUB_RUN_ID" \
+            --arg name "$ARTIFACT_NAME" '
+            (.id | tostring) == $id and (.workflow_run.id | tostring) == $run and
+            .digest == $digest and .name == $name and .expired == false
+          ' evidence/package-artifact.json > /dev/null
+          gh api "$endpoint/zip" > package.zip
+          printf '%s  package.zip\n' "$ARTIFACT_DIGEST" | sha256sum -c -
+          asset="emulebb-rust-v$RELEASE_VERSION-linux-loong64-gnu.tar.zst"
+          printf '%s\n' SHA256SUMS "$asset" "$asset.manifest.json" "${asset%.tar.zst}.sbom.spdx.json" | sort > expected-files
+          unzip -Z1 package.zip | sort | diff -u expected-files -
+          unzip -q package.zip -d package
+          cd package
+          printf '%s  %s\n%s  %s.manifest.json\n' "$PACKAGE_SHA" "$asset" "$MANIFEST_SHA" "$asset" | sha256sum -c -
+          sha256sum -c --strict SHA256SUMS
+      - name: Seal the exact signed Debian guest tools
+        if: inputs.source_sha != ''
+        working-directory: harness
+        run: |
+          set -euo pipefail
+          root="$EMULEBB_WORKSPACE_OUTPUT_ROOT"
+          pins=manifests/loongarch-offline-tools.json
+          snapshot="$(jq -er .snapshot "$pins")"
+          inrelease="$root/forky-InRelease"
+          index="$root/forky-loong64-Packages.xz"
+          plan="$root/evidence/tools-plan.json"
+          fetch() {
+            curl --fail --silent --show-error --location --retry 3 --max-time 600 --max-filesize "$3" --output "$2" "$1"
+          }
+          fetch "${snapshot}dists/forky/InRelease" "$inrelease" 1048576
+          fetch "${snapshot}dists/forky/main/binary-loong64/Packages.xz" "$index" "$(jq -er .indexBytes "$pins")"
+          args=(
+            --inrelease "$inrelease" "$(jq -er .inReleaseSha256 "$pins")"
+            --index "$index" "$(jq -er .indexSha256 "$pins")"
+            --keyring /usr/share/keyrings/debian-archive-keyring.pgp "$(jq -er .keyringSha256 "$pins")"
+          )
+          python="$root/python/bin/python"
+          "$python" -B scripts/prepare-loongarch-tools-media.py "${args[@]}" --plan "$plan"
+          mkdir "$root/debs"
+          jq -er '.packages[] | [.filename, .url, .sha256, .bytes] | @tsv' "$plan" |
+            while IFS=$'\t' read -r filename url checksum bytes; do
+              [[ "$filename" =~ ^[A-Za-z0-9_.+~%-]+\.deb$ && "$checksum" =~ ^[0-9a-f]{64}$ && "$bytes" =~ ^[1-9][0-9]*$ ]]
+              [[ "$url" == "$snapshot"* ]]
+              destination="$root/debs/$filename"
+              fetch "$url" "$destination" "$bytes"
+              test "$(stat -c %s "$destination")" -eq "$bytes"
+              printf '%s  %s\n' "$checksum" "$destination" | sha256sum -c -
+            done
+          "$python" -B scripts/prepare-loongarch-tools-media.py "${args[@]}" \
+            --debs "$root/debs" --output "$root/tools.iso" --receipt "$root/evidence/tools-media.json"
+      - name: Replay the exact package from the newly installed disk
+        if: inputs.source_sha != ''
+        working-directory: harness
+        env:
+          MANIFEST_SHA: ${{ needs.package.outputs.manifest_sha }}
+          OPENAPI_SHA: ${{ needs.package.outputs.openapi_sha }}
+        run: |
+          set -euo pipefail
+          root="$EMULEBB_WORKSPACE_OUTPUT_ROOT"
+          python="$root/python/bin/python"
+          digest() { sha256sum "$1" | cut -d ' ' -f 1; }
+          asset="$root/package/emulebb-rust-v$RELEASE_VERSION-linux-loong64-gnu.tar.zst"
+          contract="$GITHUB_WORKSPACE/tooling/$OPENAPI_PATH"
+          tools_iso="$root/tools.iso"
+          tool_receipt="$root/evidence/qemu-tools.json"
+          proof="$root/evidence/install/installed-proof.json"
+          "$python" -B scripts/prepare-loongarch-runtime-fixture.py \
+            --package "$asset" "$(digest "$asset")" --manifest-sha256 "$MANIFEST_SHA" \
+            --rust-repo "$GITHUB_WORKSPACE/rust" --source-sha "$SOURCE_SHA" \
+            --harness-repo "$PWD" --harness-sha "$HARNESS_SHA" \
+            --contract "$contract" "$OPENAPI_SHA" \
+            --tools-iso "$tools_iso" "$(jq -er '.isoSha256' "$root/evidence/tools-media.json")" \
+            --output "$root/runtime-fixture" --receipt "$root/evidence/runtime-fixture.json" --hosted-run
+          "$python" -B scripts/prepare-loongarch-replay-media.py \
+            --package "$asset" --guest-inputs "$root/runtime-fixture" \
+            --guest-inputs-receipt "$root/evidence/runtime-fixture.json" --tools-iso "$tools_iso" \
+            --output "$root/runtime.iso" --receipt "$root/evidence/runtime-media.json"
+          "$python" -B scripts/smoke-loongarch-guest.py \
+            --qemu /usr/bin/qemu-system-loongarch64 "$(jq -er '.tools.qemu.sha256' "$tool_receipt")" \
+            --qemu-img /usr/bin/qemu-img "$(jq -er '.tools.qemu_img.sha256' "$tool_receipt")" \
+            --firmware "$root/inputs/edk2-loongarch64-code.fd" "$(jq -er '.tools.firmware.sha256' "$tool_receipt")" \
+            --base-disk "$root/guest/guest.qcow2" --base-disk-sha256 "$(jq -er '.baseDiskSha256' "$proof")" \
+            --base-vars "$root/guest/vars.fd" --base-vars-sha256 "$(jq -er '.baseVarsSha256' "$proof")" \
+            --boot-proof "$proof" --boot-proof-sha256 "$(digest "$proof")" --boot-serial "$root/evidence/install/first-boot-serial.log" \
+            --runtime-iso "$root/runtime.iso" --runtime-pins "$root/evidence/runtime-media.json" \
+            --runtime-pins-sha256 "$(digest "$root/evidence/runtime-media.json")" --tools-iso "$tools_iso" \
+            --work-dir "$root/replay" --output-dir "$root/evidence/replay"
+      - name: Retain the installer and first-boot evidence
+        id: evidence
+        if: ${{ !cancelled() && env.EMULEBB_WORKSPACE_OUTPUT_ROOT != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ github.repository == 'emulebb/emulebb-rust' && format('loongarch-nightly-evidence-{0}', github.run_attempt) || format('loongarch-debian-install-evidence-{0}', github.run_attempt) }}
+          path: ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/evidence/
+          if-no-files-found: error
+          retention-days: 14
+
+  verify:
+    name: Verify the LoongArch package and guest independently
+    if: github.repository == 'emulebb/emulebb-rust' && inputs.source_sha != ''
+    needs: [package, install]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+      artifact_digest: ${{ steps.upload.outputs.artifact-digest }}
+      artifact_name: ${{ steps.readback.outputs.artifact_name }}
+      receipt_sha: ${{ steps.readback.outputs.receipt_sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: emulebb/emulebb-build-tests
+          ref: ${{ inputs.harness_sha }}
+          path: harness
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.15.2'
+      - name: Reconstruct the exact LoongArch package and guest
+        id: readback
+        working-directory: harness
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EMULEBB_WORKSPACE_OUTPUT_ROOT: ${{ runner.temp }}/loongarch-readback
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          RELEASE_VERSION: ${{ inputs.release_version }}
+          HARNESS_SHA: ${{ inputs.harness_sha }}
+          ISO_SHA: ${{ inputs.iso_sha256 }}
+          CHECKSUMS_SHA: ${{ inputs.checksums_sha256 }}
+          MEDIA_RUN_ID: ${{ inputs.media_run_id }}
+          MEDIA_ARTIFACT_ID: ${{ inputs.media_artifact_id }}
+          MEDIA_ARTIFACT_DIGEST: ${{ inputs.media_artifact_digest }}
+          BASE_SHA: ${{ needs.install.outputs.base_sha }}
+          PACKAGE_ID: ${{ needs.package.outputs.artifact_id }}
+          PACKAGE_DIGEST: ${{ needs.package.outputs.artifact_digest }}
+          PACKAGE_NAME: ${{ needs.package.outputs.artifact_name }}
+          PACKAGE_SHA: ${{ needs.package.outputs.package_sha }}
+          MANIFEST_SHA: ${{ needs.package.outputs.manifest_sha }}
+          GUEST_ID: ${{ needs.install.outputs.artifact_id }}
+          GUEST_DIGEST: ${{ needs.install.outputs.artifact_digest }}
+        shell: python
+        run: |
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import subprocess
+          import sys
+          from zipfile import ZipFile
+
+          env = os.environ
+          source_sha = env["SOURCE_SHA"]
+          if source_sha != env["GITHUB_SHA"] or source_sha != env["GITHUB_WORKFLOW_SHA"]:
+              raise SystemExit("LoongArch readback requires the exact Rust Nightly source")
+          if subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip() != env["HARNESS_SHA"]:
+              raise SystemExit("LoongArch readback requires the selected Harness revision")
+          for key in ("ISO_SHA", "CHECKSUMS_SHA", "BASE_SHA", "PACKAGE_SHA", "MANIFEST_SHA"):
+              if re.fullmatch(r"[0-9a-f]{64}", env[key]) is None:
+                  raise SystemExit(f"LoongArch readback requires a valid {key}")
+
+          workflow = {key: env[name] for key, name in {
+              "repository": "GITHUB_REPOSITORY", "runId": "GITHUB_RUN_ID",
+              "runAttempt": "GITHUB_RUN_ATTEMPT", "workflowSha": "GITHUB_WORKFLOW_SHA",
+          }.items()}
+          attempt = workflow["runAttempt"]
+          prefix = "loongarch-nightly"
+          root = Path(env["EMULEBB_WORKSPACE_OUTPUT_ROOT"])
+          root.mkdir()
+
+          def download(role, name):
+              artifact_id, digest = env[f"{role}_ID"], env[f"{role}_DIGEST"]
+              if re.fullmatch(r"[1-9][0-9]*", artifact_id) is None or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+                  raise SystemExit(f"Missing exact {role} Actions artifact identity")
+              endpoint = f"repos/{workflow['repository']}/actions/artifacts/{artifact_id}"
+              metadata = json.loads(subprocess.check_output(["gh", "api", endpoint], timeout=45))
+              expected = (int(artifact_id), name, f"sha256:{digest}", int(workflow["runId"]), False)
+              observed = (metadata["id"], metadata["name"], metadata["digest"],
+                          metadata["workflow_run"]["id"], metadata["expired"])
+              if observed != expected or not 0 < metadata["size_in_bytes"] <= 256 * 1024**2:
+                  raise SystemExit(f"{role} artifact does not match this bounded run and attempt")
+              path = root / f"{role.lower()}.zip"
+              with path.open("xb") as stream:
+                  subprocess.run(["gh", "api", f"{endpoint}/zip"], stdout=stream, check=True, timeout=180)
+              with path.open("rb") as stream:
+                  if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+                      raise SystemExit(f"{role} artifact bytes differ from their selected digest")
+              return path
+
+          package_name = f"{prefix}-package-{attempt}"
+          if env["PACKAGE_NAME"] != package_name:
+              raise SystemExit("LoongArch producer selected an unexpected package artifact name")
+          package = download("PACKAGE", package_name)
+          guest = download("GUEST", f"{prefix}-evidence-{attempt}")
+          with ZipFile(guest) as archive:
+              media_member = "retained-media.json"
+              if env["MEDIA_ARTIFACT_ID"]:
+                  names = archive.namelist()
+                  if names.count(media_member) != 1 or not 0 < archive.getinfo(media_member).file_size <= 1024**2:
+                      raise SystemExit("LoongArch guest evidence lacks the selected retained media receipt")
+                  media = json.loads(archive.read(media_member))
+                  expected = ("emulebb/emulebb-build", ".github/workflows/rust-loongarch-media-intake.yml",
+                              "refs/heads/main", env["MEDIA_RUN_ID"], env["MEDIA_ARTIFACT_ID"], env["MEDIA_ARTIFACT_DIGEST"])
+                  actual = tuple(media.get(key) for key in
+                                 ("repository", "workflow", "ref", "runId", "artifactId", "artifactDigest"))
+                  if (actual != expected or re.fullmatch(r"[0-9a-f]{40}", media.get("workflowSha", "")) is None
+                          or re.fullmatch(r"[1-9][0-9]*", media.get("runAttempt", "")) is None
+                          or media.get("artifactName") != f"loongarch-debian-media-{media['runAttempt']}"):
+                      raise SystemExit("LoongArch guest evidence differs from the selected retained media authority")
+              elif media_member in archive.namelist():
+                  raise SystemExit("Unexpected retained media evidence from the weekly ISO lane")
+          asset = f"emulebb-rust-v{env['RELEASE_VERSION']}-linux-loong64-gnu.tar.zst"
+          manifest_name = asset + ".manifest.json"
+          sbom_name = asset.removesuffix(".tar.zst") + ".sbom.spdx.json"
+          with ZipFile(package) as archive:
+              if sorted(archive.namelist()) != sorted([asset, manifest_name, sbom_name, "SHA256SUMS"]):
+                  raise SystemExit("Unexpected LoongArch package artifact inventory")
+              if not 0 < archive.getinfo(manifest_name).file_size <= 1024**2:
+                  raise SystemExit("Unexpected LoongArch package manifest size")
+              manifest_bytes = archive.read(manifest_name)
+              if hashlib.sha256(manifest_bytes).hexdigest() != env["MANIFEST_SHA"]:
+                  raise SystemExit("LoongArch package manifest differs from its pinned digest")
+              manifest = json.loads(manifest_bytes)
+              sbom_sha = manifest["sbomSha256"]
+              expected = (asset, env["PACKAGE_SHA"], sbom_name, "linux-loong64-gnu", "nightly", workflow, source_sha)
+              observed = (manifest["asset"], manifest["sha256"], manifest["sbom"], manifest["platform"],
+                          manifest["channel"], manifest["workflow"], manifest["source"]["emulebbRust"]["commit"])
+              if observed != expected or re.fullmatch(r"[0-9a-f]{64}", sbom_sha) is None:
+                  raise SystemExit("LoongArch package manifest differs from the exact Nightly identity")
+              for member, digest, limit in ((asset, env["PACKAGE_SHA"], 256 * 1024**2), (sbom_name, sbom_sha, 8 * 1024**2)):
+                  if not 0 < archive.getinfo(member).file_size <= limit:
+                      raise SystemExit(f"Unexpected LoongArch package member size: {member}")
+                  with archive.open(member) as stream:
+                      if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+                          raise SystemExit(f"LoongArch package member differs from its digest: {member}")
+
+          receipt = root / "verified-guest.json"
+          subprocess.run([
+              sys.executable, "-B", "scripts/verify-loongarch-guest.py",
+              "--guest-archive", str(guest), env["GUEST_DIGEST"], "--asset", asset,
+              "--source-sha", source_sha, "--harness-sha", env["HARNESS_SHA"],
+              "--package-sha256", env["PACKAGE_SHA"], "--manifest-sha256", env["MANIFEST_SHA"],
+              "--sbom-sha256", sbom_sha, "--base-sha256", env["BASE_SHA"],
+              "--installer-sha256", env["ISO_SHA"], "--installer-checksums-sha256", env["CHECKSUMS_SHA"],
+              "--workflow", workflow["repository"], workflow["runId"], attempt, workflow["workflowSha"],
+              "--receipt", str(receipt),
+          ], check=True, timeout=120)
+          with Path(env["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
+              print(f"artifact_name={prefix}-verified-{attempt}", file=output)
+              print(f"receipt_sha={hashlib.sha256(receipt.read_bytes()).hexdigest()}", file=output)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
+        with:
+          name: ${{ steps.readback.outputs.artifact_name }}
+          path: ${{ runner.temp }}/loongarch-readback/verified-guest.json
+          if-no-files-found: error

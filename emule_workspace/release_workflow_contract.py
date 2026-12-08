@@ -51,6 +51,13 @@ WINDOWS_X86_CANDIDATE_CONDITION = (
     "needs.prepare.outputs.platform_profile == 'full' && "
     "(inputs.publish || inputs.rehearse_optional_distributions)"
 )
+WINDOWS_X86_GUEST_JOB = "windows-x86-guest"
+WINDOWS_X86_GUEST_CHECKOUTS = {"emulebb-build-tests": HARNESS, "emulebb-tooling": TOOLING}
+WINDOWS_X86_GUEST_CONDITION = (
+    "inputs.require_phase3_ports && inputs.publish && inputs.channel == 'nightly' && "
+    "github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && "
+    "needs.prepare.outputs.source_sha == github.sha"
+)
 SMOKE = {".ci/emulebb-build-tests": HARNESS, ".ci/emulebb-tooling": TOOLING}
 APK = {**NATIVE, ".ci/emulebb-build": APK_BUILDER}
 PUBLICATION = {
@@ -115,6 +122,15 @@ RELEASE_BASE_INPUTS = {
     "base_candidate_source_sha": "${{ needs.prepare.outputs.source_sha }}",
 }
 PRODUCTION_API28 = "${{ inputs.channel == 'nightly' && 'true' || 'false' }}"
+_GNU_PORT_WORKFLOWS = {
+    "ibm-z-guest": "rust-ibm-z-diagnostic",
+    "loongarch-guest": "rust-loongarch-install",
+}
+_GNU_PORT_MEDIA = (
+    "loongarch_iso_sha256", "loongarch_checksums_sha256", "loongarch_media_run_id",
+    "loongarch_media_artifact_id", "loongarch_media_artifact_digest",
+)
+_LOONGARCH_MEDIA_SECRET = {"retained_media_read_token": "${{ secrets.EMULEBB_LOONGARCH_MEDIA_READ_TOKEN }}"}
 
 
 def _condition(job: dict) -> str:
@@ -122,7 +138,7 @@ def _condition(job: dict) -> str:
 
 
 def _check_distribution_jobs(jobs: dict, validator: str | None, harness: str | None, errors: list[str],
-                             *, split_oci: bool = False) -> None:
+                             *, split_oci: bool = False, gnu_ports: bool = False) -> None:
     producers = {
         "optional-distributions": ("rust-distribution-qualification", None),
         "optional-nas": ("rust-nas-candidate", None),
@@ -152,8 +168,42 @@ def _check_distribution_jobs(jobs: dict, validator: str | None, harness: str | N
             errors.append(f"{name}: require the trusted workflow and exact same-run base candidate")
     seal = jobs.get("seal-distributions", {})
     gluetun = "needs.gluetun-controlled.result == 'success' && " if split_oci else ""
+    ports = ""
+    if gnu_ports:
+        ports = (
+            "(!inputs.require_phase3_ports || needs.windows-x86-guest.result == 'success') && "
+            "(!(inputs.require_phase3_ports || inputs.rehearse_optional_distributions) || needs.ibm-z-guest.result == 'success') && "
+            "(!(inputs.require_phase3_ports || (inputs.rehearse_optional_distributions && inputs.loongarch_iso_sha256 != '')) || "
+            "needs.loongarch-guest.result == 'success') && "
+        )
+        if not set(_GNU_PORT_WORKFLOWS) <= set(seal.get("needs", ())):
+            errors.append("seal-distributions: both GNU verifiers must be upstream dependencies")
+        exact_dispatch = "inputs.channel == 'nightly' && github.event_name == 'workflow_dispatch' && "
+        exact_source = " && needs.prepare.outputs.source_sha == github.sha"
+        rehearsal = "!inputs.publish && inputs.rehearse_optional_distributions"
+        for name, filename in _GNU_PORT_WORKFLOWS.items():
+            job = jobs.get(name, {})
+            scope = ("((inputs.require_phase3_ports && inputs.publish && github.ref == 'refs/heads/main') || ("
+                     + rehearsal + "))")
+            if name == "loongarch-guest":
+                scope += " && inputs.loongarch_iso_sha256 != '' && inputs.loongarch_checksums_sha256 != ''"
+            guard = exact_dispatch + scope + exact_source
+            arguments = {
+                "source_sha": "${{ needs.prepare.outputs.source_sha }}",
+                "release_version": "${{ needs.prepare.outputs.release_version }}",
+                "exclusive": False, "builder_sha": validator, "harness_sha": harness,
+            }
+            if name == "loongarch-guest":
+                arguments.update({key.removeprefix("loongarch_"): "${{ inputs." + key + " }}"
+                                  for key in _GNU_PORT_MEDIA})
+                if job.get("secrets") != _LOONGARCH_MEDIA_SECRET:
+                    errors.append(f"{name}: pass only the optional Builder media reader credential")
+            if (job.get("uses") != f"emulebb/emulebb-build/.github/workflows/{filename}.yml@{validator}"
+                    or job.get("with") != arguments or job.get("permissions") != {"actions": "read", "contents": "read"}
+                    or set(job.get("needs", ())) != {"prepare", "verify-source"} or _condition(job) != guard):
+                errors.append(f"{name}: require the pinned read-only exact-source GNU verifier")
     if _condition(seal) != (f"!cancelled() && {_BASE_READY} && "
-                            f"{gluetun}"
+                            f"{gluetun}{ports}"
                             "(inputs.rehearse_optional_distributions || (inputs.channel == 'nightly' && inputs.publish))"):
         errors.append("seal-distributions: require successful base assembly and applicable recovery on an eligible run")
     if seal.get("permissions") != {"actions": "read", "contents": "read"}:
@@ -212,6 +262,20 @@ def check_workflow(workflow: dict, *, require_apk_admission: bool = False,
     errors = []
     events = workflow.get("on", workflow.get(True, {}))
     authorities = workflow.get("env", {})
+    call_inputs = ((events.get("workflow_call") or {}).get("inputs") or {})
+    if WINDOWS_X86_GUEST_JOB in jobs or "require_phase3_ports" in call_inputs:
+        guest = jobs.get(WINDOWS_X86_GUEST_JOB, {})
+        checkouts = {**checkouts, WINDOWS_X86_GUEST_JOB: WINDOWS_X86_GUEST_CHECKOUTS}
+        if (call_inputs.get("require_phase3_ports", {}).get("type") != "boolean"
+                or _condition(guest) != WINDOWS_X86_GUEST_CONDITION
+                or set(guest.get("needs", ())) != {"prepare", "verify-source", WINDOWS_X86_CANDIDATE_JOB}
+                or guest.get("runs-on") != {"group": "rust-release-x86", "labels": ["self-hosted", "windows", "x64"]}
+                or guest.get("permissions") != {"actions": "read", "contents": "read"}
+                or guest.get("continue-on-error")):
+            errors.append(f"{WINDOWS_X86_GUEST_JOB}: require the dedicated read-only runner, exact main source, and same-run package")
+        for _, pin in WINDOWS_X86_GUEST_CHECKOUTS.values():
+            if not re.fullmatch(r"[0-9a-f]{40}", str(authorities.get(pin, ""))):
+                errors.append(f"{WINDOWS_X86_GUEST_JOB}: expected immutable {pin}")
     split_oci = OCI_PRODUCER[1] in authorities
     x86_candidate = jobs.get(WINDOWS_X86_CANDIDATE_JOB)
     x86_producer = authorities.get(VALIDATOR[1])
@@ -270,7 +334,9 @@ def check_workflow(workflow: dict, *, require_apk_admission: bool = False,
                                                "optional-fedora", "optional-nas", "optional-scoop"} | required_lanes,
                         "publish-image": dependencies["publish-image"] | {"seal-distributions"}}
         _check_distribution_jobs(jobs, authorities.get(VALIDATOR[1]), authorities.get(HARNESS[1]), errors,
-                                 split_oci=split_oci)
+                                 split_oci=split_oci,
+                                 gnu_ports=any(key in call_inputs for key in _GNU_PORT_MEDIA)
+                                 or any(name in jobs for name in _GNU_PORT_WORKFLOWS))
     pin_names = {pin for roles in checkouts.values() for _, pin in roles.values()}
     for path in ASSEMBLY_CONDITIONS:
         if path not in assembly:
@@ -322,8 +388,8 @@ def check_workflow(workflow: dict, *, require_apk_admission: bool = False,
                 ref = "${{ needs.prepare.outputs." + APK_SELECTED_REFS[pin] + " }}"
             if options["repository"] != f"emulebb/{repo}" or options.get("ref") != ref:
                 errors.append(f"{name}: {path} must check out emulebb/{repo} at {pin}")
-            if name == "verify-source" and (step.get("if") or step.get("continue-on-error")
-                                            or options.get("persist-credentials") is not False):
+            if name in {"verify-source", WINDOWS_X86_GUEST_JOB} and (
+                    step.get("if") or step.get("continue-on-error") or options.get("persist-credentials") is not False):
                 errors.append(f"{name}: {path} must be a required checkout without persisted credentials")
             if name == "assemble-candidate" and path in ASSEMBLY_CONDITIONS and (
                     step.get("if") != ASSEMBLY_CONDITIONS[path] or step.get("continue-on-error")
@@ -403,6 +469,26 @@ def check_nightly(workflow: dict, *, prepublication_distributions: bool = False)
                 or inputs.get("rehearse_optional_distributions") != "${{ inputs.rehearse_optional_distributions || false }}"
                 or "needs.verify-source.result == 'success'" not in _condition(package)):
             raise RuntimeError("Nightly must forward verified rehearsal and publication inputs")
+        events = workflow.get("on", workflow.get(True, {}))
+        dispatch_inputs = ((events.get("workflow_dispatch") or {}).get("inputs") or {})
+        if ("require_phase3_ports" in dispatch_inputs or "require_phase3_ports" in inputs) and (
+                dispatch_inputs.get("require_phase3_ports", {}).get("type") != "boolean"
+                or inputs.get("require_phase3_ports") != "${{ inputs.require_phase3_ports || false }}"):
+            raise RuntimeError("Nightly must explicitly forward the optional Phase 3 release gate")
+        if any(key in dispatch_inputs or key in inputs for key in _GNU_PORT_MEDIA):
+            if any(dispatch_inputs.get(key, {}).get("type") != "string"
+                   or inputs.get(key) != "${{ inputs." + key + " || '' }}" for key in _GNU_PORT_MEDIA):
+                raise RuntimeError("Nightly must explicitly forward each selected LoongArch media authority")
+            media_steps = [step for step in jobs.get("prepare", {}).get("steps", ())
+                           if step.get("name") == "Validate LoongArch64 media for expanded publication or unpublished rehearsal"]
+            if (len(media_steps) != 1 or media_steps[0].get("continue-on-error")
+                    or any(media_steps[0].get("env", {}).get(key.removeprefix("loongarch_").upper())
+                           != "${{ inputs." + key + " }}" for key in _GNU_PORT_MEDIA)
+                    or 'if [[ "$PUBLISH_PORTS" == true || -n "$MEDIA_RUN_ID$MEDIA_ARTIFACT_ID$MEDIA_ARTIFACT_DIGEST" ]]; then'
+                       not in media_steps[0].get("run", "")
+                    or '[[ "$MEDIA_RUN_ID" =~ ^[1-9][0-9]*$ && "$MEDIA_ARTIFACT_ID" =~ ^[1-9][0-9]*$ && '
+                       '"$MEDIA_ARTIFACT_DIGEST" =~ ^[0-9a-f]{64}$ ]]' not in media_steps[0].get("run", "")):
+                raise RuntimeError("Nightly must require all retained LoongArch media selectors for expanded publication")
         return
     pattern = r"emulebb/emulebb-build/\.github/workflows/rust-distribution-candidates\.yml@([0-9a-f]{40})"
     ref = re.fullmatch(pattern, candidates.get("uses", ""))
