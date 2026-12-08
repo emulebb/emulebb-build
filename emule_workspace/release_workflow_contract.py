@@ -168,20 +168,23 @@ def _check_distribution_jobs(jobs: dict, validator: str | None, harness: str | N
     if gnu_ports:
         ports = (
             "(!inputs.require_phase3_ports || needs.windows-x86-guest.result == 'success') && "
-            "(!(inputs.require_phase3_ports || (inputs.rehearse_optional_distributions && inputs.loongarch_iso_sha256 != '')) || "
-            "(needs.ibm-z-guest.result == 'success' && needs.loongarch-guest.result == 'success')) && "
+            "(!(inputs.require_phase3_ports || inputs.rehearse_optional_distributions) || needs.ibm-z-guest.result == 'success') && "
+            "(!(inputs.rehearse_optional_distributions && inputs.loongarch_iso_sha256 != '') || needs.loongarch-guest.result == 'success') && "
         )
         if not set(_GNU_PORT_WORKFLOWS) <= set(seal.get("needs", ())):
             errors.append("seal-distributions: both GNU verifiers must be upstream dependencies")
-        guard = (
-            "inputs.channel == 'nightly' && github.event_name == 'workflow_dispatch' && "
-            "((inputs.require_phase3_ports && inputs.publish && github.ref == 'refs/heads/main') || "
-            "(!inputs.publish && inputs.rehearse_optional_distributions && "
-            "inputs.loongarch_iso_sha256 != '' && inputs.loongarch_checksums_sha256 != '')) && "
-            "needs.prepare.outputs.source_sha == github.sha"
-        )
+        exact_dispatch = "inputs.channel == 'nightly' && github.event_name == 'workflow_dispatch' && "
+        exact_source = " && needs.prepare.outputs.source_sha == github.sha"
+        rehearsal = "!inputs.publish && inputs.rehearse_optional_distributions"
         for name, filename in _GNU_PORT_WORKFLOWS.items():
             job = jobs.get(name, {})
+            scope = (
+                rehearsal + " && inputs.loongarch_iso_sha256 != '' && inputs.loongarch_checksums_sha256 != ''"
+                if name == "loongarch-guest" else
+                "((inputs.require_phase3_ports && inputs.publish && github.ref == 'refs/heads/main') || ("
+                + rehearsal + "))"
+            )
+            guard = exact_dispatch + scope + exact_source
             arguments = {
                 "source_sha": "${{ needs.prepare.outputs.source_sha }}",
                 "release_version": "${{ needs.prepare.outputs.release_version }}",
