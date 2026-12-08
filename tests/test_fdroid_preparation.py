@@ -9,6 +9,7 @@ import yaml
 
 from emule_workspace import android_fdroid
 from emule_workspace.android_apk import APPLICATION_ID, public_names
+from emule_workspace.android_inputs import tool_inputs
 from emule_workspace.fdroid_preparation import prepare_fdroid_candidate, prepare_fdroid_source_recipe
 from emule_workspace.release import _sha256
 
@@ -26,10 +27,11 @@ class Inputs:
     def write(self):
         self.manifest.write_text(json.dumps(self.data), encoding="utf-8")
 
-    def prepare(self, *, apk=False, **pins):
+    def prepare(self, *, apk=False, source_checkout=None, **pins):
         expected = {"manifest_sha256": _sha256(self.manifest), "apk_sha256": self.data["apk"]["sha256"],
                     "signer_sha256": SIGNER, **pins}
-        return prepare_fdroid_candidate(self.output, self.manifest, VERSION, apk=self.apk if apk else None, **expected)
+        return prepare_fdroid_candidate(self.output, self.manifest, VERSION, apk=self.apk if apk else None,
+                                        source_checkout=source_checkout, **expected)
 
 
 @pytest.fixture
@@ -162,6 +164,38 @@ def test_fdroid_source_recipe_stays_disabled_and_binds_all_inputs(tmp_path, reci
             "RepoType": "git", "Repo": f"https://github.com/emulebb/{repo}.git",
         }
         assert receipt["sourceLibraries"][library]["sha256"] == _sha256(path)
+
+
+@pytest.mark.parametrize("fault", [None, "missing-apk", "source-pin", "sdk-pin"])
+def test_complete_catalog_draft_reuses_recipe_and_binds_published_apk(inputs, recipe, fault):
+    args, pins, tools = recipe
+    inputs.data["source"].update({name: {"commit": sha} for name, sha in pins.items()})
+    inputs.data["toolInputs"] = tool_inputs()
+    if fault == "source-pin":
+        inputs.data["source"]["emulebbMiniupnp"]["commit"] = "f" * 40
+    if fault == "sdk-pin":
+        inputs.data["toolInputs"]["assets"]["ndk"]["sha256"] = "f" * 64
+    inputs.write()
+    if fault:
+        with pytest.raises((RuntimeError, ValueError), match="local production APK|source pins|tool inputs"):
+            inputs.prepare(apk=fault != "missing-apk", source_checkout=args["source"])
+        assert not (inputs.output / "artifacts").exists()
+        return
+
+    folder = inputs.prepare(apk=True, source_checkout=args["source"])
+    receipt = json.loads((folder / "candidate.json").read_bytes())
+    metadata_path = folder / receipt["metadata"]["path"]
+    metadata = yaml.safe_load(metadata_path.read_bytes())
+    build, = metadata["Builds"]
+    assert metadata["AllowedAPKSigningKeys"] == [SIGNER]
+    assert build["disable"] and build["output"] == android_fdroid.RECIPE_APK
+    assert build["binary"].endswith(f"/rust-v{VERSION}/{inputs.apk.name}")
+    assert receipt["tools"] == tools and receipt["publicationEligible"] is False
+    assert receipt["metadata"]["sha256"] == _sha256(metadata_path)
+    assert receipt["apk"]["localBytesVerified"] is True
+    for library, (identity, _) in android_fdroid.SOURCE_LIBRARIES.items():
+        assert f"{library}@{pins[identity]}" in build["srclibs"]
+        assert receipt["sourceLibraries"][library]["sha256"] == _sha256(folder / "srclibs" / f"{library}.yml")
 
 
 def test_fdroid_source_recipe_rejects_wrong_checkout_pin(tmp_path, recipe):

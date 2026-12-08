@@ -46,9 +46,40 @@ def _write_metadata(path: Path, metadata: dict) -> dict:
     return {"name": path.name, "sha256": _sha256(path)}
 
 
+def _source_build(pins: dict, version: str, version_code: int) -> dict:
+    return {
+        "versionName": version, "versionCode": version_code, "commit": pins["emulebbRust"], "subdir": "android",
+        "srclibs": [f"{library}@{pins[name]}" for library, (name, _) in SOURCE_LIBRARIES.items()],
+        # WHY: fdroidserver adds these files before prebuild. Remove them
+        # so the native assembler can verify the tree and stage its SDK.
+        "prebuild": ["rm -f ../local.properties local.properties"],
+        "build": [
+            'PYTHONPATH="$$EmulebbBuild$$" "${FDROID_EMULEBB_PYTHON:-python3}" -B -m emule_workspace.android_fdroid'
+            f' --source .. --rust-sha "$$COMMIT$$" --builder-sha {pins["emulebbBuild"]}'
+            ' --miniupnp "$$EmulebbMiniupnp$$" --pcpnatpmp "$$EmulebbLibpcpnatpmp$$"'
+            ' --version "$$VERSION$$" --version-code "$$VERCODE$$"'
+            ' --tool-cache "${FDROID_EMULEBB_ANDROID_CACHE:?Supply the verified Android archive cache}"'
+            ' --rust-toolchain "${FDROID_EMULEBB_RUST_TOOLCHAIN:?Supply the pinned Rust toolchain and Android target libraries}"'
+        ],
+        "output": RECIPE_APK,
+    }
+
+
+def _write_source_libraries(folder: Path) -> dict:
+    library_dir = folder / "srclibs"
+    library_dir.mkdir()
+    return {
+        library: _write_metadata(library_dir / f"{library}.yml", {
+            "RepoType": "git", "Repo": f"https://github.com/emulebb/{repo}.git",
+        })
+        for library, (_, repo) in SOURCE_LIBRARIES.items()
+    }
+
+
 def prepare_fdroid_candidate(output: Path, manifest: Path, version: str, *, manifest_sha256: str,
-                             apk_sha256: str, signer_sha256: str, apk: Path | None = None) -> Path:
-    """Record a production APK identity and leave its exact F-Droid build disabled."""
+                             apk_sha256: str, signer_sha256: str, apk: Path | None = None,
+                             source_checkout: Path | None = None) -> Path:
+    """Stage the signed APK identity and optionally its exact disabled source recipe."""
     if any(HASH.fullmatch(pin) is None for pin in (manifest_sha256, apk_sha256, signer_sha256)):
         raise ValueError("F-Droid preparation requires independently selected manifest, APK, and signer SHA-256 pins.")
     names = public_names(version)
@@ -86,15 +117,33 @@ def prepare_fdroid_candidate(output: Path, manifest: Path, version: str, *, mani
             raise ValueError("Local APK differs from the selected publication digest or size.")
 
     binary = f"{RELEASES}/download/rust-v{version}/{names['apk']}"
+    build = {"versionName": version, "versionCode": code, "commit": source["emulebbRust"], "subdir": "android"}
+    if source_checkout is not None:
+        if apk is None:
+            raise ValueError("The complete F-Droid draft requires the verified local production APK.")
+        pins, tools = recipe_inputs(source_checkout.resolve(strict=True), source["emulebbRust"],
+                                   source["emulebbBuild"], version, code)
+        _fields(source, pins, "Production APK source pins")
+        if tool_inputs != android_tool_inputs():
+            raise ValueError("F-Droid recipe Android tool inputs differ from the published APK.")
+        build = _source_build(pins, version, code)
+    build.update(binary=binary, disable="Pending F-Droid source build and upstream signer reproduction")
     folder = _candidate_directory(output, version, "fdroid")
     metadata_name = f"{APPLICATION_ID}.yml"
+    metadata_path = folder / metadata_name
+    recipe_receipt = {}
+    if source_checkout is not None:
+        metadata_path = folder / "metadata" / metadata_name
+        metadata_path.parent.mkdir()
+        recipe_receipt = {"tools": tools, "sourceLibraries": _write_source_libraries(folder)}
     metadata = _app_metadata() | {
         "AllowedAPKSigningKeys": [signer_sha256],
-        "Builds": [{"versionName": version, "versionCode": code, "commit": source["emulebbRust"], "subdir": "android",
-                    "binary": binary, "disable": "Pending F-Droid source build and upstream signer reproduction"}],
+        "Builds": [build],
         "AutoUpdateMode": "None", "UpdateCheckMode": "None",
     }
-    metadata_receipt = _write_metadata(folder / metadata_name, metadata)
+    metadata_receipt = _write_metadata(metadata_path, metadata)
+    if source_checkout is not None:
+        metadata_receipt["path"] = metadata_path.relative_to(folder).as_posix()
     (folder / "candidate.json").write_text(json.dumps({
         "schema": "emulebb.android.fdroid-candidate/1", "status": "disabled-draft", "origin": "local-development",
         "publicationEligible": False,
@@ -103,10 +152,12 @@ def prepare_fdroid_candidate(output: Path, manifest: Path, version: str, *, mani
         "apk": {"name": names["apk"], "url": binary, "sha256": apk_sha256, "sizeBytes": size,
                 "localBytesVerified": apk is not None},
         "manifest": {"name": manifest.name, "sha256": manifest_sha256},
-        "metadata": metadata_receipt,
+        "metadata": metadata_receipt, **recipe_receipt,
         "remainingChecks": [
             *([] if apk is not None else ["Verify the downloaded production APK against its pinned digest."]),
-            "Review source dependencies and author the F-Droid build recipe using the pinned source and tools.",
+            *([] if source_checkout is not None else [
+                "Stage the F-Droid source build recipe from the exact published source and tools.",
+            ]),
             "Lint the recipe with fdroid lint and build the unsigned APK on the F-Droid buildserver.",
             "Verify upstream signature reuse and exact APK bytes with verify-rust-android-reproduction.",
             "Qualify an upgrade from a compatible build using the same production signer and a retained profile.",
@@ -121,32 +172,12 @@ def prepare_fdroid_source_recipe(
     """Stage a disabled buildserver recipe independently of any signed APK."""
     pins, tools = recipe_inputs(source.resolve(strict=True), rust_sha, builder_sha, version, version_code)
     folder = _candidate_directory(output, version, "fdroid-source-build")
-    metadata_dir, library_dir = folder / "metadata", folder / "srclibs"
+    metadata_dir = folder / "metadata"
     metadata_dir.mkdir()
-    library_dir.mkdir()
-    libraries = {}
-    for library, (name, repo) in SOURCE_LIBRARIES.items():
-        libraries[library] = _write_metadata(
-            library_dir / f"{library}.yml",
-            {"RepoType": "git", "Repo": f"https://github.com/emulebb/{repo}.git"},
-        )
+    libraries = _write_source_libraries(folder)
     metadata = _write_metadata(metadata_dir / f"{APPLICATION_ID}.yml", _app_metadata() | {
-        "Builds": [{
-            "versionName": version, "versionCode": version_code, "commit": rust_sha, "subdir": "android",
+        "Builds": [_source_build(pins, version, version_code) | {
             "disable": "Unsigned buildserver rehearsal. Pending verified upstream signer reproduction.",
-            "srclibs": [f"{library}@{pins[name]}" for library, (name, _) in SOURCE_LIBRARIES.items()],
-            # WHY: fdroidserver adds these files before prebuild. Remove them
-            # so the native assembler can verify the tree and stage its SDK.
-            "prebuild": ["rm -f ../local.properties local.properties"],
-            "build": [
-                'PYTHONPATH="$$EmulebbBuild$$" "${FDROID_EMULEBB_PYTHON:-python3}" -B -m emule_workspace.android_fdroid'
-                f' --source .. --rust-sha "$$COMMIT$$" --builder-sha {builder_sha}'
-                ' --miniupnp "$$EmulebbMiniupnp$$" --pcpnatpmp "$$EmulebbLibpcpnatpmp$$"'
-                ' --version "$$VERSION$$" --version-code "$$VERCODE$$"'
-                ' --tool-cache "${FDROID_EMULEBB_ANDROID_CACHE:?Supply the verified Android archive cache}"'
-                ' --rust-toolchain "${FDROID_EMULEBB_RUST_TOOLCHAIN:?Supply the pinned Rust toolchain and Android target libraries}"'
-            ],
-            "output": RECIPE_APK,
         }],
         "AutoUpdateMode": "None", "UpdateCheckMode": "None",
     })

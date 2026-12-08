@@ -2794,9 +2794,12 @@ def prepare_rust_release_distribution(
 @click.option("--signer-sha256", required=True, help="Approved SHA-256 of the production signing certificate.")
 @click.option("--apk", type=click.Path(path_type=Path, exists=True, dir_okay=False),
               help="Optional local copy of the published APK for byte verification.")
+@click.option("--source-checkout", type=click.Path(path_type=Path, exists=True, file_okay=False),
+              help="Exact Rust checkout for the complete catalog draft. Also requires --apk.")
 @_common_options
 def prepare_rust_fdroid_candidate(*, release_version: str, manifest: Path, manifest_sha256: str,
                                   apk_sha256: str, signer_sha256: str, apk: Path | None,
+                                  source_checkout: Path | None,
                                   workspace_options: WorkspaceOptions, layout) -> None:
     """Stage disabled metadata for one pinned production APK."""
     from .fdroid_preparation import prepare_fdroid_candidate
@@ -2804,7 +2807,7 @@ def prepare_rust_fdroid_candidate(*, release_version: str, manifest: Path, manif
     def prepare(**kwargs: Any) -> None:
         print(prepare_fdroid_candidate(kwargs["layout"].output_root, manifest, release_version,
                                        manifest_sha256=manifest_sha256, apk_sha256=apk_sha256,
-                                       signer_sha256=signer_sha256, apk=apk))
+                                       signer_sha256=signer_sha256, apk=apk, source_checkout=source_checkout))
 
     _locked("prepare-rust-fdroid-candidate", prepare)(workspace_options=workspace_options, layout=layout)
 
