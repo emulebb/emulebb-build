@@ -76,6 +76,16 @@ def gradle_apk_output(build_root: Path, *, debug: bool = False) -> Path:
     return output / ("debug/app-debug.apk" if debug else "release/app-release-unsigned.apk")
 
 
+def prepare_apk_notices(
+    *, source: Path, miniupnp: Path, pcpnatpmp: Path, notices: Path, runtime_inventory: Path, cache: Path,
+    gradle: Callable[[str, str], None], variant: str,
+) -> dict:
+    """Stage the source and resolved Gradle runtime notices that will be packaged."""
+    stage_source_notices(source, miniupnp, pcpnatpmp, notices)
+    gradle("emulebbRuntimeInventory", "runtime-classpath")
+    return stage_runtime_notices(runtime_inventory, notices, cache, variant=variant)
+
+
 def assemble_apk(
     abis: tuple[str, ...], *, min_sdk: int, manifest_path: str, target_dir: Path, native_dir: Path,
     notices_dir: Path, build_root: Path, output_root: Path, native_report: dict[str, dict],
@@ -451,10 +461,11 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
                 release._assert_emulebb_rust_package_provenance(layout, rust, provenance)
                 report.update(status="passed", scope="kotlin-compilation", applicationQualification="not-run")
                 return report_root / "build.json"
-            stage_source_notices(rust, mini, pcp, notices)
             flavor = "debug" if debug else "release"
-            gradle("emulebbRuntimeInventory", "runtime-classpath")
-            runtime = stage_runtime_notices(runtime_inventory, notices, output / "cache/android-apk-notices", variant=flavor)
+            runtime = prepare_apk_notices(
+                source=rust, miniupnp=mini, pcpnatpmp=pcp, notices=notices, runtime_inventory=runtime_inventory,
+                cache=output / "cache/android-apk-notices", gradle=gradle, variant=flavor,
+            )
             report["runtimeClasspath"] = runtime
             _write_json(report_root / "runtime-classpath.json", runtime)
             gradle("lintDebug" if debug else "lintRelease", "gradle-lint")
