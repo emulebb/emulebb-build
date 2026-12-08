@@ -119,8 +119,15 @@ def _chocolatey(directory: Path, version: str, payloads: list[dict[str, str]]) -
 <package xmlns="http://schemas.microsoft.com/packaging/2015/06/nuspec.xsd">
   <metadata>
     <id>emulebb-rust</id><version>{version}</version><title>eMuleBB Rust</title>
-    <authors>eMuleBB</authors><description>Headless eD2K and Kad client with a browser console.</description>
+    <authors>eMuleBB</authors>
+    <summary>Open-source eD2K and Kad client with a browser-based interface</summary>
+    <description>Run eMuleBB Rust as a headless file-sharing daemon and manage it from your browser. This package installs the published Windows x64 or ARM64 build for your processor. Keep your profile outside the package directory to retain your settings and library across updates.</description>
+    <tags>ed2k kad emule p2p daemon webui</tags>
     <projectUrl>{PRODUCT_HOMEPAGE}</projectUrl>
+    <projectSourceUrl>https://github.com/emulebb/emulebb-rust</projectSourceUrl>
+    <packageSourceUrl>https://github.com/emulebb/emulebb-build/blob/main/emule_workspace/rust_distribution.py</packageSourceUrl>
+    <bugTrackerUrl>https://github.com/emulebb/emulebb-rust/issues</bugTrackerUrl>
+    <releaseNotes>{RELEASES}/tag/rust-v{version}</releaseNotes>
     <licenseUrl>https://www.gnu.org/licenses/old-licenses/gpl-2.0.html</licenseUrl>
   </metadata>
   <files><file src="tools/*" target="tools" /></files>

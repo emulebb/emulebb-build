@@ -44,9 +44,12 @@ def test_catalog_candidates_use_exact_asset_identity(tmp_path, monkeypatch, wind
     assert (folder / "chocolatey/tools/chocolateyinstall.ps1").is_file()
     winget_locale = yaml.safe_load(next((folder / "winget").glob("*.locale.en-US.yaml")).read_text())
     assert winget_locale["PackageUrl"] == "https://emulebb.org/"
-    assert "<projectUrl>https://emulebb.org/</projectUrl>" in (
-        folder / "chocolatey/emulebb-rust.nuspec"
-    ).read_text()
+    chocolatey = rust_distribution._chocolatey_metadata((folder / "chocolatey/emulebb-rust.nuspec").read_bytes())
+    assert chocolatey["projectUrl"] == "https://emulebb.org/"
+    assert chocolatey["projectSourceUrl"] == "https://github.com/emulebb/emulebb-rust"
+    assert chocolatey["packageSourceUrl"].endswith("/blob/main/emule_workspace/rust_distribution.py")
+    assert chocolatey["releaseNotes"].endswith(f"/releases/tag/rust-v{VERSION}")
+    assert "ed2k" in chocolatey["tags"].split()
     scoop = json.loads((folder / "scoop/emulebb-rust.json").read_text())
     assert scoop["homepage"] == "https://emulebb.org/"
     assert scoop["version"] == VERSION
