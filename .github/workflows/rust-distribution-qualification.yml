@@ -29,6 +29,18 @@ on:
         description: Exercise only the Arch Linux ARM64 package and stock-kernel guest
         type: boolean
         default: false
+      arch_arm_diagnostic_id:
+        description: Same-attempt native musl artifact for the Builder diagnostic
+        type: string
+      arch_arm_diagnostic_digest:
+        description: Native musl diagnostic Actions archive digest
+        type: string
+      arch_arm_diagnostic_sums:
+        description: SHA-256 of the diagnostic package checksum inventory
+        type: string
+      arch_arm_diagnostic_source:
+        description: Exact Rust source revision for the Builder diagnostic
+        type: string
       chocolatey_only:
         description: Qualify only Chocolatey against a published release on native Windows x64 and ARM64
         type: boolean
@@ -56,6 +68,8 @@ env:
   BUILDER_SOURCE_DIR: .
   ARCH_ARM_ROOTFS_SHA256: 42a4eeaa038994ffd31fa173256ef2f0ef511358eeb41b9ea1f8626391b9b319
   BASE_MANIFEST_SHA: ${{ inputs.base_candidate_manifest_sha256 }}
+  ARCH_ARM_DIAGNOSTIC: ${{ inputs.arch_arm_diagnostic_id != '' || inputs.arch_arm_diagnostic_digest != '' ||
+    inputs.arch_arm_diagnostic_sums != '' || inputs.arch_arm_diagnostic_source != '' }}
   MACOS_SMOKE_HARNESS_SHA: c9b3f413a18780e62d0f385d23d39d08528e509b
   MUSL_RECIPE_HARNESS_SHA: c9b3f413a18780e62d0f385d23d39d08528e509b
   # The direct-boot smoke keeps the signed kernel and records guest stage timings.
@@ -202,10 +216,10 @@ jobs:
       actions: read
       contents: read
     outputs:
-      version: ${{ steps.base.outputs.version || steps.select.outputs.version }}
-      source: ${{ steps.base.outputs.source || steps.select.outputs.source }}
-      channel: ${{ steps.base.outputs.channel || steps.select.outputs.channel }}
-      sums_sha256: ${{ steps.base.outputs.sums_sha256 || steps.select.outputs.sums_sha256 }}
+      version: ${{ steps.base.outputs.version || steps.diagnostic.outputs.version || steps.select.outputs.version }}
+      source: ${{ steps.base.outputs.source || steps.diagnostic.outputs.source || steps.select.outputs.source }}
+      channel: ${{ steps.base.outputs.channel || steps.diagnostic.outputs.channel || steps.select.outputs.channel }}
+      sums_sha256: ${{ steps.base.outputs.sums_sha256 || steps.diagnostic.outputs.sums_sha256 || steps.select.outputs.sums_sha256 }}
       linux_input: ${{ steps.linux.outputs.artifact-id }}
       macos_input: ${{ steps.macos.outputs.artifact-id }}
     steps:
@@ -337,7 +351,7 @@ jobs:
           compression-level: 0
           if-no-files-found: error
       - id: select
-        if: ${{ inputs.base_candidate_artifact_id == '' }}
+        if: ${{ inputs.base_candidate_artifact_id == '' && env.ARCH_ARM_DIAGNOSTIC == 'false' }}
         env:
           GH_TOKEN: ${{ github.token }}
           REQUESTED_VERSION: ${{ inputs.release_version }}
@@ -366,6 +380,35 @@ jobs:
             "$version" "$source" "$channel" "$sums" >> "$GITHUB_OUTPUT"
           printf '### Retained distribution inputs\n\nRelease %s\n\nRust producer %s\n\nBuilder executor %s\n\nManifest %s\n' \
             "$tag" "$source" "$GITHUB_SHA" "$digest" >> "$GITHUB_STEP_SUMMARY"
+      - name: Admit only the same-attempt diagnostic musl artifact
+        id: diagnostic
+        if: env.ARCH_ARM_DIAGNOSTIC == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ALLOWED: ${{ inputs.arch_arm_only && inputs.base_candidate_artifact_id == '' && inputs.builder_ref == '' &&
+            inputs.base_candidate_manifest_sha256 == '' && inputs.base_candidate_source_sha == '' }}
+          ID: ${{ inputs.arch_arm_diagnostic_id }}
+          DIGEST: ${{ inputs.arch_arm_diagnostic_digest }}
+          SUMS: ${{ inputs.arch_arm_diagnostic_sums }}
+          SOURCE: ${{ inputs.arch_arm_diagnostic_source }}
+          VERSION: ${{ inputs.release_version }}
+        run: |
+          set -euo pipefail
+          test "$ALLOWED" = true
+          test "$GITHUB_REPOSITORY" = emulebb/emulebb-build
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          [[ "$ID" =~ ^[1-9][0-9]*$ && "$SUMS" =~ ^[0-9a-f]{64}$ && "$SOURCE" =~ ^[0-9a-f]{40}$ ]]
+          digest="${DIGEST#sha256:}"
+          [[ "$digest" =~ ^[0-9a-f]{64}$ ]]
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-(beta|rc)\.[0-9]+)?\.nightly\.[0-9]{8}\.g[0-9a-f]{8}$ ]]
+          test "${VERSION##*.g}" = "${SOURCE:0:8}"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ID" |
+            jq -e --arg id "$ID" --arg run "$GITHUB_RUN_ID" --arg name "arch-arm-diagnostic-musl-$GITHUB_RUN_ATTEMPT" \
+              --arg digest "sha256:$digest" '(.id|tostring) == $id and .name == $name and .digest == $digest and
+              .expired == false and (.workflow_run.id|tostring) == $run' >/dev/null
+          printf 'version=%s\nsource=%s\nchannel=nightly\nsums_sha256=%s\n' "$VERSION" "$SOURCE" "$SUMS" >> "$GITHUB_OUTPUT"
+          printf '### Unpublished Arch ARM64 diagnostic input\n\nRust %s\n\nArtifact %s (%s)\n' \
+            "$SOURCE" "$ID" "$digest" >> "$GITHUB_STEP_SUMMARY"
 
   windows-catalogs:
     if: ${{ !inputs.arch_arm_only && inputs.base_candidate_artifact_id == '' && !inputs.phase1_only && !inputs.nas_only && !inputs.openwrt_arm64_replay }}
@@ -984,6 +1027,12 @@ jobs:
           artifact-ids: ${{ needs.select-release.outputs.linux_input }}
           merge-multiple: true
           path: ${{ runner.temp }}/base-distribution-linux
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        if: ${{ env.ARCH_ARM_DIAGNOSTIC == 'true' && matrix.lane == 'arch-arm' }}
+        with:
+          artifact-ids: ${{ inputs.arch_arm_diagnostic_id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/distribution-input
       - name: Stage verified inputs and generate recipes
         if: matrix.lane != 'fdroid'
         env:
@@ -991,9 +1040,23 @@ jobs:
           PATTERN: ${{ matrix.pattern }}
           LANE: ${{ matrix.lane }}
           MACHINE: ${{ matrix.machine }}
+          DIAGNOSTIC_SUMS: ${{ needs.select-release.outputs.sums_sha256 }}
         run: |
           root="$RUNNER_TEMP/distribution-input"
-          if [[ -n "$BASE_MANIFEST_SHA" ]]; then
+          if [[ "$ARCH_ARM_DIAGNOSTIC" == true ]]; then
+            test "$LANE" = arch-arm
+            (
+              cd "$root"
+              asset="emulebb-rust-v$RELEASE_VERSION-linux-arm64-musl.tar.zst"
+              sbom="${asset%.tar.zst}.sbom.spdx.json"
+              test "$(find . -mindepth 1 | wc -l)" = 4
+              for member in "$asset" "$asset.manifest.json" "$sbom" SHA256SUMS; do
+                test -f "$member" && test ! -L "$member"
+              done
+              printf '%s  SHA256SUMS\n' "$DIAGNOSTIC_SUMS" | sha256sum --check --strict
+              sha256sum --check --strict SHA256SUMS
+            )
+          elif [[ -n "$BASE_MANIFEST_SHA" ]]; then
             mkdir "$root"
             source="$RUNNER_TEMP/base-distribution-linux"
             architecture=amd64
@@ -1074,7 +1137,9 @@ jobs:
           manifest="${manifests[0]}"
           payload="${manifest%.manifest.json}"
           sbom="${payload%.tar.zst}.sbom.spdx.json"
-          if [[ -n "$BASE_MANIFEST_SHA" ]]; then
+          if [[ "$ARCH_ARM_DIAGNOSTIC" == true ]]; then
+            test "$LANE" = arch-arm
+          elif [[ -n "$BASE_MANIFEST_SHA" ]]; then
             cp "$RUNNER_TEMP/base-distribution-linux/${sbom##*/}" "$RUNNER_TEMP/base-distribution-linux/SHA256SUMS" "$root/"
           else
             gh release download "$tag" --repo "$RELEASE_REPOSITORY" --dir "$root" --pattern "${sbom##*/}" --pattern SHA256SUMS
@@ -1482,7 +1547,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: ${{ !cancelled() && (matrix.lane != 'fdroid' || !inputs.phase1_only) && (success() || (matrix.lane == 'openwrt' && steps.openwrt-sdk.outcome == 'success')) }}
         with:
-          name: ${{ matrix.lane }}-recipes-candidate
+          name: ${{ env.ARCH_ARM_DIAGNOSTIC == 'true' && 'arch-arm-diagnostic-recipes-candidate' || format('{0}-recipes-candidate', matrix.lane) }}
           overwrite: true
           path: ${{ runner.temp }}/artifacts/rust-distribution/
           if-no-files-found: error
@@ -1665,7 +1730,7 @@ jobs:
         if: ${{ !cancelled() && (startsWith(matrix.lane, 'arch') || startsWith(matrix.lane, 'alpine-')) && steps.native-guest-tools.outcome != 'skipped' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: ${{ matrix.lane }}-full-system-guest-evidence
+          name: ${{ env.ARCH_ARM_DIAGNOSTIC == 'true' && 'arch-arm-diagnostic-guest-evidence' || format('{0}-full-system-guest-evidence', matrix.lane) }}
           overwrite: true
           path: ${{ runner.temp }}/recipe-guest-reports/
           if-no-files-found: warn

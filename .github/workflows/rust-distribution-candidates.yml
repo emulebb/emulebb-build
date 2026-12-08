@@ -18,6 +18,10 @@ on:
         description: Exercise only the Arch Linux ARM64 package and stock-kernel guest
         type: boolean
         default: false
+      arch_arm_source_sha:
+        description: Exact Rust Phase 3 revision for an unpublished Arch ARM64 diagnostic build
+        required: false
+        type: string
       chocolatey_only:
         description: Qualify one Chocolatey candidate on native Windows x64 and ARM64
         type: boolean
@@ -42,13 +46,147 @@ permissions:
   actions: read
   contents: read
 jobs:
+  arch-arm-musl:
+    name: Produce the exact diagnostic ARM64 musl input
+    if: inputs.arch_arm_source_sha != ''
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    outputs:
+      id: ${{ steps.upload.outputs.artifact-id }}
+      digest: ${{ steps.upload.outputs.artifact-digest }}
+      sums: ${{ steps.package.outputs.sums }}
+    env:
+      RUST_SHA: ${{ inputs.arch_arm_source_sha }}
+      RELEASE_VERSION: ${{ inputs.release_version }}
+      EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
+      EMULEBB_RUST_REPO: ${{ github.workspace }}/repos/emulebb-rust
+      EMULEBB_TOOLING_REPO: ${{ github.workspace }}/repos/emulebb-tooling
+      MINIUPNP_ROOT: ${{ github.workspace }}/repos/emulebb-miniupnp
+      PCPNATPMP_ROOT: ${{ github.workspace }}/repos/emulebb-libpcpnatpmp
+    steps:
+      - name: Require the exclusive unpublished diagnostic mode
+        env:
+          ALLOWED: ${{ github.repository == 'emulebb/emulebb-build' && github.event_name == 'workflow_dispatch' &&
+            inputs.arch_arm_only && !inputs.chocolatey_only && !inputs.nas_only && inputs.nas_image == '' &&
+            !inputs.openwrt_arm64_replay && !inputs.phase1_only && !inputs.retained_linux_smoke && !inputs.servercore_x64_baseline }}
+        run: |
+          test "$ALLOWED" = true
+          [[ "$RUST_SHA" =~ ^[0-9a-f]{40}$ ]]
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: emulebb/emulebb-rust
+          ref: refs/heads/feature/distribution-phase-3
+          path: repos/emulebb-rust
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.15.2'
+      - run: python -m pip install PyYAML==6.0.4 click==8.4.1 pydantic==2.14.3
+      - name: Bind the exact Rust revision and its release producer inputs
+        id: source
+        working-directory: repos/emulebb-rust
+        shell: python
+        run: |
+          import os
+          from pathlib import Path
+          import re
+          import subprocess
+          import tomllib
+          import yaml
+
+          source = os.environ["RUST_SHA"]
+          subprocess.run(["git", "merge-base", "--is-ancestor", source, "HEAD"], check=True)
+          subprocess.run(["git", "checkout", "--detach", "--quiet", source], check=True)
+          version = os.environ["RELEASE_VERSION"]
+          base = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
+          if re.fullmatch(re.escape(base) + r"\.nightly\.[0-9]{8}\.g" + source[:8], version) is None:
+              raise SystemExit("Select the exact Nightly-style version for the requested source revision")
+          pins = yaml.safe_load(Path(".github/workflows/release.yml").read_bytes())["env"]
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
+              for name, pin in {"builder": "EMULEBB_BUILD_REF", "tooling": "EMULEBB_TOOLING_REF",
+                                "miniupnp": "MINIUPNP_REF", "pcp": "PCPNATPMP_REF"}.items():
+                  value = pins[pin]
+                  if re.fullmatch(r"[0-9a-f]{40}", value) is None:
+                      raise SystemExit(f"Missing immutable release pin {pin}")
+                  print(f"{name}={value}", file=output)
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ steps.source.outputs.builder }}
+          path: repos/emulebb-build
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: emulebb/emulebb-tooling
+          ref: ${{ steps.source.outputs.tooling }}
+          path: repos/emulebb-tooling
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: emulebb/emulebb-miniupnp
+          ref: ${{ steps.source.outputs.miniupnp }}
+          path: repos/emulebb-miniupnp
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: emulebb/emulebb-libpcpnatpmp
+          ref: ${{ steps.source.outputs.pcp }}
+          path: repos/emulebb-libpcpnatpmp
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '26.13.0'
+          package-manager-cache: false
+      - run: npm install --global npm@11.20.0
+      - uses: docker/setup-docker-action@3f1ab1ab0e29231562e4db4ca600c1a49653bac6
+        with:
+          version: v29.6.1
+      - name: Build and bind the unpublished native musl payload
+        id: package
+        working-directory: repos/emulebb-build
+        env:
+          EMULEBB_WORKSPACE_OUTPUT_ROOT: ${{ runner.temp }}/arch-arm-diagnostic-build
+          CARGO_TARGET_DIR: ${{ runner.temp }}/arch-arm-diagnostic-build/builds/rust/target
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          mkdir -p "$CARGO_TARGET_DIR"
+          python -B -m emule_workspace package-emulebb-rust-linux-ci --use-ci-image-mirrors \
+            --libc musl --architecture arm64 --release-version "$RELEASE_VERSION" --test-scope portable
+          root="$EMULEBB_WORKSPACE_OUTPUT_ROOT/packages/rust-linux/$RELEASE_VERSION/musl-arm64"
+          stage="$RUNNER_TEMP/arch-arm-diagnostic-input"
+          asset="emulebb-rust-v$RELEASE_VERSION-linux-arm64-musl.tar.zst"
+          sbom="${asset%.tar.zst}.sbom.spdx.json"
+          jq -e --arg source "$RUST_SHA" --arg version "$RELEASE_VERSION" --arg asset "$asset" \
+            '.schema == "emulebb.rust.package/2" and .sourceDirty == false and .source.emulebbRust.commit == $source
+             and .version == $version and .channel == "nightly" and .asset == $asset
+             and .target == "aarch64-unknown-linux-musl" and .buildExecution == "native"' "$root/$asset.manifest.json" >/dev/null
+          mkdir "$stage"
+          cp "$root/$asset" "$root/$asset.manifest.json" "$root/$sbom" "$stage/"
+          cd "$stage"
+          sha256sum "$asset" "$asset.manifest.json" "$sbom" > SHA256SUMS
+          printf 'sums=%s\n' "$(sha256sum SHA256SUMS | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        id: upload
+        with:
+          name: arch-arm-diagnostic-musl-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/arch-arm-diagnostic-input/
+          compression-level: 0
+          if-no-files-found: error
+
   qualify:
+    needs: arch-arm-musl
+    if: ${{ !cancelled() && (needs.arch-arm-musl.result == 'success' || (inputs.arch_arm_source_sha == '' && needs.arch-arm-musl.result == 'skipped')) }}
     uses: ./.github/workflows/rust-distribution-qualification.yml
     with:
       release_version: ${{ inputs.release_version || '' }}
       nas_image: ${{ inputs.nas_image || '' }}
       nas_only: ${{ inputs.nas_only || false }}
       arch_arm_only: ${{ inputs.arch_arm_only || false }}
+      arch_arm_diagnostic_id: ${{ needs.arch-arm-musl.outputs.id || '' }}
+      arch_arm_diagnostic_digest: ${{ needs.arch-arm-musl.outputs.digest || '' }}
+      arch_arm_diagnostic_sums: ${{ needs.arch-arm-musl.outputs.sums || '' }}
+      arch_arm_diagnostic_source: ${{ inputs.arch_arm_source_sha || '' }}
       chocolatey_only: ${{ inputs.chocolatey_only || false }}
       openwrt_arm64_replay: ${{ inputs.openwrt_arm64_replay || false }}
       phase1_only: ${{ inputs.phase1_only || false }}
