@@ -343,18 +343,27 @@ def test_retained_distributions_are_manual_and_arch_replay_is_a_single_guest():
 
 
 def test_manual_chocolatey_qualification_reuses_one_catalog_on_both_native_runners():
-    from ast import parse
+    from ast import FunctionDef, Module, parse
+    import re
 
     root = Path(__file__).resolve().parents[1] / ".github/workflows"
     wrapper = yaml.safe_load((root / "rust-distribution-candidates.yml").read_text(encoding="utf-8"))
     worker = yaml.safe_load((root / "rust-distribution-qualification.yml").read_text(encoding="utf-8"))
     option = {"type": "boolean", "default": False}
     for definition in (wrapper[True]["workflow_dispatch"], worker[True]["workflow_call"]):
-        choice = definition["inputs"]["chocolatey_only"]
-        assert {key: choice[key] for key in option} == option
+        for name in ("chocolatey_only", "chocolatey_update_rollback"):
+            choice = definition["inputs"][name]
+            assert {key: choice[key] for key in option} == option
     assert wrapper["jobs"]["qualify"]["with"]["chocolatey_only"] == "${{ inputs.chocolatey_only || false }}"
+    assert wrapper["jobs"]["qualify"]["with"]["chocolatey_update_rollback"] == (
+        "${{ inputs.chocolatey_update_rollback || false }}"
+    )
 
     jobs = worker["jobs"]
+    guard = next(step for step in jobs["select-release"]["steps"] if step.get("name") ==
+                 "Require manual published-release Chocolatey mode")
+    assert guard["if"] == "${{ inputs.chocolatey_only || inputs.chocolatey_update_rollback }}"
+    assert 'test "$CHOCOLATEY_ONLY" = true' in guard["run"]
     job = jobs["chocolatey-native"]
     assert "inputs.chocolatey_only && github.repository == 'emulebb/emulebb-build'" in job["if"]
     assert "github.event_name == 'workflow_dispatch'" in job["if"]
@@ -369,14 +378,39 @@ def test_manual_chocolatey_qualification_reuses_one_catalog_on_both_native_runne
         "with"]["architecture"] == "${{ matrix.arch }}"
     assert next(step for step in job["steps"] if step.get("uses", "").startswith("actions/download-artifact"))[
         "with"]["artifact-ids"] == "${{ needs.windows-catalogs.outputs.chocolatey_id }}"
+    baseline = next(step for step in job["steps"] if step.get("name") == "Download the exact qualified baseline package and payloads")
+    assert baseline["if"] == "${{ inputs.chocolatey_update_rollback }}"
+    assert baseline["with"]["run-id"] == "${{ env.CHOCOLATEY_BASELINE_RUN }}"
+    assert baseline["with"]["artifact-ids"] == "${{ env.CHOCOLATEY_BASELINE_ARTIFACT }}"
+    assert job["env"]["CHOCOLATEY_BASELINE_WORKFLOW"] == "434718126"
+    assert job["env"]["CHOCOLATEY_BASELINE_ARTIFACT"] == "16150743593"
+    assert job["env"]["CHOCOLATEY_BASELINE_PACKAGE_SHA256"] == (
+        "e857b11ddc68c9b280479f0b8050a779a4bad3f6877d9b66a0537bcad873f204"
+    )
     assert next(step for step in job["steps"] if step.get("uses", "").startswith("actions/upload-artifact"))[
-        "with"]["name"] == "chocolatey-${{ matrix.arch }}-proof-${{ github.run_attempt }}"
+        "with"]["name"] == ("chocolatey-${{ matrix.arch }}-"
+                           "${{ inputs.chocolatey_update_rollback && 'update-rollback-proof' || 'proof' }}-"
+                           "${{ github.run_attempt }}")
 
     stage = next(step for step in jobs["windows-catalogs"]["steps"] if step.get("id") == "chocolatey-inputs")
     assert "foreach ($arch in @('x64', 'arm64'))" in stage["run"]
     assert '"$stem.zip", "$stem.zip.manifest.json", "$stem.sbom.spdx.json"' in stage["run"]
     command = next(step["run"] for step in job["steps"] if step.get("shell") == "python")
-    parse(command)
+    parsed = parse(command)
+    ordering = next(node for node in parsed.body if isinstance(node, FunctionDef) and node.name == "nightly_order")
+    namespace = {"re": re}
+    exec(compile(Module(body=[ordering], type_ignores=[]), "Chocolatey workflow ordering", "exec"), namespace)
+    order = namespace["nightly_order"]
+    baseline_version = job["env"]["CHOCOLATEY_BASELINE_VERSION"]
+    assert order("0.1.0-beta.2.nightly.20261209.g0000000") > order(baseline_version)
+    assert order("0.1.0-beta.2.nightly.20261208.g9ffffff") < order(baseline_version)
+    assert order("0.1.0-beta.10.nightly.20261208.g0000000") > order(baseline_version)
+    assert order("0.1.0-rc.1.nightly.20261208.g0000000") > order(baseline_version)
+    with pytest.raises(SystemExit, match="canonical Nightly"):
+        order("0.1.0-rc.1")
     assert 'smoke.WINDOWS_MACHINES[arch]' in command
     assert '"--platform", arch' in command
-    assert '"packageSha256": package_sha, "payloadSha256": payloads[arch]' in command
+    assert '"packageSha256": candidate.expected_package_sha256' in command
+    assert 'fixture_args = ["--update-fixture", str(fixture)]' in command
+    assert '"--release-version", initial.release_version' in command
+    assert '(("update", candidate), ("rollback", initial))' in command

@@ -26,6 +26,10 @@ on:
         description: Qualify one Chocolatey candidate on native Windows x64 and ARM64
         type: boolean
         default: false
+      chocolatey_update_rollback:
+        description: With Chocolatey-only mode, test update and rollback from the qualified baseline
+        type: boolean
+        default: false
       openwrt_arm64_replay:
         description: Exercise the retained OpenWrt 25.12.6 ARM64 SDK package in its firmware guest
         type: boolean
@@ -67,7 +71,8 @@ jobs:
       - name: Require the exclusive unpublished diagnostic mode
         env:
           ALLOWED: ${{ github.repository == 'emulebb/emulebb-build' && github.event_name == 'workflow_dispatch' &&
-            inputs.arch_arm_only && !inputs.chocolatey_only && !inputs.nas_only && inputs.nas_image == '' &&
+            inputs.arch_arm_only && !inputs.chocolatey_only && !inputs.chocolatey_update_rollback &&
+            !inputs.nas_only && inputs.nas_image == '' &&
             !inputs.openwrt_arm64_replay && !inputs.phase1_only && !inputs.retained_linux_smoke && !inputs.servercore_x64_baseline }}
         run: |
           test "$ALLOWED" = true
@@ -188,6 +193,7 @@ jobs:
       arch_arm_diagnostic_sums: ${{ needs.arch-arm-musl.outputs.sums || '' }}
       arch_arm_diagnostic_source: ${{ inputs.arch_arm_source_sha || '' }}
       chocolatey_only: ${{ inputs.chocolatey_only || false }}
+      chocolatey_update_rollback: ${{ inputs.chocolatey_update_rollback || false }}
       openwrt_arm64_replay: ${{ inputs.openwrt_arm64_replay || false }}
       phase1_only: ${{ inputs.phase1_only || false }}
       retained_linux_smoke: ${{ inputs.retained_linux_smoke || false }}

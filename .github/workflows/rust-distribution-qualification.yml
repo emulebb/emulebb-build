@@ -45,6 +45,10 @@ on:
         description: Qualify only Chocolatey against a published release on native Windows x64 and ARM64
         type: boolean
         default: false
+      chocolatey_update_rollback:
+        description: With Chocolatey-only mode, test update and rollback from the qualified baseline
+        type: boolean
+        default: false
       openwrt_arm64_replay:
         description: Exercise the retained OpenWrt 25.12.6 ARM64 SDK package in its firmware guest
         type: boolean
@@ -208,7 +212,8 @@ jobs:
           if-no-files-found: error
 
   select-release:
-    if: ${{ inputs.arch_arm_only || inputs.chocolatey_only || (!inputs.retained_linux_smoke && !inputs.servercore_x64_baseline) }}
+    if: ${{ inputs.arch_arm_only || inputs.chocolatey_only || inputs.chocolatey_update_rollback ||
+      (!inputs.retained_linux_smoke && !inputs.servercore_x64_baseline) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     continue-on-error: ${{ inputs.base_candidate_artifact_id != '' }}
@@ -224,14 +229,16 @@ jobs:
       macos_input: ${{ steps.macos.outputs.artifact-id }}
     steps:
       - name: Require manual published-release Chocolatey mode
-        if: ${{ inputs.chocolatey_only }}
+        if: ${{ inputs.chocolatey_only || inputs.chocolatey_update_rollback }}
         env:
+          CHOCOLATEY_ONLY: ${{ inputs.chocolatey_only }}
           CONFLICTING_TARGETS: ${{ inputs.base_candidate_artifact_id != '' || inputs.builder_ref != '' || inputs.arch_arm_only ||
             inputs.nas_only || inputs.nas_image != '' || inputs.openwrt_arm64_replay || inputs.phase1_only ||
             inputs.retained_linux_smoke || inputs.servercore_x64_baseline }}
         run: |
           test "$GITHUB_REPOSITORY" = emulebb/emulebb-build
           test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          test "$CHOCOLATEY_ONLY" = true
           test "$CONFLICTING_TARGETS" = false
       - name: Require exclusive Arch ARM64 diagnostic mode
         if: ${{ inputs.arch_arm_only }}
@@ -548,6 +555,21 @@ jobs:
       CATALOG_SHA256: ${{ needs.windows-catalogs.outputs.chocolatey_catalog_sha256 }}
       HARNESS_SHA: 0bea0c6d542d07bb539c364b35face04978474ef
       CHOCOLATEY_ARCH: ${{ matrix.arch }}
+      CHOCOLATEY_UPDATE_ROLLBACK: ${{ inputs.chocolatey_update_rollback }}
+      CHOCOLATEY_BASELINE_WORKFLOW: '434718126'
+      CHOCOLATEY_BASELINE_RUN: '48025738885'
+      CHOCOLATEY_BASELINE_ATTEMPT: '1'
+      CHOCOLATEY_BASELINE_ARTIFACT: '16150743593'
+      CHOCOLATEY_BASELINE_BUILDER: 396773703b49b2226f436016b94b9659f9a1372b
+      CHOCOLATEY_BASELINE_ARCHIVE_SHA256: da609eca02d66b6785dfa5693666f0e2adc7ba4d5018212baaf119701473f854
+      CHOCOLATEY_BASELINE_VERSION: 0.1.0-beta.2.nightly.20261208.ga983370f
+      CHOCOLATEY_BASELINE_SOURCE: a983370f60b67446ca3680983e4eb124a602b48a
+      CHOCOLATEY_BASELINE_TOOLING: 0d887ed255f9e1e6f131ec71374b501d247185b4
+      CHOCOLATEY_BASELINE_OPENAPI_SHA256: d231790b57bcde2bfac86aed95601fa566b0ad81a36c3c1214792d2f2164847e
+      CHOCOLATEY_BASELINE_CATALOG_SHA256: 0ca3728bdfaae74a2a05690054d76775bd333a5bf9b245d752f8434032fd7805
+      CHOCOLATEY_BASELINE_PACKAGE_SHA256: e857b11ddc68c9b280479f0b8050a779a4bad3f6877d9b66a0537bcad873f204
+      CHOCOLATEY_BASELINE_SUMS_SHA256: c530212327dbdf3fa6325adbe2e9d41edab1f65a96efedd2b0e4c085588cb25c
+      CHOCOLATEY_BASELINE_SCHEMA: '147'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -585,6 +607,55 @@ jobs:
           artifact-ids: ${{ needs.windows-catalogs.outputs.chocolatey_id }}
           merge-multiple: true
           path: ${{ runner.temp }}/chocolatey-inputs
+      - name: Admit the retained qualified Chocolatey baseline
+        if: ${{ inputs.chocolatey_update_rollback }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $run = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:CHOCOLATEY_BASELINE_RUN/attempts/$env:CHOCOLATEY_BASELINE_ATTEMPT"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $run = $run | ConvertFrom-Json
+          if ("$($run.workflow_id)" -cne $env:CHOCOLATEY_BASELINE_WORKFLOW -or
+              "$($run.id)" -cne $env:CHOCOLATEY_BASELINE_RUN -or "$($run.run_attempt)" -cne $env:CHOCOLATEY_BASELINE_ATTEMPT -or
+              $run.head_sha -cne $env:CHOCOLATEY_BASELINE_BUILDER -or $run.conclusion -cne 'success' -or
+              $run.event -cne 'workflow_dispatch') { throw 'Qualified baseline run identity differs' }
+          $artifact = gh api "repos/$env:GITHUB_REPOSITORY/actions/artifacts/$env:CHOCOLATEY_BASELINE_ARTIFACT"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $artifact = $artifact | ConvertFrom-Json
+          if ($artifact.expired -ne $false -or "$($artifact.id)" -cne $env:CHOCOLATEY_BASELINE_ARTIFACT -or
+              "$($artifact.workflow_run.id)" -cne $env:CHOCOLATEY_BASELINE_RUN -or
+              $artifact.workflow_run.head_sha -cne $env:CHOCOLATEY_BASELINE_BUILDER -or
+              $artifact.name -cne "chocolatey-inputs-$env:CHOCOLATEY_BASELINE_ATTEMPT" -or
+              $artifact.digest -cne "sha256:$env:CHOCOLATEY_BASELINE_ARCHIVE_SHA256") {
+            throw 'Qualified baseline artifact is expired or differs from its pins'
+          }
+      - name: Download the exact qualified baseline package and payloads
+        if: ${{ inputs.chocolatey_update_rollback }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: ${{ env.CHOCOLATEY_BASELINE_RUN }}
+          artifact-ids: ${{ env.CHOCOLATEY_BASELINE_ARTIFACT }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/chocolatey-baseline
+      - name: Check out the qualified baseline Rust source
+        if: ${{ inputs.chocolatey_update_rollback }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: emulebb/emulebb-rust
+          ref: ${{ env.CHOCOLATEY_BASELINE_SOURCE }}
+          path: .ci/chocolatey-baseline-rust
+          persist-credentials: false
+      - name: Check out the qualified baseline OpenAPI source
+        if: ${{ inputs.chocolatey_update_rollback }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: emulebb/emulebb-tooling
+          ref: ${{ env.CHOCOLATEY_BASELINE_TOOLING }}
+          path: .ci/chocolatey-baseline-tooling
+          persist-credentials: false
       - name: Install pinned package smoke dependencies
         run: python -m pip install -r .ci/rust/tools/requirements-ci.txt psutil==7.2.2
       - name: Verify the exact catalog and execute the maintained package smoke
@@ -597,10 +668,12 @@ jobs:
           EMULEBB_REST_OPENAPI_CONTRACT_PATH: ${{ github.workspace }}/.ci/tooling/docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml
         shell: python
         run: |
+          from argparse import Namespace
           import hashlib
           import json
           import os
           from pathlib import Path
+          import re
           import shutil
           import subprocess
           import sys
@@ -615,6 +688,7 @@ jobs:
           evidence.mkdir()
           version = env["RELEASE_VERSION"]
           arch = env["CHOCOLATEY_ARCH"]
+          transition = env["CHOCOLATEY_UPDATE_ROLLBACK"] == "true"
           rust = Path(".ci/rust").resolve()
           harness = Path(".ci/harness").resolve()
           contract = Path(env["EMULEBB_REST_OPENAPI_CONTRACT_PATH"])
@@ -623,33 +697,93 @@ jobs:
               with path.open("rb") as stream:
                   return hashlib.file_digest(stream, "sha256").hexdigest()
 
+          def nightly_order(version):
+              parsed = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)-((?:(?:beta|rc)\.\d+\.)?nightly\.\d{8}\.g?[0-9a-f]{7,40})", version)
+              if parsed is None:
+                  raise SystemExit("Chocolatey update requires a canonical Nightly version")
+              identifiers = tuple((0, int(part)) if part.isdecimal() else (1, part.lower())
+                                  for part in parsed[4].split("."))
+              return (*map(int, parsed.groups()[:3]), identifiers)
+
+          def verify_inputs(directory, version, rust_repo, source, catalog_sha, sums_sha):
+              catalog_path = directory / "candidate.json"
+              if digest(catalog_path) != catalog_sha:
+                  raise SystemExit("Catalog receipt differs from the selected packing output")
+              catalog = json.loads(catalog_path.read_bytes())
+              package = directory / f"emulebb-rust.{version}.nupkg"
+              package_sha = digest(package)
+              if (catalog["version"], catalog["sourceSha"], catalog["chocolateyPacked"], catalog["chocolatey"]) != (
+                      version, source, True,
+                      {"name": package.name, "sha256": package_sha, "sizeBytes": package.stat().st_size}):
+                  raise SystemExit("Packed Chocolatey candidate differs from its catalog receipt")
+              payloads = {row["arch"]: row["sha256"] for row in catalog["payloads"]}
+              _verify_release_urls(package, version, payloads)
+              release = directory / "release"
+              sums = release / "SHA256SUMS"
+              if digest(sums) != sums_sha:
+                  raise SystemExit("Published SHA256SUMS differs from the selected release")
+              checksums = sums.read_text(encoding="ascii").splitlines()
+              stem = f"emulebb-rust-v{version}-windows-{arch}"
+              for name in (f"{stem}.zip", f"{stem}.zip.manifest.json", f"{stem}.sbom.spdx.json"):
+                  if checksums.count(f"{digest(release / name)}  {name}") != 1:
+                      raise SystemExit(f"Published {arch} material differs: {name}")
+              if digest(release / f"{stem}.zip") != payloads[arch]:
+                  raise SystemExit("Selected Windows ZIP differs from the packed Chocolatey recipe")
+              return Namespace(package=package, expected_package_sha256=package_sha,
+                               expected_payload_sha256=payloads[arch], expected_source_sha=source,
+                               release_dir=release, release_version=version, rust_repo=rust_repo, platform=arch)
+
           for repo, name in ((rust, "SOURCE_SHA"), (harness, "HARNESS_SHA"), (Path(".ci/tooling"), "TOOLING_SHA")):
               if require_clean_git_source(repo, label=name).revision != env[name]:
                   raise SystemExit(f"Source checkout differs from {name}")
           if digest(contract) != env["OPENAPI_SHA256"]:
               raise SystemExit("OpenAPI differs from the release source pin")
-          catalog_path = root / "candidate.json"
-          if digest(catalog_path) != env["CATALOG_SHA256"]:
-              raise SystemExit("Catalog receipt differs from the packing job's output")
-          catalog = json.loads(catalog_path.read_bytes())
-          package = root / f"emulebb-rust.{version}.nupkg"
-          package_sha = digest(package)
-          if (catalog["version"], catalog["sourceSha"], catalog["chocolateyPacked"], catalog["chocolatey"]) != (
-                  version, env["SOURCE_SHA"], True,
-                  {"name": package.name, "sha256": package_sha, "sizeBytes": package.stat().st_size}):
-              raise SystemExit("Packed Chocolatey candidate differs from its catalog receipt")
-          payloads = {row["arch"]: row["sha256"] for row in catalog["payloads"]}
-          _verify_release_urls(package, version, payloads)
-          release = root / "release"
-          sums = release / "SHA256SUMS"
-          if digest(sums) != env["RELEASE_SUMS_SHA256"]:
-              raise SystemExit("Published SHA256SUMS differs from the selected release")
-          checksums = sums.read_text(encoding="ascii").splitlines()
-          stem = f"emulebb-rust-v{version}-windows-{arch}"
-          for name in (f"{stem}.zip", f"{stem}.zip.manifest.json", f"{stem}.sbom.spdx.json"):
-              if checksums.count(f"{digest(release / name)}  {name}") != 1:
-                  raise SystemExit(f"Published {arch} material differs: {name}")
+          candidate = verify_inputs(root, version, rust, env["SOURCE_SHA"], env["CATALOG_SHA256"], env["RELEASE_SUMS_SHA256"])
           smoke = load_script_module("hosted_chocolatey_smoke", "smoke-rust-chocolatey.py")
+          smoke._admit_candidate(candidate)
+          initial = candidate
+          fixture_args = []
+          baseline_evidence = {}
+          if transition:
+              baseline_version = env["CHOCOLATEY_BASELINE_VERSION"]
+              if nightly_order(version) <= nightly_order(baseline_version):
+                  raise SystemExit("The Chocolatey update Nightly must sort after the retained baseline")
+              if candidate.expected_source_sha == env["CHOCOLATEY_BASELINE_SOURCE"]:
+                  raise SystemExit("Chocolatey update requires a distinct published source")
+              baseline_rust = Path(".ci/chocolatey-baseline-rust").resolve()
+              baseline_tooling = Path(".ci/chocolatey-baseline-tooling").resolve()
+              if require_clean_git_source(baseline_tooling, label="Chocolatey baseline tooling").revision != env["CHOCOLATEY_BASELINE_TOOLING"]:
+                  raise SystemExit("Baseline Tooling checkout differs from its pin")
+              contract = baseline_tooling / "docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml"
+              if digest(contract) != env["CHOCOLATEY_BASELINE_OPENAPI_SHA256"]:
+                  raise SystemExit("Baseline OpenAPI differs from its pin")
+              initial = verify_inputs(root.parent / "chocolatey-baseline", baseline_version, baseline_rust,
+                                      env["CHOCOLATEY_BASELINE_SOURCE"], env["CHOCOLATEY_BASELINE_CATALOG_SHA256"],
+                                      env["CHOCOLATEY_BASELINE_SUMS_SHA256"])
+              if initial.expected_package_sha256 != env["CHOCOLATEY_BASELINE_PACKAGE_SHA256"]:
+                  raise SystemExit("Baseline nupkg differs from the qualified bytes")
+              schema = int(env["CHOCOLATEY_BASELINE_SCHEMA"])
+              if smoke._source_schema(initial) != schema or smoke._source_schema(candidate) != schema:
+                  raise SystemExit("Both published sources must support the qualified metadata schema")
+              smoke._admit_candidate(initial)
+              fixture = root.parent / "chocolatey-update-fixture.json"
+              fixture.write_text(json.dumps({
+                  "package": str(candidate.package), "packageSha256": candidate.expected_package_sha256,
+                  "payloadSha256": candidate.expected_payload_sha256, "sourceSha": candidate.expected_source_sha,
+                  "releaseDir": str(candidate.release_dir), "version": version, "rustRepo": str(rust),
+              }), encoding="utf-8")
+              fixture_args = ["--update-fixture", str(fixture)]
+              baseline_evidence = {"sameProfileMetadataSchema": schema, "baseline": {
+                  "workflowId": env["CHOCOLATEY_BASELINE_WORKFLOW"],
+                  "runId": env["CHOCOLATEY_BASELINE_RUN"], "runAttempt": env["CHOCOLATEY_BASELINE_ATTEMPT"],
+                  "inputArtifactId": env["CHOCOLATEY_BASELINE_ARTIFACT"], "releaseVersion": baseline_version,
+                  "builderSha": env["CHOCOLATEY_BASELINE_BUILDER"],
+                  "artifactSha256": env["CHOCOLATEY_BASELINE_ARCHIVE_SHA256"],
+                  "catalogSha256": env["CHOCOLATEY_BASELINE_CATALOG_SHA256"],
+                  "packageSha256": initial.expected_package_sha256, "payloadSha256": initial.expected_payload_sha256,
+                  "sourceSha": initial.expected_source_sha, "toolingSha": env["CHOCOLATEY_BASELINE_TOOLING"],
+                  "openapiSha256": env["CHOCOLATEY_BASELINE_OPENAPI_SHA256"],
+              }}
           windows = smoke.PACKAGE_SMOKE._windows_host_identity()
           if windows["nativeMachine"] != smoke.WINDOWS_MACHINES[arch] or windows["validatorProcessMachine"] != 0:
               raise SystemExit(f"Chocolatey qualification requires native Windows {arch} and native Python")
@@ -658,30 +792,49 @@ jobs:
           if not choco.is_file() or not choco.is_relative_to(home) or (home / "lib/emulebb-rust").exists():
               raise SystemExit("The hosted Chocolatey installation must have a clean eMuleBB package state")
           (evidence / "inputs.json").write_text(json.dumps({
-              "origin": "github-actions", "scope": "chocolatey-native-install-lifecycle", "publicationEligible": False,
+              "origin": "github-actions", "publicationEligible": False,
+              "scope": "chocolatey-native-update-rollback" if transition else "chocolatey-native-install-lifecycle",
               "runId": env["GITHUB_RUN_ID"], "runAttempt": env["GITHUB_RUN_ATTEMPT"], "inputArtifactId": env["ARTIFACT_ID"],
-              "catalogSha256": env["CATALOG_SHA256"], "packageSha256": package_sha, "payloadSha256": payloads[arch],
+              "catalogSha256": env["CATALOG_SHA256"], "packageSha256": candidate.expected_package_sha256,
+              "payloadSha256": candidate.expected_payload_sha256,
               "sourceSha": env["SOURCE_SHA"], "harnessSha": env["HARNESS_SHA"], "toolingSha": env["TOOLING_SHA"],
               "openapiSha256": env["OPENAPI_SHA256"], "windows": windows, "runnerImage": env.get("ImageVersion"),
               "pythonSha256": digest(Path(sys.executable)), "chocolateySha256": digest(choco),
+              **baseline_evidence,
           }, indent=2) + "\n", encoding="utf-8")
           report = evidence / "smoke.json"
           subprocess.run([sys.executable, "-B", str(harness / "scripts/smoke-rust-chocolatey.py"), "--disposable-guest",
-                          "--package", str(package), "--expected-package-sha256", package_sha,
-                          "--expected-payload-sha256", payloads[arch], "--expected-source-sha", env["SOURCE_SHA"],
-                          "--platform", arch, "--release-dir", str(release), "--release-version", version,
-                          "--rust-repo", str(rust), "--report-path", str(report)], check=True, timeout=1440)
+                          "--package", str(initial.package), "--expected-package-sha256", initial.expected_package_sha256,
+                          "--expected-payload-sha256", initial.expected_payload_sha256, "--expected-source-sha", initial.expected_source_sha,
+                          "--platform", arch, "--release-dir", str(initial.release_dir), "--release-version", initial.release_version,
+                          "--rust-repo", str(initial.rust_repo), "--report-path", str(report), *fixture_args],
+                         env={**env, "EMULEBB_REST_OPENAPI_CONTRACT_PATH": str(contract)}, check=True, timeout=1440)
           proof = json.loads(report.read_bytes())
           expected = {"schema": "emulebb.rust.chocolatey-smoke/1", "status": "passed", "phase": "complete",
-                      "sourceSha": env["SOURCE_SHA"], "harnessSha": env["HARNESS_SHA"], "platform": arch,
-                      "releaseVersion": version, "packageSha256": package_sha, "payloadSha256": payloads[arch],
+                      "sourceSha": initial.expected_source_sha, "harnessSha": env["HARNESS_SHA"], "platform": arch,
+                      "releaseVersion": initial.release_version, "packageSha256": initial.expected_package_sha256,
+                      "payloadSha256": initial.expected_payload_sha256,
                       "windows": windows, "packageRemoved": True, "externalProfileRetained": True}
           if any(proof.get(name) != value for name, value in expected.items()):
               raise SystemExit(f"Chocolatey smoke did not retain the complete {arch} package lifecycle proof")
+          if transition:
+              operations = proof.get("updateRollback", [])
+              original = proof["lifecycle"]["localDownload"]["payload"]
+              if proof.get("sameProfileMetadataSchema") != schema or len(operations) != 2:
+                  raise SystemExit("Chocolatey proof does not cover the exact compatible transition")
+              for result, (operation, package) in zip(operations, (("update", candidate), ("rollback", initial)), strict=True):
+                  expected = {"operation": operation, "appVersion": package.release_version, "appPlatform": arch,
+                              "appSourceRevision": package.expected_source_sha, "packageSha256": package.expected_package_sha256,
+                              "payloadSha256": package.expected_payload_sha256, "profileRetainedByPackageManager": True,
+                              "sameProfile": True, "gracefulShutdown": True}
+                  delivery = result["retainedDelivery"]
+                  if (any(result.get(name) != value for name, value in expected.items())
+                          or delivery["deliveredSha256"] != original["sha256"] or delivery["completedBytes"] != original["sizeBytes"]):
+                      raise SystemExit(f"Chocolatey proof differs from the selected {operation} and retained download")
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: ${{ !cancelled() }}
         with:
-          name: chocolatey-${{ matrix.arch }}-proof-${{ github.run_attempt }}
+          name: chocolatey-${{ matrix.arch }}-${{ inputs.chocolatey_update_rollback && 'update-rollback-proof' || 'proof' }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/chocolatey-evidence/
           if-no-files-found: warn
 
