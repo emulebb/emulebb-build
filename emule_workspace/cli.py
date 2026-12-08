@@ -2776,22 +2776,43 @@ def prepare_rust_release_distribution(
 
 @main.command("verify-rust-android-reproduction")
 @click.option("--unsigned", required=True, type=click.Path(path_type=Path, exists=True, dir_okay=False))
-@click.option("--upstream", required=True, type=click.Path(path_type=Path, exists=True, dir_okay=False))
-@click.option("--expected-sha256", required=True)
+@click.option("--upstream", type=click.Path(path_type=Path, exists=True, dir_okay=False),
+              help="Upstream-signed APK for exact signed verification.")
+@click.option("--expected-sha256", help="Authenticated SHA-256 for --upstream.")
+@click.option("--unsigned-receipt", type=click.Path(path_type=Path, exists=True, dir_okay=False),
+              help="Builder build.json for --unsigned in unsigned pair comparison.")
+@click.option("--compare-unsigned", type=click.Path(path_type=Path, exists=True, dir_okay=False),
+              help="Second independently produced universal unsigned APK.")
+@click.option("--compare-receipt", type=click.Path(path_type=Path, exists=True, dir_okay=False),
+              help="Builder build.json for --compare-unsigned.")
 @_common_options
-def verify_rust_android_reproduction(*, unsigned: Path, upstream: Path, expected_sha256: str,
+def verify_rust_android_reproduction(*, unsigned: Path, upstream: Path | None, expected_sha256: str | None,
+                                     unsigned_receipt: Path | None, compare_unsigned: Path | None,
+                                     compare_receipt: Path | None,
                                      workspace_options, layout) -> None:
-    """Compare an independently rebuilt APK against authenticated upstream bytes."""
+    """Verify a rebuilt APK against upstream-signed bytes or compare two unsigned builds."""
     from uuid import uuid4
 
-    from .rust_distribution import verify_apk_reproduction
+    from .rust_distribution import compare_unsigned_apk_reproduction, verify_apk_reproduction
     from .workstreams import _safe_path
+
+    pair = (unsigned_receipt, compare_unsigned, compare_receipt)
+    if any(pair):
+        if not all(pair) or upstream is not None or expected_sha256 is not None:
+            raise click.UsageError("Use --unsigned-receipt, --compare-unsigned and --compare-receipt together. "
+                                   "Use --upstream and --expected-sha256 for signed verification.")
+    elif upstream is None or expected_sha256 is None:
+        raise click.UsageError("Signed verification requires --upstream and --expected-sha256.")
 
     def verify(**kwargs):
         output = kwargs["layout"].output_root.resolve()
         report_dir = _safe_path(output, output / "reports/rust-apk-reproduction" / uuid4().hex)
-        print(verify_apk_reproduction(unsigned.resolve(), upstream.resolve(), report_dir,
-                                     expected_sha256=expected_sha256))
+        if unsigned_receipt is not None:
+            print(compare_unsigned_apk_reproduction(unsigned.resolve(), unsigned_receipt.resolve(),
+                                                    compare_unsigned.resolve(), compare_receipt.resolve(), report_dir))
+        else:
+            print(verify_apk_reproduction(unsigned.resolve(), upstream.resolve(), report_dir,
+                                         expected_sha256=expected_sha256))
 
     _locked("verify-rust-android-reproduction", verify)(workspace_options=workspace_options, layout=layout)
 

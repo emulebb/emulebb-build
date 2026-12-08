@@ -379,3 +379,90 @@ def test_apk_reproduction_requires_exact_signed_bytes(tmp_path, monkeypatch):
     assert json.loads(report.read_text())["signedSha256"] == digest
     with pytest.raises(ValueError, match="expected release"):
         rust_distribution.verify_apk_reproduction(unsigned, upstream, tmp_path / "other", expected_sha256="wrong")
+
+
+def _unsigned_apk_fixture(root, run_id, *, content=b"dex", moved_notice=False):
+    apk = root / "packages" / run_id / "app-release-unsigned.apk"
+    receipt = root / "reports" / run_id / "build.json"
+    apk.parent.mkdir(parents=True)
+    receipt.parent.mkdir(parents=True)
+    abis = ("arm64-v8a", "armeabi-v7a", "x86_64")
+    notice = zipfile.ZipInfo("assets/licenses/libpcpnatpmp-COPYING")
+    if moved_notice:
+        notice.date_time = (2001, 1, 1, 0, 0, 0)
+    with zipfile.ZipFile(apk, "w") as archive:
+        archive.writestr(notice, b"license")
+        archive.writestr(zipfile.ZipInfo("classes.dex"), content)
+        for abi in abis:
+            archive.writestr(zipfile.ZipInfo(f"lib/{abi}/libemulebb_android.so"), abi.encode())
+    receipt.write_text(json.dumps({
+        "schema": "emulebb.android.apk-build/1", "status": "passed", "scope": "unsigned-reproduction-input",
+        "versionCode": 1234, "unsignedSha256": hashlib.sha256(apk.read_bytes()).hexdigest(),
+        "source": {repo: {"branch": "main", "commit": "1" * 40, "remote": "https://example.com/" + repo}
+                   for repo in ("emulebbBuild", "emulebbLibpcpnatpmp", "emulebbMiniupnp", "emulebbRust", "emulebbTooling")},
+        "native": {abi: {"sha256": hashlib.sha256(abi.encode()).hexdigest()} for abi in abis},
+        "reproducibility": {"toolchainImage": "toolchain:reviewed", "cargoTarget": "fresh", "cargoHome": "fresh",
+                            "gradleUserHome": "fresh", "gradleBuildCache": "disabled"},
+    }), encoding="utf-8")
+    return apk, receipt
+
+
+def test_unsigned_apk_reproduction_records_identical_independent_builds(tmp_path):
+    first = _unsigned_apk_fixture(tmp_path, "a" * 32)
+    second = _unsigned_apk_fixture(tmp_path, "b" * 32)
+    report = rust_distribution.compare_unsigned_apk_reproduction(*first, *second, tmp_path / "comparison")
+    record = json.loads(report.read_text(encoding="utf-8"))
+    assert record["status"] == "passed"
+    assert record["byteIdentical"] and record["sameEntryOrder"]
+    assert record["firstDifferentByte"] is None
+    assert record["isolatedRunIds"] == ["a" * 32, "b" * 32]
+    assert record["apks"][0] == record["apks"][1]
+    assert record["payloadDifferences"] == record["entryMetadataDifferences"] == []
+
+
+def test_unsigned_apk_reproduction_retains_zip_differences(tmp_path):
+    first = _unsigned_apk_fixture(tmp_path, "a" * 32)
+    second = _unsigned_apk_fixture(tmp_path, "b" * 32, content=b"bad", moved_notice=True)
+    output = tmp_path / "comparison"
+    with pytest.raises(RuntimeError, match="unsigned APKs differ"):
+        rust_distribution.compare_unsigned_apk_reproduction(*first, *second, output)
+    record = json.loads((output / "unsigned-reproduction.json").read_text(encoding="utf-8"))
+    assert record["status"] == "failed"
+    assert not record["byteIdentical"]
+    assert record["sameEntryOrder"]
+    assert record["firstDifferentByte"] == next(i for i, (a, b) in enumerate(zip(
+        first[0].read_bytes(), second[0].read_bytes())) if a != b)
+    assert record["payloadDifferences"] == ["classes.dex"]
+    assert record["entryMetadataDifferences"] == ["assets/licenses/libpcpnatpmp-COPYING"]
+
+
+@pytest.mark.parametrize(("key", "value", "message"), [
+    (("scope",), "debug", "unsigned reproduction input"),
+    (("unsignedSha256",), "0" * 64, "Builder receipt SHA-256"),
+    (("native", "armeabi-v7a", "sha256"), "0" * 64, "Packaged Rust JNI"),
+    (("source", "emulebbBuild", "commit"), "0" * 40, "same complete source identity"),
+    (("versionCode",), 321, "same complete source identity and version code"),
+    (("reproducibility", "cargoHome"), "shared", "fresh Cargo and Gradle"),
+    (("reproducibility", "toolchainImage"), "another:reviewed", "same recorded build environment"),
+])
+def test_unsigned_apk_reproduction_rejects_unqualified_inputs(tmp_path, key, value, message):
+    first = _unsigned_apk_fixture(tmp_path, "a" * 32)
+    second = _unsigned_apk_fixture(tmp_path, "b" * 32)
+    record = json.loads(second[1].read_text(encoding="utf-8"))
+    field = record
+    for part in key[:-1]:
+        field = field[part]
+    field[key[-1]] = value
+    second[1].write_text(json.dumps(record), encoding="utf-8")
+    with pytest.raises(ValueError, match=message):
+        rust_distribution.compare_unsigned_apk_reproduction(*first, *second, tmp_path / "comparison")
+
+
+def test_unsigned_apk_reproduction_rejects_reuse_and_mismatched_run(tmp_path):
+    first = _unsigned_apk_fixture(tmp_path, "a" * 32)
+    second = _unsigned_apk_fixture(tmp_path, "b" * 32)
+    third = _unsigned_apk_fixture(tmp_path, "c" * 32)
+    with pytest.raises(ValueError, match="distinct Builder runs"):
+        rust_distribution.compare_unsigned_apk_reproduction(*first, *first, tmp_path / "comparison")
+    with pytest.raises(ValueError, match="same Builder run"):
+        rust_distribution.compare_unsigned_apk_reproduction(*first, second[0], third[1], tmp_path / "comparison")

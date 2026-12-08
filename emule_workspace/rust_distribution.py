@@ -858,3 +858,122 @@ def verify_apk_reproduction(unsigned: Path, upstream: Path, report_dir: Path,
     report.write_text(json.dumps({"status": "passed", "signedSha256": digest,
                                   "unsignedSha256": _sha256(unsigned)}, indent=2) + "\n", encoding="utf-8")
     return report
+
+
+_UNSIGNED_APK_SOURCES = {"emulebbBuild", "emulebbLibpcpnatpmp", "emulebbMiniupnp", "emulebbRust", "emulebbTooling"}
+_UNSIGNED_APK_ISOLATION = {"cargoTarget": "fresh", "cargoHome": "fresh", "gradleUserHome": "fresh",
+                           "gradleBuildCache": "disabled"}
+_UNSIGNED_APK_NOTICE = "assets/licenses/libpcpnatpmp-COPYING"
+
+
+def _unsigned_apk_receipt(apk: Path, receipt: Path) -> dict:
+    from .android_apk import UNIVERSAL_API28_ABIS
+
+    run_id = receipt.parent.name
+    if receipt.name != "build.json" or apk.parent.name != run_id or not re.fullmatch(r"[0-9a-f]{32}", run_id):
+        raise ValueError("Each APK and its build.json must identify the same Builder run.")
+    record = json.loads(receipt.read_text(encoding="utf-8"))
+    if not isinstance(record, dict) or (record.get("schema"), record.get("status"), record.get("scope")) != (
+            "emulebb.android.apk-build/1", "passed", "unsigned-reproduction-input"):
+        raise ValueError("Expected a passed Builder receipt for an unsigned reproduction input.")
+    source = record.get("source")
+    if (not isinstance(source, dict) or set(source) != _UNSIGNED_APK_SOURCES
+            or any(not isinstance(row, dict) or set(row) != {"branch", "commit", "remote"}
+                   or not all(isinstance(value, str) and value for value in row.values())
+                   or not re.fullmatch(r"[0-9a-f]{40}", row["commit"]) for row in source.values())):
+        raise ValueError("Unsigned APK receipt is missing complete source identity.")
+    version = record.get("versionCode")
+    if type(version) is not int or version <= 0:
+        raise ValueError("Unsigned APK receipt requires a positive integer version code.")
+    isolation = record.get("reproducibility")
+    if (not isinstance(isolation, dict) or set(isolation) != {"toolchainImage", *_UNSIGNED_APK_ISOLATION}
+            or not isinstance(isolation["toolchainImage"], str) or not isolation["toolchainImage"]
+            or any(isolation[key] != value for key, value in _UNSIGNED_APK_ISOLATION.items())):
+        raise ValueError("Each unsigned APK requires a fresh Cargo and Gradle build receipt.")
+    if record.get("unsignedSha256") != _sha256(apk):
+        raise ValueError("Unsigned APK does not match its Builder receipt SHA-256.")
+    native = record.get("native")
+    if (not isinstance(native, dict) or set(native) != set(UNIVERSAL_API28_ABIS)
+            or any(not isinstance(row, dict) or not isinstance(row.get("sha256"), str)
+                   or not re.fullmatch(r"[0-9a-f]{64}", row["sha256"]) for row in native.values())):
+        raise ValueError("Unsigned APK receipt must identify all three universal JNI ABIs.")
+    return record
+
+
+def _unsigned_apk_inventory(apk: Path, record: dict) -> tuple[dict[str, str], dict[str, tuple]]:
+    with zipfile.ZipFile(apk) as package:
+        members = package.infolist()
+        names = {entry.filename for entry in members}
+        if len(names) != len(members):
+            raise ValueError("Unsigned APK contains duplicate ZIP member names.")
+        expected_jni = {f"lib/{abi}/libemulebb_android.so": evidence["sha256"]
+                        for abi, evidence in record["native"].items()}
+        actual_jni = {name for name in names if name.startswith("lib/") and name.endswith("/libemulebb_android.so")}
+        if actual_jni != set(expected_jni) or _UNSIGNED_APK_NOTICE not in names:
+            raise ValueError("Unsigned APK has a missing or unexpected Rust JNI slice or a missing dependency notice.")
+        digests = {}
+        metadata = {}
+        for entry in members:
+            name = entry.filename
+            with package.open(entry) as stream:
+                digests[name] = hashlib.file_digest(stream, "sha256").hexdigest()
+            metadata[name] = (entry.file_size, entry.compress_type, entry.compress_size, entry.date_time,
+                              entry.flag_bits, entry.extra, entry.header_offset, entry.external_attr,
+                              entry.internal_attr, entry.create_system, entry.comment)
+        for name, expected_digest in expected_jni.items():
+            if digests[name] != expected_digest:
+                raise ValueError(f"Packaged Rust JNI does not match the Builder receipt: {name}")
+    return digests, metadata
+
+
+def _first_different_byte(first: Path, second: Path) -> int | None:
+    offset = 0
+    with first.open("rb") as left, second.open("rb") as right:
+        while True:
+            previous, current = left.read(1024 * 1024), right.read(1024 * 1024)
+            if previous != current:
+                return offset + next((i for i, (a, b) in enumerate(zip(previous, current)) if a != b),
+                                     min(len(previous), len(current)))
+            if not previous:
+                return None
+            offset += len(previous)
+
+
+def compare_unsigned_apk_reproduction(unsigned: Path, unsigned_receipt: Path, compared: Path,
+                                      compared_receipt: Path, report_dir: Path) -> Path:
+    """Verify two independently produced universal unsigned APKs and retain ZIP differences."""
+    run_ids = [unsigned_receipt.parent.name, compared_receipt.parent.name]
+    if run_ids[0] == run_ids[1] or unsigned.samefile(compared) or unsigned_receipt.samefile(compared_receipt):
+        raise ValueError("Independent APK comparison requires two distinct Builder runs and files.")
+    first = _unsigned_apk_receipt(unsigned, unsigned_receipt)
+    second = _unsigned_apk_receipt(compared, compared_receipt)
+    if first["source"] != second["source"] or first["versionCode"] != second["versionCode"]:
+        raise ValueError("Unsigned APK comparison requires the same complete source identity and version code.")
+    if first["reproducibility"] != second["reproducibility"]:
+        raise ValueError("Unsigned APK comparison requires the same recorded build environment.")
+    first_entries, first_metadata = _unsigned_apk_inventory(unsigned, first)
+    second_entries, second_metadata = _unsigned_apk_inventory(compared, second)
+    identical = first["unsignedSha256"] == second["unsignedSha256"]
+    report_dir.mkdir(parents=True, exist_ok=False)
+    report = report_dir / "unsigned-reproduction.json"
+    report.write_text(json.dumps({
+        "schema": "emulebb.android.unsigned-reproduction/1",
+        "status": "passed" if identical else "failed",
+        "isolatedRunIds": run_ids,
+        "versionCode": first["versionCode"],
+        "sourceCommits": {name: evidence["commit"] for name, evidence in first["source"].items()},
+        "buildIsolation": first["reproducibility"],
+        "apks": [{"sha256": receipt["unsignedSha256"], "sizeBytes": apk.stat().st_size, "entryCount": len(entries)}
+                 for receipt, apk, entries in ((first, unsigned, first_entries), (second, compared, second_entries))],
+        "byteIdentical": identical,
+        "firstDifferentByte": None if identical else _first_different_byte(unsigned, compared),
+        "sameEntryOrder": list(first_entries) == list(second_entries),
+        "payloadDifferences": [name for name in sorted(first_entries.keys() | second_entries.keys())
+                               if first_entries.get(name) != second_entries.get(name)],
+        "entryMetadataDifferences": [name for name in sorted(first_metadata.keys() & second_metadata.keys())
+                                     if first_metadata[name] != second_metadata[name]
+                                     and first_entries[name] == second_entries[name]],
+    }, indent=2) + "\n", encoding="utf-8", newline="\n")
+    if not identical:
+        raise RuntimeError(f"The independent unsigned APKs differ. See {report}.")
+    return report
