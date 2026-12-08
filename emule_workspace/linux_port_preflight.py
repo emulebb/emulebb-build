@@ -273,7 +273,10 @@ def package_linux_port(layout, *, target: str, version: str, expected_source_sha
             # The image installs this exact toolchain. Select it explicitly so offline Cargo
             # does not try to download the source checkout's optional lint or format components.
             cargo = [image, "cargo", "+1.98.1"]
-            run_owned_container(docker, [*command, *cargo, "fetch", "--locked", "--target", target],
+            # WHY: Target-only fetch misses host-only build dependencies. Fill the
+            # AMD64 host cache here so the cross build can stay offline.
+            run_owned_container(docker, [*command, *cargo, "fetch", "--locked", "--target", target,
+                                         "--target", "x86_64-unknown-linux-gnu"],
                                 report / "cargo-fetch.log", timeout=900)
             run_owned_container(
                 docker, ["--network", "none", *command, *cargo, "build", "--offline", "--locked",
