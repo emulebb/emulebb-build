@@ -1,4 +1,5 @@
 """Enforce both image CPUs, exact loaded identities, and hard CVE failures."""
+from dataclasses import replace
 import hashlib
 import io
 import json
@@ -117,7 +118,7 @@ def scanner(tmp_path, monkeypatch, request, image_runtime_fields):
     return SimpleNamespace(layout=SimpleNamespace(output_root=output, tests_repo_root=tmp_path / "harness",
                                                   emulebb_rust_repo_root=rust), archive=archive,
                            evidence=evidence, faults=faults, calls=calls, host=host, manifest=manifest,
-                           smoke_calls=smoke_calls)
+                           smoke_calls=smoke_calls, identities=identities)
 
 
 def test_both_cpu_scans_require_inventory_and_hard_vulnerability_gate(scanner):
@@ -142,6 +143,53 @@ def test_both_cpu_scans_require_inventory_and_hard_vulnerability_gate(scanner):
         assert command[command.index("--severity") + 1] == "HIGH,CRITICAL"
         assert command[command.index("--exit-code") + 1] == "1"
         assert "--ignore-unfixed" in command
+
+
+@pytest.fixture
+def static_scan(scanner, monkeypatch):
+    identities = {cpu: {"manifestDigest": proof["imageManifestDigest"], "configDigest": proof["imageConfigDigest"]}
+                  for cpu, proof in scanner.identities.items()}
+
+    def reader(archive):
+        assert archive == scanner.archive
+        return identities
+
+    monkeypatch.setattr(image_security.runpy, "run_path", lambda _: {"oci_platform_identities": reader})
+    pins = image_security.StaticScanPins(scanner.manifest["sourceSha"], scanner.manifest["archiveSha256"],
+                                          scanner.manifest["ociManifestDigest"], identities["linux/arm64"]["manifestDigest"])
+    return scanner, pins
+
+
+def test_static_child_scan_runs_without_a_daemon_and_keeps_local_scope(static_scan):
+    scanner, pins = static_scan
+    report = image_security.validate_image(scanner.layout, archive=scanner.archive, image="local/test:beta",
+                                            architectures=("arm64",), security_dir=scanner.evidence, static_pins=pins)
+    data = json.loads(report.read_text())
+    assert data["schema"] == "emulebb.rust.image-static-scan/1" and data["status"] == "passed"
+    assert data["origin"] == "local-development" and data["workflow"] is None
+    assert data["publicationEligible"] is False and data["runtimeExecution"] == "not-run"
+    assert "smoke" not in data and scanner.smoke_calls == []
+    assert report.name.endswith("-image-static-arm64-scan.json")
+    child, = data["platforms"]
+    assert child["runtimeExecution"] == "not-run"
+    assert child["imageManifestDigest"] == pins.child_digest
+    assert child["imageConfigDigest"] == scanner.identities["linux/arm64"]["imageConfigDigest"]
+    assert len(scanner.calls) == 2
+    for command in scanner.calls:
+        assert command[command.index("--platform") + 1] == "linux/amd64"
+        assert command[command.index("--platform", command.index("image")) + 1] == "linux/arm64"
+    assert not list(scanner.evidence.glob("*-security*"))
+
+
+@pytest.mark.parametrize(("field", "wrong"), [("source_sha", "0" * 40), ("archive_sha256", "0" * 64),
+                                            ("index_digest", "sha256:" + "0" * 64), ("child_digest", "sha256:" + "0" * 64)])
+def test_static_child_scan_rejects_wrong_pins_before_scanning(static_scan, field, wrong):
+    scanner, pins = static_scan
+    with pytest.raises(RuntimeError, match="Static scan requires the selected source|Image validation failed"):
+        image_security.validate_image(scanner.layout, archive=scanner.archive, image="local/test:beta",
+                                      architectures=("arm64",), security_dir=scanner.evidence,
+                                      static_pins=replace(pins, **{field: wrong}))
+    assert scanner.smoke_calls == scanner.calls == []
 
 
 def test_cve_failure_blocks_validation_and_still_collects_other_cpu(scanner):
@@ -231,6 +279,17 @@ def test_hosted_native_cpu_gate_records_current_validator_and_earlier_producer_a
     assert data["workflow"] == case.context and data["producerWorkflow"]["runAttempt"] == "2"
     assert len(data["platforms"]) == 1 and data["platforms"][0]["runtimeExecution"] == "native"
     assert data["platforms"][0]["platform"] == "linux/" + architecture
+
+
+def test_static_scan_cannot_run_as_hosted_image_security(native_scanner):
+    case = native_scanner
+    pins = image_security.StaticScanPins(case.manifest["sourceSha"], case.manifest["archiveSha256"],
+                                          case.manifest["ociManifestDigest"], case.identities["linux/amd64"]["imageManifestDigest"])
+    with pytest.raises(RuntimeError, match="Static image scanning is local"):
+        image_security.validate_image(case.layout, archive=case.archive, image="local/test:beta",
+                                      architectures=("amd64",), security_dir=case.evidence, static_pins=pins)
+    assert not case.evidence.exists()
+    assert case.smoke_calls == case.calls == []
 
 
 @pytest.mark.parametrize("fault", ["local-validation", "wrong-os", "wrong-machine", "wrong-docker-cpu",

@@ -3223,6 +3223,32 @@ def validate_emulebb_rust_image(*, archive: Path, image: str, architectures: tup
     _locked("validate emulebb-rust image", validate)(workspace_options=workspace_options, layout=layout)
 
 
+@main.command("scan-emulebb-rust-image-child")
+@_common_options
+@click.option("--archive", type=click.Path(path_type=Path, exists=True, dir_okay=False), required=True)
+@click.option("--image", required=True, help="Exact image already loaded in local Docker.")
+@click.option("--architecture", type=click.Choice(["amd64", "arm64"]), required=True)
+@click.option("--source-sha", required=True)
+@click.option("--archive-sha256", required=True)
+@click.option("--index-digest", required=True)
+@click.option("--child-digest", required=True)
+@click.option("--security-dir", type=click.Path(path_type=Path))
+@click.option("--wsl-distro", default="Ubuntu", show_default=True)
+def scan_emulebb_rust_image_child(*, archive: Path, image: str, architecture: str, source_sha: str,
+                                 archive_sha256: str, index_digest: str, child_digest: str, security_dir: Path | None,
+                                 wsl_distro: str, workspace_options: WorkspaceOptions, layout) -> None:
+    """Scan one verified OCI child for local SBOM and vulnerability evidence."""
+    from .image_security import StaticScanPins, validate_image
+
+    def scan(**kwargs: Any) -> None:
+        report = validate_image(kwargs["layout"], archive=archive, image=image, architectures=(architecture,),
+                                security_dir=security_dir, wsl_distro=wsl_distro,
+                                static_pins=StaticScanPins(source_sha, archive_sha256, index_digest, child_digest))
+        print(f"Static image scan passed: {report}")
+
+    _locked("scan emulebb-rust OCI child", scan)(workspace_options=workspace_options, layout=layout)
+
+
 @main.command("smoke-emulebb-rust-image")
 @_common_options
 @click.option("--archive", type=click.Path(path_type=Path), required=True)
