@@ -15,6 +15,12 @@ on:
       exclusive:
         required: true
         type: boolean
+      builder_sha:
+        type: string
+        default: ''
+      harness_sha:
+        type: string
+        default: ''
 
     outputs:
       artifact_id:
@@ -23,6 +29,10 @@ on:
         value: ${{ jobs.package.outputs.artifact_digest }}
       artifact_name:
         value: ${{ jobs.package.outputs.artifact_name }}
+      package_sha:
+        value: ${{ jobs.package.outputs.package_sha }}
+      builder_sha:
+        value: ${{ jobs.package.outputs.builder_sha }}
       manifest_sha:
         value: ${{ jobs.package.outputs.manifest_sha }}
       openapi_sha:
@@ -55,6 +65,8 @@ jobs:
       manifest_sha: ${{ steps.package.outputs.manifest_sha }}
       openapi_sha: ${{ steps.package.outputs.openapi_sha }}
       artifact_name: ${{ steps.target.outputs.artifact_name }}
+      package_sha: ${{ steps.package.outputs.package_sha }}
+      builder_sha: ${{ steps.target.outputs.builder_sha }}
       tooling: ${{ steps.source.outputs.tooling }}
       miniupnp: ${{ steps.source.outputs.miniupnp }}
       pcp: ${{ steps.source.outputs.pcp }}
@@ -65,25 +77,46 @@ jobs:
       MINIUPNP_ROOT: ${{ github.workspace }}/repos/emulebb-miniupnp
       PCPNATPMP_ROOT: ${{ github.workspace }}/repos/emulebb-libpcpnatpmp
     steps:
-      - name: Require the exclusive diagnostic mode and select the portable target
+      - name: Admit the caller and select the portable target
         id: target
         env:
-          ALLOWED: ${{ github.repository == 'emulebb/emulebb-build' && github.event_name == 'workflow_dispatch' && inputs.exclusive }}
+          DIAGNOSTIC: ${{ github.repository == 'emulebb/emulebb-build' && github.event_name == 'workflow_dispatch' && inputs.exclusive }}
+          NIGHTLY: >-
+            ${{ github.repository == 'emulebb/emulebb-rust' && !inputs.exclusive &&
+                (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
+                startsWith(github.workflow_ref, 'emulebb/emulebb-rust/.github/workflows/nightly.yml@refs/heads/') }}
+          BUILDER_PIN: ${{ inputs.builder_sha }}
+          HARNESS_PIN: ${{ inputs.harness_sha }}
         run: |
           set -euo pipefail
-          test "$ALLOWED" = true
           [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          if [[ "$DIAGNOSTIC" == true ]]; then
+            [[ -z "$BUILDER_PIN" && -z "$HARNESS_PIN" ]]
+            mode=diagnostic
+            builder_sha="$GITHUB_SHA"
+            rust_ref=refs/heads/feature/distribution-phase-3
+          elif [[ "$NIGHTLY" == true ]]; then
+            [[ "$SOURCE_SHA" == "$GITHUB_SHA" && "$SOURCE_SHA" == "$GITHUB_WORKFLOW_SHA" ]]
+            [[ "$BUILDER_PIN" =~ ^[0-9a-f]{40}$ && "$HARNESS_PIN" =~ ^[0-9a-f]{40}$ ]]
+            mode=nightly
+            builder_sha="$BUILDER_PIN"
+            rust_ref="$SOURCE_SHA"
+          else
+            echo '::error::Select an exclusive Builder diagnostic or the exact Rust Nightly caller'
+            exit 1
+          fi
           case "$TARGET" in
             s390x-unknown-linux-gnu) cpu=s390x; lane=ibm-z ;;
             loongarch64-unknown-linux-gnu) cpu=loong64; lane=loongarch ;;
             *) exit 1 ;;
           esac
           printf 'ASSET_CPU=%s\n' "$cpu" >> "$GITHUB_ENV"
-          printf 'artifact_name=%s-diagnostic-package-%s\n' "$lane" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+          printf 'artifact_name=%s-%s-package-%s\nbuilder_sha=%s\nrust_ref=%s\n' \
+            "$lane" "$mode" "$GITHUB_RUN_ATTEMPT" "$builder_sha" "$rust_ref" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: emulebb/emulebb-rust
-          ref: refs/heads/feature/distribution-phase-3
+          ref: ${{ steps.target.outputs.rust_ref }}
           path: repos/emulebb-rust
           fetch-depth: 0
           persist-credentials: false
@@ -95,6 +128,9 @@ jobs:
         id: source
         working-directory: repos/emulebb-rust
         shell: python
+        env:
+          BUILDER_PIN: ${{ inputs.builder_sha }}
+          HARNESS_PIN: ${{ inputs.harness_sha }}
         run: |
           import json
           import os
@@ -111,6 +147,10 @@ jobs:
           if re.fullmatch(re.escape(base) + r"\.nightly\.[0-9]{8}\.g" + source[:8], os.environ["RELEASE_VERSION"]) is None:
               raise SystemExit("Select the exact Nightly-style version for the requested Rust revision")
           pins = yaml.safe_load(Path(".github/workflows/release.yml").read_bytes())["env"]
+          if os.environ["GITHUB_REPOSITORY"] == "emulebb/emulebb-rust" and (
+              pins["EMULEBB_RELEASE_VALIDATOR_REF"], pins["EMULEBB_BUILD_TESTS_REF"]
+          ) != (os.environ["BUILDER_PIN"], os.environ["HARNESS_PIN"]):
+              raise SystemExit("Portable Nightly requires the Builder and Harness pins from the exact Rust source")
           openapi_sha = json.loads(Path("tools/ci-toolchain.json").read_bytes())["openapi_sha256"]
           if re.fullmatch(r"[0-9a-f]{64}", openapi_sha) is None:
               raise SystemExit("Portable guest replay requires the exact OpenAPI digest from the Rust source")
@@ -123,7 +163,8 @@ jobs:
               print(f"openapi_sha={openapi_sha}", file=output)
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ${{ github.sha }}
+          repository: emulebb/emulebb-build
+          ref: ${{ steps.target.outputs.builder_sha }}
           path: repos/emulebb-build
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -158,16 +199,19 @@ jobs:
         env:
           EMULEBB_WORKSPACE_OUTPUT_ROOT: ${{ runner.temp }}/portable-gnu-build
           OPENAPI_SHA: ${{ steps.source.outputs.openapi_sha }}
+          BUILDER_SHA: ${{ steps.target.outputs.builder_sha }}
         run: |
           set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$BUILDER_SHA"
           mkdir "$EMULEBB_WORKSPACE_OUTPUT_ROOT"
           printf '%s  %s\n' "$OPENAPI_SHA" "$EMULEBB_TOOLING_REPO/$OPENAPI_PATH" | sha256sum --check --strict
           package="$EMULEBB_WORKSPACE_OUTPUT_ROOT/package"
           python -B -m emule_workspace package-rust-linux-port-ci --target "$TARGET" \
             --release-version "$RELEASE_VERSION" --expected-source-sha "$SOURCE_SHA" --artifact-dir "$package"
           asset="emulebb-rust-v$RELEASE_VERSION-linux-$ASSET_CPU-gnu.tar.zst"
+          package_sha="$(sha256sum "$package/$asset" | cut -d ' ' -f 1)"
           manifest_sha="$(sha256sum "$package/$asset.manifest.json" | cut -d ' ' -f 1)"
-          printf 'manifest_sha=%s\nopenapi_sha=%s\n' "$manifest_sha" "$OPENAPI_SHA" >> "$GITHUB_OUTPUT"
+          printf 'package_sha=%s\nmanifest_sha=%s\nopenapi_sha=%s\n' "$package_sha" "$manifest_sha" "$OPENAPI_SHA" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         id: upload
         with:

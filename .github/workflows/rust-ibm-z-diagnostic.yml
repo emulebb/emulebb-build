@@ -12,6 +12,33 @@ on:
       exclusive:
         required: true
         type: boolean
+      builder_sha:
+        type: string
+        default: ''
+      harness_sha:
+        type: string
+        default: ''
+    outputs:
+      package_artifact_id:
+        value: ${{ jobs.package.outputs.artifact_id }}
+      package_artifact_digest:
+        value: ${{ jobs.package.outputs.artifact_digest }}
+      package_artifact_name:
+        value: ${{ jobs.package.outputs.artifact_name }}
+      package_sha:
+        value: ${{ jobs.package.outputs.package_sha }}
+      manifest_sha:
+        value: ${{ jobs.package.outputs.manifest_sha }}
+      openapi_sha:
+        value: ${{ jobs.package.outputs.openapi_sha }}
+      verified_artifact_id:
+        value: ${{ jobs.verify.outputs.artifact_id }}
+      verified_artifact_digest:
+        value: ${{ jobs.verify.outputs.artifact_digest }}
+      verified_artifact_name:
+        value: ${{ jobs.verify.outputs.artifact_name }}
+      verified_receipt_sha:
+        value: ${{ jobs.verify.outputs.receipt_sha }}
 
 permissions:
   actions: read
@@ -21,7 +48,8 @@ env:
   SOURCE_SHA: ${{ inputs.source_sha }}
   RELEASE_VERSION: ${{ inputs.release_version }}
   RELEASE_CHANNEL: nightly
-  HARNESS_SHA: 36ee684133e49ef9060dff77bb34ec4dac34c079
+  HARNESS_SHA: ${{ inputs.harness_sha || '36ee684133e49ef9060dff77bb34ec4dac34c079' }}
+  PORT_MODE: ${{ github.repository == 'emulebb/emulebb-rust' && 'nightly' || 'diagnostic' }}
   OPENAPI_PATH: docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml
 
 jobs:
@@ -32,6 +60,8 @@ jobs:
       release_version: ${{ inputs.release_version }}
       target: s390x-unknown-linux-gnu
       exclusive: ${{ inputs.exclusive }}
+      builder_sha: ${{ inputs.builder_sha }}
+      harness_sha: ${{ inputs.harness_sha }}
 
   guest:
     name: Replay the same IBM Z package in full-system QEMU
@@ -81,15 +111,19 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           ARTIFACT_ID: ${{ needs.package.outputs.artifact_id }}
           ARTIFACT_DIGEST: ${{ needs.package.outputs.artifact_digest }}
+          ARTIFACT_NAME: ${{ needs.package.outputs.artifact_name }}
+          PACKAGE_SHA: ${{ needs.package.outputs.package_sha }}
           MANIFEST_SHA: ${{ needs.package.outputs.manifest_sha }}
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/ibm-z-replay"
-          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ && "$ARTIFACT_DIGEST" =~ ^[0-9a-f]{64}$ && "$MANIFEST_SHA" =~ ^[0-9a-f]{64}$ ]]
+          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ && "$ARTIFACT_DIGEST" =~ ^[0-9a-f]{64}$ ]]
+          [[ "$PACKAGE_SHA" =~ ^[0-9a-f]{64}$ && "$MANIFEST_SHA" =~ ^[0-9a-f]{64}$ ]]
+          test "$ARTIFACT_NAME" = "ibm-z-$PORT_MODE-package-$GITHUB_RUN_ATTEMPT"
           endpoint="repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID"
           gh api "$endpoint" --jq . > evidence/package-artifact.json
           jq -e --arg id "$ARTIFACT_ID" --arg digest "sha256:$ARTIFACT_DIGEST" --arg run "$GITHUB_RUN_ID" \
-            --arg name "ibm-z-diagnostic-package-$GITHUB_RUN_ATTEMPT" '
+            --arg name "$ARTIFACT_NAME" '
             (.id | tostring) == $id and (.workflow_run.id | tostring) == $run and
             .digest == $digest and .name == $name and .expired == false
           ' evidence/package-artifact.json > /dev/null
@@ -100,7 +134,7 @@ jobs:
           unzip -Z1 package.zip | sort | diff -u expected-files -
           unzip -q package.zip -d package
           cd package
-          printf '%s  %s.manifest.json\n' "$MANIFEST_SHA" "$asset" | sha256sum -c -
+          printf '%s  %s\n%s  %s.manifest.json\n' "$PACKAGE_SHA" "$asset" "$MANIFEST_SHA" "$asset" | sha256sum -c -
           sha256sum -c --strict SHA256SUMS
       - name: Verify the pinned Ubuntu image and the offline guest tools
         working-directory: harness
@@ -164,7 +198,7 @@ jobs:
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: ibm-z-diagnostic-evidence-${{ github.run_attempt }}
+          name: ibm-z-${{ env.PORT_MODE }}-evidence-${{ github.run_attempt }}
           path: ${{ runner.temp }}/ibm-z-replay/evidence/
           if-no-files-found: error
 
@@ -173,10 +207,16 @@ jobs:
     needs: [package, guest]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+      artifact_digest: ${{ steps.upload.outputs.artifact-digest }}
+      artifact_name: ${{ steps.verify.outputs.artifact_name }}
+      receipt_sha: ${{ steps.verify.outputs.receipt_sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ${{ github.sha }}
+          repository: emulebb/emulebb-build
+          ref: ${{ needs.package.outputs.builder_sha }}
           path: builder
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -193,13 +233,16 @@ jobs:
           PIP_DISABLE_PIP_VERSION_CHECK: '1'
         run: python -m pip install PyYAML==6.0.4 click==8.4.1 pydantic==2.14.3
       - name: Verify the package and reconstruct the retained guest console
+        id: verify
         working-directory: builder
         env:
           GH_TOKEN: ${{ github.token }}
           PACKAGE_ID: ${{ needs.package.outputs.artifact_id }}
           PACKAGE_DIGEST: ${{ needs.package.outputs.artifact_digest }}
+          PACKAGE_NAME: ${{ needs.package.outputs.artifact_name }}
           GUEST_ID: ${{ needs.guest.outputs.artifact_id }}
           GUEST_DIGEST: ${{ needs.guest.outputs.artifact_digest }}
+          BUILDER_SHA: ${{ needs.package.outputs.builder_sha }}
           TOOLING_SHA: ${{ needs.package.outputs.tooling }}
           MINIUPNP_SHA: ${{ needs.package.outputs.miniupnp }}
           PCP_SHA: ${{ needs.package.outputs.pcp }}
@@ -220,6 +263,8 @@ jobs:
           from emule_workspace.release_candidate import CandidateContext, package_sbom
 
           env = os.environ
+          if subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip() != env["BUILDER_SHA"]:
+              raise SystemExit("The IBM Z verifier requires the selected Builder revision")
           harness = Path(env["GITHUB_WORKSPACE"]) / "harness"
           if subprocess.check_output(["git", "-C", harness, "rev-parse", "HEAD"], text=True).strip() != env["HARNESS_SHA"]:
               raise SystemExit("The IBM Z verifier requires the selected Harness revision")
@@ -231,7 +276,7 @@ jobs:
               "workflowSha": "GITHUB_WORKFLOW_SHA",
           }.items()}
           source = {field: env[name] for field, name in {
-              "emulebbRust": "SOURCE_SHA", "emulebbBuild": "GITHUB_SHA", "emulebbBuildTests": "HARNESS_SHA",
+              "emulebbRust": "SOURCE_SHA", "emulebbBuild": "BUILDER_SHA", "emulebbBuildTests": "HARNESS_SHA",
               "emulebbTooling": "TOOLING_SHA", "emulebbMiniupnp": "MINIUPNP_SHA", "emulebbLibpcpnatpmp": "PCP_SHA",
           }.items()}
           context = CandidateContext(env["RELEASE_VERSION"], "nightly", source, workflow).checked()
@@ -257,8 +302,12 @@ jobs:
               return output
 
           attempt = workflow["runAttempt"]
-          package_zip = download("PACKAGE", f"ibm-z-diagnostic-package-{attempt}")
-          guest_zip = download("GUEST", f"ibm-z-diagnostic-evidence-{attempt}")
+          prefix = "ibm-z-" + env["PORT_MODE"]
+          package_name = f"{prefix}-package-{attempt}"
+          if package_name != env["PACKAGE_NAME"]:
+              raise SystemExit("The IBM Z producer selected an unexpected package artifact name")
+          package_zip = download("PACKAGE", package_name)
+          guest_zip = download("GUEST", f"{prefix}-evidence-{attempt}")
           asset = f"{context.stem}-linux-s390x-gnu.tar.zst"
           members = [asset, asset + ".manifest.json", package_sbom(asset), "SHA256SUMS"]
           with ZipFile(package_zip) as archive:
@@ -273,9 +322,14 @@ jobs:
               package_artifact_sha256=env["PACKAGE_DIGEST"], guest_archive_sha256=env["GUEST_DIGEST"],
               base_sha256=base, read_serial_evidence=read_serial_evidence,
           )
-          (root / "verified-guest.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+          receipt = (json.dumps(result, indent=2) + "\n").encode("utf-8")
+          (root / "verified-guest.json").write_bytes(receipt)
+          with Path(env["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
+              print(f"artifact_name={prefix}-verified-{attempt}", file=output)
+              print(f"receipt_sha={hashlib.sha256(receipt).hexdigest()}", file=output)
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        id: upload
         with:
-          name: ibm-z-diagnostic-verified-${{ github.run_attempt }}
+          name: ${{ steps.verify.outputs.artifact_name }}
           path: ${{ runner.temp }}/ibm-z-readback/verified-guest.json
           if-no-files-found: error

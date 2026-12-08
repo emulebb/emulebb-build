@@ -72,9 +72,12 @@ def verify_hosted_s390x_package(
         if len(names) != len(set(names)):
             raise ValueError("IBM Z guest evidence archive contains duplicate members")
         authority = _document(archive, "package-artifact.json")
+        lane = {"emulebb/emulebb-build": "diagnostic", "emulebb/emulebb-rust": "nightly"}.get(context.workflow["repository"])
+        if lane is None:
+            raise ValueError("IBM Z verification requires a trusted eMuleBB producer repository")
         _fields(authority, {
             "id": package_artifact_id, "digest": "sha256:" + package_artifact_sha256, "expired": False,
-            "name": f"ibm-z-diagnostic-package-{context.workflow['runAttempt']}",
+            "name": f"ibm-z-{lane}-package-{context.workflow['runAttempt']}",
         }, "IBM Z package artifact")
         _fields(_object(authority.get("workflow_run"), "IBM Z package Actions run"),
                 {"id": int(context.workflow["runId"])}, "IBM Z package Actions run")

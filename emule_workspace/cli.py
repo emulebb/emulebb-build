@@ -3664,6 +3664,40 @@ def stage_rust_windows_x86_distribution_ci(*, base_release_dir: Path, base_manif
     click.echo(path)
 
 
+@main.command("stage-rust-gnu-port-distribution-ci")
+@click.option("--lane", required=True, type=click.Choice(["gnu-s390x", "gnu-loong64"]))
+@click.option("--base-release-dir", required=True, type=click.Path(path_type=Path, exists=True, file_okay=False))
+@click.option("--base-manifest-sha256", required=True)
+@click.option("--package-dir", required=True, type=click.Path(path_type=Path, exists=True, file_okay=False))
+@click.option("--guest-verification", required=True, type=click.Path(path_type=Path, exists=True, dir_okay=False))
+@click.option("--guest-verification-sha256", required=True)
+@click.option("--qualified-dir", required=True, type=click.Path(path_type=Path, file_okay=False))
+@click.option("--release-version", required=True)
+@click.option("--source-sha", required=True)
+@click.option("--validator-build-sha", required=True)
+def stage_rust_gnu_port_distribution_ci(*, lane: str, base_release_dir: Path, base_manifest_sha256: str,
+                                        package_dir: Path, guest_verification: Path, guest_verification_sha256: str,
+                                        qualified_dir: Path, release_version: str, source_sha: str,
+                                        validator_build_sha: str) -> None:
+    """Stage a GNU Nightly port from a same-run independent guest verifier."""
+    from .release import _emulebb_rust_artifact_origin
+    from .release_candidate import DISTRIBUTION_ARTIFACT_PREFIX, write_qualified_gnu_port
+
+    try:
+        origin = _emulebb_rust_artifact_origin()
+        if origin["origin"] != "github-actions" or origin["workflow"]["repository"] != "emulebb/emulebb-rust":
+            raise RuntimeError("GNU port staging requires the current Rust Actions run")
+        path = write_qualified_gnu_port(
+            qualified_dir / (DISTRIBUTION_ARTIFACT_PREFIX + lane),
+            base_release_dir, package_dir, guest_verification, lane=lane, proof_sha256=guest_verification_sha256,
+            version=release_version, source=source_sha, digest=base_manifest_sha256, workflow=origin["workflow"],
+            validator_build_sha=validator_build_sha,
+        )
+    except (OSError, ValueError, RuntimeError) as error:
+        raise click.ClickException(str(error)) from error
+    click.echo(path)
+
+
 @main.command("create-release-pr")
 @_common_options
 @click.option("--repository", required=True, help="Repository in the registered Rust release workstream.")

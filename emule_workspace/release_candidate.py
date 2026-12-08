@@ -50,6 +50,12 @@ _SCOOP_NATIVE_CHECKS = ("install", "external-profile", "daemon-start", "authenti
 _WINDOWS_X86_LANE = "windows-x86"
 _WINDOWS_X86_CHECKS = ("native-windows-10-x86", "authenticated-rest", "packaged-webui",
                        "verified-transfer", "persistent-restart", "verified-parallel-transfers", "clean-shutdown")
+_GNU_NIGHTLY_PORTS = {
+    "gnu-s390x": ("s390x", "s390x-unknown-linux-gnu", "emulebb.rust.ibm-z-guest-verification/1"),
+    "gnu-loong64": ("loong64", "loongarch64-unknown-linux-gnu", "emulebb.rust.loongarch-guest-verification/1"),
+}
+_GNU_NIGHTLY_CHECKS = ("full-system-guest", "native-gnu-abi", "authenticated-rest", "packaged-webui",
+                       "verified-transfer", "persistent-restart", "verified-parallel-transfers", "clean-shutdown")
 OPTIONAL_DISTRIBUTION_CHECKS = {
     "fedora": _FEDORA_CHECKS,
     **dict.fromkeys(_FEDORA_LANES, _FEDORA_CHECKS),
@@ -60,6 +66,7 @@ OPTIONAL_DISTRIBUTION_CHECKS = {
                 "tunnel-isolation", "tunnel-recovery", "real-provider"),
     "scoop": ("install", "external-profile", "daemon-start", "update", "rollback", "remove-preserves-profile"),
     _WINDOWS_X86_LANE: _WINDOWS_X86_CHECKS,
+    **dict.fromkeys(_GNU_NIGHTLY_PORTS, _GNU_NIGHTLY_CHECKS),
     "openwrt": ("exact-firmware", "apk-install", "authenticated-webui", "lan-peers", "reboot", "remove-preserves-profile"),
     "openwrt-arm64": ("exact-firmware", "apk-install", "authenticated-webui", "lan-peers", "reboot", "remove-preserves-profile"),
     "macos-universal2": ("native-slice", "installed-app", "authenticated-webui", "clean-shutdown"),
@@ -505,6 +512,11 @@ def _distribution_files(context: CandidateContext, lane: str) -> tuple[str, dict
         asset = f"{stem}-windows-x86.zip"
         inputs = {"x86": (asset, asset)}
         sidecars = {asset + ".manifest.json", package_sbom(asset), _distribution_smoke_name(context, lane, "x86")}
+    elif lane in _GNU_NIGHTLY_PORTS:
+        cpu, _, _ = _GNU_NIGHTLY_PORTS[lane]
+        asset = f"{stem}-linux-{cpu}-gnu.tar.zst"
+        inputs = {cpu: (asset, asset)}
+        sidecars = {asset + ".manifest.json", package_sbom(asset), _distribution_smoke_name(context, lane, cpu)}
     elif lane in _NEW_DISTRIBUTIONS:
         if lane == "macos-universal2":
             asset = f"{stem}-macos-universal2.dmg"
@@ -828,6 +840,19 @@ def _distribution_evidence(root: Path, core: Path, context: CandidateContext, la
     if lane == _WINDOWS_X86_LANE:
         return _windows_x86_distribution_evidence(
             root, context, data, receipt, files, base_manifest_sha256=base_manifest_sha256)
+    if lane in _GNU_NIGHTLY_PORTS:
+        records, platforms = _gnu_port_bundle(root, context, lane, files)
+        digest = data.get("baseCandidateManifestSha256")
+        if (not isinstance(digest, str) or HASH.fullmatch(digest) is None
+                or base_manifest_sha256 is not None and digest != base_manifest_sha256):
+            raise RuntimeError("GNU port does not match the exact base candidate")
+        _fields(data, {
+            "schema": OPTIONAL_DISTRIBUTION_SCHEMA, "lane": lane, "version": context.version,
+            "sourceSha": context.source["emulebbRust"], "harnessSha": context.source["emulebbBuildTests"],
+        }, receipt)
+        _same(data.get("platforms"), platforms, f"{lane} platform proof")
+        _same(data.get("artifacts"), records, f"{lane} artifacts")
+        return {"receipt": receipt, "artifacts": records}, files | {receipt}
     catalog_base = data.get("baseCandidateManifestSha256")
     same_run_catalog = lane in {"compose", "gluetun"} or lane in _SAME_RUN_CATALOGS and (
         base_manifest_sha256 is not None or "baseCandidateManifestSha256" in data
@@ -958,7 +983,7 @@ def admit_optional_distributions(release_dir: Path, proof_dir: Path, context: Ca
         for lane in OPTIONAL_DISTRIBUTION_CHECKS:
             same_run_catalog = lane in _SAME_RUN_CATALOGS and base_manifest_sha256 is not None
             prefix = "emulebb-rust-qualified-" if lane in _FEDORA_LANES else (
-                DISTRIBUTION_ARTIFACT_PREFIX if lane in _NEW_DISTRIBUTIONS or lane == _WINDOWS_X86_LANE
+                DISTRIBUTION_ARTIFACT_PREFIX if lane in _NEW_DISTRIBUTIONS or lane in _GNU_NIGHTLY_PORTS or lane == _WINDOWS_X86_LANE
                 or same_run_catalog else ""
             )
             incoming = proof_dir / (prefix + lane)
@@ -971,7 +996,7 @@ def admit_optional_distributions(release_dir: Path, proof_dir: Path, context: Ca
                 receipt, _, _ = _distribution_files(context, lane)
                 if (lane == "fedora" or lane in _FEDORA_LANES) and not (incoming / receipt).exists():
                     write_fedora_distribution_receipt(incoming, release_dir, context, lane=lane)
-                if (lane in _NEW_DISTRIBUTIONS or lane in {"compose", "gluetun", _WINDOWS_X86_LANE}
+                if (lane in _NEW_DISTRIBUTIONS or lane in _GNU_NIGHTLY_PORTS or lane in {"compose", "gluetun", _WINDOWS_X86_LANE}
                         ) and base_manifest_sha256 is None:
                     raise RuntimeError("A separately verified base candidate digest is required")
                 _, names = _distribution_evidence(incoming, release_dir, context, lane,
@@ -1324,6 +1349,69 @@ def write_qualified_windows_x86(destination: Path, core: Path, package: Path, sm
             "platforms": {"x86": {"status": "passed", "inputDigest": proof["sha256"], "assetSha256": proof["sha256"],
                                   "checks": list(_WINDOWS_X86_CHECKS), "runtimeExecution": "native"}},
             "artifacts": _records(staged, files),
+        }, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        _inventory(staged, files | {receipt})
+        staged.rename(destination)
+    return destination / receipt
+
+
+def _gnu_port_bundle(root: Path, context: CandidateContext, lane: str, files: set[str]) -> tuple[list[dict], dict]:
+    cpu, target, proof_schema = _GNU_NIGHTLY_PORTS[lane]
+    producer = context.release_validator_build_sha
+    if context.channel != "nightly" or context.platform_profile != "full" or producer is None:
+        raise RuntimeError("GNU ports require full Nightly scope and the exact validator Builder pin")
+    platform = f"linux-{cpu}-gnu"
+    asset = f"{context.stem}-{platform}.tar.zst"
+    manifest = _regular_artifact(root, asset + ".manifest.json")
+    metadata = _read(manifest)
+    _hosted(metadata, context, asset)
+    _same(metadata.get("workflow"), context.workflow, f"{asset} producer workflow")
+    _fields(metadata, {"channel": "nightly", "platform": platform, "target": target, "libc": "gnu"}, asset)
+    _validate_package(root, asset, platform, context.version, {**context.materials, "emulebbBuild": producer}, metadata)
+    key = context.source
+    proof_name = _distribution_smoke_name(context, lane, cpu)
+    proof = _read(_regular_artifact(root, proof_name))
+    _fields(proof, {
+        "schema": proof_schema, "status": "passed", "workflow": context.workflow,
+        "target": cpu, "asset": asset, "sourceSha": key["emulebbRust"], "harnessSha": key["emulebbBuildTests"],
+        "packageSha256": metadata["sha256"], "manifestSha256": _sha256(manifest),
+        "sbomSha256": metadata["sbomSha256"], "publicationEligible": False,
+    }, proof_name)
+    for name in ("serialSha256", "guestArchiveSha256", "baseSha256"):
+        value = proof.get(name)
+        if not isinstance(value, str) or HASH.fullmatch(value) is None:
+            raise RuntimeError(f"{proof_name} requires a verified {name}")
+    platforms = {cpu: {"status": "passed", "inputDigest": metadata["sha256"], "assetSha256": metadata["sha256"],
+                       "checks": list(_GNU_NIGHTLY_CHECKS), "runtimeExecution": "native"}}
+    return _records(root, files), platforms
+
+
+def write_qualified_gnu_port(destination: Path, core: Path, package: Path, proof: Path, *, lane: str,
+                             proof_sha256: str, version: str, source: str, digest: str,
+                             workflow: dict[str, str], validator_build_sha: str) -> Path:
+    """Stage an exact same-run GNU archive and its independent guest readback."""
+    base, _ = _base_distribution_context(core, version, source, digest, workflow)
+    context = replace(base, release_validator_build_sha=validator_build_sha).checked()
+    receipt, _, files = _distribution_files(context, lane)
+    cpu, _, _ = _GNU_NIGHTLY_PORTS[lane]
+    proof_name = _distribution_smoke_name(context, lane, cpu)
+    if destination.exists() or destination.is_symlink():
+        raise RuntimeError("GNU port qualified output must be new")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=destination.parent, prefix=".qualify-gnu-port-") as temporary:
+        staged = Path(temporary) / "bundle"
+        staged.mkdir()
+        for name in files - {proof_name}:
+            shutil.copyfile(_regular_artifact(package, name), staged / name)
+        shutil.copyfile(_local_native_file(proof), staged / proof_name)
+        if _sha256(staged / proof_name) != proof_sha256:
+            raise RuntimeError("GNU port readback differs from its verifier output digest")
+        records, platforms = _gnu_port_bundle(staged, context, lane, files)
+        (staged / receipt).write_text(json.dumps({
+            "schema": OPTIONAL_DISTRIBUTION_SCHEMA, "lane": lane, "version": version,
+            "sourceSha": source, "harnessSha": context.source["emulebbBuildTests"],
+            "origin": "github-actions", "workflow": workflow, "baseCandidateManifestSha256": digest,
+            "platforms": platforms, "artifacts": records,
         }, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         _inventory(staged, files | {receipt})
         staged.rename(destination)
