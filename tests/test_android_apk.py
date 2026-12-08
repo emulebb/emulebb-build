@@ -370,7 +370,8 @@ def test_bad_keystore_and_alias_fail_before_signing(tmp_path):
 
 @pytest.mark.parametrize("scope,fail_task", [("kotlin", None), ("kotlin", "compileDebugKotlin"),
                                            ("lint", None), ("lint", "lintDebug"),
-                                           ("reproduction", "compileReleaseKotlin")])
+                                           ("reproduction", "compileReleaseKotlin"),
+                                           ("production", None)])
 @pytest.mark.parametrize("user", ["1000:1000", "1001:1001"])
 def test_gradle_preflight_never_compiles_native_or_claims_an_apk(tmp_path, monkeypatch, scope, fail_task, user):
     rust, output = tmp_path / "rust", tmp_path / "output"
@@ -379,6 +380,8 @@ def test_gradle_preflight_never_compiles_native_or_claims_an_apk(tmp_path, monke
     (rust / "android/gradle").mkdir()
     (rust / "android/gradle/verification-metadata.xml").write_text("synthetic verification metadata")
     reproduction = scope == "reproduction"
+    production = scope == "production"
+    debug = not (reproduction or production)
     license_text = "Synthetic License\nCopyright Synthetic Authors\n" + "redistribution permitted " * 4
     (rust / "LICENSE").write_text(license_text)
     mini, pcp = tmp_path / "mini", tmp_path / "pcp"
@@ -399,6 +402,9 @@ def test_gradle_preflight_never_compiles_native_or_claims_an_apk(tmp_path, monke
     monkeypatch.setattr(apk.release, "_emulebb_rust_native_source_roots", lambda *_args: (mini, pcp))
     monkeypatch.setattr(apk, "prepare_toolchain", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(apk, "_builder_user", lambda _docker: user)
+    if production:
+        monkeypatch.setattr(apk, "signing_inputs", lambda _environment: None)
+        monkeypatch.setattr(apk, "_expected_certificate", lambda _certificate: "a" * 64)
     monkeypatch.setenv("EMULEBB_ANDROID_KEYSTORE_PASSWORD", "synthetic-build-secret")
     def webui(arguments, **kwargs):
         assert not set(apk.SIGNING_ENV).intersection(kwargs["env"])
@@ -434,7 +440,7 @@ def test_gradle_preflight_never_compiles_native_or_claims_an_apk(tmp_path, monke
                 f"type=bind,source={output / 'cache/cargo-android-apk' / owner},target=/apk-cargo-home",
                 f"type=bind,source={output / 'builds/rust' / ('target-android-apk-' + owner)},target=/apk-cargo-target",
             } <= set(arguments)
-            assert "--no-build-cache" not in arguments
+            assert ("--no-build-cache" in arguments) == production
         assert arguments[arguments.index("--project-cache-dir") + 1] == "/apk-home/gradle-project-cache"
         task = arguments[-1].removeprefix(":app:")
         assert task in {"compileDebugKotlin", "lintDebug", "emulebbRuntimeInventory", "compileReleaseKotlin"}
@@ -450,16 +456,16 @@ def test_gradle_preflight_never_compiles_native_or_claims_an_apk(tmp_path, monke
     monkeypatch.setattr(apk, "run_owned_container", execute)
     layout = SimpleNamespace(output_root=output, emulebb_rust_repo_root=rust)
     parameters = dict(release_version=version, channel="nightly", expected_source_sha=source,
-                      version_code=1, debug=not reproduction, author_gradle_verification=not reproduction,
-                      kotlin_only=scope == "kotlin", lint_only=scope == "lint",
-                      reproducibility_input=reproduction)
+                      version_code=1, debug=debug, author_gradle_verification=debug,
+                      kotlin_only=scope in {"kotlin", "production"}, lint_only=scope == "lint",
+                      reproducibility_input=reproduction, universal_api28=not debug)
     if fail_task:
         with pytest.raises(RuntimeError, match="Gradle"):
             apk.package_apk(layout, **parameters)
     else:
         report_path = apk.package_apk(layout, **parameters)
         report = json.loads(report_path.read_text())
-        assert report["scope"] == ("kotlin-compilation" if scope == "kotlin" else "gradle-lint")
+        assert report["scope"] == ("gradle-lint" if scope == "lint" else "kotlin-compilation")
         assert report["runtimeExecution"] == "not-run"
         assert "manifest" not in report
     if scope == "lint":

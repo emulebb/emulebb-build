@@ -33,9 +33,9 @@ on:
         description: Build an unsigned native APK from rust_sha using this diagnostic Android version code
         type: string
       fdroid_recipe:
-        description: Rehearse the disabled F-Droid recipe on Ubuntu (true) or with fdroidserver in Debian 13 (debian)
+        description: Rehearse the F-Droid recipe on Ubuntu (true), scan in Debian 13 (debian), or compare native and Docker unsigned APKs (compare)
         type: choice
-        options: ['false', 'true', debian]
+        options: ['false', 'true', debian, compare]
         default: 'false'
 
 permissions:

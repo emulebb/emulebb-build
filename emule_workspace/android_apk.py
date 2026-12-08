@@ -428,6 +428,14 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
             notices.mkdir()
             runtime_inventory = scratch / "runtime-inventory"
             gradle_build_root = scratch / "gradle-build"
+            # WHY: Production and independent F-Droid builds need the same
+            # compiler path normalization and Gradle build-cache policy.
+            source_paths = None
+            if universal_api28:
+                source_paths = AndroidSourcePaths(
+                    "/source", env["MINIUPNP_ROOT"], env["PCPNATPMP_ROOT"],
+                    env["CARGO_HOME"], env["CARGO_TARGET_DIR"],
+                )
 
             def gradle(task, label):
                 try:
@@ -437,7 +445,7 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
                         notices_dir=path(notices), runtime_inventory_dir=path(runtime_inventory),
                         release_version=release_version, version_code=version_code, debug=debug,
                         author_gradle_verification=author_gradle_verification,
-                        reproducibility_input=reproducibility_input, tv_development=tv_development,
+                        reproducibility_input=reproducibility_input or universal_api28, tv_development=tv_development,
                         universal_api28=universal_api28, x86_diagnostic=x86_diagnostic,
                     )
                     execute(label, command, network="bridge")
@@ -506,7 +514,7 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
                 audit_runtime=lambda abi, library: _runtime_dependencies(
                     docker, base, image, output, report_root, abi, library,
                 ),
-                debug=debug,
+                source_paths=source_paths, debug=debug,
             )
             if reproducibility_input:
                 tools = "/opt/android-tools/sdk/build-tools/" + tool_inputs()["assets"]["build-tools"]["version"]
@@ -518,7 +526,8 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
                 candidate = root / "app-release-unsigned.apk"
                 shutil.copy2(unsigned, candidate)
                 report.update(status="passed", scope="unsigned-reproduction-input",
-                              unsignedSha256=release._sha256(candidate), versionCode=version_code)
+                              unsignedSha256=release._sha256(candidate), version=release_version,
+                              versionCode=version_code)
                 return candidate
             names = _apk_names(release_version, x86_diagnostic=x86_diagnostic)
             signed = root / names["apk"]
