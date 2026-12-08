@@ -215,8 +215,8 @@ def test_fdroid_source_recipe_requires_native_webui_support(tmp_path, recipe):
     assert not (tmp_path / "artifacts").exists()
 
 
-@pytest.mark.parametrize("receipt_matches", [True, False])
-def test_fdroid_exports_only_the_verified_unsigned_apk(recipe, monkeypatch, receipt_matches):
+@pytest.mark.parametrize("outcome", ["verified", "invalid-receipt", "cargo-failed"])
+def test_fdroid_exports_only_the_verified_unsigned_apk(recipe, monkeypatch, outcome):
     args, pins, tools = recipe
     monkeypatch.setattr(android_fdroid.platform, "system", lambda: "Linux")
     monkeypatch.setattr(android_fdroid.platform, "machine", lambda: "x86_64")
@@ -242,26 +242,38 @@ def test_fdroid_exports_only_the_verified_unsigned_apk(recipe, monkeypatch, rece
         assert options["rust_toolchain"] == args["rust_toolchain"]
         stage = options["output"]
         stage.mkdir()
+        calls.append("build")
+        if outcome == "cargo-failed":
+            logs = stage / "logs"
+            logs.mkdir()
+            (logs / "arm64-v8a-jni.log").write_bytes(b"discarded prefix\n" + 8192 * b"x" + b"\nsynthetic compiler error")
+            raise android_fdroid.subprocess.CalledProcessError(101, ["cargo", "build"])
         apk = stage / "app-release-unsigned.apk"
         apk.write_bytes(b"unsigned fixture")
         (stage / "build.json").write_text(json.dumps({
             "schema": "emulebb.android.native-source-build/1", "status": "passed", "sourceCommits": pins,
-            "unsignedSha256": _sha256(apk) if receipt_matches else "0" * 64,
+            "unsignedSha256": _sha256(apk) if outcome == "verified" else "0" * 64,
             "version": VERSION, "versionCode": args["version_code"], "publicationEligible": False,
         }), encoding="utf-8")
-        calls.append("build")
         return apk
 
     monkeypatch.setattr(android_fdroid, "install_inputs", install)
     monkeypatch.setattr(android_fdroid.subprocess, "run", register)
     monkeypatch.setattr(android_fdroid, "build_native_apk", build)
     destination = args["source"] / "android" / android_fdroid.RECIPE_APK
-    if receipt_matches:
+    if outcome == "verified":
         assert android_fdroid.build_recipe_apk(**args) == destination
         assert destination.read_bytes() == b"unsigned fixture"
         assert list(destination.parent.iterdir()) == [destination]
-    else:
+    elif outcome == "invalid-receipt":
         with pytest.raises(RuntimeError, match="source build receipt"):
             android_fdroid.build_recipe_apk(**args)
+        assert not destination.parent.exists()
+    else:
+        with pytest.raises(android_fdroid.subprocess.CalledProcessError) as failure:
+            android_fdroid.build_recipe_apk(**args)
+        note, = failure.value.__notes__
+        assert note.startswith("arm64-v8a-jni.log") and note.endswith("synthetic compiler error")
+        assert "discarded prefix" not in note
         assert not destination.parent.exists()
     assert calls == ["install", "register", "build"]

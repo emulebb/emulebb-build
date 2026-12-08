@@ -90,11 +90,25 @@ def build_recipe_apk(
         }
         subprocess.run([sys.executable, "-B", "-m", "emule_workspace.android_sdk", "--cache", str(tool_cache),
                         "--tools", str(tools)], cwd=BUILDER, env=sdk_env, check=True, timeout=1500)
-        result = build_native_apk(
-            rust=(source, rust_sha), builder_sha=builder_sha, miniupnp=(miniupnp, pins["emulebbMiniupnp"]),
-            pcpnatpmp=(pcpnatpmp, pins["emulebbLibpcpnatpmp"]), tools=tools, tool_cache=tool_cache,
-            rust_toolchain=rust_toolchain, release_version=version, version_code=version_code, output=scratch / "build",
-        )
+        build_output = scratch / "build"
+        try:
+            result = build_native_apk(
+                rust=(source, rust_sha), builder_sha=builder_sha, miniupnp=(miniupnp, pins["emulebbMiniupnp"]),
+                pcpnatpmp=(pcpnatpmp, pins["emulebbLibpcpnatpmp"]), tools=tools, tool_cache=tool_cache,
+                rust_toolchain=rust_toolchain, release_version=version, version_code=version_code, output=build_output,
+            )
+        except subprocess.SubprocessError as error:
+            # WHY: F-Droid only receives command output from its disposable guest.
+            # Capture the last failed tool's output before removing the scratch directory.
+            latest_log = max((build_output / "logs").glob("*.log"), key=lambda path: path.stat().st_mtime_ns,
+                             default=None)
+            if latest_log is not None:
+                with latest_log.open("rb") as stream:
+                    stream.seek(-min(latest_log.stat().st_size, 8192), os.SEEK_END)
+                    tail = stream.read(8192).decode("utf-8", errors="replace").strip()
+                if tail:
+                    error.add_note(f"{latest_log.name} (last 8 KiB):\n{tail}")
+            raise
         receipt = json.loads((result.parent / "build.json").read_bytes())
         digest = _sha256(result)
         if (receipt.get("schema") != "emulebb.android.native-source-build/1" or receipt.get("status") != "passed"
