@@ -22,6 +22,10 @@ on:
         description: Exact Rust Phase 3 revision for an unpublished Arch ARM64 diagnostic build
         required: false
         type: string
+      ibm_z_source_sha:
+        description: Exact Rust Phase 3 revision for an unpublished IBM Z diagnostic build and guest replay
+        required: false
+        type: string
       chocolatey_only:
         description: Qualify one Chocolatey candidate on native Windows x64 and ARM64
         type: boolean
@@ -50,9 +54,19 @@ permissions:
   actions: read
   contents: read
 jobs:
+  ibm-z-diagnostic:
+    if: inputs.ibm_z_source_sha != ''
+    uses: ./.github/workflows/rust-ibm-z-diagnostic.yml
+    with:
+      source_sha: ${{ inputs.ibm_z_source_sha }}
+      release_version: ${{ inputs.release_version }}
+      exclusive: ${{ !inputs.arch_arm_only && inputs.arch_arm_source_sha == '' && !inputs.nas_only &&
+        inputs.nas_image == '' && !inputs.chocolatey_only && !inputs.chocolatey_update_rollback &&
+        !inputs.openwrt_arm64_replay && !inputs.phase1_only && !inputs.retained_linux_smoke && !inputs.servercore_x64_baseline }}
+
   arch-arm-musl:
     name: Produce the exact diagnostic ARM64 musl input
-    if: inputs.arch_arm_source_sha != ''
+    if: inputs.ibm_z_source_sha == '' && inputs.arch_arm_source_sha != ''
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     outputs:
@@ -185,7 +199,8 @@ jobs:
 
   qualify:
     needs: arch-arm-musl
-    if: ${{ !cancelled() && (needs.arch-arm-musl.result == 'success' || (inputs.arch_arm_source_sha == '' && needs.arch-arm-musl.result == 'skipped')) }}
+    if: ${{ !cancelled() && inputs.ibm_z_source_sha == '' &&
+      (needs.arch-arm-musl.result == 'success' || (inputs.arch_arm_source_sha == '' && needs.arch-arm-musl.result == 'skipped')) }}
     uses: ./.github/workflows/rust-distribution-qualification.yml
     with:
       release_version: ${{ inputs.release_version || '' }}

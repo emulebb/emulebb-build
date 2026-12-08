@@ -1,0 +1,275 @@
+name: Rust IBM Z diagnostic
+
+on:
+  workflow_call:
+    inputs:
+      source_sha:
+        required: true
+        type: string
+      release_version:
+        required: true
+        type: string
+      exclusive:
+        required: true
+        type: boolean
+
+permissions:
+  actions: read
+  contents: read
+
+env:
+  SOURCE_SHA: ${{ inputs.source_sha }}
+  RELEASE_VERSION: ${{ inputs.release_version }}
+  RELEASE_CHANNEL: nightly
+  HARNESS_SHA: 36ee684133e49ef9060dff77bb34ec4dac34c079
+  OPENAPI_PATH: docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml
+
+jobs:
+  package:
+    name: Build an exact GNU IBM Z archive
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+      artifact_digest: ${{ steps.upload.outputs.artifact-digest }}
+      manifest_sha: ${{ steps.package.outputs.manifest_sha }}
+      openapi_sha: ${{ steps.package.outputs.openapi_sha }}
+      tooling: ${{ steps.source.outputs.tooling }}
+    env:
+      EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
+      EMULEBB_RUST_REPO: ${{ github.workspace }}/repos/emulebb-rust
+      EMULEBB_TOOLING_REPO: ${{ github.workspace }}/repos/emulebb-tooling
+      MINIUPNP_ROOT: ${{ github.workspace }}/repos/emulebb-miniupnp
+      PCPNATPMP_ROOT: ${{ github.workspace }}/repos/emulebb-libpcpnatpmp
+    steps:
+      - name: Require the exclusive diagnostic mode
+        env:
+          ALLOWED: ${{ github.repository == 'emulebb/emulebb-build' && github.event_name == 'workflow_dispatch' && inputs.exclusive }}
+        run: |
+          set -euo pipefail
+          test "$ALLOWED" = true
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: emulebb/emulebb-rust
+          ref: refs/heads/feature/distribution-phase-3
+          path: repos/emulebb-rust
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.15.2'
+      - run: python -m pip install PyYAML==6.0.4 click==8.4.1 pydantic==2.14.3
+      - name: Verify the Rust revision and select its release inputs
+        id: source
+        working-directory: repos/emulebb-rust
+        shell: python
+        run: |
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import subprocess
+          import tomllib
+          import yaml
+
+          source = os.environ["SOURCE_SHA"]
+          subprocess.run(["git", "merge-base", "--is-ancestor", source, "HEAD"], check=True)
+          subprocess.run(["git", "checkout", "--detach", "--quiet", source], check=True)
+          base = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
+          if re.fullmatch(re.escape(base) + r"\.nightly\.[0-9]{8}\.g" + source[:8], os.environ["RELEASE_VERSION"]) is None:
+              raise SystemExit("Select the exact Nightly-style version for the requested Rust revision")
+          pins = yaml.safe_load(Path(".github/workflows/release.yml").read_bytes())["env"]
+          openapi_sha = json.loads(Path("tools/ci-toolchain.json").read_bytes())["openapi_sha256"]
+          if re.fullmatch(r"[0-9a-f]{64}", openapi_sha) is None:
+              raise SystemExit("IBM Z replay requires the exact OpenAPI digest from the Rust source")
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
+              for name, key in {"tooling": "EMULEBB_TOOLING_REF", "miniupnp": "MINIUPNP_REF", "pcp": "PCPNATPMP_REF"}.items():
+                  value = pins[key]
+                  if re.fullmatch(r"[0-9a-f]{40}", value) is None:
+                      raise SystemExit(f"Missing immutable release pin {key}")
+                  print(f"{name}={value}", file=output)
+              print(f"openapi_sha={openapi_sha}", file=output)
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          path: repos/emulebb-build
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: emulebb/emulebb-tooling
+          ref: ${{ steps.source.outputs.tooling }}
+          path: repos/emulebb-tooling
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: emulebb/emulebb-miniupnp
+          ref: ${{ steps.source.outputs.miniupnp }}
+          path: repos/emulebb-miniupnp
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: emulebb/emulebb-libpcpnatpmp
+          ref: ${{ steps.source.outputs.pcp }}
+          path: repos/emulebb-libpcpnatpmp
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '26.13.0'
+          package-manager-cache: false
+      - run: npm install --global npm@11.20.0
+      - uses: docker/setup-docker-action@3f1ab1ab0e29231562e4db4ca600c1a49653bac6
+        with:
+          version: v29.6.1
+      - name: Build the portable archive with the maintained producer
+        id: package
+        working-directory: repos/emulebb-build
+        env:
+          EMULEBB_WORKSPACE_OUTPUT_ROOT: ${{ runner.temp }}/ibm-z-build
+          OPENAPI_SHA: ${{ steps.source.outputs.openapi_sha }}
+        run: |
+          set -euo pipefail
+          mkdir "$EMULEBB_WORKSPACE_OUTPUT_ROOT"
+          printf '%s  %s\n' "$OPENAPI_SHA" "$EMULEBB_TOOLING_REPO/$OPENAPI_PATH" | sha256sum --check --strict
+          package="$EMULEBB_WORKSPACE_OUTPUT_ROOT/package"
+          python -B -m emule_workspace package-rust-linux-port-ci --target s390x-unknown-linux-gnu \
+            --release-version "$RELEASE_VERSION" --expected-source-sha "$SOURCE_SHA" --artifact-dir "$package"
+          asset="emulebb-rust-v$RELEASE_VERSION-linux-s390x-gnu.tar.zst"
+          manifest_sha="$(sha256sum "$package/$asset.manifest.json" | cut -d ' ' -f 1)"
+          printf 'manifest_sha=%s\nopenapi_sha=%s\n' "$manifest_sha" "$OPENAPI_SHA" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        id: upload
+        with:
+          name: ibm-z-diagnostic-package-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ibm-z-build/package/
+          compression-level: 0
+          if-no-files-found: error
+
+  guest:
+    name: Replay the same IBM Z package in full-system QEMU
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 95
+    env:
+      EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: emulebb/emulebb-build-tests
+          ref: ${{ env.HARNESS_SHA }}
+          path: harness
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: emulebb/emulebb-rust
+          ref: ${{ inputs.source_sha }}
+          path: rust
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: emulebb/emulebb-tooling
+          ref: ${{ needs.package.outputs.tooling }}
+          path: tooling
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.15.2'
+      - name: Install and identify the host tools
+        run: |
+          set -euo pipefail
+          printf '%s\n' 'pycdlib==1.14.0 --hash=sha256:a905827335f0066af3fd416c5cf9b1f29dffaf4d0914b714555213d1809f38d4' > "$RUNNER_TEMP/ibm-z-requirements.txt"
+          python -m pip install --require-hashes -r "$RUNNER_TEMP/ibm-z-requirements.txt"
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends qemu-system-misc qemu-utils
+          mkdir -p "$RUNNER_TEMP/ibm-z-replay/evidence"
+          qemu-system-s390x --version > "$RUNNER_TEMP/ibm-z-replay/evidence/qemu-version.txt"
+      - name: Verify the exact package artifact from this run and attempt
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ needs.package.outputs.artifact_id }}
+          ARTIFACT_DIGEST: ${{ needs.package.outputs.artifact_digest }}
+          MANIFEST_SHA: ${{ needs.package.outputs.manifest_sha }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/ibm-z-replay"
+          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ && "$ARTIFACT_DIGEST" =~ ^[0-9a-f]{64}$ && "$MANIFEST_SHA" =~ ^[0-9a-f]{64}$ ]]
+          endpoint="repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID"
+          gh api "$endpoint" --jq . > evidence/package-artifact.json
+          jq -e --arg id "$ARTIFACT_ID" --arg digest "sha256:$ARTIFACT_DIGEST" --arg run "$GITHUB_RUN_ID" \
+            --arg name "ibm-z-diagnostic-package-$GITHUB_RUN_ATTEMPT" '
+            (.id | tostring) == $id and (.workflow_run.id | tostring) == $run and
+            .digest == $digest and .name == $name and .expired == false
+          ' evidence/package-artifact.json > /dev/null
+          gh api "$endpoint/zip" > package.zip
+          printf '%s  package.zip\n' "$ARTIFACT_DIGEST" | sha256sum -c -
+          asset="emulebb-rust-v$RELEASE_VERSION-linux-s390x-gnu.tar.zst"
+          printf '%s\n' SHA256SUMS "$asset" "$asset.manifest.json" "${asset%.tar.zst}.sbom.spdx.json" | sort > expected-files
+          unzip -Z1 package.zip | sort | diff -u expected-files -
+          unzip -q package.zip -d package
+          cd package
+          printf '%s  %s.manifest.json\n' "$MANIFEST_SHA" "$asset" | sha256sum -c -
+          sha256sum -c --strict SHA256SUMS
+      - name: Verify the pinned Ubuntu image and the offline guest tools
+        working-directory: harness
+        run: |
+          set -euo pipefail
+          pins=manifests/portable-s390x-tools.json
+          root="$RUNNER_TEMP/ibm-z-replay"
+          mkdir "$root/debs"
+          base="$(jq -er .baseImage "$pins")"
+          base_sha="$(jq -er .baseSha256 "$pins")"
+          snapshot="$(jq -er .snapshot "$pins")"
+          fetch() {
+            curl --fail --silent --show-error --location --retry 3 --max-time 600 --output "$2" "$1"
+            printf '%s  %s\n' "$3" "$2" | sha256sum -c -
+          }
+          fetch "$base" "$root/base.qcow2" "$base_sha"
+          jq -er '.debs | to_entries[] | [.key, .value.path, .value.sha256] | @tsv' "$pins" |
+            while IFS=$'\t' read -r name path sha; do
+              fetch "$snapshot$path" "$root/debs/$name" "$sha"
+            done
+          cp "$pins" "$root/evidence/ubuntu-inputs.json"
+      - name: Seal and replay the exact same-attempt archive
+        working-directory: harness
+        env:
+          EMULEBB_WORKSPACE_OUTPUT_ROOT: ${{ runner.temp }}/ibm-z-replay
+          MANIFEST_SHA: ${{ needs.package.outputs.manifest_sha }}
+          OPENAPI_SHA: ${{ needs.package.outputs.openapi_sha }}
+        run: |
+          set -euo pipefail
+          root="$EMULEBB_WORKSPACE_OUTPUT_ROOT"
+          digest() { sha256sum "$1" | cut -d ' ' -f 1; }
+          capsule() {
+            local name="$1" checkout="$2" sha="$3" bare="$root/$1.git"
+            test "$(git -C "$checkout" rev-parse HEAD)" = "$sha"
+            git init --quiet --bare --template= --initial-branch=fixture "$bare"
+            git -C "$bare" fetch --quiet --no-tags --no-write-fetch-head --depth=1 "$checkout" "$sha:refs/heads/fixture"
+            tar -czf "$root/$name.tar.gz" -C "$bare" .
+          }
+          capsule rust-git "$GITHUB_WORKSPACE/rust" "$SOURCE_SHA"
+          capsule harness-git "$PWD" "$HARNESS_SHA"
+          contract="$GITHUB_WORKSPACE/tooling/$OPENAPI_PATH"
+          package="$root/package/emulebb-rust-v$RELEASE_VERSION-linux-s390x-gnu.tar.zst"
+          package_sha="$(digest "$package")"
+          python -B -m emule_test_harness.portable_cidata_media s390x --hosted-run \
+            --native-debs "$root/debs" --contract "$contract" "$OPENAPI_SHA" \
+            --package "$package" "$package_sha" --manifest-sha256 "$MANIFEST_SHA" \
+            --rust-git "$root/rust-git.tar.gz" "$(digest "$root/rust-git.tar.gz")" \
+            --harness-git "$root/harness-git.tar.gz" "$(digest "$root/harness-git.tar.gz")" \
+            --source-sha "$SOURCE_SHA" --harness-sha "$HARNESS_SHA" \
+            --output "$root/runtime.iso" --receipt "$root/evidence/media.json"
+          qemu="$(command -v qemu-system-s390x)"
+          image="$(command -v qemu-img)"
+          python -B -m emule_test_harness.portable_guest_replay s390x \
+            --qemu "$qemu" "$(digest "$qemu")" --qemu-img "$image" "$(digest "$image")" \
+            --base "$root/base.qcow2" "$(jq -er .baseSha256 manifests/portable-s390x-tools.json)" \
+            --iso "$root/runtime.iso" "$(jq -er .isoSha256 "$root/evidence/media.json")" \
+            --source "$SOURCE_SHA" --harness "$HARNESS_SHA" --package "$package_sha" --manifest "$MANIFEST_SHA" \
+            --work-dir "$root/overlay" --output-dir "$root/evidence/runtime"
+      - name: Retain nonpublishing IBM Z evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ibm-z-diagnostic-evidence-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ibm-z-replay/evidence/
+          if-no-files-found: error
