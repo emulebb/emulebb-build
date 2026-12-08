@@ -20,6 +20,7 @@ from .android_toolchain import APK_TOOLCHAIN_IMAGE, APK_X86_TOOLCHAIN_IMAGE
 from .android_toolchain import prepare_apk_toolchain as prepare_toolchain
 from .android_validation import (
     ARMV7_ABI, ARMV7_RUST_TARGET, ELF_TARGETS, MIN_API, NDK_LLVM_PATH, TARGETS, X86_ABI, X86_RUST_TARGET,
+    AndroidSourcePaths,
     _linux_ndk_root, _runtime_dependencies, audit_android_elf, compiler_environment,
 )
 from .linux_containers import LinuxDocker, _builder_user, run_owned_container
@@ -80,14 +81,14 @@ def assemble_apk(
     notices_dir: Path, build_root: Path, output_root: Path, native_report: dict[str, dict],
     run: Callable[..., str], gradle: Callable[[str, str], None], audit_runtime: Callable[[str, Path], dict],
     execution_path: Callable[[Path], str] = str, ndk_root: str | PurePosixPath | None = None,
-    debug: bool = False,
+    source_paths: AndroidSourcePaths | None = None, debug: bool = False,
 ) -> Path:
     """Build and audit the JNI libraries before Gradle assembles the selected APK."""
     ndk = _linux_ndk_root(tool_inputs()["assets"]["ndk"]["version"], ndk_root=ndk_root)
     readelf = str(ndk / NDK_LLVM_PATH / "bin/llvm-readelf")
     for abi in abis:
         triple = ELF_TARGETS[abi][0]
-        environment = compiler_environment(abi, min_api=min_sdk, ndk_root=ndk)
+        environment = compiler_environment(abi, min_api=min_sdk, ndk_root=ndk, source_paths=source_paths)
         run(abi + "-jni", [
             "cargo", "build", "--locked", "--offline", "--release",
             "--manifest-path", manifest_path, "--target", triple, "-p", "emulebb-android",

@@ -5,6 +5,8 @@ import os
 import struct
 import hashlib
 import json
+import shlex
+from dataclasses import replace
 from io import BytesIO
 from types import SimpleNamespace
 
@@ -130,6 +132,53 @@ def test_android_compiler_uses_alternate_linux_toolchain_root(root_option):
 def test_android_compiler_rejects_ambiguous_or_relative_roots(roots):
     with pytest.raises(ValueError, match="either|absolute Linux path"):
         android.compiler_environment("arm64-v8a", **roots)
+
+
+def remapped_source_paths():
+    return android.AndroidSourcePaths(
+        source="/srv/fdroid checkout/rust",
+        miniupnp="/srv/fdroid checkout/rust/vendor/miniupnp",
+        pcpnatpmp="/srv/fdroid checkout/rust/vendor/pcpnatpmp",
+        cargo_home="/srv/fdroid checkout/cargo's cache",
+        cargo_target="/srv/fdroid checkout/rust/target",
+    )
+
+
+def test_android_compiler_remap_flags_use_canonical_roots_and_keep_the_linker_pages():
+    paths = remapped_source_paths()
+    ndk = "/srv/fdroid tools/ndk"
+    values = android.compiler_environment("armeabi-v7a", ndk_root=ndk, source_paths=paths)
+    flags = values["CARGO_ENCODED_RUSTFLAGS"].split("\x1f")
+    assert flags[:2] == ["-C", "link-arg=-Wl,-z,max-page-size=4096"]
+    assert "RUSTFLAGS" not in values
+    remaps = [flag.removeprefix("--remap-path-prefix=") for flag in flags[2:]]
+    version = android.tool_inputs()["assets"]["ndk"]["version"]
+    assert set(remaps) == {
+        f"{paths.source}=/source", f"{paths.miniupnp}=/native/miniupnp",
+        f"{paths.pcpnatpmp}=/native/pcpnatpmp", f"{paths.cargo_home}=/apk-cargo-home",
+        f"{paths.cargo_target}=/apk-cargo-target", f"{ndk}=/opt/android-tools/sdk/ndk/{version}",
+    }
+    assert remaps.index(f"{paths.source}=/source") < remaps.index(f"{paths.cargo_target}=/apk-cargo-target")
+    assert values["CC_SHELL_ESCAPED_FLAGS"] == "1"
+    for language in ("C", "CXX"):
+        assert shlex.split(values[f"{language}FLAGS_armv7_linux_androideabi"]) == [
+            f"-ffile-prefix-map={entry}" for entry in remaps
+        ]
+    default = android.compiler_environment("arm64-v8a", ndk_root=ndk)
+    assert default["RUSTFLAGS"] == "-C link-arg=-Wl,-z,max-page-size=16384"
+    assert "CARGO_ENCODED_RUSTFLAGS" not in default and "CC_SHELL_ESCAPED_FLAGS" not in default
+
+
+@pytest.mark.parametrize("source", ["/", "relative", "/tmp/a=b", "/tmp/a\x1fb", "/tmp/a\nb", "/tmp/../source"])
+def test_android_compiler_rejects_unsafe_normalization_roots(source):
+    with pytest.raises(ValueError, match="remap roots"):
+        android.compiler_environment("x86_64", source_paths=replace(remapped_source_paths(), source=source))
+
+
+def test_android_compiler_rejects_one_actual_root_for_two_canonical_roles():
+    paths = remapped_source_paths()
+    with pytest.raises(ValueError, match="distinct"):
+        android.compiler_environment("x86_64", source_paths=replace(paths, cargo_home=paths.source))
 
 
 def test_unsupported_android_abi_is_rejected():

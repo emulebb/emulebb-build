@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from emule_workspace import android_apk as apk
-from emule_workspace.android_validation import compiler_environment
+from emule_workspace.android_validation import AndroidSourcePaths, compiler_environment
 
 
 def test_readonly_apk_container_selects_installed_rust_toolchain_explicitly():
@@ -97,6 +97,8 @@ def test_apk_assembly_audits_each_jni_library_before_gradle(tmp_path, monkeypatc
                             "--target", triple, "-p", "emulebb-android"]
             linker = environment["CARGO_TARGET_" + triple.upper().replace("-", "_") + "_LINKER"]
             assert linker.startswith("/srv/fdroid/ndk/") and linker.endswith("28-clang")
+            flags = environment["CARGO_ENCODED_RUSTFLAGS"].split("\x1f")
+            assert "--remap-path-prefix=/srv/fdroid/source=/source" in flags
             assert not capture
             library = binary(abi)
             library.parent.mkdir(parents=True)
@@ -131,7 +133,10 @@ def test_apk_assembly_audits_each_jni_library_before_gradle(tmp_path, monkeypatc
                    native_dir=native, notices_dir=notices, build_root=build, output_root=tmp_path,
                    native_report=report, run=run, gradle=gradle, audit_runtime=runtime_audit,
                    execution_path=lambda path: "/build/" + path.relative_to(tmp_path).as_posix(),
-                   ndk_root="/srv/fdroid/ndk")
+                   ndk_root="/srv/fdroid/ndk", source_paths=AndroidSourcePaths(
+                       "/srv/fdroid/source", "/srv/fdroid/mini", "/srv/fdroid/pcp",
+                       "/srv/fdroid/cargo-home", "/build/target",
+                   ))
     expected = [(abi, stage) for abi in abis for stage in ("cargo", "elf", "exports", "runtime")]
     if missing_export:
         with pytest.raises(RuntimeError, match="does not export its application bridge"):

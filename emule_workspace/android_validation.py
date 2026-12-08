@@ -7,8 +7,10 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 import re
+import shlex
 import shutil
 import struct
 from uuid import uuid4
@@ -32,6 +34,37 @@ MIN_API = 28
 PAGE_SIZE = 16384
 SYSTEM_LIBRARIES = frozenset({"libc.so", "libm.so", "libdl.so", "liblog.so", "libandroid.so", "libz.so"})
 NDK_LLVM_PATH = "toolchains/llvm/prebuilt/linux-x86_64"
+
+
+@dataclass(frozen=True)
+class AndroidSourcePaths:
+    """Actual build roots for optional path normalization across Android builds."""
+    source: str | PurePosixPath
+    miniupnp: str | PurePosixPath
+    pcpnatpmp: str | PurePosixPath
+    cargo_home: str | PurePosixPath
+    cargo_target: str | PurePosixPath
+
+
+def _android_path_remaps(paths: AndroidSourcePaths, ndk: PurePosixPath, version: str) -> list[str]:
+    mapping = {}
+    for root, canonical in (
+        (paths.source, "/source"),
+        (paths.miniupnp, "/native/miniupnp"),
+        (paths.pcpnatpmp, "/native/pcpnatpmp"),
+        (paths.cargo_home, "/apk-cargo-home"),
+        (paths.cargo_target, "/apk-cargo-target"),
+        (ndk, str(_linux_ndk_root(version))),
+    ):
+        actual = PurePosixPath(root)
+        if (not actual.is_absolute() or len(actual.parts) < 2 or ".." in actual.parts
+                or any(character in str(actual) for character in "=\0\r\n\x1f")):
+            raise ValueError("Android remap roots must be absolute Linux subdirectories without flag separators")
+        if actual in mapping:
+            raise ValueError("Android remap roots must be distinct")
+        mapping[actual] = canonical
+    # WHY: rustc uses the last matching prefix. Nested actual roots must override their ancestors.
+    return [f"{root}={mapping[root]}" for root in sorted(mapping, key=lambda path: (len(path.parts), str(path)))]
 
 
 def needed_libraries(readelf: str) -> list[str]:
@@ -119,7 +152,7 @@ def _runtime_dependencies(docker, base: list[str], image: str, output: Path,
 
 def compiler_environment(
     abi: str, *, min_api: int = MIN_API, sdk_root: str | PurePosixPath | None = None,
-    ndk_root: str | PurePosixPath | None = None,
+    ndk_root: str | PurePosixPath | None = None, source_paths: AndroidSourcePaths | None = None,
 ) -> dict[str, str]:
     """Select API-specific NDK drivers in the container or an explicit Linux toolchain."""
     if min_api not in {MIN_API, 31} or abi not in ELF_TARGETS or (abi == X86_ABI and min_api != MIN_API):
@@ -132,10 +165,19 @@ def compiler_environment(
     compiler = ndk / NDK_LLVM_PATH / "bin"
     key = target.replace("-", "_")
     clang = str(compiler / f"{driver}{min_api}-clang")
-    return {f"CARGO_TARGET_{key.upper()}_LINKER": clang,
-            f"CC_{key}": clang, f"CXX_{key}": clang + "++",
-            f"AR_{key}": str(compiler / "llvm-ar"), f"RANLIB_{key}": str(compiler / "llvm-ranlib"),
-            "RUSTFLAGS": f"-C link-arg=-Wl,-z,max-page-size={page_size}"}
+    env = {f"CARGO_TARGET_{key.upper()}_LINKER": clang,
+           f"CC_{key}": clang, f"CXX_{key}": clang + "++",
+           f"AR_{key}": str(compiler / "llvm-ar"), f"RANLIB_{key}": str(compiler / "llvm-ranlib")}
+    link = f"link-arg=-Wl,-z,max-page-size={page_size}"
+    if source_paths is None:
+        env["RUSTFLAGS"] = f"-C {link}"
+    else:
+        remaps = _android_path_remaps(source_paths, ndk, version)
+        env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(["-C", link, *(f"--remap-path-prefix={entry}" for entry in remaps)])
+        # WHY: cc-rs otherwise splits C flags on spaces in the actual source paths.
+        cflags = shlex.join(f"-ffile-prefix-map={entry}" for entry in remaps)
+        env.update({f"CFLAGS_{key}": cflags, f"CXXFLAGS_{key}": cflags, "CC_SHELL_ESCAPED_FLAGS": "1"})
+    return env
 
 
 def audit_android_elf(binary: Path, abi: str, *, shared_library: bool = False) -> dict:
