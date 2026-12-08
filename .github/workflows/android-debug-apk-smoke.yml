@@ -112,6 +112,12 @@ jobs:
           sudo systemctl restart libvirtd
           "$FDROID_STOCK_VENV/bin/python" -B -c 'import fdroidserver.vmtools, libvirt, vagrant, yaml'
           export PATH="$FDROID_STOCK_VENV/bin:/usr/bin:/bin"
+          # Upstream checks traversal of each ancestor of its shared cache.
+          stock_runner_home=$(getent passwd "$(id -un)" | cut -d: -f6)
+          test -d "$stock_runner_home"
+          stock_runner_home_mode=$(stat -c '%a' -- "$stock_runner_home")
+          trap 'chmod "$stock_runner_home_mode" -- "$stock_runner_home"' EXIT
+          chmod a+X -- "$stock_runner_home"
           sg libvirt -c './makebuildserver --verbose'
           test -z "$(git status --porcelain --untracked-files=no)"
 
