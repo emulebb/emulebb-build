@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 from pathlib import Path
 
 import yaml
 
 from .android_apk import APK_PACKAGE_SCHEMA, APPLICATION_ID, MIN_SDK, UNIVERSAL_API28_ABIS, public_names
+from .android_fdroid import RECIPE_APK, SOURCE_LIBRARIES, recipe_inputs
+from .android_inputs import tool_inputs as android_tool_inputs
 from .android_validation import MIN_API, TARGETS
 from .image_security import _material_commits
 from .release import _sha256
@@ -20,6 +23,27 @@ class _FdroidMetadataDumper(yaml.SafeDumper):
 
     def increase_indent(self, flow=False, indentless=False):
         return super().increase_indent(flow, indentless=False)
+
+
+def _app_metadata() -> dict:
+    return {
+        "Categories": ["File Transfer"], "License": "GPL-2.0-only", "WebSite": PRODUCT_HOMEPAGE,
+        "Name": "eMuleBB",
+        "Summary": "Open-source eD2K and Kad file sharing with a browser interface",
+        "Description": (
+            "Run the eMuleBB Rust daemon on Android to find, download and share files over eD2K and Kad. "
+            "Start the daemon from the app, then use the WebUI in a browser to manage transfers and sharing.\n\n"
+            "The Android app provides a foreground service and a launcher for phones and Android TV. "
+            "It can use app-managed storage. On devices that grant all-files access, it can also use shared folders."
+        ),
+        "SourceCode": "https://github.com/emulebb/emulebb-rust", "IssueTracker": "https://github.com/emulebb/emulebb-rust/issues",
+        "RepoType": "git", "Repo": "https://github.com/emulebb/emulebb-rust.git",
+    }
+
+
+def _write_metadata(path: Path, metadata: dict) -> dict:
+    path.write_text(yaml.dump(metadata, Dumper=_FdroidMetadataDumper, sort_keys=False), encoding="utf-8", newline="\n")
+    return {"name": path.name, "sha256": _sha256(path)}
 
 
 def prepare_fdroid_candidate(output: Path, manifest: Path, version: str, *, manifest_sha256: str,
@@ -64,26 +88,13 @@ def prepare_fdroid_candidate(output: Path, manifest: Path, version: str, *, mani
     binary = f"{RELEASES}/download/rust-v{version}/{names['apk']}"
     folder = _candidate_directory(output, version, "fdroid")
     metadata_name = f"{APPLICATION_ID}.yml"
-    metadata = {
-        "Categories": ["File Transfer"], "License": "GPL-2.0-only", "WebSite": PRODUCT_HOMEPAGE,
-        "Name": "eMuleBB",
-        "Summary": "Open-source eD2K and Kad file sharing with a browser interface",
-        "Description": (
-            "Run the eMuleBB Rust daemon on Android to find, download and share files over eD2K and Kad. "
-            "Start the daemon from the app, then use the WebUI in a browser to manage transfers and sharing.\n\n"
-            "The Android app provides a foreground service and a launcher for phones and Android TV. "
-            "It can use app-managed storage. On devices that grant all-files access, it can also use shared folders."
-        ),
-        "SourceCode": "https://github.com/emulebb/emulebb-rust", "IssueTracker": "https://github.com/emulebb/emulebb-rust/issues",
-        "RepoType": "git", "Repo": "https://github.com/emulebb/emulebb-rust.git",
+    metadata = _app_metadata() | {
         "AllowedAPKSigningKeys": [signer_sha256],
         "Builds": [{"versionName": version, "versionCode": code, "commit": source["emulebbRust"], "subdir": "android",
                     "binary": binary, "disable": "Pending F-Droid source build and upstream signer reproduction"}],
         "AutoUpdateMode": "None", "UpdateCheckMode": "None",
     }
-    (folder / metadata_name).write_text(
-        yaml.dump(metadata, Dumper=_FdroidMetadataDumper, sort_keys=False), encoding="utf-8", newline="\n",
-    )
+    metadata_receipt = _write_metadata(folder / metadata_name, metadata)
     (folder / "candidate.json").write_text(json.dumps({
         "schema": "emulebb.android.fdroid-candidate/1", "status": "disabled-draft", "origin": "local-development",
         "publicationEligible": False,
@@ -92,7 +103,7 @@ def prepare_fdroid_candidate(output: Path, manifest: Path, version: str, *, mani
         "apk": {"name": names["apk"], "url": binary, "sha256": apk_sha256, "sizeBytes": size,
                 "localBytesVerified": apk is not None},
         "manifest": {"name": manifest.name, "sha256": manifest_sha256},
-        "metadata": {"name": metadata_name, "sha256": _sha256(folder / metadata_name)},
+        "metadata": metadata_receipt,
         "remainingChecks": [
             *([] if apk is not None else ["Verify the downloaded production APK against its pinned digest."]),
             "Review source dependencies and author the F-Droid build recipe using the pinned source and tools.",
@@ -102,3 +113,67 @@ def prepare_fdroid_candidate(output: Path, manifest: Path, version: str, *, mani
         ],
     }, indent=2) + "\n", encoding="utf-8", newline="\n")
     return folder
+
+
+def prepare_fdroid_source_recipe(
+    output: Path, source: Path, version: str, *, version_code: int, rust_sha: str, builder_sha: str,
+) -> Path:
+    """Stage a disabled buildserver recipe independently of any signed APK."""
+    pins, tools = recipe_inputs(source.resolve(strict=True), rust_sha, builder_sha, version, version_code)
+    folder = _candidate_directory(output, version, "fdroid-source-build")
+    metadata_dir, library_dir = folder / "metadata", folder / "srclibs"
+    metadata_dir.mkdir()
+    library_dir.mkdir()
+    libraries = {}
+    for library, (name, repo) in SOURCE_LIBRARIES.items():
+        libraries[library] = _write_metadata(
+            library_dir / f"{library}.yml",
+            {"RepoType": "git", "Repo": f"https://github.com/emulebb/{repo}.git"},
+        )
+    metadata = _write_metadata(metadata_dir / f"{APPLICATION_ID}.yml", _app_metadata() | {
+        "Builds": [{
+            "versionName": version, "versionCode": version_code, "commit": rust_sha, "subdir": "android",
+            "disable": "Unsigned buildserver rehearsal. Pending verified upstream signer reproduction.",
+            "srclibs": [f"{library}@{pins[name]}" for library, (name, _) in SOURCE_LIBRARIES.items()],
+            # WHY: fdroidserver adds these files before prebuild. Remove them
+            # so the native assembler can verify the tree and stage its SDK.
+            "prebuild": ["rm -f ../local.properties local.properties"],
+            "build": [
+                'PYTHONPATH="$$EmulebbBuild$$" "${FDROID_EMULEBB_PYTHON:-python3}" -B -m emule_workspace.android_fdroid'
+                f' --source .. --rust-sha "$$COMMIT$$" --builder-sha {builder_sha}'
+                ' --miniupnp "$$EmulebbMiniupnp$$" --pcpnatpmp "$$EmulebbLibpcpnatpmp$$"'
+                ' --version "$$VERSION$$" --version-code "$$VERCODE$$"'
+                ' --tool-cache "${FDROID_EMULEBB_ANDROID_CACHE:?Supply the verified Android archive cache}"'
+                ' --rust-toolchain "${FDROID_EMULEBB_RUST_TOOLCHAIN:?Supply the pinned Rust toolchain and Android target libraries}"'
+            ],
+            "output": RECIPE_APK,
+        }],
+        "AutoUpdateMode": "None", "UpdateCheckMode": "None",
+    })
+    (folder / "recipe.json").write_text(json.dumps({
+        "schema": "emulebb.android.fdroid-source-recipe/1", "status": "disabled-draft", "publicationEligible": False,
+        "applicationId": APPLICATION_ID, "version": version, "versionCode": version_code,
+        "sourceCommits": pins, "sourceLibraries": libraries, "metadata": metadata, "tools": tools,
+        "androidToolInputs": android_tool_inputs(),
+        "buildserverInputs": {
+            "FDROID_EMULEBB_PYTHON": "Pinned Python interpreter with Builder dependencies",
+            "FDROID_EMULEBB_ANDROID_CACHE": "Checksum-keyed cache staged by the maintained Android input downloader",
+            "FDROID_EMULEBB_RUST_TOOLCHAIN": "Exact rustup sysroot with the maintained Android targets installed",
+            "PATH": "Exact Node and npm versions from the selected source",
+        },
+    }, indent=2) + "\n", encoding="utf-8", newline="\n")
+    return folder
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Stage a disabled F-Droid source-build recipe for rehearsal.")
+    for path in ("output", "source"):
+        parser.add_argument(f"--{path}", type=Path, required=True)
+    for value in ("version", "rust-sha", "builder-sha"):
+        parser.add_argument(f"--{value}", required=True)
+    parser.add_argument("--version-code", type=int, required=True)
+    print(prepare_fdroid_source_recipe(**vars(parser.parse_args())))
+
+
+if __name__ == "__main__":
+    main()
