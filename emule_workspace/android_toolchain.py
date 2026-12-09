@@ -187,6 +187,17 @@ def _safe_visibility_recovery(value: object) -> dict:
     after = value.get("postRelaunchHierarchyOwner")
     if result == "controls-wait-failed" and isinstance(after, str) and after in ownership:
         safe["postRelaunchHierarchyOwner"] = after
+    fallback = value.get("focusedWindowFallback")
+    if result == "controls-wait-failed" and isinstance(fallback, dict):
+        selection = fallback.get("selection")
+        focus = fallback.get("defaultDisplayFocus")
+        if (isinstance(selection, str) and selection in {
+                "not-observed", "dump-unavailable", "dump-invalid", "display-missing", "display-ambiguous",
+                "focus-invalid", "focus-missing", "focus-ambiguous", "focus-not-application",
+                "hierarchy-invalid", "hierarchy-not-owned", "controls-missing", "controls-ambiguous",
+                "service-status-missing", "accepted",
+        } and isinstance(focus, str) and focus in {"owned", "other", "absent", "unavailable"}):
+            safe["focusedWindowFallback"] = {"selection": selection, "defaultDisplayFocus": focus}
     return safe
 
 
