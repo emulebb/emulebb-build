@@ -144,17 +144,24 @@ def test_nightly_requires_distribution_uses_and_checkout_to_advance_together():
         check_nightly(workflow)
 
 
-def test_nightly_forwards_verified_prepublication_mode():
+@pytest.mark.parametrize("scheduled", [False, True])
+def test_nightly_forwards_verified_prepublication_mode(scheduled):
+    explicit = "${{ inputs.publish }}"
+    automatic = "${{ github.event_name == 'schedule' || inputs.publish }}"
     package = {"uses": "./.github/workflows/release.yml", "needs": ["prepare", "verify-source"],
                "if": "${{ needs.verify-source.result == 'success' }}",
                "with": {"source_ref": "${{ needs.prepare.outputs.sha }}", "channel": "nightly",
-                        "publish": "${{ github.event_name == 'schedule' || inputs.publish }}",
+                        "publish": automatic if scheduled else explicit,
                         "rehearse_optional_distributions": "${{ inputs.rehearse_optional_distributions || false }}"}}
-    workflow = {"jobs": {"package": package}}
+    events = {"workflow_dispatch": {}}
+    if scheduled:
+        events["schedule"] = [{"cron": "17 2 * * *"}]
+    workflow = {"on": events, "jobs": {"package": package}}
     check_nightly(workflow, prepublication_distributions=True)
-    package["with"]["publish"] = True
-    with pytest.raises(RuntimeError, match="verified rehearsal and publication inputs"):
-        check_nightly(workflow, prepublication_distributions=True)
+    for invalid in (True, explicit if scheduled else automatic):
+        package["with"]["publish"] = invalid
+        with pytest.raises(RuntimeError, match="verified rehearsal and publication inputs"):
+            check_nightly(workflow, prepublication_distributions=True)
 
 
 def test_catalog_workflows_require_same_run_base_and_read_only_permissions():
@@ -364,6 +371,30 @@ def test_manual_loongarch_install_is_isolated_from_distribution_qualification():
     assert replay["if"] == "inputs.source_sha != ''"
     assert "--hosted-run" in replay["run"] and "--base-disk-sha256" in replay["run"]
     assert steps[-1]["with"]["path"] == "${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/evidence/"
+
+
+def test_openwrt_arm64_guest_waits_for_its_producer_and_keeps_retained_replay():
+    workflow = Path(__file__).resolve().parents[1] / ".github/workflows/rust-distribution-qualification.yml"
+    jobs = yaml.safe_load(workflow.read_text(encoding="utf-8"))["jobs"]
+    recipes = jobs["recipes"]
+    producer = jobs["openwrt-arm64-recipe"]
+    guest = jobs["openwrt-arm64-guest"]
+    assert '"lane":"openwrt-arm64"' not in recipes["strategy"]["matrix"]["include"]
+    assert producer["needs"] == "select-release"
+    assert producer["strategy"]["matrix"]["include"] == [
+        {"lane": "openwrt-arm64", "machine": "aarch64", "runner": "ubuntu-24.04",
+         "pattern": "*linux-arm64-musl.tar.zst*"},
+    ]
+    assert producer["steps"] is recipes["steps"]
+    assert "!inputs.openwrt_arm64_replay" in producer["if"] and "!inputs.arch_arm_only" in producer["if"]
+    assert guest["needs"] == ["select-release", "openwrt-arm64-recipe"]
+    assert "inputs.openwrt_arm64_replay || needs.openwrt-arm64-recipe.result == 'success'" in guest["if"]
+    download = next(step for step in guest["steps"] if step.get("with", {}).get("name") ==
+                    "openwrt-arm64-recipes-candidate")
+    assert download["if"] == "${{ !inputs.openwrt_arm64_replay }}"
+    retained = next(step for step in guest["steps"] if step.get("name") ==
+                    "Admit the exact retained ARM64 SDK artifact")
+    assert retained["if"] == "${{ inputs.openwrt_arm64_replay }}"
 
 
 def test_retained_loongarch_intake_is_main_only_and_keeps_media_signature_gates():

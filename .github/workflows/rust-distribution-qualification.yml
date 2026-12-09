@@ -986,10 +986,11 @@ jobs:
           if-no-files-found: warn
 
   openwrt-arm64-guest:
-    needs: [select-release, recipes]
+    needs: [select-release, openwrt-arm64-recipe]
     if: >-
       ${{ !inputs.chocolatey_only && !inputs.arch_arm_only && !cancelled() && !inputs.nas_only && needs.select-release.result == 'success' &&
-          (inputs.base_candidate_artifact_id == '' || needs.select-release.outputs.linux_input != '') }}
+          (inputs.base_candidate_artifact_id == '' || needs.select-release.outputs.linux_input != '') &&
+          (inputs.openwrt_arm64_replay || needs.openwrt-arm64-recipe.result == 'success') }}
     continue-on-error: ${{ inputs.builder_ref != '' }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 25
@@ -1158,7 +1159,6 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The official ARM64 SDK runs on an x86_64 host.
         include: >-
           ${{ fromJSON(inputs.arch_arm_only &&
           '[{"lane":"arch-arm","machine":"aarch64","runner":"ubuntu-24.04-arm","pattern":"*linux-arm64-musl.tar.zst*"}]' ||
@@ -1167,13 +1167,12 @@ jobs:
           {"lane":"arch-arm","machine":"aarch64","runner":"ubuntu-24.04-arm","pattern":"*linux-arm64-musl.tar.zst*"},
           {"lane":"alpine-x86_64","machine":"x86_64","runner":"ubuntu-24.04","pattern":"*linux-amd64-musl.tar.zst*"},
           {"lane":"alpine-aarch64","machine":"aarch64","runner":"ubuntu-24.04-arm","pattern":"*linux-arm64-musl.tar.zst*"},
-          {"lane":"openwrt","machine":"x86_64","runner":"ubuntu-24.04","pattern":"*linux-amd64-musl.tar.zst*"},
-          {"lane":"openwrt-arm64","machine":"aarch64","runner":"ubuntu-24.04","pattern":"*linux-arm64-musl.tar.zst*"}',
+          {"lane":"openwrt","machine":"x86_64","runner":"ubuntu-24.04","pattern":"*linux-amd64-musl.tar.zst*"}',
           inputs.base_candidate_artifact_id == '' &&
           ',{"lane":"fdroid","runner":"ubuntu-24.04"}' || '')) }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: ${{ matrix.lane == 'arch-arm' && 80 || matrix.lane == 'fdroid' && 25 || 40 }}
-    steps:
+    steps: &recipe-steps
       - *local-builder
       - *rust-builder
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
@@ -1893,6 +1892,26 @@ jobs:
           path: ${{ runner.temp }}/recipe-guest-reports/
           if-no-files-found: warn
 
+
+  openwrt-arm64-recipe:
+    # The ARM64 SDK runs on x64. The native guest can start as soon as this package is ready.
+    if: >-
+      ${{ !inputs.chocolatey_only && !inputs.arch_arm_only && !inputs.nas_only && !inputs.openwrt_arm64_replay &&
+          (inputs.base_candidate_artifact_id == '' || needs.select-release.outputs.linux_input != '') }}
+    needs: select-release
+    continue-on-error: ${{ inputs.builder_ref != '' }}
+    env:
+      RELEASE_VERSION: ${{ needs.select-release.outputs.version }}
+    strategy:
+      matrix:
+        include:
+          - lane: openwrt-arm64
+            machine: aarch64
+            runner: ubuntu-24.04
+            pattern: "*linux-arm64-musl.tar.zst*"
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    steps: *recipe-steps
 
   macos-universal2:
     if: >-

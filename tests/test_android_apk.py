@@ -4,12 +4,76 @@ import os
 import inspect
 import json
 from pathlib import Path
+import subprocess
 from types import SimpleNamespace
 
 import pytest
 
 from emule_workspace import android_apk as apk
 from emule_workspace.android_validation import AndroidSourcePaths, compiler_environment
+
+
+def _gradle_http_failure(status=429, repository="repo.maven.apache.org", method="GET"):
+    return (f"    > Could not {method} 'https://{repository}/maven2/sample/1/sample.pom'.\n"
+            f"       > Received status code {status} from server: Example\n")
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_kotlin_preflight_retries_only_failed_attempts_and_retains_each_log(tmp_path, monkeypatch, wrapped):
+    sleeps = []
+    monkeypatch.setattr(apk.time, "sleep", sleeps.append)
+    labels = []
+    first = _gradle_http_failure()
+    second = _gradle_http_failure(503, "dl.google.com", "HEAD")
+
+    def run(label):
+        labels.append(label)
+        failures = [first, second]
+        if len(labels) > len(failures):
+            (tmp_path / f"{label}.log").write_text("BUILD SUCCESSFUL", encoding="utf-8")
+            return
+        (tmp_path / f"{label}.log").write_text(failures[len(labels) - 1], encoding="utf-8")
+        failure = subprocess.CalledProcessError(1, ["gradle"])
+        if wrapped:
+            raise RuntimeError("Linux container check failed") from failure
+        raise failure
+
+    apk.run_kotlin_preflight(tmp_path, run)
+
+    assert labels == ["kotlin-preflight", "kotlin-preflight-attempt-2", "kotlin-preflight-attempt-3"]
+    assert sleeps == [15, 45]
+    assert [(tmp_path / f"{label}.log").read_text(encoding="utf-8") for label in labels] == [
+        first, second, "BUILD SUCCESSFUL",
+    ]
+
+
+@pytest.mark.parametrize("output,attempts", [
+    (_gradle_http_failure(502), 3),
+    (_gradle_http_failure(504), 3),
+    (_gradle_http_failure(401), 1),
+    (_gradle_http_failure(404), 1),
+    (_gradle_http_failure(repository="not-maven.example"), 1),
+    ("e: Compiler error\n" + _gradle_http_failure(), 1),
+    ("Dependency verification failed\n" + _gradle_http_failure(), 1),
+    (_gradle_http_failure() + _gradle_http_failure(403), 1),
+    ("Signing failed\n" + _gradle_http_failure(), 1),
+    ("Received status code 429 from server: Example\n", 1),
+])
+def test_kotlin_preflight_stops_on_permanent_failures_or_exhaustion(tmp_path, monkeypatch, output, attempts):
+    sleeps = []
+    monkeypatch.setattr(apk.time, "sleep", sleeps.append)
+    labels = []
+
+    def run(label):
+        labels.append(label)
+        (tmp_path / f"{label}.log").write_text(output, encoding="utf-8")
+        raise subprocess.CalledProcessError(1, ["gradle"])
+
+    with pytest.raises(subprocess.CalledProcessError):
+        apk.run_kotlin_preflight(tmp_path, run)
+
+    assert len(labels) == attempts
+    assert sleeps == [15, 45][:attempts - 1]
 
 
 def test_readonly_apk_container_selects_installed_rust_toolchain_explicitly():

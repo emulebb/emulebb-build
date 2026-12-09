@@ -464,12 +464,14 @@ def check_nightly(workflow: dict, *, prepublication_distributions: bool = False)
         if "distribution-candidates" in jobs:
             raise RuntimeError("Nightly must qualify distributions inside the release workflow")
         inputs = package["with"]
+        events = workflow.get("on", workflow.get(True, {}))
+        publication = ("${{ github.event_name == 'schedule' || inputs.publish }}"
+                       if "schedule" in events else "${{ inputs.publish }}")
         if (inputs.get("channel") != "nightly"
-                or inputs.get("publish") != "${{ github.event_name == 'schedule' || inputs.publish }}"
+                or inputs.get("publish") != publication
                 or inputs.get("rehearse_optional_distributions") != "${{ inputs.rehearse_optional_distributions || false }}"
                 or "needs.verify-source.result == 'success'" not in _condition(package)):
             raise RuntimeError("Nightly must forward verified rehearsal and publication inputs")
-        events = workflow.get("on", workflow.get(True, {}))
         dispatch_inputs = ((events.get("workflow_dispatch") or {}).get("inputs") or {})
         if ("require_phase3_ports" in dispatch_inputs or "require_phase3_ports" in inputs) and (
                 dispatch_inputs.get("require_phase3_ports", {}).get("type") != "boolean"

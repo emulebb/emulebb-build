@@ -677,6 +677,8 @@ def test_initial_visibility_recovery_keeps_only_closed_stage_bound_facts(tmp_pat
                "firstVisibility": {"resumed": "owned", "window": "present", "windowFocus": "other",
                                    "hierarchyOwner": "other", "process": "synthetic-private",
                                    "keyguard": ["synthetic-private"], "raw": "synthetic-private"},
+               "focusedWindowFallback": {"selection": "focus-not-application", "defaultDisplayFocus": "other",
+                                         "raw": "synthetic-private"},
                "postRelaunchHierarchyOwner": "empty", "raw": "synthetic-private"}
     (guest / "apk-lifecycle.json").write_text(json.dumps({"schema": "emulebb.android.apk-lifecycle/1",
         "failure": {"stage": stage, "code": "app-not-visible", "visibilityRecovery": {**summary, **changes}}}))
@@ -686,10 +688,25 @@ def test_initial_visibility_recovery_keeps_only_closed_stage_bound_facts(tmp_pat
     if allowed:
         assert actual == {"ran": True, "decision": "relaunch-owned-activity", "result": "controls-wait-failed",
                           "firstVisibility": {"resumed": "owned", "window": "present", "windowFocus": "other",
-                                              "hierarchyOwner": "other"}, "postRelaunchHierarchyOwner": "empty"}
+                                              "hierarchyOwner": "other"}, "postRelaunchHierarchyOwner": "empty",
+                          "focusedWindowFallback": {"selection": "focus-not-application", "defaultDisplayFocus": "other"}}
     else:
         assert actual is None
     assert "synthetic-private" not in json.dumps(report)
+
+
+@pytest.mark.parametrize("result, selection, focus", [
+    ("controls-wait-failed", "synthetic-private", "other"),
+    ("controls-wait-failed", ["synthetic-private"], "other"),
+    ("controls-wait-failed", "accepted", "synthetic-private"),
+    ("relaunch-failed", "accepted", "other"),
+])
+def test_focused_window_failure_projection_excludes_invalid_or_misplaced_facts(result, selection, focus):
+    recovery = subject._safe_visibility_recovery({
+        "ran": True, "decision": "relaunch-owned-activity", "result": result,
+        "focusedWindowFallback": {"selection": selection, "defaultDisplayFocus": focus},
+    })
+    assert recovery == {"ran": True, "decision": "relaunch-owned-activity", "result": result}
 
 
 @pytest.mark.parametrize("invalid", [False, True])

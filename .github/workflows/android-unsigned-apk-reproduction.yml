@@ -17,7 +17,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
-      APK_BUILDER_SHA: 341a5f6f69fd511d3b070df1eac7112ba6e637b8
+      QUALIFIED_APK_BUILDERS: >-
+        341a5f6f69fd511d3b070df1eac7112ba6e637b8
+        0c353498dabb1603f1b40505fcc8f75031b0f979
       APK_SIGNER_SHA256: 9edc742d7230a714a0149c20eb2afb235b8ad5237166090f10e7ac69e2bb359f
       EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
       EMULEBB_RUST_REPO: ${{ github.workspace }}/repos/emulebb-rust
@@ -95,7 +97,7 @@ jobs:
                        "miniupnp": "emulebbMiniupnp", "pcp": "emulebbLibpcpnatpmp"}
           pins = {name: record.get("source", {}).get(key, {}).get("commit", "") for name, key in materials.items()}
           if (any(re.fullmatch(r"[0-9a-f]{40}", value) is None for value in pins.values())
-                  or pins["rust"] != source or pins["builder"] != env["APK_BUILDER_SHA"]):
+                  or pins["rust"] != source or pins["builder"] not in env["QUALIFIED_APK_BUILDERS"].split()):
               raise SystemExit("This repeat requires a published APK from the qualified Builder pin")
           code = record.get("versionCode")
           if type(code) is not int or not 1 <= code <= 2_100_000_000:
