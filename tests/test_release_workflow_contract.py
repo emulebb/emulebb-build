@@ -144,17 +144,24 @@ def test_nightly_requires_distribution_uses_and_checkout_to_advance_together():
         check_nightly(workflow)
 
 
-def test_nightly_forwards_verified_prepublication_mode():
+@pytest.mark.parametrize("scheduled", [False, True])
+def test_nightly_forwards_verified_prepublication_mode(scheduled):
+    explicit = "${{ inputs.publish }}"
+    automatic = "${{ github.event_name == 'schedule' || inputs.publish }}"
     package = {"uses": "./.github/workflows/release.yml", "needs": ["prepare", "verify-source"],
                "if": "${{ needs.verify-source.result == 'success' }}",
                "with": {"source_ref": "${{ needs.prepare.outputs.sha }}", "channel": "nightly",
-                        "publish": "${{ github.event_name == 'schedule' || inputs.publish }}",
+                        "publish": automatic if scheduled else explicit,
                         "rehearse_optional_distributions": "${{ inputs.rehearse_optional_distributions || false }}"}}
-    workflow = {"jobs": {"package": package}}
+    events = {"workflow_dispatch": {}}
+    if scheduled:
+        events["schedule"] = [{"cron": "17 2 * * *"}]
+    workflow = {"on": events, "jobs": {"package": package}}
     check_nightly(workflow, prepublication_distributions=True)
-    package["with"]["publish"] = True
-    with pytest.raises(RuntimeError, match="verified rehearsal and publication inputs"):
-        check_nightly(workflow, prepublication_distributions=True)
+    for invalid in (True, explicit if scheduled else automatic):
+        package["with"]["publish"] = invalid
+        with pytest.raises(RuntimeError, match="verified rehearsal and publication inputs"):
+            check_nightly(workflow, prepublication_distributions=True)
 
 
 def test_catalog_workflows_require_same_run_base_and_read_only_permissions():
