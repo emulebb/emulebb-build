@@ -366,6 +366,30 @@ def test_manual_loongarch_install_is_isolated_from_distribution_qualification():
     assert steps[-1]["with"]["path"] == "${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/evidence/"
 
 
+def test_openwrt_arm64_guest_waits_for_its_producer_and_keeps_retained_replay():
+    workflow = Path(__file__).resolve().parents[1] / ".github/workflows/rust-distribution-qualification.yml"
+    jobs = yaml.safe_load(workflow.read_text(encoding="utf-8"))["jobs"]
+    recipes = jobs["recipes"]
+    producer = jobs["openwrt-arm64-recipe"]
+    guest = jobs["openwrt-arm64-guest"]
+    assert '"lane":"openwrt-arm64"' not in recipes["strategy"]["matrix"]["include"]
+    assert producer["needs"] == "select-release"
+    assert producer["strategy"]["matrix"]["include"] == [
+        {"lane": "openwrt-arm64", "machine": "aarch64", "runner": "ubuntu-24.04",
+         "pattern": "*linux-arm64-musl.tar.zst*"},
+    ]
+    assert producer["steps"] is recipes["steps"]
+    assert "!inputs.openwrt_arm64_replay" in producer["if"] and "!inputs.arch_arm_only" in producer["if"]
+    assert guest["needs"] == ["select-release", "openwrt-arm64-recipe"]
+    assert "inputs.openwrt_arm64_replay || needs.openwrt-arm64-recipe.result == 'success'" in guest["if"]
+    download = next(step for step in guest["steps"] if step.get("with", {}).get("name") ==
+                    "openwrt-arm64-recipes-candidate")
+    assert download["if"] == "${{ !inputs.openwrt_arm64_replay }}"
+    retained = next(step for step in guest["steps"] if step.get("name") ==
+                    "Admit the exact retained ARM64 SDK artifact")
+    assert retained["if"] == "${{ inputs.openwrt_arm64_replay }}"
+
+
 def test_retained_loongarch_intake_is_main_only_and_keeps_media_signature_gates():
     root = Path(__file__).resolve().parents[1] / ".github/workflows"
     intake = yaml.safe_load((root / "rust-loongarch-media-intake.yml").read_text(encoding="utf-8"))
