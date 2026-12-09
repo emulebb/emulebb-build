@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from uuid import uuid4
 
 from . import release
@@ -33,6 +34,48 @@ UNIVERSAL_API28_ABIS = (*TARGETS, ARMV7_ABI)
 TARGET_SDK = 37
 SIGNING_ENV = ("EMULEBB_ANDROID_KEYSTORE", "EMULEBB_ANDROID_KEY_ALIAS",
                "EMULEBB_ANDROID_KEYSTORE_PASSWORD", "EMULEBB_ANDROID_KEY_PASSWORD")
+MAVEN_REPOSITORIES = {"repo.maven.apache.org", "dl.google.com", "plugins.gradle.org"}
+TRANSIENT_MAVEN_STATUS = {"429", "502", "503", "504"}
+GRADLE_HTTP_FAILURE = re.compile(
+    r"^[\t >]*Could not (?:GET|HEAD) 'https://([^/\s']+)/[^'\r\n]+'\.[\t ]*\n"
+    r"[\t >]*Received status code ([0-9]{3}) from server:",
+    re.MULTILINE,
+)
+GRADLE_BUILD_FAILURE = re.compile(
+    r"^e: |\bCompilation error\b|\bDependency verification failed\b|\bchecksum mismatch\b|\bSigning failed\b",
+    re.MULTILINE | re.IGNORECASE,
+)
+
+
+def _transient_maven_failure(log: Path) -> bool:
+    try:
+        output = log.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    failures = GRADLE_HTTP_FAILURE.findall(output)
+    return bool(failures) and not GRADLE_BUILD_FAILURE.search(output) and all(
+        host in MAVEN_REPOSITORIES and status in TRANSIENT_MAVEN_STATUS for host, status in failures
+    )
+
+
+def run_kotlin_preflight(log_root: Path, run: Callable[[str], object]) -> None:
+    """Retry only Gradle repository failures, keeping one log per attempt."""
+    backoffs = (15, 45)
+    for index in range(len(backoffs) + 1):
+        label = "kotlin-preflight" if index == 0 else f"kotlin-preflight-attempt-{index + 1}"
+        try:
+            run(label)
+        except (RuntimeError, subprocess.CalledProcessError) as exc:
+            failure = exc if isinstance(exc, subprocess.CalledProcessError) else exc.__cause__
+            if (index == len(backoffs) or not isinstance(failure, subprocess.CalledProcessError)
+                    or not _transient_maven_failure(log_root / f"{label}.log")):
+                raise
+            # WHY: Gradle disables a repository for this invocation after a transient HTTP error.
+            delay = backoffs[index]
+            print(f"{label}: Maven repository temporarily unavailable. Retrying in {delay}s.", flush=True)
+            time.sleep(delay)
+        else:
+            return
 
 
 def gradle_plugin_version(rust: Path) -> str:
@@ -417,9 +460,9 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
                     "toolchainImage": image, "cargoTarget": "fresh", "cargoHome": "fresh",
                     "gradleUserHome": "fresh", "gradleBuildCache": "disabled",
                 }
-            def execute(label, command, *, extra=(), network="none", capture=False):
+            def execute(label, command, *, extra=(), network="none", capture=False, log_label=None):
                 result = run_owned_container(docker, [*base, *extra, "--network", network, image, *command],
-                    report_root / (label + ".log"), timeout=3600, capture=capture)
+                    report_root / ((log_label or label) + ".log"), timeout=3600, capture=capture)
                 report["checks"].append({"name": label, "status": "passed"})
                 return result
             native = scratch / "native"
@@ -448,7 +491,12 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
                         reproducibility_input=reproducibility_input or universal_api28, tv_development=tv_development,
                         universal_api28=universal_api28, x86_diagnostic=x86_diagnostic,
                     )
-                    execute(label, command, network="bridge")
+                    if label == "kotlin-preflight" and not author_gradle_verification:
+                        run_kotlin_preflight(report_root, lambda log_label: execute(
+                            label, command, network="bridge", log_label=log_label,
+                        ))
+                    else:
+                        execute(label, command, network="bridge")
                 finally:
                     metadata = project / "gradle/verification-metadata.xml"
                     if author_gradle_verification and metadata.is_file():

@@ -22,6 +22,7 @@ from .android_apk import (
     audit_badging,
     gradle_apk_command,
     prepare_apk_notices,
+    run_kotlin_preflight,
 )
 from .android_apk_notices import audit_packaged_notices, notice_inventory
 from .android_inputs import tool_inputs
@@ -158,13 +159,20 @@ def build_native_apk(
         return result
 
     def gradle(task, label):
-        run(label, gradle_apk_command(
+        command = gradle_apk_command(
             task, project_dir=str(stage), project_cache_dir=str(paths["home"] / "gradle-project-cache"),
             build_root=str(build_root), native_dir=str(paths["native"]), webui_dir=str(webui),
             notices_dir=str(paths["notices"]), runtime_inventory_dir=str(inventory),
             release_version=release_version, version_code=version_code, gradle_executable=str(tools / "gradle/bin/gradle"),
             reproducibility_input=True, universal_api28=True,
-        ))
+        )
+        if label == "kotlin-preflight":
+            run_kotlin_preflight(paths["logs"], lambda log_label: execute(
+                command, paths["logs"] / f"{log_label}.log",
+            ))
+            report["checks"].append(label)
+        else:
+            run(label, command)
 
     try:
         report["toolchain"] = _check_tools(source, tools, tool_cache, rust_toolchain, env)
