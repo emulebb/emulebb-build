@@ -162,17 +162,24 @@ jobs:
           base_sha="$(jq -er .baseSha256 "$pins")"
           snapshot="$(jq -er .snapshot "$pins")"
           fetch() {
+            local preferred="${4:-}"
             printf 'Fetching pinned IBM Z input %s\n' "${2##*/}"
-            # WHY: the snapshot server can return several transient 5xx responses.
-            # Give it bounded recovery time and verify the original bytes afterward.
-            curl --fail --silent --show-error --location --retry 6 --retry-max-time 180 \
-              --connect-timeout 25 --max-time 600 --output "$2" "$1"
+            # Ubuntu Ports serves current packages directly. Snapshot retains superseded bytes.
+            if [[ -z "$preferred" ]] || ! curl --fail --silent --show-error --location \
+              --retry 2 --retry-max-time 45 --connect-timeout 20 --max-time 120 \
+              --output "$2" "$preferred"; then
+              if [[ -n "$preferred" ]]; then
+                printf 'Using the pinned Ubuntu snapshot for %s\n' "${2##*/}"
+              fi
+              curl --fail --silent --show-error --location --retry 6 --retry-max-time 180 \
+                --connect-timeout 25 --max-time 600 --output "$2" "$1"
+            fi
             printf '%s  %s\n' "$3" "$2" | sha256sum -c -
           }
           fetch "$base" "$root/base.qcow2" "$base_sha"
           jq -er '.debs | to_entries[] | [.key, .value.path, .value.sha256] | @tsv' "$pins" |
             while IFS=$'\t' read -r name path sha; do
-              fetch "$snapshot$path" "$root/debs/$name" "$sha"
+              fetch "$snapshot$path" "$root/debs/$name" "$sha" "https://ports.ubuntu.com/ubuntu-ports/$path"
             done
           cp "$pins" "$root/evidence/ubuntu-inputs.json"
       - name: Seal and replay the exact same-attempt archive
