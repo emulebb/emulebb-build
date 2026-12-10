@@ -1365,14 +1365,16 @@ def _gnu_port_bundle(root: Path, context: CandidateContext, lane: str, files: se
     manifest = _regular_artifact(root, asset + ".manifest.json")
     metadata = _read(manifest)
     _hosted(metadata, context, asset)
-    _same(metadata.get("workflow"), context.workflow, f"{asset} producer workflow")
+    # An unrelated job rerun may advance assembly. The guest verifier must
+    # still be from the package's own attempt of this exact workflow run.
+    producer_workflow = metadata["workflow"]
     _fields(metadata, {"channel": "nightly", "platform": platform, "target": target, "libc": "gnu"}, asset)
     _validate_package(root, asset, platform, context.version, {**context.materials, "emulebbBuild": producer}, metadata)
     key = context.source
     proof_name = _distribution_smoke_name(context, lane, cpu)
     proof = _read(_regular_artifact(root, proof_name))
     _fields(proof, {
-        "schema": proof_schema, "status": "passed", "workflow": context.workflow,
+        "schema": proof_schema, "status": "passed", "workflow": producer_workflow,
         "target": cpu, "asset": asset, "sourceSha": key["emulebbRust"], "harnessSha": key["emulebbBuildTests"],
         "packageSha256": metadata["sha256"], "manifestSha256": _sha256(manifest),
         "sbomSha256": metadata["sbomSha256"], "publicationEligible": False,
