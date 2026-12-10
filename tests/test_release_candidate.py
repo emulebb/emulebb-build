@@ -826,8 +826,11 @@ def test_windows_x86_seal_admits_exact_native_proof_and_publishes_checksum_inven
 
 
 @pytest.mark.parametrize("lane", ["gnu-s390x", "gnu-loong64"])
-@pytest.mark.parametrize("fault", [None, "stale-attempt", "wrong-archive", "wrong-receipt-digest"])
-def test_gnu_port_seals_only_same_run_verified_bytes(windows_x86_seal_inputs, tmp_path, lane, fault):
+@pytest.mark.parametrize("producer_attempt,fault", [
+    ("2", None), ("1", None), ("2", "mismatched-attempt"), ("1", "other-run"), ("3", "future-attempt"),
+    ("2", "wrong-archive"), ("2", "wrong-receipt-digest"),
+])
+def test_gnu_port_seals_only_same_run_verified_bytes(windows_x86_seal_inputs, tmp_path, lane, producer_attempt, fault):
     core, base_manifest, _, _, _, options, context = windows_x86_seal_inputs
     cpu, target, schema = candidate._GNU_NIGHTLY_PORTS[lane]
     package = tmp_path / "gnu-package"
@@ -840,14 +843,17 @@ def test_gnu_port_seals_only_same_run_verified_bytes(windows_x86_seal_inputs, tm
     (package / sbom).write_text('{"spdxVersion":"SPDX-2.3"}', encoding="utf-8")
     package_sha, sbom_sha = _sha256(package / asset), _sha256(package / sbom)
     materials = {**context.materials, "emulebbBuild": options["validator_build_sha"]}
+    producer_workflow = {**context.workflow, "runAttempt": producer_attempt}
+    if fault == "other-run":
+        producer_workflow["runId"] = "999"
     manifest.write_text(json.dumps({
         "schema": "emulebb.rust.package/2", "package": "emulebb-rust", "version": VERSION, "origin": "github-actions",
-        "workflow": context.workflow, "sourceDirty": False, "platform": platform, "libc": "gnu", "target": target,
+        "workflow": producer_workflow, "sourceDirty": False, "platform": platform, "libc": "gnu", "target": target,
         "asset": asset, "sha256": package_sha, "sbom": sbom, "sbomSha256": sbom_sha, "channel": "nightly",
         "source": {name: {"commit": revision} for name, revision in materials.items()},
     }), encoding="utf-8")
     proof = tmp_path / "verified-guest.json"
-    workflow = {**context.workflow, "runAttempt": "1"} if fault == "stale-attempt" else context.workflow
+    workflow = {**producer_workflow, "runAttempt": "1"} if fault == "mismatched-attempt" else producer_workflow
     proof.write_text(json.dumps({
         "schema": schema, "status": "passed", "workflow": workflow, "asset": asset, "target": cpu,
         "sourceSha": context.source["emulebbRust"], "harnessSha": context.source["emulebbBuildTests"],
@@ -859,7 +865,7 @@ def test_gnu_port_seals_only_same_run_verified_bytes(windows_x86_seal_inputs, tm
     bundle = tmp_path / "incoming" / (candidate.DISTRIBUTION_ARTIFACT_PREFIX + lane)
     proof_sha = "d" * 64 if fault == "wrong-receipt-digest" else _sha256(proof)
     if fault:
-        with pytest.raises(RuntimeError, match="required release identity|verifier output digest"):
+        with pytest.raises(RuntimeError, match="required release identity|verifier output digest|after the bound assembly attempt"):
             candidate.write_qualified_gnu_port(bundle, core, package, proof, lane=lane, proof_sha256=proof_sha, **options)
         assert not bundle.exists()
         return
@@ -870,6 +876,7 @@ def test_gnu_port_seals_only_same_run_verified_bytes(windows_x86_seal_inputs, tm
     admitted, new_names = candidate._included_distributions(core, context)
     assert admitted[lane]["receipt"] == receipt.name and asset in new_names
     assert _sha256(core / asset) == package_sha
+    assert json.loads((core / manifest.name).read_bytes())["workflow"]["runAttempt"] == producer_attempt
     candidate._sums(core, "SHA256SUMS", (candidate.public_names(context) | new_names) - {"SHA256SUMS"})
 
 

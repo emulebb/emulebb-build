@@ -280,8 +280,6 @@ def check_workflow(workflow: dict, *, require_apk_admission: bool = False,
     x86_candidate = jobs.get(WINDOWS_X86_CANDIDATE_JOB)
     x86_producer = authorities.get(VALIDATOR[1])
     if x86_candidate is not None:
-        if split_oci:
-            x86_producer = x86_candidate.get("env", {}).get(PRODUCER[1])
         checkouts = {**checkouts, WINDOWS_X86_CANDIDATE_JOB: NATIVE}
         dependencies = {**dependencies, WINDOWS_X86_CANDIDATE_JOB: {"prepare", "verify-source"}}
         matrix = {"include": [{"os": "windows", "arch": "x86", "slug": "windows-x86", "runner": "windows-2025"}]}
