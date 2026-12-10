@@ -162,7 +162,11 @@ jobs:
           base_sha="$(jq -er .baseSha256 "$pins")"
           snapshot="$(jq -er .snapshot "$pins")"
           fetch() {
-            curl --fail --silent --show-error --location --retry 3 --max-time 600 --output "$2" "$1"
+            printf 'Fetching pinned IBM Z input %s\n' "${2##*/}"
+            # WHY: the snapshot server can return several transient 5xx responses.
+            # Give it bounded recovery time and verify the original bytes afterward.
+            curl --fail --silent --show-error --location --retry 6 --retry-max-time 180 \
+              --connect-timeout 25 --max-time 600 --output "$2" "$1"
             printf '%s  %s\n' "$3" "$2" | sha256sum -c -
           }
           fetch "$base" "$root/base.qcow2" "$base_sha"

@@ -429,6 +429,7 @@ jobs:
         working-directory: harness
         env:
           GH_TOKEN: ${{ github.token }}
+          EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
           EMULEBB_WORKSPACE_OUTPUT_ROOT: ${{ runner.temp }}/loongarch-readback
           SOURCE_SHA: ${{ inputs.source_sha }}
           RELEASE_VERSION: ${{ inputs.release_version }}

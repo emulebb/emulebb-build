@@ -420,6 +420,8 @@ def test_retained_loongarch_intake_is_main_only_and_keeps_media_signature_gates(
     assert 'if [[ -z "$MEDIA_ARTIFACT_ID" ]]; then' in signed["run"]
     assert 'gpgv --status-fd 1' in signed["run"] and "sha256sum -c -" in signed["run"]
     readback = next(step for step in worker["jobs"]["verify"]["steps"] if step.get("id") == "readback")
+    assert readback["env"]["EMULEBB_WORKSPACE_ROOT"] == "${{ github.workspace }}"
+    assert readback["env"]["EMULEBB_WORKSPACE_OUTPUT_ROOT"] == "${{ runner.temp }}/loongarch-readback"
     assert 'media_member = "retained-media.json"' in readback["run"] and "verify-loongarch-guest.py" in readback["run"]
 
 
