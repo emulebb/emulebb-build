@@ -5,6 +5,7 @@ import shlex
 import pytest
 import yaml
 
+from emule_workspace.release_candidate import _DISTRIBUTION_HARNESS
 from emule_workspace.release_workflow_contract import (
     APK_PREFLIGHT_ARGUMENTS, APK_PREFLIGHT_CHECKOUTS, CHECKOUTS, RELEASE_PREFLIGHT_CHECKOUTS, RELEASE_PREFLIGHT_COMMAND,
     RELEASE_BASE_INPUTS, REQUIRED_DEPENDENCIES, _check_distribution_jobs, check_nightly,
@@ -319,6 +320,16 @@ def test_retained_distributions_are_manual_and_arch_replay_is_a_single_guest():
     assert guest[True]["push"]["branches"] == ["main"]
 
     worker = yaml.safe_load((root / "rust-distribution-qualification.yml").read_text(encoding="utf-8"))
+    for lane, pin in {
+        "arch": "MUSL_RECIPE_HARNESS_SHA",
+        "arch-arm": "ARCH_ARM_HARNESS_SHA",
+        "alpine-x86_64": "MUSL_RECIPE_HARNESS_SHA",
+        "alpine-aarch64": "MUSL_RECIPE_HARNESS_SHA",
+        "macos-universal2": "MACOS_SMOKE_HARNESS_SHA",
+        "openwrt": "P2P_SMOKE_HARNESS_SHA",
+        "openwrt-arm64": "P2P_SMOKE_HARNESS_SHA",
+    }.items():
+        assert worker["env"][pin] == _DISTRIBUTION_HARNESS[lane], lane
     jobs = worker["jobs"]
     recipes = jobs["recipes"]
     lane_selector = recipes["strategy"]["matrix"]["include"]

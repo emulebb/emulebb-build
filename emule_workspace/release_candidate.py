@@ -80,7 +80,7 @@ _DISTRIBUTION_HARNESS = {
     "openwrt-arm64": "905eb395237430127ddb59e09189de3fdc93c88f",
     "macos-universal2": "c9b3f413a18780e62d0f385d23d39d08528e509b",
     **dict.fromkeys(_MUSL_RECIPE_DISTRIBUTIONS, _MUSL_RECIPE_HARNESS),
-    "arch-arm": "6f3a55575bba8bee3f14d0ae152d2ceeec9a92f1",
+    "arch-arm": "2fc08c88bf164da255a1e3fb6452d58c60882059",
 }
 _NEW_DISTRIBUTIONS = frozenset(_DISTRIBUTION_HARNESS)
 _MUSL_RECIPE_GUEST_IMAGES = {
