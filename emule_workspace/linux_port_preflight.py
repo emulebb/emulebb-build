@@ -139,6 +139,13 @@ def _locked_cargo_fetch(target: str) -> list[str]:
     return ["fetch", "--locked", "--target", target, "--target", "x86_64-unknown-linux-gnu"]
 
 
+def _cargo_registry_mount(docker: LinuxDocker, output: Path, user: str) -> str:
+    """Share the output-owned Cargo registry between preflight and packaging."""
+    registry = _safe_path(output, output / "cache/cargo-linux-registry" / user.replace(":", "-"))
+    registry.mkdir(parents=True, exist_ok=True)
+    return f"type=bind,source={docker.path(registry)},target=/usr/local/cargo/registry"
+
+
 def preflight_linux_port(layout, *, target: str, build_dependencies: bool, check_dependencies: bool = False) -> Path:
     """Record exact compiler and link diagnostics separately from runtime qualification."""
     port = PORTS[target]
@@ -188,14 +195,16 @@ def preflight_linux_port(layout, *, target: str, build_dependencies: bool, check
                 report.update(linkProbeSha256=_sha256(scratch / "abi-probe"), linkProbeMinimumGlibc=minimum_glibc)
                 if check_dependencies or build_dependencies:
                     names = target.replace("-", "_")
-                    mounts = ["--mount", output, "--mount", f"type=bind,source={docker.path(rust)},target=/rust,readonly"]
+                    registry = _cargo_registry_mount(docker, layout.output_root.resolve(), user)
+                    mounts = ["--mount", output, "--mount", registry,
+                              "--mount", f"type=bind,source={docker.path(rust)},target=/rust,readonly"]
                     for name in ("miniupnp", "pcpnatpmp"):
                         mounts.extend(("--mount", f"type=bind,source={docker.path(sources[name])},target=/native/{name},readonly"))
                     dependency_environment = [
                         "--env", f"CARGO_TARGET_{names.upper()}_LINKER={compiler}",
                         "--env", f"CC_{names}={compiler}", "--env", f"AR_{names}={port.gnu_triple}-ar",
                         "--env", "CARGO_PROFILE_TEST_DEBUG=0",
-                        "--env", "CARGO_HOME=/diagnostic/cargo-home", "--env", "HOME=/diagnostic",
+                        "--env", "HOME=/diagnostic",
                         "--env", "MINIUPNP_ROOT=/native/miniupnp", "--env", "PCPNATPMP_ROOT=/native/pcpnatpmp",
                     ]
                     container = ["--rm", "--user", user, *mounts, *environment, *dependency_environment,
@@ -264,8 +273,6 @@ def package_linux_port(layout, *, target: str, version: str, expected_source_sha
     with TemporaryDirectory(prefix=f"{port.asset_arch}-", dir=scratch_root) as directory, LinuxDocker() as docker:
         scratch = _safe_path(output, Path(directory))
         user = _builder_user(docker)
-        registry = _safe_path(output, output / "cache/cargo-linux-registry" / user.replace(":", "-"))
-        registry.mkdir(parents=True, exist_ok=True)
         command = [
             "--rm", "--platform", "linux/amd64", "--user", user, "--cpus", "2",
             "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
@@ -273,7 +280,7 @@ def package_linux_port(layout, *, target: str, version: str, expected_source_sha
             "--mount", f"type=bind,source={docker.path(miniupnp)},target=/native/miniupnp,readonly",
             "--mount", f"type=bind,source={docker.path(pcpnatpmp)},target=/native/pcpnatpmp,readonly",
             "--mount", f"type=bind,source={docker.path(scratch)},target=/port",
-            "--mount", f"type=bind,source={docker.path(registry)},target=/usr/local/cargo/registry",
+            "--mount", _cargo_registry_mount(docker, output, user),
             "--workdir", "/source", "--env", "HOME=/port", "--env", "LC_ALL=C",
             "--env", "MINIUPNP_ROOT=/native/miniupnp", "--env", "PCPNATPMP_ROOT=/native/pcpnatpmp",
             "--env", f"CARGO_TARGET_{target.upper().replace('-', '_')}_LINKER={port.gnu_triple}-gcc",
