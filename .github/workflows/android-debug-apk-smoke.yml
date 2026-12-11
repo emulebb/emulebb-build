@@ -89,7 +89,7 @@ jobs:
           test "$DEBUG_APK_REPLAY_REQUESTED" = false
           [[ "$RUST_SHA" =~ ^[0-9a-f]{40}$ ]]
           [[ "$RECIPE_BUILDER_SHA" =~ ^[0-9a-f]{40}$ ]]
-          [[ "$RELEASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-(beta|rc)\.[0-9]+)?\.nightly\.[0-9]{8}\.g[0-9a-f]{8}$ ]]
+          [[ "$RELEASE_VERSION" =~ ^[0-9][0-9a-z.-]+\.g[0-9a-f]{8}$ ]]
           test "${RELEASE_VERSION##*.g}" = "${RUST_SHA:0:8}"
           [[ "$VERSION_CODE" =~ ^[1-9][0-9]{0,9}$ ]]
           (( VERSION_CODE <= 2100000000 ))
@@ -123,6 +123,7 @@ jobs:
         env:
           RUST_SHA: ${{ inputs.rust_sha }}
           RELEASE_VERSION: ${{ inputs.stock_release_version }}
+          PYTHONPATH: ${{ github.workspace }}/repos/emulebb-build
         run: |
           import json
           import os
@@ -131,6 +132,8 @@ jobs:
           import re
           import subprocess
           import tomllib
+
+          from emule_workspace.rust_release_version import matches_rust_nightly
 
           def git(*args):
               return subprocess.check_output(["git", *args], text=True).strip()
@@ -145,7 +148,7 @@ jobs:
           versions["rust"] = tomllib.loads(Path("rust-toolchain.toml").read_text())["toolchain"]["channel"]
           base = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
           if (any(re.fullmatch(r"\d+\.\d+\.\d+", value) is None for value in versions.values())
-                  or not os.environ["RELEASE_VERSION"].startswith(base + ".nightly.")):
+                  or not matches_rust_nightly(os.environ["RELEASE_VERSION"], base=base, source=sha)):
               raise SystemExit("Stock F-Droid requires exact numeric pinned tools and a source release version")
           with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as outputs:
               for name, value in versions.items():

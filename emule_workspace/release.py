@@ -45,6 +45,12 @@ from .git import git_output, repo_branch, repo_head, repo_status_lines
 from .layout import AppVariant, WorkspaceLayout
 from .msbuild import env_override, invoke_msbuild_project
 from .python_runtime import download_verified
+from .rust_release_version import (
+    RUST_NIGHTLY_VERSION_PATTERN,
+    STABLE_VERSION_PATTERN,
+    matches_rust_nightly,
+    rust_nightly_version as rust_nightly_version,
+)
 
 PE_MACHINES = {"x64": 0x8664, "ARM64": 0xAA64, "x86": 0x014C}
 APPIMAGE_RUNTIME_CONFIG = Path(__file__).parent / "release_assets/appimage/type2-runtime.json"
@@ -81,12 +87,6 @@ RELEASE_THIRD_PARTY_COMPONENTS = (
     ("zlib", "Zlib"),
     ("Mbed TLS / TF-PSA-Crypto", "Apache-2.0 OR GPL-2.0-or-later"),
     ("nlohmann/json", "MIT"),
-)
-_NUMBERED_VERSION = r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}"
-STABLE_VERSION_PATTERN = re.compile(_NUMBERED_VERSION)
-RUST_NIGHTLY_VERSION_PATTERN = re.compile(
-    rf"(?:(?P<beta>{_NUMBERED_VERSION}-beta\.[0-9]+)\.|(?P<numbered>{_NUMBERED_VERSION})-)"
-    r"nightly\.(?P<date>[0-9]{8})\.g(?P<source>[0-9a-f]{7,40})"
 )
 RELEASE_VERSION_PATTERN = re.compile(r"\d+\.\d+\.\d+(?:-(?:(?:rc|beta)\.\d+|nightly\.\d{8}\.[0-9a-f]{7,40}))?")
 RELEASE_VERSION_FORMAT = (
@@ -1170,23 +1170,6 @@ def _assert_emulebb_rust_version_matches(rust_root: Path, release_version: str) 
         f"but Cargo.toml workspace.package.version is '{version}'. Nightly packages must use "
         "a source suffix derived from that Cargo version."
     )
-
-
-def matches_rust_nightly(version: str, *, base: str | None = None, source: str | None = None) -> bool:
-    """Check a Nightly version against the selected Cargo version and source, when supplied."""
-    match = RUST_NIGHTLY_VERSION_PATTERN.fullmatch(version)
-    return (match is not None
-            and (base is None or base == (match["beta"] or match["numbered"]))
-            and (source is None or source.startswith(match["source"])))
-
-
-def rust_nightly_version(base: str, date: str, source: str) -> str:
-    """Form the source-bound Nightly version for a numbered or beta Cargo version."""
-    separator = "-" if STABLE_VERSION_PATTERN.fullmatch(base) else "."
-    version = f"{base}{separator}nightly.{date}.g{source}"
-    if RUST_NIGHTLY_VERSION_PATTERN.fullmatch(version) is None:
-        raise ValueError("Rust Nightly identity requires a numbered or beta version, date and Git SHA")
-    return version
 
 
 def _emulebb_rust_workspace_version(rust_root: Path) -> str:

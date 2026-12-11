@@ -3,6 +3,8 @@
 from dataclasses import dataclass
 import json
 from pathlib import Path
+from platform import python_version
+import subprocess
 
 import pytest
 import yaml
@@ -15,6 +17,50 @@ from emule_workspace.release import _sha256
 
 VERSION = "0.1.0-beta.2.nightly.20261208.gaaaaaaa"
 SIGNER = "b" * 64
+
+
+@pytest.mark.parametrize(("base", "version"), [
+    ("0.1.0-beta.2", "0.1.0-beta.2.nightly.20261211.gabcdef10"),
+    ("0.1.0", "0.1.0-nightly.20261211.gabcdef10"),
+])
+def test_android_diagnostics_agree_on_source_bound_nightly_version(tmp_path, monkeypatch, base, version):
+    import yaml
+
+    def workflow_step(workflow, job, step_id):
+        path = Path(__file__).resolve().parents[1] / ".github/workflows" / workflow
+        steps = yaml.safe_load(path.read_text(encoding="utf-8"))["jobs"][job]["steps"]
+        step = next(step for step in steps if step.get("id") == step_id)
+        assert step["env"]["PYTHONPATH"] == "${{ github.workspace }}/repos/emulebb-build"
+        return step["run"]
+
+    source = "abcdef10" * 5
+    output = tmp_path / "outputs"
+    monkeypatch.setenv("RUST_SHA", source)
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    monkeypatch.setenv("PRODUCER", "native")
+    monkeypatch.setenv("RELEASE_VERSION", version)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "Cargo.toml").write_text(f'[workspace.package]\nversion = "{base}"\n', encoding="utf-8")
+    (tmp_path / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.98.1"\n', encoding="utf-8")
+    (tmp_path / "tools").mkdir()
+    (tmp_path / "tools/ci-toolchain.json").write_text(json.dumps({
+        "python": python_version(), "node": "26.13.0", "npm": "11.20.0",
+        "inputs": {"emulebb-miniupnp": "1" * 40, "emulebb-libpcpnatpmp": "2" * 40},
+    }), encoding="utf-8")
+    monkeypatch.setattr(subprocess, "check_output", lambda args, **_: {
+        ("git", "rev-parse", "HEAD"): source,
+        ("git", "show", "-s", "--format=%ct", source): "1796947200",
+    }.get(tuple(args), "--output-root"))
+
+    producer = workflow_step("reusable-android-native-unsigned.yml", "build", "source")
+    stock = workflow_step("android-debug-apk-smoke.yml", "stock-buildserver-probe", "stock_source")
+    exec(producer, {})
+    assert f"version={version}" in output.read_text(encoding="utf-8").splitlines()
+    exec(stock, {})
+
+    monkeypatch.setenv("RELEASE_VERSION", version.replace("abcdef10", "aaaaaaaa"))
+    with pytest.raises(SystemExit, match="source release version"):
+        exec(stock, {})
 
 
 @dataclass

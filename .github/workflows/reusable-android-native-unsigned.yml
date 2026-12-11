@@ -78,6 +78,7 @@ jobs:
         working-directory: repos/emulebb-rust
         env:
           PRODUCER: ${{ matrix.producer }}
+          PYTHONPATH: ${{ github.workspace }}/repos/emulebb-build
         shell: python
         run: |
           from datetime import datetime, UTC
@@ -89,6 +90,8 @@ jobs:
           import subprocess
           import sys
           import tomllib
+
+          from emule_workspace.rust_release_version import rust_nightly_version
 
           def git(*args):
               return subprocess.check_output(["git", *args], text=True).strip()
@@ -106,8 +109,6 @@ jobs:
           cargo = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))
           rust = tomllib.loads(Path("rust-toolchain.toml").read_text(encoding="utf-8"))
           base = cargo["workspace"]["package"]["version"]
-          if re.fullmatch(r"\d+\.\d+\.\d+(?:-(?:beta|rc)\.\d+)?", base) is None:
-              raise SystemExit("Unsupported Android diagnostic source version")
           # Derive the date from the commit so retries keep the same APK identity.
           date = datetime.fromtimestamp(int(git("show", "-s", "--format=%ct", sha)), UTC).strftime("%Y%m%d")
           versions = {
@@ -125,7 +126,7 @@ jobs:
           if any(re.fullmatch(r"[0-9a-f]{40}", value) is None for value in companions.values()):
               raise SystemExit("Android diagnostics require exact companion commits")
           with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
-              for name, value in (versions | companions | {"version": f"{base}.nightly.{date}.g{sha[:8]}"}).items():
+              for name, value in (versions | companions | {"version": rust_nightly_version(base, date, sha[:8])}).items():
                   print(f"{name}={value}", file=output)
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: matrix.producer == 'docker'
