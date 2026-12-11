@@ -1225,9 +1225,11 @@ def smoke_rust_android_debug_apk(*, workspace_options, layout, min_sdk: int, uni
 @click.option("--avd", help="Select a provisioned AVD from the isolated emulator home.")
 @click.option("--image", type=click.Choice(["min", "apk37", "x86-28"]), default="apk37")
 @click.option("--universal-tv", is_flag=True)
+@click.option("--schema-149-upgrade", is_flag=True, help="Exercise an upgrade on the owned Android 9 debug guest.")
 @_common_options
 def test_rust_android_debug_apk(*, workspace_options, layout, manifest: Path, sdk_root: Path | None,
-                               user_home: Path | None, avd: str | None, image: str, universal_tv: bool) -> None:
+                               user_home: Path | None, avd: str | None, image: str, universal_tv: bool,
+                               schema_149_upgrade: bool) -> None:
     """Boot a local Windows emulator and test a retained debug APK."""
     from uuid import uuid4
     from .android_debug_smoke import boot_and_smoke
@@ -1240,7 +1242,8 @@ def test_rust_android_debug_apk(*, workspace_options, layout, manifest: Path, sd
         report = output / "reports/android-debug-apk-smoke" / uuid4().hex / "smoke.json"
         print(boot_and_smoke(selected.tests_repo_root, output=output, sdk=sdk, user_home=emulator_home,
                              avd_home=emulator_home / "avd", manifest=manifest.absolute(), report=report,
-                             image=image, universal_tv=universal_tv, avd=avd))
+                             image=image, universal_tv=universal_tv, avd=avd,
+                             schema_149_upgrade=schema_149_upgrade))
 
     _locked("test-rust-android-debug-apk", smoke)(workspace_options=workspace_options, layout=layout)
 
