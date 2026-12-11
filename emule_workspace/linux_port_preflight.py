@@ -134,7 +134,12 @@ def _build_toolchain(docker: LinuxDocker, target: str, port: LinuxPort, image: s
     return docker.run("image", "inspect", "--format", "{{.Id}}", image, capture=True, timeout=30).stdout.strip()
 
 
-def preflight_linux_port(layout, *, target: str, build_dependencies: bool) -> Path:
+def _locked_cargo_fetch(target: str) -> list[str]:
+    """Include AMD64 build dependencies alongside the cross target."""
+    return ["fetch", "--locked", "--target", target, "--target", "x86_64-unknown-linux-gnu"]
+
+
+def preflight_linux_port(layout, *, target: str, build_dependencies: bool, check_dependencies: bool = False) -> Path:
     """Record exact compiler and link diagnostics separately from runtime qualification."""
     port = PORTS[target]
     rust = layout.emulebb_rust_repo_root.resolve()
@@ -181,7 +186,7 @@ def preflight_linux_port(layout, *, target: str, build_dependencies: bool) -> Pa
                                     scratch / "link.log", timeout=60)
                 minimum_glibc = _audit_probe((scratch / "elf.txt").read_text(encoding="ascii"), port)
                 report.update(linkProbeSha256=_sha256(scratch / "abi-probe"), linkProbeMinimumGlibc=minimum_glibc)
-                if build_dependencies:
+                if check_dependencies or build_dependencies:
                     names = target.replace("-", "_")
                     mounts = ["--mount", output, "--mount", f"type=bind,source={docker.path(rust)},target=/rust,readonly"]
                     for name in ("miniupnp", "pcpnatpmp"):
@@ -193,13 +198,22 @@ def preflight_linux_port(layout, *, target: str, build_dependencies: bool) -> Pa
                         "--env", "CARGO_HOME=/diagnostic/cargo-home", "--env", "HOME=/diagnostic",
                         "--env", "MINIUPNP_ROOT=/native/miniupnp", "--env", "PCPNATPMP_ROOT=/native/pcpnatpmp",
                     ]
-                    # Core links SQLite and AWS-LC TLS. Include both native NAT crates explicitly.
-                    run_owned_container(docker, ["--rm", "--user", user, *mounts, *environment, *dependency_environment,
-                                                 "--workdir", "/rust", image, "cargo", "+1.98.1", "test", "--locked", "--no-run",
-                                                 "--lib", "--jobs", "2", "--target", target, "--target-dir", "/diagnostic/target",
-                                                 "-p", "emulebb-core", "-p", "emulebb-miniupnpc", "-p", "emulebb-pcpnatpmp"],
-                                        scratch / "dependencies.log", timeout=900)
-                    report["dependenciesLinked"] = ["SQLite (bundled)", "AWS-LC TLS", "MiniUPnPc", "libpcpnatpmp"]
+                    container = ["--rm", "--user", user, *mounts, *environment, *dependency_environment,
+                                 "--workdir", "/rust", image, "cargo", "+1.98.1"]
+                    fetch = _locked_cargo_fetch(target)
+                    run_owned_container(docker, [*container, *fetch], scratch / "cargo-fetch.log", timeout=300)
+                    run_owned_container(docker, ["--network", "none", *container, *fetch, "--offline"],
+                                        scratch / "cargo-fetch-offline.log", timeout=60)
+                    report["lockedCargoTargets"] = [target, "x86_64-unknown-linux-gnu"]
+                    if build_dependencies:
+                        # Core links SQLite and AWS-LC TLS. Include both native NAT crates explicitly.
+                        run_owned_container(
+                            docker, ["--network", "none", *container, "test", "--offline", "--locked", "--no-run",
+                                     "--lib", "--jobs", "2", "--target", target, "--target-dir", "/diagnostic/target",
+                                     "-p", "emulebb-core", "-p", "emulebb-miniupnpc", "-p", "emulebb-pcpnatpmp"],
+                            scratch / "dependencies.log", timeout=900,
+                        )
+                        report["dependenciesLinked"] = ["SQLite (bundled)", "AWS-LC TLS", "MiniUPnPc", "libpcpnatpmp"]
             finally:
                 subprocess.run([*docker.prefix, "docker", "image", "rm", image], capture_output=True, timeout=60)
         if source_state() != identity or _sha256(rust / "Cargo.lock") != report["cargoLockSha256"]:
@@ -275,8 +289,7 @@ def package_linux_port(layout, *, target: str, version: str, expected_source_sha
             cargo = [image, "cargo", "+1.98.1"]
             # WHY: Target-only fetch misses host-only build dependencies. Fill the
             # AMD64 host cache here so the cross build can stay offline.
-            run_owned_container(docker, [*command, *cargo, "fetch", "--locked", "--target", target,
-                                         "--target", "x86_64-unknown-linux-gnu"],
+            run_owned_container(docker, [*command, *cargo, *_locked_cargo_fetch(target)],
                                 report / "cargo-fetch.log", timeout=900)
             run_owned_container(
                 docker, ["--network", "none", *command, *cargo, "build", "--offline", "--locked",

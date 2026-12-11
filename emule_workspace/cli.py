@@ -2923,14 +2923,17 @@ def smoke_emulebb_rust_linux(*, archive: Path, libc: str, architecture: str, exp
 @main.command("preflight-rust-linux-port")
 @_common_options
 @click.option("--target", type=click.Choice(tuple(GNU_LINUX_PORTS)), required=True)
+@click.option("--check-dependencies", is_flag=True, help="Verify the locked host and target Cargo inputs offline.")
 @click.option("--build-dependencies", is_flag=True, help="Also compile and link SQLite, TLS and NAT dependencies.")
-def preflight_rust_linux_port(*, target: str, build_dependencies: bool, workspace_options: WorkspaceOptions, layout) -> None:
+def preflight_rust_linux_port(*, target: str, check_dependencies: bool, build_dependencies: bool,
+                             workspace_options: WorkspaceOptions, layout) -> None:
     """Probe the exact Rust target and Debian cross-linker without producing a release package."""
     from .linux_port_preflight import preflight_linux_port
 
     try:
         path = _locked("preflight Rust Linux port", lambda **kwargs: preflight_linux_port(
-            kwargs["layout"], target=target, build_dependencies=build_dependencies,
+            kwargs["layout"], target=target, check_dependencies=check_dependencies,
+            build_dependencies=build_dependencies,
         ))(workspace_options=workspace_options, layout=layout)
         click.echo(path)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:

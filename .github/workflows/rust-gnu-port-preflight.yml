@@ -1,0 +1,60 @@
+name: GNU port preflight
+
+on:
+  workflow_dispatch:
+    inputs:
+      port:
+        description: Prepare inputs for one GNU guest
+        type: choice
+        options: [ibm-z, loongarch64]
+        required: true
+      loongarch_harness_sha:
+        description: Exact Build Tests commit for the LoongArch64 readiness check
+        type: string
+      loongarch_iso_sha256:
+        description: Independently selected signed Debian ISO SHA-256
+        type: string
+      loongarch_checksums_sha256:
+        description: Independently selected signed checksum list SHA-256
+        type: string
+      loongarch_media_run_id:
+        description: Optional Builder media intake workflow run ID
+        type: string
+      loongarch_media_artifact_id:
+        description: Optional Builder media intake artifact ID
+        type: string
+      loongarch_media_artifact_digest:
+        description: Optional SHA-256 of the retained intake artifact ZIP
+        type: string
+      loongarch_source_sha:
+        description: Supply the selected Rust SHA to also prepare the offline replay tools
+        type: string
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  ibm-z:
+    if: inputs.port == 'ibm-z'
+    uses: ./.github/workflows/rust-ibm-z-diagnostic.yml
+    with:
+      source_sha: ''
+      release_version: ''
+      exclusive: true
+      preflight_only: true
+
+  loongarch64:
+    if: inputs.port == 'loongarch64'
+    uses: ./.github/workflows/rust-loongarch-install.yml
+    with:
+      source_sha: ${{ inputs.loongarch_source_sha }}
+      release_version: ''
+      harness_sha: ${{ inputs.loongarch_harness_sha }}
+      iso_sha256: ${{ inputs.loongarch_iso_sha256 }}
+      checksums_sha256: ${{ inputs.loongarch_checksums_sha256 }}
+      media_run_id: ${{ inputs.loongarch_media_run_id }}
+      media_artifact_id: ${{ inputs.loongarch_media_artifact_id }}
+      media_artifact_digest: ${{ inputs.loongarch_media_artifact_digest }}
+      exclusive: true
+      preflight_only: true

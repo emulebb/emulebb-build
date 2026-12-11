@@ -146,7 +146,11 @@ jobs:
           if os.environ["GITHUB_REPOSITORY"] == "emulebb/emulebb-build":
               ancestry = ["git", "merge-base", "--is-ancestor", source]
               if subprocess.run([*ancestry, "HEAD"], capture_output=True).returncode != 0:
-                  subprocess.run(["git", "fetch", "--no-tags", "origin", "refs/heads/feature/distribution-phase-3"], check=True)
+                  branch_ref = os.environ["GITHUB_REF"]
+                  if not branch_ref.startswith("refs/heads/"):
+                      raise SystemExit("Select a Builder topic branch for cross-repository diagnostics")
+                  subprocess.run(["git", "check-ref-format", branch_ref], check=True)
+                  subprocess.run(["git", "fetch", "--no-tags", "origin", branch_ref], check=True)
                   subprocess.run([*ancestry, "FETCH_HEAD"], check=True)
               subprocess.run(["git", "checkout", "--detach", "--quiet", source], check=True)
           if subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip() != source:

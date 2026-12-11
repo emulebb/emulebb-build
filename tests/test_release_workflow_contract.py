@@ -373,8 +373,17 @@ def test_manual_loongarch_install_is_isolated_from_distribution_qualification():
             assert f"inputs.{name} == ''" in jobs[job]["if"]
     assert worker["permissions"] == {"actions": "read", "contents": "read"}
     assert worker["jobs"]["package"]["with"]["target"] == "loongarch64-unknown-linux-gnu"
+    assert "!inputs.preflight_only" in worker["jobs"]["package"]["if"]
+    media = worker["jobs"]["media"]
+    assert "needs" not in media
+    assert worker["jobs"]["install"]["needs"] == ["media", "package"]
+    assert "needs.media.result == 'success'" in worker["jobs"]["install"]["if"]
+    assert "!inputs.preflight_only" in worker["jobs"]["install"]["if"]
     steps = worker["jobs"]["install"]["steps"]
-    stage = next(step for step in steps if step.get("name") == "Fetch the selected signed Debian media and pinned firmware")
+    stage = next(step for step in media["steps"] if step.get("name") == "Fetch the selected signed Debian media and pinned firmware")
+    restore = next(step for step in steps if step.get("name") == "Restore verified LoongArch media and tools")
+    assert restore["with"]["artifact-ids"] == "${{ needs.media.outputs.artifact_id }}"
+    assert restore["with"]["digest-mismatch"] == "error"
     install = next(step for step in steps if step.get("name") == "Install Debian offline and boot the installed UEFI disk")
     assert "--iso \"$iso\" \"$ISO_SHA256\"" in stage["run"]
     assert "--media-receipt \"$receipt\" \"$receipt_sha\"" in install["run"]
@@ -422,7 +431,7 @@ def test_retained_loongarch_intake_is_main_only_and_keeps_media_signature_gates(
     assert upload["with"]["path"].splitlines() == ["${{ env.LOONGARCH_MEDIA_ROOT }}/" + name for name in (
         "debian-testing-loong64-netinst.iso", "SHA256SUMS", "SHA256SUMS.sign",
     )]
-    steps = worker["jobs"]["install"]["steps"]
+    steps = worker["jobs"]["media"]["steps"]
     retained = next(step for step in steps if step.get("name") == "Verify and retrieve the selected retained Builder media")
     signed = next(step for step in steps if step.get("name") == "Fetch the selected signed Debian media and pinned firmware")
     assert worker[True]["workflow_call"]["secrets"] == {"retained_media_read_token": {"required": False}}
@@ -434,6 +443,28 @@ def test_retained_loongarch_intake_is_main_only_and_keeps_media_signature_gates(
     assert readback["env"]["EMULEBB_WORKSPACE_ROOT"] == "${{ github.workspace }}"
     assert readback["env"]["EMULEBB_WORKSPACE_OUTPUT_ROOT"] == "${{ runner.temp }}/loongarch-readback"
     assert 'media_member = "retained-media.json"' in readback["run"] and "verify-loongarch-guest.py" in readback["run"]
+
+
+def test_gnu_readiness_dispatch_keeps_media_and_package_independent():
+    root = Path(__file__).resolve().parents[1] / ".github/workflows"
+    preflight = yaml.safe_load((root / "rust-gnu-port-preflight.yml").read_text(encoding="utf-8"))
+    assert preflight["permissions"] == {"actions": "read", "contents": "read"}
+    assert preflight[True]["workflow_dispatch"]["inputs"]["port"]["options"] == ["ibm-z", "loongarch64"]
+    for port, workflow in (("ibm-z", "rust-ibm-z-diagnostic.yml"), ("loongarch64", "rust-loongarch-install.yml")):
+        call = preflight["jobs"][port]
+        assert call["if"] == f"inputs.port == '{port}'"
+        assert call["uses"] == f"./.github/workflows/{workflow}"
+        assert call["with"]["preflight_only"] is True
+        jobs = yaml.safe_load((root / workflow).read_text(encoding="utf-8"))["jobs"]
+        assert "needs" not in jobs["media"] and "needs" not in jobs["package"]
+        assert "!inputs.preflight_only" in jobs["package"]["if"]
+    ibm_z = yaml.safe_load((root / "rust-ibm-z-diagnostic.yml").read_text(encoding="utf-8"))["jobs"]
+    assert ibm_z["guest"]["needs"] == ["media", "package"]
+    prepare = next(step for step in ibm_z["media"]["steps"] if step.get("name") == "Probe QEMU and fetch hash-pinned IBM Z media")
+    assert "emule_workspace.ibm_z_media" in prepare["run"]
+    restore = next(step for step in ibm_z["guest"]["steps"] if step.get("name") == "Restore verified IBM Z media")
+    assert restore["with"]["artifact-ids"] == "${{ needs.media.outputs.artifact_id }}"
+    assert restore["with"]["digest-mismatch"] == "error"
 
 
 def test_manual_chocolatey_qualification_reuses_one_catalog_on_both_native_runners():

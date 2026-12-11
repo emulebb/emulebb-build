@@ -26,6 +26,10 @@ on:
         description: The caller selected no other distribution mode
         type: boolean
         required: true
+      preflight_only:
+        description: Validate the selected media and tools without packaging or starting QEMU
+        type: boolean
+        default: false
       builder_sha:
         type: string
         default: ''
@@ -69,7 +73,7 @@ permissions:
 
 jobs:
   package:
-    if: inputs.source_sha != ''
+    if: inputs.source_sha != '' && !inputs.preflight_only
     uses: ./.github/workflows/rust-gnu-port-diagnostic-package.yml
     with:
       source_sha: ${{ inputs.source_sha }}
@@ -78,25 +82,21 @@ jobs:
       exclusive: ${{ inputs.exclusive }}
       builder_sha: ${{ inputs.builder_sha }}
       harness_sha: ${{ github.repository == 'emulebb/emulebb-rust' && inputs.harness_sha || '' }}
-  install:
-    needs: package
+  media:
+    name: Prepare signed LoongArch media and tools
     if: >-
-      ${{ !cancelled() &&
-          ((github.repository == 'emulebb/emulebb-build' && github.event_name == 'workflow_dispatch' && inputs.exclusive &&
-            ((inputs.source_sha == '' && needs.package.result == 'skipped') || needs.package.result == 'success')) ||
-           (github.repository == 'emulebb/emulebb-rust' && needs.package.result == 'success')) }}
+      ${{ (github.repository == 'emulebb/emulebb-build' && github.event_name == 'workflow_dispatch' && inputs.exclusive) ||
+          (github.repository == 'emulebb/emulebb-rust' && inputs.source_sha != '') }}
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ inputs.source_sha != '' && 210 || 110 }}
+    timeout-minutes: 30
     container:
       image: docker.io/library/debian@sha256:ab3b3c8c5159eebfca4376430132d53c4d425f869c765ecbe47177a030da575d
     defaults:
       run:
         shell: bash
     outputs:
-      artifact_id: ${{ steps.evidence.outputs.artifact-id }}
-      artifact_digest: ${{ steps.evidence.outputs.artifact-digest }}
-      base_sha: ${{ steps.install.outputs.base_sha }}
-    env:
+      artifact_id: ${{ steps.prepared.outputs.artifact-id }}
+    env: &loongarch_environment
       HARNESS_SHA: ${{ inputs.harness_sha }}
       ISO_SHA256: ${{ inputs.iso_sha256 }}
       CHECKSUMS_SHA256: ${{ inputs.checksums_sha256 }}
@@ -109,11 +109,15 @@ jobs:
       EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
       OPENAPI_PATH: docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml
     steps:
-      - name: Install the Debian x64 host tools
+      - &loongarch_host_setup
+        name: Install the Debian x64 host tools
         run: |
           set -euo pipefail
           [[ "$HARNESS_SHA" =~ ^[0-9a-f]{40}$ ]]
           [[ "$ISO_SHA256" =~ ^[0-9a-f]{64}$ && "$CHECKSUMS_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          if [[ -n "$SOURCE_SHA" ]]; then
+            [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          fi
           if [[ -n "$MEDIA_RUN_ID$MEDIA_ARTIFACT_ID$MEDIA_ARTIFACT_DIGEST" ]]; then
             [[ "$MEDIA_RUN_ID" =~ ^[1-9][0-9]*$ && "$MEDIA_ARTIFACT_ID" =~ ^[1-9][0-9]*$ && "$MEDIA_ARTIFACT_DIGEST" =~ ^[0-9a-f]{64}$ ]]
           fi
@@ -139,7 +143,8 @@ jobs:
             > "$EMULEBB_WORKSPACE_OUTPUT_ROOT/requirements.txt"
           "$EMULEBB_WORKSPACE_OUTPUT_ROOT/python/bin/python" -m pip install --require-hashes --no-deps \
             -r "$EMULEBB_WORKSPACE_OUTPUT_ROOT/requirements.txt"
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &loongarch_harness_checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: emulebb/emulebb-build-tests
           ref: ${{ inputs.harness_sha }}
@@ -247,7 +252,7 @@ jobs:
           done
           "$root/python/bin/python" -B "$GITHUB_WORKSPACE/harness/scripts/verify-loongarch-linux-tools.py" \
             --firmware "$inputs/edk2-loongarch64-code.fd" --firmware-vars "$inputs/edk2-loongarch64-vars.fd" \
-            --receipt "$root/evidence/qemu-tools.json"
+            --receipt "$root/evidence/qemu-tools-preflight.json"
           if [[ -z "$MEDIA_ARTIFACT_ID" ]]; then
             fetch "$base/$iso" "$iso" 1073741824
           fi
@@ -257,6 +262,103 @@ jobs:
             --iso "$iso" "$ISO_SHA256" --checksums SHA256SUMS "$CHECKSUMS_SHA256" \
             --signature SHA256SUMS.sign "$(digest SHA256SUMS.sign)" --keyring testing-cd.gpg "$(digest testing-cd.gpg)" \
             --output "$root/installer" --receipt "$root/evidence/installer-media.json"
+      - name: Seal the exact signed Debian guest tools
+        if: inputs.source_sha != ''
+        working-directory: harness
+        run: |
+          set -euo pipefail
+          root="$EMULEBB_WORKSPACE_OUTPUT_ROOT"
+          pins=manifests/loongarch-offline-tools.json
+          snapshot="$(jq -er .snapshot "$pins")"
+          inrelease="$root/forky-InRelease"
+          index="$root/forky-loong64-Packages.xz"
+          plan="$root/evidence/tools-plan.json"
+          fetch() {
+            curl --fail --silent --show-error --location --retry 3 --max-time 600 --max-filesize "$3" --output "$2" "$1"
+          }
+          fetch "${snapshot}dists/forky/InRelease" "$inrelease" 1048576
+          fetch "${snapshot}dists/forky/main/binary-loong64/Packages.xz" "$index" "$(jq -er .indexBytes "$pins")"
+          args=(
+            --inrelease "$inrelease" "$(jq -er .inReleaseSha256 "$pins")"
+            --index "$index" "$(jq -er .indexSha256 "$pins")"
+            --keyring /usr/share/keyrings/debian-archive-keyring.pgp "$(jq -er .keyringSha256 "$pins")"
+          )
+          python="$root/python/bin/python"
+          "$python" -B scripts/prepare-loongarch-tools-media.py "${args[@]}" --plan "$plan"
+          mkdir "$root/debs"
+          jq -er '.packages[] | [.filename, .url, .sha256, .bytes] | @tsv' "$plan" |
+            while IFS=$'\t' read -r filename url checksum bytes; do
+              [[ "$filename" =~ ^[A-Za-z0-9_.+~%-]+\.deb$ && "$checksum" =~ ^[0-9a-f]{64}$ && "$bytes" =~ ^[1-9][0-9]*$ ]]
+              [[ "$url" == "$snapshot"* ]]
+              destination="$root/debs/$filename"
+              fetch "$url" "$destination" "$bytes"
+              test "$(stat -c %s "$destination")" -eq "$bytes"
+              printf '%s  %s\n' "$checksum" "$destination" | sha256sum -c -
+            done
+          "$python" -B scripts/prepare-loongarch-tools-media.py "${args[@]}" \
+            --debs "$root/debs" --output "$root/tools.iso" --receipt "$root/evidence/tools-media.json"
+      - name: Transfer the verified LoongArch installer and tool inputs
+        id: prepared
+        if: ${{ !inputs.preflight_only }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: loongarch-prepared-media-${{ github.run_attempt }}
+          path: |
+            ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/inputs/debian-testing-loong64-netinst.iso
+            ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/inputs/edk2-loongarch64-code.fd
+            ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/inputs/edk2-loongarch64-vars.fd
+            ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/installer/
+            ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/evidence/
+            ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/tools.iso
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
+      - name: Retain LoongArch media readiness receipts
+        if: ${{ !cancelled() && (inputs.preflight_only || failure()) && env.EMULEBB_WORKSPACE_OUTPUT_ROOT != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: loongarch-media-readiness-${{ github.run_attempt }}
+          path: ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/evidence/
+          if-no-files-found: ignore
+          retention-days: 7
+  install:
+    needs: [media, package]
+    if: >-
+      ${{ !cancelled() && !inputs.preflight_only && needs.media.result == 'success' &&
+          ((github.repository == 'emulebb/emulebb-build' && github.event_name == 'workflow_dispatch' && inputs.exclusive &&
+            ((inputs.source_sha == '' && needs.package.result == 'skipped') || needs.package.result == 'success')) ||
+           (github.repository == 'emulebb/emulebb-rust' && needs.package.result == 'success')) }}
+    name: Install and replay the LoongArch guest
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ inputs.source_sha != '' && 210 || 110 }}
+    container:
+      image: docker.io/library/debian@sha256:ab3b3c8c5159eebfca4376430132d53c4d425f869c765ecbe47177a030da575d
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      artifact_id: ${{ steps.evidence.outputs.artifact-id }}
+      artifact_digest: ${{ steps.evidence.outputs.artifact-digest }}
+      base_sha: ${{ steps.install.outputs.base_sha }}
+    env: *loongarch_environment
+    steps:
+      - *loongarch_host_setup
+      - *loongarch_harness_checkout
+      - name: Restore verified LoongArch media and tools
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.media.outputs.artifact_id }}
+          path: ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}
+          digest-mismatch: error
+      - name: Verify the installer runner uses the pinned QEMU tools
+        working-directory: harness
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$HARNESS_SHA"
+          root="$EMULEBB_WORKSPACE_OUTPUT_ROOT"
+          "$root/python/bin/python" -B scripts/verify-loongarch-linux-tools.py \
+            --firmware "$root/inputs/edk2-loongarch64-code.fd" --firmware-vars "$root/inputs/edk2-loongarch64-vars.fd" \
+            --receipt "$root/evidence/qemu-tools.json"
       - name: Install Debian offline and boot the installed UEFI disk
         id: install
         working-directory: harness
@@ -321,41 +423,6 @@ jobs:
           cd package
           printf '%s  %s\n%s  %s.manifest.json\n' "$PACKAGE_SHA" "$asset" "$MANIFEST_SHA" "$asset" | sha256sum -c -
           sha256sum -c --strict SHA256SUMS
-      - name: Seal the exact signed Debian guest tools
-        if: inputs.source_sha != ''
-        working-directory: harness
-        run: |
-          set -euo pipefail
-          root="$EMULEBB_WORKSPACE_OUTPUT_ROOT"
-          pins=manifests/loongarch-offline-tools.json
-          snapshot="$(jq -er .snapshot "$pins")"
-          inrelease="$root/forky-InRelease"
-          index="$root/forky-loong64-Packages.xz"
-          plan="$root/evidence/tools-plan.json"
-          fetch() {
-            curl --fail --silent --show-error --location --retry 3 --max-time 600 --max-filesize "$3" --output "$2" "$1"
-          }
-          fetch "${snapshot}dists/forky/InRelease" "$inrelease" 1048576
-          fetch "${snapshot}dists/forky/main/binary-loong64/Packages.xz" "$index" "$(jq -er .indexBytes "$pins")"
-          args=(
-            --inrelease "$inrelease" "$(jq -er .inReleaseSha256 "$pins")"
-            --index "$index" "$(jq -er .indexSha256 "$pins")"
-            --keyring /usr/share/keyrings/debian-archive-keyring.pgp "$(jq -er .keyringSha256 "$pins")"
-          )
-          python="$root/python/bin/python"
-          "$python" -B scripts/prepare-loongarch-tools-media.py "${args[@]}" --plan "$plan"
-          mkdir "$root/debs"
-          jq -er '.packages[] | [.filename, .url, .sha256, .bytes] | @tsv' "$plan" |
-            while IFS=$'\t' read -r filename url checksum bytes; do
-              [[ "$filename" =~ ^[A-Za-z0-9_.+~%-]+\.deb$ && "$checksum" =~ ^[0-9a-f]{64}$ && "$bytes" =~ ^[1-9][0-9]*$ ]]
-              [[ "$url" == "$snapshot"* ]]
-              destination="$root/debs/$filename"
-              fetch "$url" "$destination" "$bytes"
-              test "$(stat -c %s "$destination")" -eq "$bytes"
-              printf '%s  %s\n' "$checksum" "$destination" | sha256sum -c -
-            done
-          "$python" -B scripts/prepare-loongarch-tools-media.py "${args[@]}" \
-            --debs "$root/debs" --output "$root/tools.iso" --receipt "$root/evidence/tools-media.json"
       - name: Replay the exact package from the newly installed disk
         if: inputs.source_sha != ''
         working-directory: harness
@@ -405,7 +472,7 @@ jobs:
 
   verify:
     name: Verify the LoongArch package and guest independently
-    if: github.repository == 'emulebb/emulebb-rust' && inputs.source_sha != ''
+    if: github.repository == 'emulebb/emulebb-rust' && inputs.source_sha != '' && !inputs.preflight_only
     needs: [package, install]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
