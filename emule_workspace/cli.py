@@ -2427,7 +2427,8 @@ def test_rust_release_package(*, release_dir, release_version, target_os, linux_
 
 @test.command("rust-unit")
 @_common_options
-@click.option("--package", default=None, help="Limit to one Rust workspace package.")
+@click.option("--package", "packages", multiple=True,
+              help="Limit to selected Rust workspace packages. Repeat to test them together.")
 @click.option("--lib", "library_only", is_flag=True, help="Run only library unit tests for fast developer feedback.")
 @click.option("--affected-since", metavar="REF",
               help="Partial developer feedback for Rust packages affected since this Git ref.")
@@ -2437,17 +2438,17 @@ def test_rust_release_package(*, release_dir, release_version, target_os, linux_
 @click.option("--nocapture", is_flag=True, help="Show Rust test output during diagnostics.")
 @click.option("--refresh-workspace-lock", is_flag=True,
               help="Authoring only: resolve workspace lock changes, including new dependencies, before locked tests.")
-def test_rust_unit(*, package: str | None, library_only: bool, affected_since: str | None, refresh_workspace_lock: bool,
+def test_rust_unit(*, packages: tuple[str, ...], library_only: bool, affected_since: str | None, refresh_workspace_lock: bool,
                    features: tuple[str, ...], test_filter: str | None, nocapture: bool,
                    workspace_options: WorkspaceOptions, layout) -> None:
     """Run Rust tests through workspace orchestration."""
 
-    if affected_since is not None and (package is not None or refresh_workspace_lock):
+    if affected_since is not None and (packages or refresh_workspace_lock):
         raise click.UsageError("--affected-since cannot be combined with --package or --refresh-workspace-lock.")
     _locked(
         "test rust-unit",
         lambda **kwargs: invoke_rust_unit_tests(
-            kwargs["layout"], package=package, library_only=library_only, refresh_workspace_lock=refresh_workspace_lock,
+            kwargs["layout"], packages=packages, library_only=library_only, refresh_workspace_lock=refresh_workspace_lock,
             features=features, test_filter=test_filter, nocapture=nocapture, affected_since=affected_since,
         ),
     )(workspace_options=workspace_options, layout=layout)
