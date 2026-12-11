@@ -8,7 +8,7 @@ import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Mapping, Sequence
+from typing import Callable, Mapping, Sequence
 
 from .config import CARGO_TARGET_DIR_ENV, WORKSPACE_OUTPUT_ROOT_ENV
 
@@ -81,21 +81,28 @@ def run_native(
     cwd: Path,
     env: Mapping[str, str] | None = None,
     allow_failure: bool = False,
+    stdout_line: Callable[[str], None] | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    """Runs a native command and raises with a concise label on failure."""
+    """Run a native command, optionally observing stdout while forwarding it."""
 
     merged_env = os.environ.copy()
     if env:
         merged_env.update({key: str(value) for key, value in env.items()})
     _validate_cargo_target_dir(command, merged_env)
 
-    completed = subprocess.run(
-        [str(part) for part in command],
-        cwd=str(cwd),
-        env=merged_env,
-        text=True,
-        check=False,
-    )
+    args = [str(part) for part in command]
+    if stdout_line is None:
+        completed = subprocess.run(args, cwd=str(cwd), env=merged_env, text=True, check=False)
+    else:
+        with subprocess.Popen(
+            args, cwd=str(cwd), env=merged_env, stdout=subprocess.PIPE,
+            encoding="utf-8", errors="replace",
+        ) as process:
+            assert process.stdout is not None
+            for line in process.stdout:
+                print(line, end="", flush=True)
+                stdout_line(line)
+            completed = subprocess.CompletedProcess(args, process.wait())
     if completed.returncode != 0 and not allow_failure:
         raise RuntimeError(f"{label} failed with exit code {completed.returncode}.")
     return completed

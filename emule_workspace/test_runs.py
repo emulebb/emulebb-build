@@ -9,6 +9,7 @@ import json
 import os
 import platform
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import time
@@ -1405,6 +1406,9 @@ def invoke_rust_release_package(
         (report / "sources.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
 
 
+_LIBTEST_SUMMARY = re.compile(r"^test result: (?:ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored;")
+
+
 def invoke_rust_unit_tests(
     layout: WorkspaceLayout, *, package: str | None = None, library_only: bool = False,
     refresh_workspace_lock: bool = False,
@@ -1428,6 +1432,13 @@ def invoke_rust_unit_tests(
         if test_filter is not None:
             # Keep the filter literal and outside Cargo/libtest option parsing.
             extra_args.extend(["--", test_filter])
+    matched_filter = False
+
+    def observe_test_summary(line: str) -> None:
+        nonlocal matched_filter
+        if summary := _LIBTEST_SUMMARY.match(line):
+            matched_filter |= any(int(count) for count in summary.groups())
+
     marker = None
     try:
         environment = dict(_workspace_env(layout))
@@ -1447,6 +1458,8 @@ def invoke_rust_unit_tests(
             packages = affected_rust_packages(
                 layout.emulebb_rust_repo_root, affected_since, environment, features=features,
             )
+            if packages == () and test_filter is not None:
+                raise RuntimeError(f"No affected Rust packages to run for test filter {test_filter!r}.")
         if refresh_workspace_lock:
             # WHY: explicit authoring may add workspace crates or registry
             # dependencies. Workspace-only resolution retains unrelated pins;
@@ -1469,7 +1482,10 @@ def invoke_rust_unit_tests(
                 label="eMuleBB Rust tests",
                 cwd=layout.emulebb_rust_repo_root,
                 env=environment,
+                stdout_line=observe_test_summary if test_filter is not None else None,
             )
+            if test_filter is not None and not matched_filter:
+                raise RuntimeError(f"Rust test filter {test_filter!r} matched no tests.")
     except BaseException:
         if marker is not None:
             try:

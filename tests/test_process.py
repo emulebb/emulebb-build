@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 from pathlib import Path
+import sys
 
 import pytest
 
-from emule_workspace.process import _validate_cargo_target_dir
+from emule_workspace.process import _validate_cargo_target_dir, run_native
 
 
 def _env(tmp_path: Path) -> dict[str, str]:
@@ -69,5 +70,32 @@ def test_empty_command_is_safe(tmp_path: Path) -> None:
     del env["CARGO_TARGET_DIR"]
 
     _validate_cargo_target_dir([], env)
-
     assert "CARGO_TARGET_DIR" not in env
+
+
+@pytest.mark.parametrize("allow_failure", [False, True])
+def test_native_stdout_observer_forwards_progress_and_keeps_exit_status(
+    tmp_path: Path, capfd: pytest.CaptureFixture[str], allow_failure: bool,
+) -> None:
+    command = [
+        sys.executable, "-u", "-c",
+        "import sys; print('running 1 test'); print('native detail', file=sys.stderr); sys.exit(7)",
+    ]
+    observed = []
+    native_stderr = []
+
+    def observe(line: str) -> None:
+        captured = capfd.readouterr()
+        assert captured.out == line
+        native_stderr.append(captured.err)
+        observed.append(line)
+
+    options = dict(label="Observed test", cwd=tmp_path, stdout_line=observe, allow_failure=allow_failure)
+    if allow_failure:
+        assert run_native(command, **options).returncode == 7
+    else:
+        with pytest.raises(RuntimeError, match="Observed test failed with exit code 7"):
+            run_native(command, **options)
+    assert observed == ["running 1 test\n"]
+    native_stderr.append(capfd.readouterr().err)
+    assert "".join(native_stderr).splitlines() == ["native detail"]

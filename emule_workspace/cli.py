@@ -2433,7 +2433,7 @@ def test_rust_release_package(*, release_dir, release_version, target_os, linux_
               help="Partial developer feedback for Rust packages affected since this Git ref.")
 @click.option("--features", multiple=True, help="Enable Cargo features in this test run. Repeat as needed.")
 @click.option("--filter", "test_filter", default=None,
-              help="Substring filter for diagnostic runs; omit for full validation.")
+              help="Substring filter for diagnostic runs. Fails if no test matches.")
 @click.option("--nocapture", is_flag=True, help="Show Rust test output during diagnostics.")
 @click.option("--refresh-workspace-lock", is_flag=True,
               help="Authoring only: resolve workspace lock changes, including new dependencies, before locked tests.")
