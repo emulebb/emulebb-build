@@ -122,6 +122,15 @@ RELEASE_BASE_INPUTS = {
     "base_candidate_source_sha": "${{ needs.prepare.outputs.source_sha }}",
 }
 PRODUCTION_API28 = "${{ inputs.channel == 'nightly' && 'true' || 'false' }}"
+STABLE_PRODUCTION_API28 = (
+    "${{ (inputs.channel == 'nightly' || inputs.stable_rehearsal || "
+    "(github.ref_type == 'tag' && !contains(github.ref_name, '-beta.'))) && 'true' || 'false' }}"
+)
+STABLE_SHELL_REF = (
+    "${{ needs.prepare.outputs.channel == 'stable' && needs.prepare.outputs.apk_build_ref "
+    "|| env.EMULEBB_BUILD_REF }}"
+)
+DISTRIBUTIONS_REQUESTED = "needs.prepare.outputs.distributions == 'true'"
 _GNU_PORT_WORKFLOWS = {
     "ibm-z-guest": "rust-ibm-z-diagnostic",
     "loongarch-guest": "rust-loongarch-install",
@@ -138,7 +147,8 @@ def _condition(job: dict) -> str:
 
 
 def _check_distribution_jobs(jobs: dict, validator: str | None, harness: str | None, errors: list[str],
-                             *, split_oci: bool = False, gnu_ports: bool = False) -> None:
+                             *, stable_mode: bool = False, split_oci: bool = False,
+                             gnu_ports: bool = False) -> None:
     producers = {
         "optional-distributions": ("rust-distribution-qualification", None),
         "optional-nas": ("rust-nas-candidate", None),
@@ -157,14 +167,18 @@ def _check_distribution_jobs(jobs: dict, validator: str | None, harness: str | N
         arguments = {**RELEASE_BASE_INPUTS, "builder_ref": builder_ref}
         if distribution is not None:
             arguments["distribution"] = distribution
-        if name != "optional-distributions":
+        if stable_mode:
+            arguments["channel"] = "${{ needs.prepare.outputs.channel }}"
+            arguments["harness_ref"] = "${{ needs.prepare.outputs.harness_ref }}"
+        elif name != "optional-distributions":
             arguments["harness_ref"] = harness
+        eligible = (DISTRIBUTIONS_REQUESTED if stable_mode else
+                    "inputs.channel == 'nightly' && (inputs.publish || inputs.rehearse_optional_distributions)")
         if (not re.fullmatch(r"[0-9a-f]{40}", str(builder_ref))
                 or job.get("uses") != f"emulebb/emulebb-build/.github/workflows/{workflow}.yml@{builder_ref}"
                 or job.get("with") != arguments or job.get("permissions") != {"actions": "read", "contents": "read"}
                 or set(job.get("needs", ())) != {"prepare", "assemble-candidate"}
-                or _condition(job) != ("!cancelled() && needs.assemble-candidate.result == 'success' && "
-                                       "inputs.channel == 'nightly' && (inputs.publish || inputs.rehearse_optional_distributions)")):
+                or _condition(job) != f"!cancelled() && needs.assemble-candidate.result == 'success' && {eligible}"):
             errors.append(f"{name}: require the trusted workflow and exact same-run base candidate")
     seal = jobs.get("seal-distributions", {})
     gluetun = "needs.gluetun-controlled.result == 'success' && " if split_oci else ""
@@ -202,9 +216,9 @@ def _check_distribution_jobs(jobs: dict, validator: str | None, harness: str | N
                     or job.get("with") != arguments or job.get("permissions") != {"actions": "read", "contents": "read"}
                     or set(job.get("needs", ())) != {"prepare", "verify-source"} or _condition(job) != guard):
                 errors.append(f"{name}: require the pinned read-only exact-source GNU verifier")
-    if _condition(seal) != (f"!cancelled() && {_BASE_READY} && "
-                            f"{gluetun}{ports}"
-                            "(inputs.rehearse_optional_distributions || (inputs.channel == 'nightly' && inputs.publish))"):
+    eligible = (DISTRIBUTIONS_REQUESTED if stable_mode else
+                "(inputs.rehearse_optional_distributions || (inputs.channel == 'nightly' && inputs.publish))")
+    if _condition(seal) != f"!cancelled() && {_BASE_READY} && {gluetun}{ports}{eligible}":
         errors.append("seal-distributions: require successful base assembly and applicable recovery on an eligible run")
     if seal.get("permissions") != {"actions": "read", "contents": "read"}:
         errors.append("seal-distributions: must be read-only")
@@ -290,7 +304,18 @@ def check_workflow(workflow: dict, *, require_apk_admission: bool = False,
                 or _condition(x86_candidate) != WINDOWS_X86_CANDIDATE_CONDITION):
             errors.append(f"{WINDOWS_X86_CANDIDATE_JOB}: require the pinned distribution producer and isolated Windows x86 candidate")
     sealed = "seal-distributions" in jobs
-    production_api28 = authorities.get("EMULEBB_APK_UNIVERSAL_API28") == PRODUCTION_API28
+    dispatch_inputs = (events.get("workflow_dispatch") or {}).get("inputs") or {}
+    stable_mode = "stable_rehearsal" in dispatch_inputs
+    production_api28 = authorities.get("EMULEBB_APK_UNIVERSAL_API28") == (
+        STABLE_PRODUCTION_API28 if stable_mode else PRODUCTION_API28
+    )
+    if stable_mode:
+        outputs = jobs.get("prepare", {}).get("outputs", {})
+        for output in ("channel", "publish", "android", "distributions"):
+            if outputs.get(output) != "${{ steps.identity.outputs." + output + " }}":
+                errors.append(f"prepare: {output} must come from the validated release identity")
+        if outputs.get("harness_ref") != "${{ env.EMULEBB_BUILD_TESTS_REF }}":
+            errors.append("prepare: distribution harness must use the immutable profile harness pin")
     api28 = "android_api28_candidate" in ((events.get("workflow_call") or {}).get("inputs") or {})
     if api28:
         assembly_job = "assemble-android-api28-candidate"
@@ -332,7 +357,7 @@ def check_workflow(workflow: dict, *, require_apk_admission: bool = False,
                                                "optional-fedora", "optional-nas", "optional-scoop"} | required_lanes,
                         "publish-image": dependencies["publish-image"] | {"seal-distributions"}}
         _check_distribution_jobs(jobs, authorities.get(VALIDATOR[1]), authorities.get(HARNESS[1]), errors,
-                                 split_oci=split_oci,
+                                 stable_mode=stable_mode, split_oci=split_oci,
                                  gnu_ports=any(key in call_inputs for key in _GNU_PORT_MEDIA)
                                  or any(name in jobs for name in _GNU_PORT_WORKFLOWS))
     pin_names = {pin for roles in checkouts.values() for _, pin in roles.values()}
@@ -352,6 +377,8 @@ def check_workflow(workflow: dict, *, require_apk_admission: bool = False,
             if api28:
                 replacements = {"$EMULEBB_APK_BUILD_REF": "$APK_BUILD_REF", "$EMULEBB_APK_BUILD_TESTS_REF": "$APK_HARNESS_REF"}
                 expected_command = [replacements.get(item, item) for item in expected_command]
+            if stable_mode:
+                expected_command.extend(["--channel", "$RELEASE_CHANNEL"])
         checkouts = {**checkouts, "verify-source": expected_checkouts}
         dependencies = {**dependencies, "verify-source": {"prepare"}}
         pin_names.add("EMULEBB_LINUX_PREPARED_IMAGE")
@@ -384,15 +411,20 @@ def check_workflow(workflow: dict, *, require_apk_admission: bool = False,
             ref = "${{ env." + pin + " }}"
             if api28 and not production_api28 and name in selected_jobs and pin in APK_SELECTED_REFS:
                 ref = "${{ needs.prepare.outputs." + APK_SELECTED_REFS[pin] + " }}"
+            if stable_mode and name == "android-package" and path == ".ci/emulebb-build":
+                ref = STABLE_SHELL_REF
             if options["repository"] != f"emulebb/{repo}" or options.get("ref") != ref:
                 errors.append(f"{name}: {path} must check out emulebb/{repo} at {pin}")
             if name in {"verify-source", WINDOWS_X86_GUEST_JOB} and (
                     step.get("if") or step.get("continue-on-error") or options.get("persist-credentials") is not False):
                 errors.append(f"{name}: {path} must be a required checkout without persisted credentials")
-            if name == "assemble-candidate" and path in ASSEMBLY_CONDITIONS and (
-                    step.get("if") != ASSEMBLY_CONDITIONS[path] or step.get("continue-on-error")
-                    or options.get("persist-credentials") is not False):
-                errors.append(f"{name}: {path} must use its declared condition without persisted credentials")
+            if name == "assemble-candidate" and path in ASSEMBLY_CONDITIONS:
+                condition = ASSEMBLY_CONDITIONS[path]
+                if stable_mode and path == "emulebb-apk-build":
+                    condition = "${{ needs.prepare.outputs.android == 'true' }}"
+                if (step.get("if") != condition or step.get("continue-on-error")
+                        or options.get("persist-credentials") is not False):
+                    errors.append(f"{name}: {path} must use its declared condition without persisted credentials")
         for path in sorted(set(expected) - found):
             errors.append(f"{name}: missing {path} support checkout")
         shadowed = pin_names.intersection(chain(job.get("env", ()), *(step.get("env", ()) for step in steps)))
@@ -431,6 +463,16 @@ def check_workflow(workflow: dict, *, require_apk_admission: bool = False,
     if matrix != {"image": expected_images}:
         errors.append("android-apk-qualification: expected every Android API 31 through 37")
     publication_conditions = SEALED_PUBLICATION_CONDITIONS if sealed else PUBLICATION_CONDITIONS
+    if stable_mode and sealed:
+        request = "!cancelled() && needs.prepare.outputs.publish == 'true'"
+        publication_conditions = {
+            **publication_conditions,
+            "publish-image": f"{request} && needs.prepare.result == 'success' && "
+            "needs.image-candidate.result == 'success' && needs.assemble-candidate.result == 'success' && "
+            f"(({DISTRIBUTIONS_REQUESTED} && needs.seal-distributions.result == 'success') || "
+            "(needs.prepare.outputs.distributions == 'false' && needs.seal-distributions.result == 'skipped'))",
+            "publish-native": f"{request} && {_BASE_READY} && needs.publish-image.result == 'success'",
+        }
     for name, condition in publication_conditions.items():
         if _condition(jobs.get(name, {})) != condition:
             errors.append(f"{name}: publication condition differs from the reviewed release condition")

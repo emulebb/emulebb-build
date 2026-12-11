@@ -1,4 +1,4 @@
-name: Qualify Nightly Compose
+name: Qualify release Compose
 
 on:
   workflow_call:
@@ -16,9 +16,13 @@ on:
         required: true
         type: string
       release_version:
-        description: Exact same-run Nightly version
+        description: Exact same-run release version
         required: true
         type: string
+      channel:
+        description: Release channel of the exact same-run base candidate
+        type: string
+        default: nightly
       base_candidate_artifact_id:
         description: Artifact ID of the verified same-run base candidate
         required: true
@@ -38,6 +42,7 @@ permissions:
 
 env:
   RELEASE_VERSION: ${{ inputs.release_version }}
+  RELEASE_CHANNEL: ${{ inputs.channel || 'nightly' }}
   BASE_SOURCE: ${{ inputs.base_candidate_source_sha }}
   BASE_MANIFEST_SHA: ${{ inputs.base_candidate_manifest_sha256 }}
   HARNESS_REF: ${{ inputs.harness_ref }}
@@ -209,7 +214,7 @@ jobs:
           NATIVE_RESULT: ${{ needs.native.result }}
         run: |
           if [[ "$STAGE_RESULT" != success || "$NATIVE_RESULT" != success ]]; then
-            echo "::error::Both native Gluetun recovery jobs must pass before Nightly sealing."
+            echo "::error::Both native Gluetun recovery jobs must pass before release sealing."
             exit 1
           fi
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333

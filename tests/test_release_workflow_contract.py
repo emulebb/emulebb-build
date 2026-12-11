@@ -165,7 +165,8 @@ def test_nightly_forwards_verified_prepublication_mode(scheduled):
             check_nightly(workflow, prepublication_distributions=True)
 
 
-def test_catalog_workflows_require_same_run_base_and_read_only_permissions():
+@pytest.mark.parametrize("stable_mode", [False, True])
+def test_catalog_workflows_require_same_run_base_and_read_only_permissions(stable_mode):
     validator, harness, separate = "a" * 40, "b" * 40, "c" * 40
     jobs = {"seal-distributions": {
         "permissions": {"actions": "read", "contents": "read"},
@@ -187,17 +188,28 @@ def test_catalog_workflows_require_same_run_base_and_read_only_permissions():
         }
         if suffix != "distributions":
             job["with"]["harness_ref"] = harness
+        if stable_mode:
+            job["if"] = ("!cancelled() && needs.assemble-candidate.result == 'success' && "
+                         "needs.prepare.outputs.distributions == 'true'")
+            job["with"]["channel"] = "${{ needs.prepare.outputs.channel }}"
+            job["with"]["harness_ref"] = "${{ needs.prepare.outputs.harness_ref }}"
     for name, distribution in (("optional-compose", "compose"), ("gluetun-controlled", "gluetun")):
         jobs[name] = {
             **jobs["optional-nas"],
             "with": {**jobs["optional-nas"]["with"], "distribution": distribution},
         }
+    if stable_mode:
+        jobs["seal-distributions"]["if"] = (
+            "!cancelled() && needs.prepare.result == 'success' && "
+            "needs.assemble-candidate.result == 'success' && needs.gluetun-controlled.result == 'success' && "
+            "needs.prepare.outputs.distributions == 'true'"
+        )
     errors = []
-    _check_distribution_jobs(jobs, validator, harness, errors, split_oci=True)
+    _check_distribution_jobs(jobs, validator, harness, errors, split_oci=True, stable_mode=stable_mode)
     assert errors == []
     jobs["optional-nas"]["with"]["base_candidate_artifact_id"] = "1"
     jobs["optional-scoop"]["permissions"]["contents"] = "write"
-    _check_distribution_jobs(jobs, validator, harness, errors, split_oci=True)
+    _check_distribution_jobs(jobs, validator, harness, errors, split_oci=True, stable_mode=stable_mode)
     assert len(errors) == 2
     assert errors[0].startswith("optional-nas:")
     assert errors[1].startswith("optional-scoop:")
@@ -205,7 +217,7 @@ def test_catalog_workflows_require_same_run_base_and_read_only_permissions():
         "needs.gluetun-controlled.result == 'success' && ", "")
     errors = []
     jobs["gluetun-controlled"]["with"]["builder_ref"] = validator
-    _check_distribution_jobs(jobs, validator, harness, errors, split_oci=True)
+    _check_distribution_jobs(jobs, validator, harness, errors, split_oci=True, stable_mode=stable_mode)
     assert any(error.startswith("seal-distributions:") for error in errors)
     assert any(error.startswith("gluetun-controlled:") for error in errors)
 
@@ -329,7 +341,8 @@ def test_retained_distributions_are_manual_and_arch_replay_is_a_single_guest():
         "openwrt": "P2P_SMOKE_HARNESS_SHA",
         "openwrt-arm64": "P2P_SMOKE_HARNESS_SHA",
     }.items():
-        assert worker["env"][pin] == _DISTRIBUTION_HARNESS[lane], lane
+        expected = "${{ inputs.channel == 'stable' && inputs.harness_ref || '" + _DISTRIBUTION_HARNESS[lane] + "' }}"
+        assert worker["env"][pin] == expected, lane
     jobs = worker["jobs"]
     recipes = jobs["recipes"]
     lane_selector = recipes["strategy"]["matrix"]["include"]

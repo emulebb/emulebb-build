@@ -10,7 +10,7 @@ from emule_workspace import release, rust_distribution, scoop_distribution as sc
 from emule_workspace.release_candidate import _distribution_evidence
 
 
-def _fixture(tmp_path, monkeypatch):
+def _fixture(tmp_path, monkeypatch, *, channel="nightly"):
     core = tmp_path / "core"
     core.mkdir()
     root = tmp_path / "qualified"
@@ -20,7 +20,7 @@ def _fixture(tmp_path, monkeypatch):
     digest = "7" * 64
     source = {"emulebbRust": "a" * 40, "emulebbBuildTests": "b" * 40}
     workflow = {"repository": "emulebb/emulebb-rust", "runId": "10", "runAttempt": "2", "workflowSha": "c" * 40}
-    context = SimpleNamespace(stem=stem, version=version, source=source, workflow=workflow, channel="nightly")
+    context = SimpleNamespace(stem=stem, version=version, source=source, workflow=workflow, channel=channel)
     monkeypatch.setattr(release, "_assert_emulebb_rust_package_contents", lambda *_: None)
     payloads = {}
     for arch in scoop.SCOOP_ARCH:
@@ -47,7 +47,7 @@ def _fixture(tmp_path, monkeypatch):
         scoop._write_json(root / scoop._distribution_smoke_name(context, "scoop", arch), {
             **scoop._identity(context, digest, arch), "workflow": workflow,
             **scoop._payload_proof(payload, core / payload["asset"], public),
-            "appVersion": version, "appBuild": "release", "appPlatform": arch, "appChannel": "nightly",
+            "appVersion": version, "appBuild": "release", "appPlatform": arch, "appChannel": channel,
             "appSourceRevision": source["emulebbRust"], "profile": "fresh-local-only",
             "unauthenticatedStatus": 401, "restStatus": True, "webuiAssets": 1, "gracefulShutdown": True,
             "externalProfile": {name: {"before": digest, "after": digest} for name in scoop.PROFILE_FILES},
@@ -55,9 +55,17 @@ def _fixture(tmp_path, monkeypatch):
     return root, core, context, digest
 
 
-def test_scoop_requires_both_verified_native_receipts(tmp_path, monkeypatch):
-    root, core, context, digest = _fixture(tmp_path, monkeypatch)
+@pytest.mark.parametrize("channel", ["nightly", "stable"])
+def test_scoop_requires_both_verified_native_receipts(tmp_path, monkeypatch, channel):
+    root, core, context, digest = _fixture(tmp_path, monkeypatch, channel=channel)
     assert scoop.verify_scoop_distribution(root, core, context, base_manifest_sha256=digest) is None
+    if channel == "stable":
+        proof = root / scoop._distribution_smoke_name(context, "scoop", "x64")
+        data = scoop._read(proof)
+        scoop._write_json(proof, {**data, "appChannel": "nightly"})
+        with pytest.raises(RuntimeError, match="Scoop/x64 native proof"):
+            scoop.verify_scoop_distribution(root, core, context, base_manifest_sha256=digest)
+        scoop._write_json(proof, data)
     (root / scoop._distribution_smoke_name(context, "scoop", "arm64")).unlink()
     with pytest.raises(RuntimeError, match="arm64-smoke"):
         scoop.verify_scoop_distribution(root, core, context, base_manifest_sha256=digest)
@@ -121,7 +129,7 @@ def test_scoop_producer_requires_original_base_inventory(tmp_path, monkeypatch):
         scoop._base_inputs(core, context, digest)
 
     records = [scoop._record(path) for path in sorted(core.iterdir())]
-    monkeypatch.setattr(scoop, "_base_distribution_context", lambda *_: (context, {"artifacts": records}))
+    monkeypatch.setattr(scoop, "_base_distribution_context", lambda *_, **_options: (context, {"artifacts": records}))
     assert set(scoop._base_inputs(core, context, digest)) == set(scoop.SCOOP_ARCH)
     sidecar = core / f"{context.stem}-windows-arm64.zip.manifest.json"
     sidecar.write_bytes(sidecar.read_bytes() + b" ")

@@ -1,6 +1,7 @@
 """Native Android archives retain exact bytes and compile-only claims."""
 from dataclasses import replace
 import json
+from pathlib import Path
 import shutil
 
 import pytest
@@ -14,12 +15,12 @@ def context():
         {**SOURCE, "emulebbBuildTests": "3" * 40}, {**WORKFLOW, "runAttempt": "2"})
 
 
-def stage_pair(tmp_path, monkeypatch, *, cpp=False, version=VERSION, channel="nightly"):
+def stage_pair(tmp_path, monkeypatch, *, cpp=False, version=VERSION, channel="nightly", build_sha=SOURCE["emulebbBuild"]):
     public = tmp_path / "public"
     public.mkdir()
     for abi in package.TARGETS:
         directory, _report, _layout, _archive = synthetic_bundle(
-            tmp_path / abi, monkeypatch, abi=abi, cpp=cpp, version=version, channel=channel,
+            tmp_path / abi, monkeypatch, abi=abi, cpp=cpp, version=version, channel=channel, build_sha=build_sha,
         )
         for name in package.names(version, abi).values():
             shutil.copy2(directory / name, public / name)
@@ -31,8 +32,23 @@ def stage_pair(tmp_path, monkeypatch, *, cpp=False, version=VERSION, channel="ni
     (VERSION, "nightly"), ("1.0.1-nightly.20261109.g11111111", "nightly"), ("1.0.0", "stable"),
 ])
 def test_android_both_abis_are_bound_without_claiming_runtime(tmp_path, monkeypatch, cpp, version, channel):
-    root = stage_pair(tmp_path, monkeypatch, cpp=cpp, version=version, channel=channel)
-    result = candidate._android_packages(root, replace(context(), version=version, channel=channel))
+    selected = replace(context(), version=version, channel=channel)
+    build_sha = selected.source["emulebbBuild"]
+    if channel == "stable":
+        build_sha = "8" * 40
+        selected = replace(selected, apk_sources=candidate.ApkSourceContext(build_sha, "9" * 40),
+                           release_validator_build_sha=build_sha)
+        seen = []
+        def check(checkout, revision, label):
+            seen.append((checkout, revision, label))
+            return checkout
+        monkeypatch.setattr(candidate, "_checked_checkout", check)
+        with pytest.raises(RuntimeError, match="exact APK Builder"):
+            candidate._android_packages(tmp_path, replace(selected, release_validator_build_sha="2" * 40))
+    root = stage_pair(tmp_path, monkeypatch, cpp=cpp, version=version, channel=channel, build_sha=build_sha)
+    result = candidate._android_packages(root, selected)
+    if channel == "stable":
+        assert seen == [(Path(candidate.__file__).resolve().parents[1], build_sha, "Stable Android shell producer")]
     assert {item["abi"] for item in result} == set(package.TARGETS)
     assert all(item["runtimeExecution"] == "not-run" for item in result)
     assert all(item["asset"].endswith(".tar.zst") for item in result)
@@ -45,6 +61,7 @@ def test_android_both_abis_are_bound_without_claiming_runtime(tmp_path, monkeypa
             assert record["distribution"] == "native-shell"
             assert record["runtimeExecution"] == "not-run"
             assert record["channel"] == channel
+            assert record["source"]["emulebbBuild"]["commit"] == build_sha
             assert "experimental" not in record
 
 

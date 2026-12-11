@@ -37,7 +37,8 @@ def native_elf(path: Path, abi="arm64-v8a", *, shared=False):
     return path
 
 
-def synthetic_bundle(root, monkeypatch, *, abi="arm64-v8a", cpp=False, version=VERSION, channel="nightly"):
+def synthetic_bundle(root, monkeypatch, *, abi="arm64-v8a", cpp=False, version=VERSION, channel="nightly",
+                     build_sha=SOURCE["emulebbBuild"]):
     root.mkdir(parents=True, exist_ok=True)
     output, rust, mini, pcp = (root / name for name in ("output", "rust", "mini", "pcp"))
     for path in (output, rust, mini / "miniupnpc", pcp):
@@ -52,7 +53,7 @@ def synthetic_bundle(root, monkeypatch, *, abi="arm64-v8a", cpp=False, version=V
     webui.mkdir()
     (webui / "index.html").write_text("<html>Synthetic console</html>")
     provenance = {"schema": "emulebb.rust.package/2", "sourceDirty": False,
-                  "source": {name: {"commit": sha} for name, sha in SOURCE.items()},
+                  "source": {name: {"commit": sha} for name, sha in {**SOURCE, "emulebbBuild": build_sha}.items()},
                   "origin": "github-actions", "workflow": WORKFLOW}
     checks = [{"label": "fetch-locked", "command": ["fetch", "--locked"], "status": "passed"}]
     target = package.TARGETS[abi][0]

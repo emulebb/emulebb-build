@@ -136,6 +136,7 @@ def test_linux_candidate_versions_and_nas_digest(tmp_path):
     ("0.1.0-beta.3", "candidate"),
     ("0.1.0-beta.2.nightly.20261130.gaaaaaaaa", "nightly"),
     ("1.0.1-nightly.20261130.gaaaaaaaa", "nightly"),
+    ("1.0.0", "stable"),
 ])
 def test_distribution_uses_only_selected_assembly(tmp_path, monkeypatch, version, channel):
     from emule_workspace.release_candidate import CANDIDATE_FORMAT_VERSION
@@ -167,7 +168,7 @@ def test_distribution_uses_only_selected_assembly(tmp_path, monkeypatch, version
     selected = release_dir / f"{stem}-candidate-manifest.json"
     selected.write_text(json.dumps({
         "formatVersion": CANDIDATE_FORMAT_VERSION, "releaseVersion": version,
-        "channel": channel, "source": {"emulebbRust": source},
+        "channel": channel, "platformProfile": "full", "source": {"emulebbRust": source},
         "artifacts": [
             {"name": path.name, "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
              "sizeBytes": path.stat().st_size}

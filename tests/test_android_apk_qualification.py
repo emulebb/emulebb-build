@@ -105,6 +105,23 @@ def test_hosted_qualifier_cli_passes_explicit_authorities_through_lock_and_repor
     assert output.read_text().strip() == "qualification_path=" + str(tmp_path / "validation.json")
 
 
+@pytest.mark.parametrize("apk_evidence", ["stable"], indirect=True)
+def test_stable_hosted_qualifier_refuses_a_peer_from_the_native_builder(apk_evidence, monkeypatch):
+    root, context, _metadata, _proof, _save = apk_evidence
+    manifest = root / public_names(context.version)["manifest"]
+    monkeypatch.setattr(qualification, "qualification_context", lambda *args, **kwargs: context)
+    monkeypatch.setattr(qualification, "prepare_peer", lambda *args, **kwargs: pytest.fail("wrong peer reached staging"))
+    with pytest.raises(RuntimeError, match="native peer source authority"):
+        qualification.qualify(
+            SimpleNamespace(output_root=root.parent), image="apk36", payload=root, manifest_name=manifest.name,
+            manifest_sha256=release._sha256(manifest), source_sha=context.source["emulebbRust"],
+            signer_sha256=context.apk_signer_sha256, version_code=context.apk_version_code, version=context.version,
+            peer_artifacts=root, peer_build_ref=context.source["emulebbBuild"],
+            build_ref=context.apk_sources.build_sha, harness_ref=context.apk_sources.harness_sha,
+            universal_api28=True, channel="stable",
+        )
+
+
 def test_apk_browser_image_pins_match_the_dockerfile_and_hashed_dependency_authority():
     root = Path(qualification.__file__).parent / "release_assets/android"
     config = json.loads((root / "apk-browser.json").read_text())

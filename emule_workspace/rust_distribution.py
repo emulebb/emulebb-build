@@ -683,7 +683,7 @@ def prepare_release_distribution(
 ) -> Path:
     """Stage one optional lane from a verified Nightly or Beta 3 assembly."""
     from .release_candidate import CANDIDATE_FORMAT_VERSION
-    from .release import _is_release_version, matches_rust_nightly
+    from .release import STABLE_VERSION_PATTERN, _is_release_version, matches_rust_nightly
 
     release_dir = release_dir.resolve(strict=True)
     manifests = list(release_dir.glob("emulebb-rust-v*-candidate-manifest.json"))
@@ -697,15 +697,17 @@ def prepare_release_distribution(
     source = candidate["source"]["emulebbRust"]
     channel = candidate["channel"]
     nightlies = channel == "nightly" and matches_rust_nightly(version, source=source)
+    stable = (channel == "stable" and STABLE_VERSION_PATTERN.fullmatch(version) is not None
+              and candidate.get("platformProfile") == "full")
     beta3 = channel == "candidate" and re.fullmatch(r"\d+\.\d+\.\d+-beta\.3", version) is not None
     if (
         candidate["formatVersion"] != CANDIDATE_FORMAT_VERSION
-        or not (nightlies or beta3)
+        or not (nightlies or stable or beta3)
         or not _is_release_version(version)
         or not re.fullmatch(r"[0-9a-f]{40}", source)
         or manifests[0].name != f"emulebb-rust-v{version}-candidate-manifest.json"
     ):
-        raise ValueError("Select a source-bound Nightly or an unpublished Beta 3 candidate.")
+        raise ValueError("Select a source-bound Nightly, full stable release or unpublished Beta 3 candidate.")
 
     stem = f"emulebb-rust-v{version}"
     inventory = {record["name"]: record for record in candidate["artifacts"]}

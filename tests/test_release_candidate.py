@@ -394,17 +394,19 @@ def test_current_nightly_requires_namespaced_catalog_bound_to_exact_base(evidenc
     assert not (root / receipt).exists()
 
 
+@pytest.mark.parametrize("evidence", [VERSION, "1.0.0"], indirect=True)
 def test_base_distribution_stage_requires_exact_same_run_bytes(evidence, tmp_path):
     root = evidence["release_dir"]
-    context = replace(evidence["context"], channel="nightly")
+    version = evidence["context"].version
+    context = replace(evidence["context"], channel="nightly" if version == VERSION else "stable")
     manifest = candidate.candidate_path(root, context)
     manifest.write_text(json.dumps({
-        "formatVersion": 5, "releaseVersion": VERSION, "channel": "nightly", "platformProfile": "full",
+        "formatVersion": 5, "releaseVersion": version, "channel": context.channel, "platformProfile": "full",
         "source": context.source, "workflow": context.workflow,
         "artifacts": candidate._records(root, {path.name for path in root.iterdir()}),
     }), encoding="utf-8")
-    options = {"version": VERSION, "source": context.source["emulebbRust"],
-               "digest": _sha256(manifest), "workflow": context.workflow}
+    options = {"version": version, "source": context.source["emulebbRust"], "channel": context.channel,
+               "digest": _sha256(manifest), "workflow": context.workflow, "harness_sha": context.source["emulebbBuildTests"]}
     staged = tmp_path / "staged"
     assert candidate.stage_base_distribution_inputs(root, staged, **options) == _sha256(root / "SHA256SUMS")
     assert len(list((staged / "linux").iterdir())) == len(list((staged / "macos").iterdir())) == 8
@@ -413,19 +415,26 @@ def test_base_distribution_stage_requires_exact_same_run_bytes(evidence, tmp_pat
         candidate.stage_base_distribution_inputs(root, tmp_path / "foreign", **{
             **options, "workflow": {**context.workflow, "runId": "999"},
         })
-    (root / f"{STEM}-linux-arm64-musl.tar.zst").write_text("altered", encoding="utf-8")
+    if context.channel == "stable":
+        with pytest.raises(RuntimeError, match="exact base candidate Harness"):
+            candidate.stage_base_distribution_inputs(root, tmp_path / "wrong-harness", **{**options, "harness_sha": "0" * 40})
+        with pytest.raises(RuntimeError, match="Base candidate does not match"):
+            candidate.stage_base_distribution_inputs(root, tmp_path / "wrong-channel", **{**options, "channel": "nightly"})
+    (root / f"{context.stem}-linux-arm64-musl.tar.zst").write_text("altered", encoding="utf-8")
     with pytest.raises(RuntimeError, match="Base artifact"):
         candidate.stage_base_distribution_inputs(root, tmp_path / "changed", **options)
 
 
 @pytest.mark.parametrize("lane", ["openwrt", "openwrt-arm64", "macos-universal2"])
+@pytest.mark.parametrize("evidence", [VERSION, "1.0.0"], indirect=True)
 def test_qualified_package_is_bound_to_native_receipts_and_base_bytes(evidence, tmp_path, monkeypatch, lane):
     root = evidence["release_dir"]
-    context = replace(evidence["context"], channel="nightly")
+    version = evidence["context"].version
+    context = replace(evidence["context"], channel="nightly" if version == VERSION else "stable")
     manifest = candidate.candidate_path(root, context)
     receipt_name, inputs, assets = candidate._distribution_files(context, lane)
     manifest.write_text(json.dumps({
-        "formatVersion": 5, "releaseVersion": VERSION, "channel": "nightly", "platformProfile": "full",
+        "formatVersion": 5, "releaseVersion": version, "channel": context.channel, "platformProfile": "full",
         "source": context.source, "workflow": context.workflow,
         "artifacts": candidate._records(root, {name for name, _ in inputs.values()}),
     }), encoding="utf-8")
@@ -436,11 +445,11 @@ def test_qualified_package_is_bound_to_native_receipts_and_base_bytes(evidence, 
     package_manifest = tmp_path / "candidate.json"
     asset, = {name for _, name in inputs.values()}
     package_manifest.write_text(json.dumps({
-        "version": VERSION, "asset": asset, "sha256": package_digest, "source": material,
+        "version": version, "asset": asset, "sha256": package_digest, "source": material,
         "derivedFrom": [_sha256(root / name) for name, _ in inputs.values()],
     }), encoding="utf-8")
     source = context.source["emulebbRust"]
-    harness = candidate._DISTRIBUTION_HARNESS[lane]
+    harness = context.source["emulebbBuildTests"] if context.channel == "stable" else candidate._DISTRIBUTION_HARNESS[lane]
     proofs = {}
     for arch, (input_name, _) in inputs.items():
         proof_path = tmp_path / f"{arch}.json"
@@ -450,8 +459,8 @@ def test_qualified_package_is_bound_to_native_receipts_and_base_bytes(evidence, 
                 "status": "passed", "sourceSha": source, "harnessSha": harness, "platform": f"macos-{arch}",
                 "runtimeExecution": "native", "results": [{
                     "asset": asset, "assetSha256": package_digest, "candidateManifestSha256": _sha256(package_manifest),
-                    "sourceSha": source, "status": "passed", "appSourceRevision": source, "appVersion": VERSION,
-                    "appChannel": "nightly", "appBuild": "release", "appPlatform": arch, "restStatus": True,
+                    "sourceSha": source, "status": "passed", "appSourceRevision": source, "appVersion": version,
+                    "appChannel": context.channel, "appBuild": "release", "appPlatform": arch, "restStatus": True,
                     "unauthenticatedStatus": 401, "gracefulShutdown": True, "installedApp": True,
                     "executedSlice": "x86_64" if arch == "x64" else "arm64",
                 }],
@@ -460,8 +469,11 @@ def test_qualified_package_is_bound_to_native_receipts_and_base_bytes(evidence, 
             firmware_release, firmware_digest = candidate._OPENWRT_FIRMWARE[arch]
             boot = {"authenticatedRest": True, "unauthenticatedRestRejected": True,
                     "tcpEd2kHelloAnswer": True, "udpKadPong": True, "gracefulShutdown": True}
+            if context.channel == "stable":
+                boot.update(appVersion=version, appChannel=context.channel, appSourceRevision=source,
+                            appBuild="release", appPlatform="arm64" if arch == "aarch64" else "x64")
             proof = {
-                "verdict": "guest-basic-smoke", "version": VERSION, "packageSha256": package_digest,
+                "verdict": "guest-basic-smoke", "version": version, "packageSha256": package_digest,
                 "payloadSha256": _sha256(root / input_name), "harnessSha": harness, "guestArchitecture": arch,
                 "hostArchitecture": arch, "profileNicknameRetained": True, "removalRetainedProfileAndData": True,
                 "firmware": {"release": firmware_release}, "firmwareSha256": firmware_digest,
@@ -470,7 +482,7 @@ def test_qualified_package_is_bound_to_native_receipts_and_base_bytes(evidence, 
         proof_path.write_text(json.dumps(proof), encoding="utf-8")
         proofs[arch] = proof_path
     output = tmp_path / (candidate.DISTRIBUTION_ARTIFACT_PREFIX + lane)
-    options = dict(lane=lane, version=VERSION, source=source, digest=_sha256(manifest),
+    options = dict(lane=lane, version=version, source=source, digest=_sha256(manifest), channel=context.channel,
                    workflow=context.workflow, harness_sha=harness, package=package, proofs=proofs,
                    package_manifest=package_manifest)
     path = candidate.write_qualified_distribution(output, root, **options)
@@ -489,13 +501,20 @@ def test_qualified_package_is_bound_to_native_receipts_and_base_bytes(evidence, 
         }.items():
             monkeypatch.setenv(key, value)
         staged = candidate.stage_workflow_distribution(
-            tmp_path, lane, version=VERSION, source=source, digest=options["digest"], harness_sha=harness,
+            tmp_path, lane, version=version, source=source, digest=options["digest"], harness_sha=harness, channel=context.channel,
         )
         assert staged == tmp_path / "qualified-distribution" / output.name / receipt_name
         assert staged.read_bytes() == path.read_bytes()
         (tmp_path / "base-distribution-linux").rename(root)
     with pytest.raises(RuntimeError, match="matching base candidate"):
         candidate._distribution_evidence(output, root, context, lane, base_manifest_sha256="0" * 64)
+    if lane == "openwrt" and context.channel == "stable":
+        proof_path = proofs["x86_64"]
+        altered = json.loads(proof_path.read_text())
+        altered["boot2"]["appSourceRevision"] = "0" * 40
+        proof_path.write_text(json.dumps(altered))
+        with pytest.raises(RuntimeError, match="boot2 runtime identity"):
+            candidate.write_qualified_distribution(tmp_path / "wrong-runtime", root, **options)
     del proofs[next(iter(proofs))]
     with pytest.raises(RuntimeError, match="complete architecture-specific"):
         candidate.write_qualified_distribution(tmp_path / "compile-only", root, **options)
@@ -619,6 +638,35 @@ def test_complete_candidate_covers_all_native_and_musl_cpus_and_both_images(evid
         release_dir=evidence["release_dir"], context=evidence["context"],
         verified_candidate_sha256=_sha256(path),
     ) == saved
+
+
+@pytest.mark.parametrize("evidence", ["1.0.0"], indirect=True)
+def test_stable_fedora_binds_the_observed_runtime_source(evidence, tmp_path):
+    root = evidence["release_dir"]
+    context = replace(evidence["context"], channel="stable")
+    upstream = f"{context.stem}-linux-amd64.deb"
+    package = f"{context.stem}-linux-x86_64.rpm"
+    (tmp_path / package).write_bytes(b"Synthetic RPM")
+    manifest = evidence["read"](upstream + ".manifest.json")
+    sbom = (root / manifest["sbom"]).read_bytes()
+    (tmp_path / (package + ".sbom.spdx.json")).write_bytes(sbom)
+    manifest.update(asset=package, sha256=_sha256(tmp_path / package), sbom=package + ".sbom.spdx.json",
+                    runtimeDependencies=["ca-certificates"], derivedFrom={"asset": upstream, "sha256": _sha256(root / upstream)})
+    package_manifest = tmp_path / (package + ".manifest.json")
+    package_manifest.write_text(json.dumps(manifest))
+    upstream_report = evidence["read"](f"{context.stem}-package-smoke-linux-x64.json")
+    result = next(item for item in upstream_report["results"] if item["asset"] == upstream)
+    result.update(asset=package, assetSha256=manifest["sha256"], packageManifestSha256=_sha256(package_manifest),
+                  packageManager="dnf", uninstallPreservedProfiles=1, appChannel="stable",
+                  appSourceRevision=context.source["emulebbRust"])
+    report = tmp_path / f"{context.stem}-distribution-fedora-x86_64-smoke.json"
+    upstream_report["results"] = [result]
+    report.write_text(json.dumps(upstream_report))
+    candidate._verify_fedora_distribution(tmp_path, root, context, "x86_64", upstream, package)
+    result["appSourceRevision"] = "0" * 40
+    report.write_text(json.dumps(upstream_report))
+    with pytest.raises(RuntimeError, match="runtime source"):
+        candidate._verify_fedora_distribution(tmp_path, root, context, "x86_64", upstream, package)
 
 
 def test_stable_assembly_requires_numbered_full_scope_and_universal_apk_authority(evidence, tmp_path):

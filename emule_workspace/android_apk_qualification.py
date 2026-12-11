@@ -85,7 +85,10 @@ def prepare_peer(layout, *, artifacts: Path, abi: str, version: str, source_sha:
         raise ValueError("Local APK peer preparation requires selected sources and scratch directory together")
     if local_materials is None:
         provenance = release._emulebb_rust_package_provenance(layout, layout.emulebb_rust_repo_root)
-        expected = {**_material_commits(provenance["source"]), "emulebbBuild": peer_build_ref}
+        materials = _material_commits(provenance["source"])
+        if channel == "stable" and materials["emulebbBuild"] != peer_build_ref:
+            raise RuntimeError("Stable APK native peer source authority must match the APK Builder revision")
+        expected = {**materials, "emulebbBuild": peer_build_ref}
     else:
         if producer_context is not None or release._emulebb_rust_artifact_origin()["origin"] != "local-development":
             raise RuntimeError("Local APK peer authority requires explicit local execution")
@@ -333,6 +336,8 @@ def qualify(layout, *, image: str, payload: Path, manifest_name: str, manifest_s
     metadata = admitted_apk(payload, manifest_name=manifest_name, manifest_sha256=manifest_sha256, context=context)
     peer_inputs = {}
     if not older_guest:
+        if channel == "stable" and peer_build_ref != context.apk_sources.build_sha:
+            raise RuntimeError("Stable APK native peer source authority must match the APK Builder revision")
         peer = prepare_peer(layout, artifacts=peer_artifacts, abi="x86_64", version=version,
                             source_sha=source_sha, peer_build_ref=peer_build_ref, channel=channel)
         peer_inputs = {"peer": peer, "peerManifestSha256": release._sha256(peer / "manifest.json")}

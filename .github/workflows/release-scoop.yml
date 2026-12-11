@@ -6,6 +6,10 @@ on:
       release_version:
         required: true
         type: string
+      channel:
+        description: Release channel of the exact same-run base candidate
+        type: string
+        default: nightly
       base_candidate_artifact_id:
         required: true
         type: string
@@ -34,6 +38,7 @@ env:
   BASE_SHA: ${{ inputs.base_candidate_manifest_sha256 }}
   SOURCE_SHA: ${{ inputs.base_candidate_source_sha }}
   RELEASE_VERSION: ${{ inputs.release_version }}
+  RELEASE_CHANNEL: ${{ inputs.channel || 'nightly' }}
   BUILDER_REF: ${{ inputs.builder_ref }}
   HARNESS_REF: ${{ inputs.harness_ref }}
 
@@ -120,7 +125,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m emule_workspace.scoop_distribution --base "$env:RUNNER_TEMP/scoop-base" `
             --output "$env:RUNNER_TEMP/scoop-proof" --version "$env:RELEASE_VERSION" `
-            --source "$env:SOURCE_SHA" --digest "$env:BASE_SHA" --harness-ref "$env:HARNESS_REF" `
+            --source "$env:SOURCE_SHA" --digest "$env:BASE_SHA" --harness-ref "$env:HARNESS_REF" --channel "$env:RELEASE_CHANNEL" `
             smoke --arch "$env:QUALIFICATION_ARCH" --harness "$env:GITHUB_WORKSPACE/harness" `
             --scoop "$env:GITHUB_WORKSPACE/scoop"
           exit $LASTEXITCODE
@@ -199,7 +204,7 @@ jobs:
           python -m pip install . PyYAML==6.0.4
           python -m emule_workspace.scoop_distribution --base "$RUNNER_TEMP/scoop-base" \
             --output "$RUNNER_TEMP/scoop-qualified/emulebb-rust-qualified-distro-scoop" \
-            --version "$RELEASE_VERSION" --source "$SOURCE_SHA" --digest "$BASE_SHA" --harness-ref "$HARNESS_REF" \
+            --version "$RELEASE_VERSION" --source "$SOURCE_SHA" --digest "$BASE_SHA" --harness-ref "$HARNESS_REF" --channel "$RELEASE_CHANNEL" \
             seal --proofs "$RUNNER_TEMP/scoop-proofs"
       - id: upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
