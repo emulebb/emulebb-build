@@ -447,12 +447,17 @@ def test_retained_loongarch_intake_is_main_only_and_keeps_media_signature_gates(
 
 def test_gnu_readiness_dispatch_keeps_media_and_package_independent():
     root = Path(__file__).resolve().parents[1] / ".github/workflows"
-    preflight = yaml.safe_load((root / "rust-gnu-port-preflight.yml").read_text(encoding="utf-8"))
+    preflight = yaml.safe_load((root / "rust-distribution-candidates.yml").read_text(encoding="utf-8"))
     assert preflight["permissions"] == {"actions": "read", "contents": "read"}
-    assert preflight[True]["workflow_dispatch"]["inputs"]["port"]["options"] == ["ibm-z", "loongarch64"]
+    assert preflight[True]["workflow_dispatch"]["inputs"]["gnu_port_preflight"]["options"] == [
+        "none", "ibm-z", "loongarch64",
+    ]
+    for job in ("ibm-z-diagnostic", "loongarch-install", "arch-arm-musl", "qualify"):
+        assert "inputs.gnu_port_preflight == 'none'" in preflight["jobs"][job]["if"]
     for port, workflow in (("ibm-z", "rust-ibm-z-diagnostic.yml"), ("loongarch64", "rust-loongarch-install.yml")):
-        call = preflight["jobs"][port]
-        assert call["if"] == f"inputs.port == '{port}'"
+        job = "loongarch" if port == "loongarch64" else port
+        call = preflight["jobs"][job + "-readiness"]
+        assert call["if"] == f"inputs.gnu_port_preflight == '{port}'"
         assert call["uses"] == f"./.github/workflows/{workflow}"
         assert call["with"]["preflight_only"] is True
         jobs = yaml.safe_load((root / workflow).read_text(encoding="utf-8"))["jobs"]

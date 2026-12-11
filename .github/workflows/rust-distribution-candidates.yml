@@ -2,8 +2,13 @@ name: Rust distribution candidates
 on:
   workflow_dispatch:
     inputs:
+      gnu_port_preflight:
+        description: Verify one port's media and host tools without packaging or booting a guest
+        type: choice
+        options: [none, ibm-z, loongarch64]
+        default: none
       release_version:
-        description: Exact release version for package diagnostics and qualification, unused by the LoongArch install
+        description: Exact release version for package diagnostics and qualification, unused by readiness and the LoongArch install
         required: true
         type: string
       nas_image:
@@ -38,6 +43,15 @@ on:
       loongarch_source_sha:
         description: Also replay the exact GNU package from this Rust commit after the LoongArch install
         type: string
+      loongarch_media_run_id:
+        description: Optional Builder LoongArch media intake run ID for readiness
+        type: string
+      loongarch_media_artifact_id:
+        description: Optional Builder LoongArch media intake artifact ID for readiness
+        type: string
+      loongarch_media_artifact_digest:
+        description: Optional retained LoongArch intake artifact ZIP SHA-256 for readiness
+        type: string
       chocolatey_only:
         description: Qualify one Chocolatey candidate on native Windows x64 and ARM64
         type: boolean
@@ -66,9 +80,34 @@ permissions:
   actions: read
   contents: read
 jobs:
+  ibm-z-readiness:
+    if: inputs.gnu_port_preflight == 'ibm-z'
+    uses: ./.github/workflows/rust-ibm-z-diagnostic.yml
+    with:
+      source_sha: ''
+      release_version: ''
+      exclusive: true
+      preflight_only: true
+
+  loongarch-readiness:
+    if: inputs.gnu_port_preflight == 'loongarch64'
+    uses: ./.github/workflows/rust-loongarch-install.yml
+    with:
+      source_sha: ${{ inputs.loongarch_source_sha }}
+      release_version: ''
+      harness_sha: ${{ inputs.loongarch_harness_sha }}
+      iso_sha256: ${{ inputs.loongarch_iso_sha256 }}
+      checksums_sha256: ${{ inputs.loongarch_checksums_sha256 }}
+      media_run_id: ${{ inputs.loongarch_media_run_id }}
+      media_artifact_id: ${{ inputs.loongarch_media_artifact_id }}
+      media_artifact_digest: ${{ inputs.loongarch_media_artifact_digest }}
+      exclusive: true
+      preflight_only: true
+
   loongarch-install:
-    if: inputs.loongarch_iso_sha256 != '' || inputs.loongarch_checksums_sha256 != '' ||
-      inputs.loongarch_harness_sha != '' || inputs.loongarch_source_sha != ''
+    if: inputs.gnu_port_preflight == 'none' &&
+      (inputs.loongarch_iso_sha256 != '' || inputs.loongarch_checksums_sha256 != '' ||
+       inputs.loongarch_harness_sha != '' || inputs.loongarch_source_sha != '')
     uses: ./.github/workflows/rust-loongarch-install.yml
     with:
       harness_sha: ${{ inputs.loongarch_harness_sha }}
@@ -81,7 +120,7 @@ jobs:
         !inputs.openwrt_arm64_replay && !inputs.phase1_only && !inputs.retained_linux_smoke && !inputs.servercore_x64_baseline }}
 
   ibm-z-diagnostic:
-    if: inputs.ibm_z_source_sha != '' && inputs.loongarch_iso_sha256 == '' &&
+    if: inputs.gnu_port_preflight == 'none' && inputs.ibm_z_source_sha != '' && inputs.loongarch_iso_sha256 == '' &&
       inputs.loongarch_checksums_sha256 == '' && inputs.loongarch_harness_sha == '' && inputs.loongarch_source_sha == ''
     uses: ./.github/workflows/rust-ibm-z-diagnostic.yml
     with:
@@ -93,7 +132,7 @@ jobs:
 
   arch-arm-musl:
     name: Produce the exact diagnostic ARM64 musl input
-    if: inputs.ibm_z_source_sha == '' && inputs.arch_arm_source_sha != '' &&
+    if: inputs.gnu_port_preflight == 'none' && inputs.ibm_z_source_sha == '' && inputs.arch_arm_source_sha != '' &&
       inputs.loongarch_iso_sha256 == '' && inputs.loongarch_checksums_sha256 == '' &&
       inputs.loongarch_harness_sha == '' && inputs.loongarch_source_sha == ''
     runs-on: ubuntu-24.04-arm
@@ -228,7 +267,8 @@ jobs:
 
   qualify:
     needs: arch-arm-musl
-    if: ${{ !cancelled() && inputs.ibm_z_source_sha == '' && inputs.loongarch_iso_sha256 == '' &&
+    if: ${{ !cancelled() && inputs.gnu_port_preflight == 'none' &&
+      inputs.ibm_z_source_sha == '' && inputs.loongarch_iso_sha256 == '' &&
       inputs.loongarch_checksums_sha256 == '' && inputs.loongarch_harness_sha == '' && inputs.loongarch_source_sha == '' &&
       (needs.arch-arm-musl.result == 'success' || (inputs.arch_arm_source_sha == '' && needs.arch-arm-musl.result == 'skipped')) }}
     uses: ./.github/workflows/rust-distribution-qualification.yml
