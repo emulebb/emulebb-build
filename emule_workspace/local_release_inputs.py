@@ -35,7 +35,9 @@ from .release_candidate import (
     _checked_checkout, _read, package_sbom, verify_local_android_shells, verify_local_native_packages,
     verify_local_windows_package,
 )
-from .release_workflow_contract import check_nightly, check_workflow, has_apk_schema_preflight, has_release_preflight
+from .release_workflow_contract import (
+    check_nightly, check_workflow, has_apk_schema_preflight, has_release_preflight, has_stable_rehearsal,
+)
 from .workstreams import CORE_REPOSITORY_FIELDS, _safe_path
 
 
@@ -91,7 +93,7 @@ def _release_renderer(rust: Path, rust_sha: str) -> Callable[..., str]:
     return namespace["release_download_guidance"]
 
 
-def _check_download_renderer(rust: Path, rust_sha: str, builder: Path, validator_sha: str) -> int:
+def _check_download_renderer(rust: Path, rust_sha: str, builder: Path, validator_sha: str, *, stable: bool = False) -> int:
     validator_path = "emule_workspace/release_candidate.py"
     tree = ast.parse(_git(builder, "show", f"{validator_sha}:{validator_path}"))
     constants = {
@@ -111,33 +113,44 @@ def _check_download_renderer(rust: Path, rust_sha: str, builder: Path, validator
     if len(formats) != 1:
         raise RuntimeError("Cannot identify the candidate format emitted by the pinned validator")
     manifest_format = formats.pop()
-    version = tomllib.loads(_git(rust, "show", f"{rust_sha}:Cargo.toml").decode())["workspace"]["package"]["version"]
-    version = rust_nightly_version(version, "20000101", rust_sha[:8])
+    cargo_version = tomllib.loads(_git(rust, "show", f"{rust_sha}:Cargo.toml").decode())["workspace"]["package"]["version"]
+    versions = {"nightly": rust_nightly_version(cargo_version, "20000101", rust_sha[:8])}
+    if stable:
+        # This renderer fixture also works before the operator selects the real Stable version.
+        versions["stable"] = cargo_version.split("-", 1)[0]
 
     layout_scope = {}
     layout_path = "emule_workspace/platform_profiles.py"
     exec(compile(_git(builder, "show", f"{validator_sha}:{layout_path}"), layout_path, "exec"), layout_scope)
-    layout = layout_scope["package_layout"](version)
-    stem = f"emulebb-rust-v{version}"
-    apk = f"{stem}-android-universal.apk"
-    names = {name for assets in layout.values() for name in assets}
-    names.update((apk, f"{stem}-android-arm64-v8a.tar.zst", "SHA256SUMS"))
-    fixture = {
-        "formatVersion": manifest_format,
-        "releaseVersion": version,
-        "artifacts": [{"name": name} for name in sorted(names)],
-        "images": {},
-        "workflow": {"repository": "emulebb/emulebb-rust", "runId": 1, "runAttempt": 1},
-        "channel": "nightly",
-    }
+    renderer = _release_renderer(rust, rust_sha)
     # Use the proposed renderer itself. This is an inventory contract fixture;
     # archive, signature and publication checks still require real artifacts.
-    try:
-        rendered = _release_renderer(rust, rust_sha)(fixture, layout, f"{stem}-candidate-manifest.json")
-    except (KeyError, RuntimeError, ValueError) as error:
-        raise RuntimeError(f"Release downloads rejected the pinned validator's format {manifest_format}: {error}") from error
-    if any(f"/{quote(name, safe='')})" not in rendered for name in names) or "/actions/runs/1#artifacts)" not in rendered:
-        raise RuntimeError("Release downloads omitted a package or the same-run artifact link")
+    for channel, version in versions.items():
+        layout = layout_scope["package_layout"](version)
+        stem = f"emulebb-rust-v{version}"
+        names = {name for assets in layout.values() for name in assets}
+        names.update((f"{stem}-android-universal.apk", f"{stem}-android-arm64-v8a.tar.zst",
+                      f"{stem}-android-x86_64.tar.zst", "SHA256SUMS"))
+        fixture = {
+            "formatVersion": manifest_format,
+            "releaseVersion": version,
+            "artifacts": [{"name": name} for name in sorted(names)],
+            "images": {},
+            "workflow": {"repository": "emulebb/emulebb-rust", "runId": 1, "runAttempt": 1},
+            "channel": channel,
+            "apkUniversalApi28": stable,
+        }
+        try:
+            rendered = renderer(fixture, layout, f"{stem}-candidate-manifest.json")
+        except (KeyError, RuntimeError, ValueError) as error:
+            raise RuntimeError(f"{channel} downloads rejected the pinned validator's format "
+                               f"{manifest_format}: {error}") from error
+        if any(f"/{quote(name, safe='')})" not in rendered for name in names) or "/actions/runs/1#artifacts)" not in rendered:
+            raise RuntimeError(f"{channel} downloads omitted a package or the same-run artifact link")
+        if channel == "stable" and (
+                "GUIDE-PROFILE-IMPORT/)" not in rendered
+                or "GUIDE-GETTING-STARTED/#shutdown-updates-and-rollback)" not in rendered):
+            raise RuntimeError("Stable downloads omitted the profile import or upgrade and recovery guide")
     return manifest_format
 
 
@@ -251,14 +264,18 @@ def _check_inputs(workspace: Path, output: Path, rust_sha: str, *, local_image: 
         failures.append(str(error))
 
     shell_schema = None
+    stable_shell_schema = None
+    stable_rehearsal = has_stable_rehearsal(release)
     try:
         shell_schema = _check_android_shell_schema(builder, output, pins["EMULEBB_BUILD_REF"], validator_sha)
+        if stable_rehearsal:
+            stable_shell_schema = _check_android_shell_schema(builder, output, apk_sha, validator_sha)
     except (OSError, RuntimeError, subprocess.SubprocessError) as error:
         failures.append(str(error))
 
     manifest_format = None
     try:
-        manifest_format = _check_download_renderer(rust, rust_sha, builder, validator_sha)
+        manifest_format = _check_download_renderer(rust, rust_sha, builder, validator_sha, stable=stable_rehearsal)
     except RuntimeError as error:
         failures.append(str(error))
     if failures:
@@ -298,6 +315,7 @@ def _check_inputs(workspace: Path, output: Path, rust_sha: str, *, local_image: 
         "openapiMetadata": openapi_evidence,
         "apkSchema": schema,
         "androidShellSchema": shell_schema,
+        **({"stableAndroidShellSchema": stable_shell_schema} if stable_rehearsal else {}),
         "candidateManifestFormat": manifest_format,
         "apkSignerSha256": signer,
         **({"localApkSignerSha256": local_apk_signer} if local_apk_signer is not None else {}),

@@ -51,6 +51,14 @@ def test_workflow_cross_checks_effective_artifact_roles_and_gates():
     assert "publish-native: publication condition" in str(error.value)
 
 
+def test_stable_workflow_rejects_independent_apk_and_validator_pins():
+    workflow = draft_release()
+    workflow["on"]["workflow_dispatch"] = {"inputs": {"stable_rehearsal": {"type": "boolean"}}}
+    workflow["env"] = {"EMULEBB_APK_BUILD_REF": "a" * 40, "EMULEBB_RELEASE_VALIDATOR_REF": "b" * 40}
+    with pytest.raises(RuntimeError, match="Stable Android shell packages require the same pinned APK Builder"):
+        check_workflow(workflow)
+
+
 def test_windows_x86_guest_requires_the_main_only_runner_and_pinned_checkouts():
     workflow = draft_release()
     workflow["on"]["workflow_call"] = {"inputs": {"require_phase3_ports": {"type": "boolean"}}}

@@ -172,6 +172,37 @@ def release_download_guidance(data, layout, name):
         local._check_download_renderer(Path("rust"), "a" * 40, Path("builder"), "b" * 40)
 
 
+def test_download_renderer_checks_numbered_stable_guides(monkeypatch):
+    files = {
+        "emule_workspace/release_candidate.py": b'def candidate_manifest():\n    return {"formatVersion": 5}\n',
+        "Cargo.toml": b'[workspace.package]\nversion = "0.1.0-beta.2"\n',
+        "emule_workspace/platform_profiles.py": b'def package_layout(version):\n    return {"windows-x64": ("test.zip",)}\n',
+    }
+    rendered = []
+
+    def render(data, _layout, _name):
+        rendered.append((data["channel"], data["releaseVersion"], data["apkUniversalApi28"]))
+        assets = "\n".join("/" + item["name"] + ")" for item in data["artifacts"])
+        guides = "/GUIDE-PROFILE-IMPORT/)\n/GUIDE-GETTING-STARTED/#shutdown-updates-and-rollback)"
+        return f"{assets}\n/actions/runs/1#artifacts)\n{guides}"
+
+    monkeypatch.setattr(local, "_git", lambda repo, command, path: files[path.split(":", 1)[1]])
+    monkeypatch.setattr(local, "_release_renderer", lambda *args: render)
+    pins = (Path("rust"), "a" * 40, Path("builder"), "b" * 40)
+    assert local._check_download_renderer(*pins, stable=True) == 5
+    assert rendered == [
+        ("nightly", "0.1.0-beta.2.nightly.20000101.gaaaaaaaa", True),
+        ("stable", "0.1.0", True),
+    ]
+
+    monkeypatch.setattr(local, "_release_renderer", lambda *args: (
+        lambda *args: render(*args).replace("GUIDE-PROFILE-IMPORT/", "other/")
+    ))
+    assert local._check_download_renderer(*pins) == 5
+    with pytest.raises(RuntimeError, match="Stable downloads omitted the profile import or upgrade and recovery guide"):
+        local._check_download_renderer(*pins, stable=True)
+
+
 @pytest.mark.parametrize("error, status", [
     (RuntimeError("smoke failed"), "failed"),
     (KeyboardInterrupt(), "interrupted"),

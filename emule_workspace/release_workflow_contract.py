@@ -237,6 +237,13 @@ def has_apk_schema_preflight(workflow: dict) -> bool:
                for step in source.get("steps", ()))
 
 
+def has_stable_rehearsal(workflow: dict) -> bool:
+    """Identify workflows with the numbered Stable qualification path."""
+    events = workflow.get("on", workflow.get(True, {}))
+    dispatch_inputs = (events.get("workflow_dispatch") or {}).get("inputs") or {}
+    return "stable_rehearsal" in dispatch_inputs
+
+
 def _check_api28_authorities(jobs: dict, authorities: dict, errors: list[str], *, production: bool) -> None:
     prepare = jobs.get("prepare", {})
     selectors = [step for step in prepare.get("steps", ()) if step.get("id") == "apk-authority"]
@@ -304,12 +311,13 @@ def check_workflow(workflow: dict, *, require_apk_admission: bool = False,
                 or _condition(x86_candidate) != WINDOWS_X86_CANDIDATE_CONDITION):
             errors.append(f"{WINDOWS_X86_CANDIDATE_JOB}: require the pinned distribution producer and isolated Windows x86 candidate")
     sealed = "seal-distributions" in jobs
-    dispatch_inputs = (events.get("workflow_dispatch") or {}).get("inputs") or {}
-    stable_mode = "stable_rehearsal" in dispatch_inputs
+    stable_mode = has_stable_rehearsal(workflow)
     production_api28 = authorities.get("EMULEBB_APK_UNIVERSAL_API28") == (
         STABLE_PRODUCTION_API28 if stable_mode else PRODUCTION_API28
     )
     if stable_mode:
+        if authorities.get(APK_BUILDER[1]) != authorities.get(VALIDATOR[1]):
+            errors.append("Stable Android shell packages require the same pinned APK Builder and release validator")
         outputs = jobs.get("prepare", {}).get("outputs", {})
         for output in ("channel", "publish", "android", "distributions"):
             if outputs.get(output) != "${{ steps.identity.outputs." + output + " }}":
