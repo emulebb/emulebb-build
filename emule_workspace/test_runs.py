@@ -1406,7 +1406,8 @@ def invoke_rust_release_package(
 
 
 def invoke_rust_unit_tests(
-    layout: WorkspaceLayout, *, package: str | None = None, refresh_workspace_lock: bool = False,
+    layout: WorkspaceLayout, *, package: str | None = None, library_only: bool = False,
+    refresh_workspace_lock: bool = False,
     features: tuple[str, ...] = (), test_filter: str | None = None, nocapture: bool = False,
     affected_since: str | None = None,
 ) -> None:
@@ -1458,6 +1459,9 @@ def invoke_rust_unit_tests(
             )
         if packages != ():
             args = ["cargo", "test", "--locked"]
+            if library_only:
+                args.append("--lib")
+                print("Running library unit tests for developer feedback.", flush=True)
             args.extend([argument for name in packages for argument in ("-p", name)] if packages else ["--workspace"])
             ensure_rust_source_cache(layout, prefetch=True)
             run_native(
