@@ -17,6 +17,7 @@ import tempfile
 import time
 import tomllib
 import uuid
+import xml.etree.ElementTree as ET
 import zipfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -598,7 +599,7 @@ def _create_emulebb_rust_macos_package(
     shutil.copy2(rust_root / "LICENSE", resources / "LICENSE")
     shutil.copy2(layout.tooling_repo_root / "docs" / "products" / "emulebb-rust" / "RELEASE-SCOPE.md", resources)
     (resources / "README.md").write_text(
-        f"# eMuleBB Rust {version}\n\nUnsigned macOS {arch} beta. Open the app to start the daemon and browser WebUI. "
+        f"# eMuleBB Rust {version}\n\nUnsigned macOS {arch} package. Open the app to start the daemon and browser WebUI. "
         "The app is not notarized; approve its first launch in macOS Privacy & Security. "
         "Open http://127.0.0.1:20017/ and enter change_me_123change_me_123change_me_123. "
         "The app launcher explicitly passes --profile ~/Library/Application Support/emulebb-rust/; direct daemon execution defaults to the executable directory. "
@@ -790,9 +791,9 @@ def _stage_emulebb_rust_linux_tree(
     shutil.copy2(rust_root / "LICENSE", doc_root)
     shutil.copy2(tooling_root / "docs" / "products" / "emulebb-rust" / "RELEASE-SCOPE.md", doc_root)
     (doc_root / "README.md").write_text(
-        f"# eMuleBB Rust {version}\n\nUnsigned Linux {arch} beta package.\n"
+        f"# eMuleBB Rust {version}\n\nUnsigned Linux {arch} package.\n"
         "The command-line daemon defaults to its executable directory; installed CLI users must pass a writable `--profile <profile-dir>`. "
-        "the daemon serves the packaged WebUI beside its binary. "
+        "The daemon serves the packaged WebUI beside its binary. "
         "Open http://127.0.0.1:20017/ and enter change_me_123change_me_123change_me_123. "
         "The desktop launcher explicitly selects $XDG_CONFIG_HOME/emulebb-rust (or ~/.config/emulebb-rust), unless --profile is supplied. "
         "Replace the shared starter key before exposing the API outside this computer.\n",
@@ -811,7 +812,8 @@ def _stage_emulebb_rust_linux_tree(
     )
     desktop_assets = Path(__file__).parent / "release_assets" / "rust_linux"
     shutil.copy2(desktop_assets / "io.github.emulebb.emulebb-rust.desktop", applications_root)
-    shutil.copy2(desktop_assets / "io.github.emulebb.emulebb-rust.metainfo.xml", metainfo_root)
+    metainfo = desktop_assets / "io.github.emulebb.emulebb-rust.metainfo.xml"
+    _write_emulebb_rust_metainfo(metainfo, metainfo_root / metainfo.name, rust_root, version)
     # WHY: install the same approved raster set for desktop lookup and AppImage
     # extraction; a desktop Icon name alone leaves Debian launchers unbranded.
     for size in (16, 24, 32, 48, 64, 128, 256, 512):
@@ -842,6 +844,28 @@ def _stage_emulebb_rust_linux_tree(
         encoding="utf-8",
         newline="\n",
     )
+
+
+def _write_emulebb_rust_metainfo(template: Path, destination: Path, rust_root: Path, version: str) -> None:
+    """Include the packaged version in AppStream alongside existing release history."""
+    document = ET.parse(template)
+    history = document.find("releases")
+    if history is None:
+        raise RuntimeError("Linux metadata template is missing AppStream release history")
+    if any(entry.get("version") == version for entry in history):
+        shutil.copy2(template, destination)
+        return
+    source_time = int(git_output(rust_root, "show", "-s", "--format=%ct", "HEAD"))
+    source_date = datetime.fromtimestamp(source_time, timezone.utc).date().isoformat()
+    release_type = "stable" if STABLE_VERSION_PATTERN.fullmatch(version) else "development"
+    entry = ET.Element("release", {"type": release_type, "version": version, "date": source_date})
+    ET.SubElement(entry, "url", {"type": "details"}).text = (
+        f"https://github.com/emulebb/emulebb-rust/releases/tag/rust-v{version}"
+    )
+    history.insert(0, entry)
+    history[:] = sorted(history, key=lambda item: item.get("date", ""), reverse=True)
+    ET.indent(document, space="  ")
+    document.write(destination, encoding="UTF-8", xml_declaration=True)
 
 
 def _normalize_emulebb_rust_linux_modes(root: Path, *, is_appdir: bool) -> None:
@@ -884,7 +908,7 @@ def _write_emulebb_rust_linux_sbom(
         package_name=f"emulebb-rust-{version}-linux-{arch}",
         package_version=version,
         package_license="GPL-2.0-only",
-        package_comment=f"Unsigned Linux {arch} beta package for the headless Rust daemon and embedded WebUI.",
+        package_comment=f"Unsigned Linux {arch} package for the headless Rust daemon and embedded WebUI.",
         package_root=package_root,
         release_root=release_root,
         components=[*_emulebb_rust_sbom_components(layout, rust_root), *extra_components],
@@ -1318,7 +1342,7 @@ def _write_emulebb_rust_readme(package_root: Path, version: str, arch: str) -> N
     readme = (
         f"eMuleBB Rust {version}\n"
         "====================\n\n"
-        f"This is the unsigned Windows {arch} beta package for the headless emulebb-rust daemon.\n\n"
+        f"This is the unsigned Windows {arch} package for the headless emulebb-rust daemon.\n\n"
         "Run `emulebb-rust.exe`; its executable directory contains the default TOML and database, regardless of the shell working directory.\n"
         "Use `--profile <profile-dir>` for a different writable profile; relative paths use the shell working directory. Missing profiles are created.\n"
         "`--profile .` selects the shell working directory, and equals the default only when run from the executable directory.\n"
@@ -1356,7 +1380,7 @@ def _write_emulebb_rust_sbom(
         package_name=f"emulebb-rust-{version}-windows-{arch}",
         package_version=version,
         package_license="GPL-2.0-only",
-        package_comment=f"Unsigned Windows {arch} beta package for the headless Rust daemon and embedded WebUI.",
+        package_comment=f"Unsigned Windows {arch} package for the headless Rust daemon and embedded WebUI.",
         package_root=package_root,
         release_root=release_root,
         components=components,

@@ -78,6 +78,29 @@ def test_linux_metadata_validation_requires_tools_and_one_component(tmp_path, mo
     assert calls == []
 
 
+@pytest.mark.parametrize(("version", "kind"), [
+    ("1.2.3", "stable"),
+    ("1.2.3-nightly.20261211.gabcdef10", "development"),
+    ("0.1.0-beta.2", "development"),
+])
+def test_appstream_metadata_identifies_the_packaged_release(tmp_path, monkeypatch, version, kind):
+    root = Path(release.__file__).resolve().parent / "release_assets/rust_linux"
+    template = root / "io.github.emulebb.emulebb-rust.metainfo.xml"
+    destination = tmp_path / template.name
+    monkeypatch.setattr(release, "git_output", lambda *_: "1796947200")
+
+    release._write_emulebb_rust_metainfo(template, destination, tmp_path, version)
+
+    entries = ET.parse(destination).findall("releases/release")
+    assert entries[0].get("version") == version
+    assert entries[0].get("type") == kind
+    assert entries[0].get("date") == ("2026-10-02" if version == "0.1.0-beta.2" else "2026-12-11")
+    assert entries[0].findtext("url[@type='details']") == (
+        f"https://github.com/emulebb/emulebb-rust/releases/tag/rust-v{version}"
+    )
+    assert [entry.get("version") for entry in entries].count("0.1.0-beta.2") == 1
+
+
 @pytest.mark.parametrize(
     "release_version",
     [
@@ -1342,6 +1365,7 @@ def test_emulebb_rust_linux_package_emits_deb_appimage_and_metadata(
     monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
     layout = _make_rust_package_layout(tmp_path)
     _stage_rust_package_inputs(layout)
+    monkeypatch.setattr(release, "git_output", lambda *_: "1796947200")
     staged_bin = layout.output_tools_root / "emulebb-rust" / "bin"
     (staged_bin / "emulebb-rust").write_bytes(b"\x7fELF-linux")
     (staged_bin / "emulebb-profile-init").write_bytes(b"\x7fELF-initializer")
@@ -1447,6 +1471,8 @@ def test_emulebb_rust_linux_package_emits_deb_appimage_and_metadata(
         assert beta.findtext("url[@type='details']") == (
             "https://github.com/emulebb/emulebb-rust/releases/tag/rust-v0.1.0-beta.2"
         )
+        first = component.find("releases/release")
+        assert first is not None and first.get("version") == "0.1.0-beta.1"
         assert (tree / "usr/lib/emulebb-rust/webui/favicon.ico").read_bytes() == b"sample-favicon"
         assert (tree / "usr/lib/emulebb-rust/webui/apple-touch-icon.png").read_bytes() == b"sample-touch-icon"
         assert "Slint" not in (tree / "usr/share/doc/emulebb-rust/README.md").read_text(encoding="utf-8")
@@ -1483,6 +1509,7 @@ def test_emulebb_rust_linux_deb_only_does_not_require_appimagetool(
     monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
     layout = _make_rust_package_layout(tmp_path)
     _stage_rust_package_inputs(layout)
+    monkeypatch.setattr(release, "git_output", lambda *_: "1796947200")
     staged_bin = layout.output_tools_root / "emulebb-rust" / "bin"
     (staged_bin / "emulebb-rust").write_bytes(b"\x7fELF-linux")
     (staged_bin / "emulebb-profile-init").write_bytes(b"\x7fELF-initializer")
