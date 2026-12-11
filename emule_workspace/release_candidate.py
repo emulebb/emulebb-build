@@ -1568,7 +1568,8 @@ def _images(root: Path, archives: Path, context: CandidateContext,
                 _fields(report if key == "smoke" else cpu,
                         {key: name, key + "Sha256": _sha256(root / name)}, report_path.name)
             smoke = verified_smoke_platforms(_read(root / files["smoke"]), manifest=metadata,
-                                             architectures=(arch,))[f"linux/{arch}"]
+                                             architectures=(arch,),
+                                             expected_channel="stable" if context.channel == "stable" else None)[f"linux/{arch}"]
             _fields(smoke, {"imageManifestDigest": identity["manifestDigest"],
                             "imageConfigDigest": identity["configDigest"]}, f"{variant}/{arch} smoke")
             _verify_spdx_architecture(root / files["sbom"], arch, variant)

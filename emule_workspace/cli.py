@@ -3792,8 +3792,9 @@ def package_emulebb_rust_image_ci(
 @click.option("--architecture", type=click.Choice(["amd64", "arm64"]), required=True)
 @click.option("--security-dir", type=click.Path(path_type=Path), required=True)
 @click.option("--control-rust-repo", type=click.Path(path_type=Path, exists=True, file_okay=False), required=True)
+@click.option("--expected-channel", type=click.Choice(["development", "candidate", "beta", "nightly", "stable"]))
 def validate_emulebb_rust_image_ci(*, archive: Path, image: str, architecture: str,
-                                  security_dir: Path, control_rust_repo: Path) -> None:
+                                  security_dir: Path, control_rust_repo: Path, expected_channel: str | None) -> None:
     """Run fresh image proof on the requested native GitHub Linux runner."""
     from .image_security import validate_image_ci
 
@@ -3806,7 +3807,8 @@ def validate_emulebb_rust_image_ci(*, archive: Path, image: str, architecture: s
                      tests_repo_root=Path(os.environ["EMULEBB_BUILD_TESTS_REPO"]).resolve())
     try:
         evidence = validate_image_ci(layout, archive=archive, image=image, architecture=architecture,
-                                     security_dir=security_dir, control_rust_root=control_rust_repo.resolve())
+                                     security_dir=security_dir, control_rust_root=control_rust_repo.resolve(),
+                                     expected_channel=expected_channel)
     except Exception as error:
         raise click.ClickException(str(error)) from error
     print(f"Native GitHub image validation passed: {evidence}")

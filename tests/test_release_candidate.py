@@ -26,7 +26,7 @@ PAYLOADS = {
 
 
 @pytest.fixture
-def evidence(tmp_path, image_runtime_fields):
+def evidence(tmp_path, image_runtime_fields, request):
     root = tmp_path / "release"
     archives = tmp_path / "archives"
     root.mkdir()
@@ -38,7 +38,9 @@ def evidence(tmp_path, image_runtime_fields):
     ))
     workflow = {"repository": "example/project", "runId": "101",
                 "runAttempt": "1", "workflowSha": "7" * 40}
-    context = candidate.CandidateContext(VERSION, "candidate", source,
+    version = getattr(request, "param", VERSION)
+    stem = f"emulebb-rust-v{version}"
+    context = candidate.CandidateContext(version, "candidate", source,
                                          {**workflow, "runAttempt": "2"}, oci_builder_sha="8" * 40)
 
     def save(name, value):
@@ -63,12 +65,12 @@ def evidence(tmp_path, image_runtime_fields):
     for platform, suffixes in PAYLOADS.items():
         results = []
         for suffix in suffixes:
-            name = f"{STEM}-{suffix}"
+            name = f"{stem}-{suffix}"
             (root / name).write_bytes(f"Synthetic package {suffix}".encode("ascii"))
             sbom = name.removesuffix(".zip").removesuffix(".tar.zst") + ".sbom.spdx.json"
             save(sbom, {"spdxVersion": "SPDX-2.3", "packages": []})
             metadata = {
-                "schema": "emulebb.rust.package/2", "package": "emulebb-rust", "version": VERSION,
+                "schema": "emulebb.rust.package/2", "package": "emulebb-rust", "version": version,
                 "sourceDirty": False, "source": material, "origin": "github-actions",
                 "workflow": workflow, "asset": name, "sha256": _sha256(root / name),
                 "sbom": sbom, "sbomSha256": _sha256(root / sbom),
@@ -89,7 +91,7 @@ def evidence(tmp_path, image_runtime_fields):
                 "asset": name, "status": "passed", "assetSha256": metadata["sha256"],
                 "packageManifestSha256": _sha256(root / (name + ".manifest.json")),
                 "sbomSha256": metadata["sbomSha256"], "sourceSha": source["emulebbRust"],
-                "appVersion": VERSION, "appBuild": "release",
+                "appVersion": version, "appBuild": "release",
                 "appPlatform": "arm64" if "arm64" in platform else "x64",
                 "restStatus": True, "gracefulShutdown": True, "profile": "fresh-local-only",
                 "webuiAssets": 2, "webuiPanelBackends": {"transfers": "/api/v1/transfers"},
@@ -107,7 +109,7 @@ def evidence(tmp_path, image_runtime_fields):
                                        "sameBinary": True, "startRequested": True, "downloadLimitRestored": True},
                 },
             })
-        save(f"{STEM}-package-smoke-{platform}.json", {
+        save(f"{stem}-package-smoke-{platform}.json", {
             "schema": "emulebb.rust.package-smoke/3", "status": "passed",
             "sourceSha": source["emulebbRust"], "harnessSha": source["emulebbBuildTests"],
             "origin": "github-actions", "workflow": workflow,
@@ -116,7 +118,7 @@ def evidence(tmp_path, image_runtime_fields):
 
     identities_by_archive = {}
     for variant in ("debian", "alpine"):
-        prefix = f"{STEM}-{variant}"
+        prefix = f"{stem}-{variant}"
         archive_name = prefix + "-multiarch.oci.tar"
         archive = archives / archive_name
         archive.write_bytes(f"Synthetic {variant} OCI archive".encode("ascii"))
@@ -128,7 +130,7 @@ def evidence(tmp_path, image_runtime_fields):
         identities_by_archive[archive_name] = (digest, identities)
         inputs = []
         for arch in ("amd64", "arm64"):
-            asset = f"{STEM}-linux-{arch}" + (".deb" if variant == "debian" else "-musl.tar.zst")
+            asset = f"{stem}-linux-{arch}" + (".deb" if variant == "debian" else "-musl.tar.zst")
             package = packages[asset]
             inputs.append({
                 "asset": asset, "sha256": package["sha256"], "sbom": package["sbom"],
@@ -136,8 +138,8 @@ def evidence(tmp_path, image_runtime_fields):
                 "source": material, "origin": "github-actions", "workflow": workflow,
             })
         common = {
-            "version": VERSION, "variant": variant,
-            "image": f"ghcr.io/emulebb/emulebb-rust:{VERSION}-{variant}",
+            "version": version, "variant": variant,
+            "image": f"ghcr.io/emulebb/emulebb-rust:{version}-{variant}",
             "sourceSha": source["emulebbRust"], "sourceDirty": False,
             "builderSha": context.oci_builder_sha, "archiveSha256": _sha256(archive),
             "ociManifestDigest": digest,
@@ -164,7 +166,7 @@ def evidence(tmp_path, image_runtime_fields):
                     "incomingOwner": "1234:1235", "tempOwner": "1234:1235",
                     "networkFixture": "saved-eth0-interface-before-s6",
                     "publishedPorts": 0, "restAuthentication": True, "authenticatedStatus": 200,
-                    "unauthenticatedStatus": 401, "appVersion": VERSION, "appBuild": "release",
+                    "unauthenticatedStatus": 401, "appVersion": version, "appBuild": "release",
                     "appPlatform": "x64" if arch == "amd64" else "arm64",
                     "gracefulShutdown": True, "networkIsolation": "internal-bridge", "dns": "loopback-only",
                 }],
@@ -217,7 +219,7 @@ def evidence(tmp_path, image_runtime_fields):
         sums(prefix + "-image-security-SHA256SUMS", retained | {summary_name})
 
     for suffix in ("NOTES", "CHANGELOG"):
-        (root / f"RELEASE-{VERSION}-{suffix}.md").write_text("Synthetic release documentation.\n", encoding="utf-8")
+        (root / f"RELEASE-{version}-{suffix}.md").write_text("Synthetic release documentation.\n", encoding="utf-8")
     sums("SHA256SUMS", {path.name for path in root.iterdir()})
 
 
@@ -227,9 +229,9 @@ def evidence(tmp_path, image_runtime_fields):
 
     def rebind_package_manifest(asset):
         for platform, suffixes in PAYLOADS.items():
-            if asset not in {f"{STEM}-{suffix}" for suffix in suffixes}:
+            if asset not in {f"{stem}-{suffix}" for suffix in suffixes}:
                 continue
-            name = f"{STEM}-package-smoke-{platform}.json"
+            name = f"{stem}-package-smoke-{platform}.json"
             report = read(name)
             for result in report["results"]:
                 if result["asset"] == asset:
@@ -238,7 +240,7 @@ def evidence(tmp_path, image_runtime_fields):
         refresh_root()
 
     def refresh_image(variant):
-        prefix = f"{STEM}-{variant}"
+        prefix = f"{stem}-{variant}"
         proofs = []
         retained = {f"{prefix}-multiarch.oci.tar.manifest.json", f"{prefix}-multiarch.oci.digest"}
         for arch in ("amd64", "arm64"):
@@ -1311,6 +1313,72 @@ def test_each_image_requires_its_exact_native_cpu_proof(evidence, fault):
     evidence["refresh_image"]("alpine")
     with pytest.raises(RuntimeError):
         candidate.write_candidate(**args(evidence))
+
+
+def update_image_smoke(evidence, variant, arch, smoke):
+    prefix = f"{evidence['context'].stem}-{variant}-image-{arch}"
+    name = f"{prefix}-smoke.json"
+    evidence["save"](name, smoke)
+    security_name = f"{prefix}-security.json"
+    security = evidence["read"](security_name)
+    security["smokeSha256"] = _sha256(evidence["release_dir"] / name)
+    evidence["save"](security_name, security)
+
+
+@pytest.mark.parametrize("evidence", ["1.0.0"], indirect=True)
+@pytest.mark.parametrize(("variant", "arch", "fault"), [
+    (None, None, None),
+    ("debian", "amd64", "missing-channel"),
+    ("debian", "arm64", "wrong-channel"),
+    ("alpine", "amd64", "missing-source"),
+    ("alpine", "arm64", "wrong-source"),
+    ("alpine", "arm64", "legacy-schema"),
+])
+def test_stable_images_require_current_runtime_identity_on_both_variants_and_cpus(evidence, variant, arch, fault):
+    context = replace(evidence["context"], channel="stable").checked()
+    for image_variant in candidate.IMAGE_VARIANTS:
+        for cpu in ("amd64", "arm64"):
+            prefix = f"{context.stem}-{image_variant}-image-{cpu}"
+            smoke = evidence["read"](f"{prefix}-smoke.json")
+            runtime, = smoke["platforms"]
+            runtime.update(appChannel="stable", appSourceRevision=context.source["emulebbRust"])
+            if (image_variant, cpu) == (variant, arch):
+                if fault == "missing-channel":
+                    runtime.pop("appChannel")
+                elif fault == "wrong-channel":
+                    runtime["appChannel"] = "nightly"
+                elif fault == "missing-source":
+                    runtime.pop("appSourceRevision")
+                elif fault == "wrong-source":
+                    runtime["appSourceRevision"] = "a" * 40
+                else:
+                    smoke["schema"] = "emulebb.rust.image-smoke/4"
+            update_image_smoke(evidence, image_variant, cpu, smoke)
+        evidence["refresh_image"](image_variant)
+    root = evidence["release_dir"]
+    packages = candidate._packages(root, context)
+    if fault is None:
+        images = candidate._images(root, evidence["archives_dir"], context, packages, evidence["archive_identity"])
+        assert all(set(image["platforms"]) == {"linux/amd64", "linux/arm64"} for image in images.values())
+    else:
+        with pytest.raises(RuntimeError, match="Fresh image smoke evidence"):
+            candidate._images(root, evidence["archives_dir"], context, packages, evidence["archive_identity"])
+
+
+@pytest.mark.parametrize("channel", ["beta", "nightly"])
+def test_old_alpine_smoke_without_runtime_fields_is_still_readable(evidence, channel):
+    context = replace(evidence["context"], channel=channel)
+    name = f"{context.stem}-alpine-image-arm64-smoke.json"
+    smoke = evidence["read"](name)
+    smoke["schema"] = "emulebb.rust.image-smoke/4"
+    for field in ("imageVariant", "osPackageArchitecture"):
+        smoke["platforms"][0].pop(field)
+    update_image_smoke(evidence, "alpine", "arm64", smoke)
+    evidence["refresh_image"]("alpine")
+    root = evidence["release_dir"]
+    images = candidate._images(root, evidence["archives_dir"], context, candidate._packages(root, context),
+                               evidence["archive_identity"])
+    assert set(images["alpine"]["platforms"]) == {"linux/amd64", "linux/arm64"}
 
 
 def test_candidate_rejects_using_native_builder_for_oci_authority(evidence):
