@@ -14,7 +14,13 @@ from zipfile import BadZipFile
 from .image_security import TRIVY_IMAGE, _material_commits, _verify_spdx_architecture
 from .linux_containers import validate_elf_audit
 from .platform_profiles import PLATFORM_PROFILES, package_layout as platform_package_layout
-from .release import _assert_emulebb_rust_package_contents, _is_release_version, _sha256, _sha256sums_text
+from .release import (
+    STABLE_VERSION_PATTERN,
+    _assert_emulebb_rust_package_contents,
+    _is_release_version,
+    _sha256,
+    _sha256sums_text,
+)
 from .rust_images import IMAGE_VARIANTS, image_package_name, image_prefix, verified_smoke_platforms
 from . import android_package
 from .android_inputs import tool_inputs
@@ -173,11 +179,13 @@ class CandidateContext:
     apk_universal_api28: bool = False
     oci_builder_sha: str | None = None
 
-    def checked(self) -> CandidateContext:
+    def checked(self, *, require_stable_apk: bool = False) -> CandidateContext:
         if not isinstance(self.version, str) or not _is_release_version(self.version):
             raise RuntimeError("Candidate requires a valid release version")
-        if self.channel not in {"beta", "candidate", "nightly"}:
+        if self.channel not in {"beta", "candidate", "nightly", "stable"}:
             raise RuntimeError("Candidate requires a supported release channel")
+        if self.channel == "stable" and STABLE_VERSION_PATTERN.fullmatch(self.version) is None:
+            raise RuntimeError("Stable candidates require a numbered version")
         if self.platform_profile not in PLATFORM_PROFILES:
             raise RuntimeError("Candidate requires a supported platform profile")
         if self.platform_profile != "full" and self.channel != "candidate":
@@ -207,16 +215,20 @@ class CandidateContext:
             if (self.apk_signer_sha256 is not None or self.apk_harness_root is not None
                     or self.apk_version_code is not None or self.apk_universal_api28):
                 raise RuntimeError("APK signer and Harness require an explicit APK source context")
+            if require_stable_apk and self.channel == "stable":
+                raise RuntimeError("Stable assembly requires signed universal APK authority")
         else:
             if not isinstance(self.apk_sources, ApkSourceContext):
                 raise RuntimeError("APK source authority must be typed caller input")
             self.apk_sources.checked()
-            if (self.channel != "nightly" or self.platform_profile != "full"
+            if (self.channel not in {"nightly", "stable"} or self.platform_profile != "full"
+                    or (self.channel == "stable" and not self.apk_universal_api28)
                     or self.release_validator_build_sha is None
                     or not isinstance(self.apk_signer_sha256, str) or HASH.fullmatch(self.apk_signer_sha256) is None
                     or not isinstance(self.apk_harness_root, Path) or not self.apk_harness_root.is_absolute()
                     or type(self.apk_version_code) is not int or not 1 <= self.apk_version_code <= 2_100_000_000):
-                raise RuntimeError("APK selection requires nightly/full scope, trusted signer, reader and Harness checkout")
+                raise RuntimeError("APK selection requires a full Nightly or stable release with trusted signer, reader "
+                                   "and Harness checkout; stable requires the universal APK")
         return self
 
     def require_oci_builder_sha(self) -> str:
@@ -318,7 +330,7 @@ def public_names(context: CandidateContext) -> set[str]:
             names.update((asset, asset + ".manifest.json", package_sbom(asset)))
     for variant in IMAGE_VARIANTS:
         names.update(image_public_names(context, variant))
-    if context.channel == "nightly":
+    if context.channel in {"nightly", "stable"}:
         for abi in TARGETS:
             names.update(android_package.names(context.version, abi).values())
     if context.apk_sources is not None:
@@ -329,7 +341,7 @@ def public_names(context: CandidateContext) -> set[str]:
 
 def _android_packages(root: Path, context: CandidateContext) -> list[dict]:
     """Verify the Android shell archives and their compile and ELF evidence."""
-    if context.channel != "nightly":
+    if context.channel not in {"nightly", "stable"}:
         return []
     producer_root = context.producer_build_root
     if producer_root is None:
@@ -340,7 +352,7 @@ def _android_packages(root: Path, context: CandidateContext) -> list[dict]:
         producer = _checked_checkout(producer_root, context.source["emulebbBuild"], "Android native shell producer")
         inputs = tool_inputs(producer / "emule_workspace/release_assets/android/toolchain.json")
     return _verify_android_shells(dict.fromkeys(TARGETS, root), context.version, context.materials, inputs,
-                                  lambda value, label: _hosted(value, context, label))
+                                  lambda value, label: _hosted(value, context, label), channel=context.channel)
 
 
 def verify_local_android_shells(directories: dict[str, Path], *, version: str, source: dict[str, str],
@@ -368,14 +380,14 @@ def verify_local_android_shells(directories: dict[str, Path], *, version: str, s
 
 
 def _verify_android_shells(directories: dict[str, Path], version: str, source: dict[str, str], inputs: dict,
-                           verify_origin: Callable[[dict, str], object]) -> list[dict]:
-    android_package.identity(version, "nightly", source["emulebbRust"])
+                           verify_origin: Callable[[dict, str], object], *, channel: str = "nightly") -> list[dict]:
+    android_package.identity(version, channel, source["emulebbRust"])
     result = []
     for abi, (target, _machine) in TARGETS.items():
         root = directories[abi]
         names = android_package.names(version, abi)
         metadata, proof = _read(root / names["manifest"]), _read(root / names["proof"])
-        common = {"version": version, "channel": "nightly", "abi": abi,
+        common = {"version": version, "channel": channel, "abi": abi,
                   "target": target, "minApi": MIN_API, "pageSize": PAGE_SIZE,
                   "distribution": "native-shell",
                   "runtimeExecution": "not-run", "testCompilation": "workspace",
@@ -1174,6 +1186,9 @@ def _package_smoke(root: Path, context: CandidateContext, packages: dict[str, di
                 raise RuntimeError(f"{name} precedes its tested package")
             _validate_smoke_result(root, result, name, platform, context.version,
                                    context.source["emulebbRust"], metadata)
+            if context.channel == "stable":
+                _fields(result, {"appChannel": context.channel, "appSourceRevision": context.source["emulebbRust"]},
+                        f"{name} runtime channel and source revision")
         evidence.append({"platform": platform, "report": name, "sha256": _sha256(root / name),
                          "assets": sorted(assets), "workflow": report["workflow"]})
     return evidence
@@ -1425,7 +1440,7 @@ def verify_local_native_packages(root: Path, smoke: Path, *, platform: str, vers
     """Validate the full native artifact group and lifecycle for one release platform."""
     if (not _is_release_version(version) or set(source) != SOURCE_NAMES
             or any(not isinstance(value, str) or SHA.fullmatch(value) is None for value in source.values())
-            or channel not in {"beta", "candidate", "nightly"}):
+            or channel not in {"beta", "candidate", "nightly", "stable"}):
         raise RuntimeError("Local native verification requires its exact release version, channel and source pins")
     assets = platform_package_layout(version).get(platform)
     if assets is None:
@@ -1575,7 +1590,7 @@ def _images(root: Path, archives: Path, context: CandidateContext,
 def candidate_manifest(*, release_dir: Path, archives_dir: Path, context: CandidateContext,
                        archive_identity: ArchiveIdentity, existing_manifest: bool = False) -> dict:
     """Validate all public evidence and actual OCI bytes against caller identities."""
-    context.checked()
+    context.checked(require_stable_apk=True)
     _checked_reader(context)
     optional, optional_names = _included_distributions(release_dir, context)
     names = public_names(context) | optional_names
@@ -1589,7 +1604,7 @@ def candidate_manifest(*, release_dir: Path, archives_dir: Path, context: Candid
             "platformProfile": context.platform_profile,
             "source": context.source, "workflow": context.workflow,
             "packageSmoke": smoke, "images": images, "artifacts": _records(release_dir, names)}
-    if context.channel == "nightly":
+    if context.channel in {"nightly", "stable"}:
         result["androidNativePackages"] = _android_packages(release_dir, context)
     if optional:
         result["optionalDistributions"] = optional
@@ -1612,7 +1627,7 @@ def write_candidate(*, release_dir: Path, archives_dir: Path, context: Candidate
 
 
 def _original_context(saved: dict, context: CandidateContext) -> CandidateContext:
-    context.checked()
+    context.checked(require_stable_apk=True)
     _checked_reader(context)
     _fields(saved, {"formatVersion": CANDIDATE_FORMAT_VERSION, "releaseVersion": context.version,
                     "channel": context.channel, "platformProfile": context.platform_profile}, "Saved candidate")

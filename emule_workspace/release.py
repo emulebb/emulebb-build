@@ -82,12 +82,15 @@ RELEASE_THIRD_PARTY_COMPONENTS = (
     ("Mbed TLS / TF-PSA-Crypto", "Apache-2.0 OR GPL-2.0-or-later"),
     ("nlohmann/json", "MIT"),
 )
-RELEASE_VERSION_PATTERN = re.compile(
-    r"\d+\.\d+\.\d+(?:-(?:(?:rc|beta)\.\d+|nightly\.\d{8}\.[0-9a-f]{7,40}"
-    r"|beta\.\d+\.nightly\.\d{8}\.g[0-9a-f]{7,40}))?"
+_NUMBERED_VERSION = r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}"
+STABLE_VERSION_PATTERN = re.compile(_NUMBERED_VERSION)
+RUST_NIGHTLY_VERSION_PATTERN = re.compile(
+    rf"(?:(?P<beta>{_NUMBERED_VERSION}-beta\.[0-9]+)\.|(?P<numbered>{_NUMBERED_VERSION})-)"
+    r"nightly\.(?P<date>[0-9]{8})\.g(?P<source>[0-9a-f]{7,40})"
 )
+RELEASE_VERSION_PATTERN = re.compile(r"\d+\.\d+\.\d+(?:-(?:(?:rc|beta)\.\d+|nightly\.\d{8}\.[0-9a-f]{7,40}))?")
 RELEASE_VERSION_FORMAT = (
-    "MAJOR.MINOR.PATCH[-rc.N|-beta.N|-nightly.YYYYMMDD.SHA"
+    "MAJOR.MINOR.PATCH[-rc.N|-beta.N|-nightly.YYYYMMDD.gSHA"
     "|-beta.N.nightly.YYYYMMDD.gSHA]"
 )
 SIGNING_CERT_SHA1_ENV = "EMULEBB_RELEASE_SIGN_CERT_SHA1"
@@ -228,9 +231,10 @@ def create_emulebb_rust_package(
 
     if not package_options.skip_build:
         release_environment = None
-        if package_options.target_os == "windows" and ".nightly." in package_options.release_version:
+        nightly = RUST_NIGHTLY_VERSION_PATTERN.fullmatch(package_options.release_version)
+        if package_options.target_os == "windows" and nightly is not None:
             source = provenance["source"]["emulebbRust"]["commit"]
-            if not source.startswith(package_options.release_version.rsplit(".g", 1)[-1]):
+            if not source.startswith(nightly["source"]):
                 raise RuntimeError("Windows Nightly version does not identify the current Rust source")
             release_environment = {
                 "EMULEBB_RELEASE_VERSION": package_options.release_version,
@@ -1051,13 +1055,19 @@ def _emulebb_rust_release_root(layout: WorkspaceLayout, release_version: str) ->
     return layout.output_release_root / f"rust-v{release_version}"
 
 
-def release_asset_manifest_schemas(version: str, platform_profile: str) -> dict[str, str]:
+def release_asset_manifest_schemas(version: str, platform_profile: str, *,
+                                   channel: str | None = None) -> dict[str, str]:
     """Select the required manifest schema by its canonical release asset name."""
     from .platform_profiles import package_layout
 
     schemas = {name: "emulebb.rust.package/2"
                for names in package_layout(version, platform_profile).values() for name in names}
-    if ".nightly." in version:
+    nightly = RUST_NIGHTLY_VERSION_PATTERN.fullmatch(version) is not None
+    if channel == "stable" and (STABLE_VERSION_PATTERN.fullmatch(version) is None or platform_profile != "full"):
+        raise RuntimeError("Stable release assembly requires a numbered version and the full platform profile")
+    if channel == "nightly" and not nightly:
+        raise RuntimeError("Nightly release assembly requires a source-bound Rust Nightly version")
+    if nightly or channel == "stable":
         from . import android_package
 
         if platform_profile != "full":
@@ -1068,7 +1078,7 @@ def release_asset_manifest_schemas(version: str, platform_profile: str) -> dict[
 
 
 def assemble_emulebb_rust_release_assets(assets_dir: Path, version: str, *,
-                                       platform_profile: str = "full") -> Path:
+                                       platform_profile: str = "full", channel: str | None = None) -> Path:
     """Verify packaged assets and checksum the final flat public evidence set."""
 
     if not _is_release_version(version):
@@ -1082,7 +1092,7 @@ def assemble_emulebb_rust_release_assets(assets_dir: Path, version: str, *,
     if any(path.name.endswith("-candidate-manifest.json") for path in entries):
         raise RuntimeError("Rust release assembly requires a fresh evidence directory without candidate manifests")
     hosted = _emulebb_rust_artifact_origin()["origin"] == "github-actions"
-    for name, schema in release_asset_manifest_schemas(version, platform_profile).items():
+    for name, schema in release_asset_manifest_schemas(version, platform_profile, channel=channel).items():
         payload = assets_dir / name
         manifest = assets_dir / f"{name}.manifest.json"
         if not payload.is_file() or not manifest.is_file():
@@ -1153,16 +1163,30 @@ def _assert_emulebb_rust_version_matches(rust_root: Path, release_version: str) 
     """Requires a promoted Rust version or a nightly derived from that version."""
 
     version = _emulebb_rust_workspace_version(rust_root)
-    nightly_pattern = re.compile(
-        rf"{re.escape(version)}\.nightly\.\d{{8}}\.g[0-9a-f]{{7,40}}"
-    )
-    if version == release_version or nightly_pattern.fullmatch(release_version):
+    if version == release_version or matches_rust_nightly(release_version, base=version):
         return
     raise RuntimeError(
         f"package emulebb-rust version mismatch: --release-version is '{release_version}' "
         f"but Cargo.toml workspace.package.version is '{version}'. Nightly packages must use "
-        f"'{version}.nightly.YYYYMMDD.gSHA'."
+        "a source suffix derived from that Cargo version."
     )
+
+
+def matches_rust_nightly(version: str, *, base: str | None = None, source: str | None = None) -> bool:
+    """Check a Nightly version against the selected Cargo version and source, when supplied."""
+    match = RUST_NIGHTLY_VERSION_PATTERN.fullmatch(version)
+    return (match is not None
+            and (base is None or base == (match["beta"] or match["numbered"]))
+            and (source is None or source.startswith(match["source"])))
+
+
+def rust_nightly_version(base: str, date: str, source: str) -> str:
+    """Form the source-bound Nightly version for a numbered or beta Cargo version."""
+    separator = "-" if STABLE_VERSION_PATTERN.fullmatch(base) else "."
+    version = f"{base}{separator}nightly.{date}.g{source}"
+    if RUST_NIGHTLY_VERSION_PATTERN.fullmatch(version) is None:
+        raise ValueError("Rust Nightly identity requires a numbered or beta version, date and Git SHA")
+    return version
 
 
 def _emulebb_rust_workspace_version(rust_root: Path) -> str:
@@ -2803,7 +2827,8 @@ def _assert_package_version_matches_app(app_root: Path, release_version: str) ->
 
 
 def _is_release_version(release_version: str) -> bool:
-    return RELEASE_VERSION_PATTERN.fullmatch(release_version) is not None
+    return any(pattern.fullmatch(release_version)
+               for pattern in (RELEASE_VERSION_PATTERN, RUST_NIGHTLY_VERSION_PATTERN))
 
 
 def _base_release_version(release_version: str) -> str:

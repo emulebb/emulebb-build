@@ -29,11 +29,13 @@ LIMITATIONS = (
 
 def identity(version: str, channel: str, source_sha: str) -> None:
     """Reject development relabelling and versions unrelated to the actual source."""
-    match = re.fullmatch(r"(.+)\.nightly\.[0-9]{8}\.g([0-9a-f]{7,40})", version)
-    if (channel != "nightly" or not release._is_release_version(version)
-            or re.fullmatch(r"[0-9a-f]{40}", source_sha) is None
-            or match is None or not source_sha.startswith(match[2])):
-        raise ValueError("Android native shell archives require a source-bound nightly identity")
+    if re.fullmatch(r"[0-9a-f]{40}", source_sha) is not None:
+        if channel == "stable" and release.STABLE_VERSION_PATTERN.fullmatch(version):
+            return
+        match = release.RUST_NIGHTLY_VERSION_PATTERN.fullmatch(version)
+        if channel == "nightly" and match is not None and source_sha.startswith(match["source"]):
+            return
+    raise ValueError("Android release artifacts require a source-bound Nightly or numbered stable identity")
 
 
 def names(version: str, abi: str) -> dict[str, str]:
@@ -56,8 +58,7 @@ def package_android(layout, *, abi: str, release_version: str, channel: str,
     if abi not in TARGETS:
         raise ValueError("Unsupported Android ABI")
     rust = layout.emulebb_rust_repo_root
-    if not release_version.startswith(release._emulebb_rust_workspace_version(rust) + ".nightly."):
-        raise RuntimeError("Android nightly version differs from the source Cargo version")
+    release._assert_emulebb_rust_version_matches(rust, release_version)
     report_path = validate_android(
         layout, abis=(abi,), wsl_distro=wsl_distro, release_version=release_version,
         channel=channel, expected_source_sha=expected_source_sha,

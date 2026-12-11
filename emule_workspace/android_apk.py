@@ -389,8 +389,7 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
         raise RuntimeError("APK source requires reviewed Gradle dependency verification metadata")
     if provenance["source"]["emulebbRust"]["commit"] != expected_source_sha:
         raise RuntimeError("APK source differs from the requested revision")
-    if not release_version.startswith(release._emulebb_rust_workspace_version(rust) + ".nightly."):
-        raise RuntimeError("APK version differs from its Cargo source version")
+    release._assert_emulebb_rust_version_matches(rust, release_version)
     prepare_toolchain(layout, wsl_distro=wsl_distro, x86_diagnostic=x86_diagnostic)
     run_id = uuid4().hex
     scratch = output / "tmp/android-apk" / run_id

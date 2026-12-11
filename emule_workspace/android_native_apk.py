@@ -103,7 +103,7 @@ def build_native_apk(
     if output.exists() or any(output.is_relative_to(path) or path.is_relative_to(output) for path in protected):
         raise ValueError("Native APK output must be fresh and outside the source and tool directories")
     pins = {name: _source(root, sha) for name, (root, sha) in sources.items()}
-    if not release_version.startswith(release._emulebb_rust_workspace_version(source) + ".nightly."):
+    if not release.matches_rust_nightly(release_version, base=release._emulebb_rust_workspace_version(source)):
         raise ValueError("APK version differs from its Cargo source version")
     if not (source / "android/gradle/verification-metadata.xml").is_file():
         raise RuntimeError("Native APK requires the reviewed Gradle dependency verification metadata")

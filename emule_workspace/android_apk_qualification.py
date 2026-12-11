@@ -271,7 +271,7 @@ def diagnose(layout, *, producer_run_id: str, producer_source_sha: str, manifest
     # authority below remain independent of every declaration inside that file.
     version = metadata.get("buildIdentity", {}).get("version", "")
     android_package.identity(version, "nightly", producer_source_sha)
-    if not version.startswith(release._emulebb_rust_workspace_version(rust) + ".nightly."):
+    if not release.matches_rust_nightly(version, base=release._emulebb_rust_workspace_version(rust)):
         raise RuntimeError("Diagnostic APK version differs from its exact Cargo source")
     names = public_names(version)
     if {item.name for item in payload.iterdir()} != {names["apk"], names["manifest"], names["sbom"]}:

@@ -86,6 +86,7 @@ def test_linux_metadata_validation_requires_tools_and_one_component(tmp_path, mo
         "0.7.3-beta.2",
         "0.7.3-nightly.20260524.ae562c1",
         "0.7.3-nightly.20260524.0123456789abcdef",
+        "1.0.1-nightly.20260524.g0123456789",
         "0.1.0-beta.2.nightly.20261003.g9e43ea5e",
     ],
 )
@@ -109,18 +110,20 @@ def test_release_version_rejects_unknown_formats(release_version: str) -> None:
     assert not release._is_release_version(release_version)
 
 
-def test_emulebb_rust_version_accepts_nightly_derived_from_cargo_base(tmp_path: Path) -> None:
+@pytest.mark.parametrize("base,version", [
+    ("0.1.0-beta.2", "0.1.0-beta.2.nightly.20261003.g9e43ea5e"),
+    ("1.0.1", "1.0.1-nightly.20261003.g01234567"),
+])
+def test_emulebb_rust_version_accepts_nightly_derived_from_cargo_base(tmp_path: Path, base, version) -> None:
     rust_root = tmp_path / "emulebb-rust"
     rust_root.mkdir()
     (rust_root / "Cargo.toml").write_text(
-        '[workspace.package]\nversion = "0.1.0-beta.2"\n',
+        f'[workspace.package]\nversion = "{base}"\n',
         encoding="utf-8",
     )
 
-    release._assert_emulebb_rust_version_matches(
-        rust_root,
-        "0.1.0-beta.2.nightly.20261003.g9e43ea5e",
-    )
+    release._assert_emulebb_rust_version_matches(rust_root, version)
+    assert release.rust_nightly_version(base, "20261003", version.rsplit(".g", 1)[1]) == version
 
 
 def test_emulebb_rust_version_rejects_nightly_from_another_beta(tmp_path: Path) -> None:
@@ -1228,9 +1231,11 @@ def test_emulebb_rust_hosted_provenance_records_the_exact_workflow(monkeypatch, 
                                       "runAttempt": "2", "workflowSha": "b" * 40}
 
 
-def test_windows_nightly_passes_exact_identity_to_native_build(monkeypatch, tmp_path):
+@pytest.mark.parametrize("base", ["0.1.0-beta.1", "1.0.1"])
+def test_windows_nightly_passes_exact_identity_to_native_build(monkeypatch, tmp_path, base):
     layout = _make_rust_package_layout(tmp_path)
     _stage_rust_package_inputs(layout, staged_runtime="emulebb-rust-x86")
+    (layout.emulebb_rust_repo_root / "Cargo.toml").write_text(f'[workspace.package]\nversion = "{base}"\n', encoding="utf-8")
     options = WorkspaceOptions(
         workspace_root=layout.emule_workspace_root,
         output_root=layout.output_root,
@@ -1247,7 +1252,7 @@ def test_windows_nightly_passes_exact_identity_to_native_build(monkeypatch, tmp_
         raise RuntimeError("captured native build environment")
 
     monkeypatch.setattr(release, "build_emulebb_rust_client", capture_build)
-    version = "0.1.0-beta.1.nightly.20261206.gaaaaaaaa"
+    version = release.rust_nightly_version(base, "20261206", "aaaaaaaa")
     with pytest.raises(RuntimeError, match="captured native build environment"):
         release.create_emulebb_rust_package(layout, options, EmulebbRustPackageOptions(release_version=version))
     assert seen == [{
@@ -1257,7 +1262,7 @@ def test_windows_nightly_passes_exact_identity_to_native_build(monkeypatch, tmp_
     }]
     with pytest.raises(RuntimeError, match="version does not identify"):
         release.create_emulebb_rust_package(
-            layout, options, EmulebbRustPackageOptions(release_version="0.1.0-beta.1.nightly.20261206.gbbbbbbbb")
+            layout, options, EmulebbRustPackageOptions(release_version=release.rust_nightly_version(base, "20261206", "bbbbbbbb"))
         )
     assert len(seen) == 1
 

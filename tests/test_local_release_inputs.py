@@ -335,7 +335,7 @@ def test_pr_intake_requires_the_same_pushed_batch_and_remote_base(tmp_path, monk
 @pytest.mark.parametrize("separate", [False, True])
 def test_native_inventory_is_reverified_and_does_not_stand_for_candidate_assembly(tmp_path, monkeypatch, separate):
     sha = "a" * 40
-    version = f"1.2.3.nightly.20000101.g{sha}"
+    version = f"1.2.3-nightly.20000101.g{sha}"
     release = tmp_path / "release" / f"rust-v{version}"
     release.mkdir(parents=True)
     policy = tmp_path / "policy.md"

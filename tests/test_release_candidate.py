@@ -619,6 +619,53 @@ def test_complete_candidate_covers_all_native_and_musl_cpus_and_both_images(evid
     ) == saved
 
 
+def test_stable_assembly_requires_numbered_full_scope_and_universal_apk_authority(evidence, tmp_path):
+    prior = evidence["context"]
+    stable = replace(prior, version="1.0.0", channel="stable")
+    with pytest.raises(RuntimeError, match="numbered version"):
+        replace(stable, version=VERSION).checked()
+    with pytest.raises(RuntimeError, match="unpublished manual"):
+        replace(stable, platform_profile="windows-linux").checked()
+    with pytest.raises(RuntimeError, match="signed universal APK authority"):
+        candidate.write_candidate(**{**args(evidence), "context": stable})
+    with pytest.raises(RuntimeError, match="signed universal APK authority"):
+        candidate._original_context({}, stable)
+
+    apk = replace(stable, apk_sources=candidate.ApkSourceContext("9" * 40, "a" * 40),
+                  apk_signer_sha256="b" * 64, release_validator_build_sha="c" * 40,
+                  apk_harness_root=tmp_path, apk_version_code=42)
+    with pytest.raises(RuntimeError, match="stable requires the universal APK"):
+        apk.checked()
+    names = candidate.public_names(replace(apk, apk_universal_api28=True).checked(require_stable_apk=True))
+    assert sum("android-arm64-v8a" in name for name in names) == 4
+    assert sum("android-x86_64" in name for name in names) == 4
+    assert f"{stable.stem}-android-universal.apk" in names
+
+
+@pytest.mark.parametrize("fault", [None, "missing-channel", "wrong-channel", "wrong-source"])
+def test_stable_native_smoke_requires_exact_runtime_identity(evidence, monkeypatch, fault):
+    root = evidence["release_dir"]
+    stable = replace(evidence["context"], version="1.0.0", channel="stable")
+    report = evidence["read"](f"{STEM}-package-smoke-windows-x64.json")
+    result, = report["results"]
+    asset = result["asset"]
+    result.update(appVersion=stable.version, appChannel="stable", appSourceRevision=stable.source["emulebbRust"])
+    if fault == "missing-channel":
+        result.pop("appChannel")
+    elif fault == "wrong-channel":
+        result["appChannel"] = "nightly"
+    elif fault == "wrong-source":
+        result["appSourceRevision"] = "0" * 40
+    evidence["save"](f"{stable.stem}-package-smoke-windows-x64.json", report)
+    monkeypatch.setattr(candidate, "package_layout", lambda _context: {"windows-x64": (asset,)})
+    packages = {asset: evidence["read"](asset + ".manifest.json")}
+    if fault is None:
+        assert candidate._package_smoke(root, stable, packages)[0]["assets"] == [asset]
+    else:
+        with pytest.raises(RuntimeError, match="runtime channel and source revision"):
+            candidate._package_smoke(root, stable, packages)
+
+
 def test_local_windows_proof_checks_package_sbom_smoke_and_independent_pins(evidence):
     root = evidence["release_dir"]
     context = evidence["context"]

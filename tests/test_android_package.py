@@ -14,31 +14,37 @@ def context():
         {**SOURCE, "emulebbBuildTests": "3" * 40}, {**WORKFLOW, "runAttempt": "2"})
 
 
-def stage_pair(tmp_path, monkeypatch, *, cpp=False):
+def stage_pair(tmp_path, monkeypatch, *, cpp=False, version=VERSION, channel="nightly"):
     public = tmp_path / "public"
     public.mkdir()
     for abi in package.TARGETS:
-        directory, _report, _layout, _archive = synthetic_bundle(tmp_path / abi, monkeypatch, abi=abi, cpp=cpp)
-        for name in package.names(VERSION, abi).values():
+        directory, _report, _layout, _archive = synthetic_bundle(
+            tmp_path / abi, monkeypatch, abi=abi, cpp=cpp, version=version, channel=channel,
+        )
+        for name in package.names(version, abi).values():
             shutil.copy2(directory / name, public / name)
     return public
 
 
 @pytest.mark.parametrize("cpp", [False, True])
-def test_android_both_abis_are_bound_without_claiming_runtime(tmp_path, monkeypatch, cpp):
-    root = stage_pair(tmp_path, monkeypatch, cpp=cpp)
-    result = candidate._android_packages(root, context())
+@pytest.mark.parametrize(("version", "channel"), [
+    (VERSION, "nightly"), ("1.0.1-nightly.20261109.g11111111", "nightly"), ("1.0.0", "stable"),
+])
+def test_android_both_abis_are_bound_without_claiming_runtime(tmp_path, monkeypatch, cpp, version, channel):
+    root = stage_pair(tmp_path, monkeypatch, cpp=cpp, version=version, channel=channel)
+    result = candidate._android_packages(root, replace(context(), version=version, channel=channel))
     assert {item["abi"] for item in result} == set(package.TARGETS)
     assert all(item["runtimeExecution"] == "not-run" for item in result)
     assert all(item["asset"].endswith(".tar.zst") for item in result)
     for abi in package.TARGETS:
-        names = package.names(VERSION, abi)
+        names = package.names(version, abi)
         for key, schema in (("manifest", "emulebb.android.native-package/1"),
                             ("proof", "emulebb.android.compile-elf/2")):
             record = json.loads((root / names[key]).read_text(encoding="utf-8"))
             assert record["schema"] == schema
             assert record["distribution"] == "native-shell"
             assert record["runtimeExecution"] == "not-run"
+            assert record["channel"] == channel
             assert "experimental" not in record
 
 

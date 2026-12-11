@@ -16,7 +16,7 @@ import tomllib
 from .android_install import install_inputs
 from .android_native_apk import BUILDER, _source, build_native_apk
 from .android_package import identity
-from .release import _emulebb_rust_workspace_version, _sha256
+from .release import _emulebb_rust_workspace_version, _sha256, matches_rust_nightly
 
 RECIPE_APK = "fdroid-output/app-release-unsigned.apk"
 SOURCE_LIBRARIES = {
@@ -33,7 +33,7 @@ def recipe_inputs(source: Path, rust_sha: str, builder_sha: str, version: str, v
         raise ValueError("F-Droid versionCode must be between 1 and 2100000000")
     _source(source, rust_sha)
     _source(BUILDER, builder_sha)
-    if not version.startswith(_emulebb_rust_workspace_version(source) + ".nightly."):
+    if not matches_rust_nightly(version, base=_emulebb_rust_workspace_version(source)):
         raise ValueError("F-Droid APK version differs from its Cargo source version")
     webui_builder = source / "tools/build_webui.py"
     if not webui_builder.is_file() or '"--output-root"' not in webui_builder.read_text(encoding="utf-8"):

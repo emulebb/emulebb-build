@@ -766,7 +766,7 @@ def package_rust_android_debug_apk_ci(*, source_sha: str, github_output: Path, t
     from datetime import datetime, timezone
     from .android_apk import package_apk
     from .python_runtime import sha256
-    from .release import _emulebb_rust_workspace_version
+    from .release import _emulebb_rust_workspace_version, rust_nightly_version
 
     options, layout = _android_ci_layout()
 
@@ -774,7 +774,7 @@ def package_rust_android_debug_apk_ci(*, source_sha: str, github_output: Path, t
         selected = kwargs["layout"]
         day = datetime.now(timezone.utc).strftime("%Y%m%d")
         version = _emulebb_rust_workspace_version(selected.emulebb_rust_repo_root)
-        apk = package_apk(selected, release_version=f"{version}.nightly.{day}.g{source_sha[:8]}",
+        apk = package_apk(selected, release_version=rust_nightly_version(version, day, source_sha[:8]),
                           channel="nightly", expected_source_sha=source_sha,
                           version_code=int(day), debug=True, debug_abi=None if tv_development else "x86_64",
                           tv_development=tv_development)
@@ -2410,7 +2410,7 @@ def test_rust_windows_vpn(*, inputs: Path, transition_timeout: float, workspace_
 @click.option("--linux-install", type=click.Choice(["deb", "rpm"]), default=None)
 @click.option("--verify-profile-ownership", is_flag=True)
 @click.option("--render-webui", is_flag=True)
-@click.option("--expected-channel", type=click.Choice(["development", "candidate", "beta", "nightly"]), default=None)
+@click.option("--expected-channel", type=click.Choice(["development", "candidate", "beta", "nightly", "stable"]), default=None)
 @click.option("--capture-public-webui", is_flag=True, help="Capture neutral Search/About from this fresh strict package proof.")
 def test_rust_release_package(*, release_dir, release_version, target_os, linux_libc, linux_install,
                               verify_profile_ownership, render_webui, expected_channel, capture_public_webui,
@@ -2963,13 +2963,12 @@ def package_rust_linux_port(*, target: str, release_version: str, expected_sourc
 
 def _portable_port_ci_layout(version: str, source: str) -> tuple[WorkspaceOptions, WorkspaceLayout]:
     """Resolve the explicit checkouts used by an isolated Nightly producer."""
-    from .release import _emulebb_rust_artifact_origin
+    from .release import _emulebb_rust_artifact_origin, matches_rust_nightly
 
     origin = _emulebb_rust_artifact_origin()
     if origin["origin"] != "github-actions" or os.environ.get("RELEASE_CHANNEL") != "nightly":
         raise RuntimeError("Portable port CI packaging requires a GitHub Actions Nightly")
-    match = re.fullmatch(r".+\.nightly\.\d{8}\.g([0-9a-f]{7,40})", version)
-    if match is None or re.fullmatch(r"[0-9a-f]{40}", source) is None or not source.startswith(match[1]):
+    if re.fullmatch(r"[0-9a-f]{40}", source) is None or not matches_rust_nightly(version, source=source):
         raise RuntimeError("Portable port CI packaging requires a Nightly version bound to the exact Rust source")
     workspace, output = resolve_required_workspace_roots()
     keys = ("EMULEBB_RUST_REPO", "EMULEBB_TOOLING_REPO", "MINIUPNP_ROOT", "PCPNATPMP_ROOT")
@@ -3443,8 +3442,9 @@ def package_emulebb_rust_prepared_ci(image, release_version, platform):
 @click.option("--release-version", required=True)
 @click.option("--assets-dir", type=click.Path(path_type=Path), required=True)
 @click.option("--platform-profile", type=click.Choice(["full", "windows-linux"]), default="full", show_default=True)
+@click.option("--channel", type=click.Choice(["beta", "candidate", "nightly", "stable"]))
 def assemble_emulebb_rust_release_ci(*, release_version: str, assets_dir: Path,
-                                    platform_profile: str) -> None:
+                                    platform_profile: str, channel: str | None) -> None:
     """Verify native/musl packages and checksum all assembled public evidence."""
 
     output_root_value = os.environ.get(WORKSPACE_OUTPUT_ROOT_ENV, "").strip()
@@ -3456,7 +3456,7 @@ def assemble_emulebb_rust_release_ci(*, release_version: str, assets_dir: Path,
         raise click.ClickException("Rust release assets must be under the inherited output root.")
     try:
         sums = assemble_emulebb_rust_release_assets(assets_dir, release_version,
-                                                   platform_profile=platform_profile)
+                                                   platform_profile=platform_profile, channel=channel)
     except Exception as exc:
         raise click.ClickException(str(exc)) from exc
     print(f"Rust release checksums: {sums}")

@@ -135,6 +135,7 @@ def test_linux_candidate_versions_and_nas_digest(tmp_path):
 @pytest.mark.parametrize(("version", "channel"), [
     ("0.1.0-beta.3", "candidate"),
     ("0.1.0-beta.2.nightly.20261130.gaaaaaaaa", "nightly"),
+    ("1.0.1-nightly.20261130.gaaaaaaaa", "nightly"),
 ])
 def test_distribution_uses_only_selected_assembly(tmp_path, monkeypatch, version, channel):
     from emule_workspace.release_candidate import CANDIDATE_FORMAT_VERSION
@@ -374,13 +375,14 @@ def test_macos_deployment_target_accepts_legacy_and_current_load_commands():
     assert rust_distribution._macos_version_tuple("12") == rust_distribution._macos_version_tuple("12.0.0")
 
 
-@pytest.mark.parametrize(("lane", "machine", "cpu", "suffix"), [
-    ("arch", "x86_64", "amd64", "arch.pkg.tar.zst"),
-    ("alpine", "x86_64", "amd64", "alpine.apk"),
-    ("alpine", "aarch64", "arm64", "alpine.apk"),
+@pytest.mark.parametrize(("lane", "machine", "cpu", "suffix", "version"), [
+    ("arch", "x86_64", "amd64", "arch.pkg.tar.zst", VERSION),
+    ("alpine", "x86_64", "amd64", "alpine.apk", VERSION),
+    ("alpine", "aarch64", "arm64", "alpine.apk", VERSION),
+    ("alpine", "x86_64", "amd64", "alpine.apk", "1.0.1-nightly.20261130.gaaaaaaaa"),
 ])
-def test_musl_recipe_candidate_preserves_installed_file_identity(tmp_path, lane, machine, cpu, suffix):
-    stem = f"emulebb-rust-v{VERSION}-linux-{cpu}-musl"
+def test_musl_recipe_candidate_preserves_installed_file_identity(tmp_path, lane, machine, cpu, suffix, version):
+    stem = f"emulebb-rust-v{version}-linux-{cpu}-musl"
     archive = tmp_path / f"{stem}.tar.zst"
     archive.write_bytes(b"archive")
     sbom = tmp_path / f"{stem}.sbom.spdx.json"
@@ -389,15 +391,17 @@ def test_musl_recipe_candidate_preserves_installed_file_identity(tmp_path, lane,
                           "webui/index.html", "webui/assets/index.js", "README.txt"), "a" * 64)
     upstream = archive.with_name(archive.name + ".manifest.json")
     upstream.write_text(json.dumps({
-        "schema": "emulebb.rust.package/2", "asset": archive.name, "version": VERSION, "sourceDirty": False,
+        "schema": "emulebb.rust.package/2", "asset": archive.name, "version": version, "sourceDirty": False,
         "source": {"emulebbRust": {"commit": "a" * 40}}, "libc": "musl", "target": f"{machine}-unknown-linux-musl",
         "sha256": hashlib.sha256(b"archive").hexdigest(), "workflow": {"runId": "123"},
         "sbom": sbom.name, "sbomSha256": hashlib.sha256(b"sbom").hexdigest(),
         "files": {f"emulebb-rust/{name}": digest for name, digest in files.items()},
     }), encoding="utf-8")
-    folder = rust_distribution.prepare_musl_recipes(tmp_path, tmp_path, VERSION, machine)
+    folder = rust_distribution.prepare_musl_recipes(tmp_path, tmp_path, version, machine)
     recipe = folder / ("PKGBUILD" if lane == "arch" else "APKBUILD")
     assert "exec /usr/lib/emulebb-rust/emulebb-rust \"$@\"" in recipe.read_text(encoding="utf-8")
+    if version == "1.0.1-nightly.20261130.gaaaaaaaa":
+        assert "pkgver=1.0.1_pre20261130_p123\n" in recipe.read_text(encoding="utf-8")
     makefile = (folder / "openwrt/emulebb-rust/Makefile").read_text(encoding="utf-8")
     target = "x86_64" if machine == "x86_64" else "armsr_armv8"
     assert f"DEPENDS:=@TARGET_{target} +ca-bundle" in makefile
@@ -409,12 +413,12 @@ def test_musl_recipe_candidate_preserves_installed_file_identity(tmp_path, lane,
         source_manifest = json.loads(upstream.read_text(encoding="utf-8"))
         source_manifest["workflow"] = None
         upstream.write_text(json.dumps(source_manifest), encoding="utf-8")
-        staged = rust_distribution.prepare_musl_recipes(tmp_path, tmp_path, VERSION, machine, arch_only=True)
+        staged = rust_distribution.prepare_musl_recipes(tmp_path, tmp_path, version, machine, arch_only=True)
         assert {path.name for path in staged.iterdir()} == {"PKGBUILD"}
         assert (staged / "PKGBUILD").read_bytes() == recipe.read_bytes()
-    candidate = folder / f"emulebb-rust-v{VERSION}-linux-{machine}-{suffix}"
+    candidate = folder / f"emulebb-rust-v{version}-linux-{machine}-{suffix}"
     candidate.write_bytes(b"native-package")
-    manifest_path = rust_distribution.record_musl_recipe_package(candidate, tmp_path, VERSION, machine, lane)
+    manifest_path = rust_distribution.record_musl_recipe_package(candidate, tmp_path, version, machine, lane)
     result = json.loads(manifest_path.read_text(encoding="utf-8"))
     assert result["sha256"] == hashlib.sha256(b"native-package").hexdigest()
     assert result["derivedFrom"]["manifestSha256"] == hashlib.sha256(upstream.read_bytes()).hexdigest()
@@ -424,7 +428,7 @@ def test_musl_recipe_candidate_preserves_installed_file_identity(tmp_path, lane,
     assert (folder / sbom.name).read_bytes() == b"sbom"
     sbom.write_bytes(b"unrelated")
     with pytest.raises(ValueError, match="changed static musl payload SBOM"):
-        rust_distribution.record_musl_recipe_package(candidate, tmp_path, VERSION, machine, lane)
+        rust_distribution.record_musl_recipe_package(candidate, tmp_path, version, machine, lane)
 
 
 def test_apk_reproduction_requires_exact_signed_bytes(tmp_path, monkeypatch):

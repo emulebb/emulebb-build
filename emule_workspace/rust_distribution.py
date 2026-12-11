@@ -430,7 +430,7 @@ _MUSL_PACKAGE_RECIPE = """package() {
 def prepare_musl_recipes(output: Path, release_dir: Path, version: str, arch: str, *,
                          arch_only: bool = False) -> Path:
     """Stage checksum-bound static Linux recipes, or only the Arch PKGBUILD."""
-    from .release import _is_release_version
+    from .release import RUST_NIGHTLY_VERSION_PATTERN, _is_release_version
 
     if not _is_release_version(version):
         raise ValueError("Select an exact immutable Rust release version.")
@@ -460,15 +460,18 @@ options=('!strip')
         return folder
     base, _, suffix = version.partition("-")
     beta = re.fullmatch(r"(beta|rc)\.(\d+)(?:\.nightly\.(\d{8})\.g[0-9a-f]+)?", suffix)
-    if suffix and beta is None:
+    nightly = RUST_NIGHTLY_VERSION_PATTERN.fullmatch(version)
+    if suffix and beta is None and nightly is None:
         raise ValueError("Unsupported Alpine candidate version.")
     apk_version = base
     if beta:
         apk_version += f"_{beta[1]}{beta[2]}"
         if beta[3]:
             apk_version += f"_p{beta[3]}"
+    elif nightly is not None:
+        apk_version += f"_pre{nightly['date']}"
     run_id = (manifest.get("workflow") or {}).get("runId")
-    if beta and beta[3]:
+    if nightly is not None or (beta and beta[3]):
         if not re.fullmatch(r"[1-9][0-9]{0,17}", str(run_id)):
             raise ValueError("An APK nightly recipe needs the exact producing workflow run ID.")
         apk_version += f"_p{run_id}"
@@ -619,8 +622,10 @@ def prepare_nas_template(output: Path, version: str, image: str) -> Path:
 
 
 def _homebrew_cask(folder: Path, version: str, payloads: list[dict]) -> None:
+    from .release import matches_rust_nightly
+
     intel, arm = payloads
-    token = "emulebb-rust-nightly" if ".nightly." in version else "emulebb-rust"
+    token = "emulebb-rust-nightly" if matches_rust_nightly(version) else "emulebb-rust"
     (folder / f"{token}.rb").write_text(f'''cask "{token}" do
   arch arm: "arm64", intel: "x64"
 
@@ -678,7 +683,7 @@ def prepare_release_distribution(
 ) -> Path:
     """Stage one optional lane from a verified Nightly or Beta 3 assembly."""
     from .release_candidate import CANDIDATE_FORMAT_VERSION
-    from .release import _is_release_version
+    from .release import _is_release_version, matches_rust_nightly
 
     release_dir = release_dir.resolve(strict=True)
     manifests = list(release_dir.glob("emulebb-rust-v*-candidate-manifest.json"))
@@ -691,8 +696,7 @@ def prepare_release_distribution(
     version = candidate["releaseVersion"]
     source = candidate["source"]["emulebbRust"]
     channel = candidate["channel"]
-    nightly_source = version.rpartition(".g")[2]
-    nightlies = channel == "nightly" and ".nightly." in version and source.startswith(nightly_source)
+    nightlies = channel == "nightly" and matches_rust_nightly(version, source=source)
     beta3 = channel == "candidate" and re.fullmatch(r"\d+\.\d+\.\d+-beta\.3", version) is not None
     if (
         candidate["formatVersion"] != CANDIDATE_FORMAT_VERSION

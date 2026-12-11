@@ -30,6 +30,7 @@ from .local_release_assembly import candidate_inventory, candidate_notes
 from .local_release_linux import verify_local_linux_archive
 from .nightly_replay import REPOSITORIES
 from .platform_profiles import package_layout
+from .release import matches_rust_nightly, rust_nightly_version
 from .release_candidate import (
     _checked_checkout, _read, package_sbom, verify_local_android_shells, verify_local_native_packages,
     verify_local_windows_package,
@@ -111,7 +112,7 @@ def _check_download_renderer(rust: Path, rust_sha: str, builder: Path, validator
         raise RuntimeError("Cannot identify the candidate format emitted by the pinned validator")
     manifest_format = formats.pop()
     version = tomllib.loads(_git(rust, "show", f"{rust_sha}:Cargo.toml").decode())["workspace"]["package"]["version"]
-    version += f".nightly.20000101.g{rust_sha[:8]}"
+    version = rust_nightly_version(version, "20000101", rust_sha[:8])
 
     layout_scope = {}
     layout_path = "emule_workspace/platform_profiles.py"
@@ -845,10 +846,8 @@ def qualify_linux_artifacts(workspace: Path, output: Path, rust_sha: str, inputs
         if match is None:
             raise RuntimeError("Local Linux qualification requires canonical portable Linux packages")
         version, architecture, libc = match.groups()
-        if version != cargo_version:
-            match = re.fullmatch(re.escape(cargo_version) + r"\.nightly\.\d{8}\.g([0-9a-f]{7,40})", version)
-            if match is None or not rust_sha.startswith(match[1]):
-                raise RuntimeError("Local Linux release version differs from the selected Rust source")
+        if version != cargo_version and not matches_rust_nightly(version, base=cargo_version, source=rust_sha):
+            raise RuntimeError("Local Linux release version differs from the selected Rust source")
         artifacts.append(verify_local_linux_archive(
             output, archive, smoke, version=version, source=source, openapi_sha256=inputs["openapiSha256"],
             contract=contract, architecture=architecture, libc=libc,
@@ -871,7 +870,7 @@ def _release_materials(rust_sha: str, pins: dict[str, str], builder_pin: str) ->
 
 def _local_release_version(rust: Path, rust_sha: str) -> str:
     cargo = tomllib.loads(_git(rust, "show", f"{rust_sha}:Cargo.toml").decode())
-    return f"{cargo['workspace']['package']['version']}.nightly.20000101.g{rust_sha}"
+    return rust_nightly_version(cargo["workspace"]["package"]["version"], "20000101", rust_sha)
 
 
 def build_local_linux(workspace: Path, output: Path, evidence: dict,
@@ -928,7 +927,7 @@ def admit_local_apk(workspace: Path, output: Path, rust_sha: str, inputs: dict, 
     android_package.identity(version, "nightly", rust_sha)
     repos = workspace / "repos"
     cargo = tomllib.loads(_git(repos / "emulebb-rust", "show", f"{rust_sha}:Cargo.toml").decode())
-    if not version.startswith(cargo["workspace"]["package"]["version"] + ".nightly."):
+    if not matches_rust_nightly(version, base=cargo["workspace"]["package"]["version"]):
         raise RuntimeError("APK release version differs from the selected Cargo version")
     names = android_apk.public_names(version)
     apk = _safe_path(output, manifest.with_name(names["apk"]))

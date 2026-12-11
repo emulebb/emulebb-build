@@ -28,7 +28,7 @@ def native_elf(path: Path, abi="arm64-v8a", *, shared=False):
     return path
 
 
-def synthetic_bundle(root, monkeypatch, *, abi="arm64-v8a", cpp=False):
+def synthetic_bundle(root, monkeypatch, *, abi="arm64-v8a", cpp=False, version=VERSION, channel="nightly"):
     root.mkdir(parents=True, exist_ok=True)
     output, rust, mini, pcp = (root / name for name in ("output", "rust", "mini", "pcp"))
     for path in (output, rust, mini / "miniupnpc", pcp):
@@ -70,7 +70,7 @@ def synthetic_bundle(root, monkeypatch, *, abi="arm64-v8a", cpp=False):
             "licensePath": notice.relative_to(output).as_posix(), "licenseSha256": release._sha256(notice),
             "ndkVersion": ndk["version"], "ndkArchiveSha256": ndk["sha256"],
         })
-    report = {"status": "passed", "version": VERSION, "channel": "nightly", "source": provenance,
+    report = {"status": "passed", "version": version, "channel": channel, "source": provenance,
               "runtimeExecution": "not-run", "checks": checks, "inputs": tool_inputs(),
               "binaries": {abi: {"path": binary.relative_to(output).as_posix(),
                                 "sha256": release._sha256(binary), "sizeBytes": binary.stat().st_size}},
