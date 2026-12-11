@@ -338,13 +338,17 @@ def test_prefetch_covers_host_dependencies_and_failures_never_report_success(tmp
     assert report["checks"][0]["status"] == ("failed" if fail else "passed")
 
 
-def test_nightly_build_receives_identity_before_fresh_release_link(tmp_path, monkeypatch):
+@pytest.mark.parametrize("channel", ["nightly", "stable"])
+def test_android_release_build_receives_identity_before_fresh_link(tmp_path, monkeypatch, channel):
     monkeypatch.setattr("emule_workspace.rust_source_cache.ensure_rust_source_cache", lambda *args, **kwargs: None)
     from emule_workspace import release
     from android_package_fixtures import VERSION
     output = tmp_path/"output"
     output.mkdir()
     layout = SimpleNamespace(output_root=output, emulebb_rust_repo_root=tmp_path/"rust")
+    version = "1.0.0" if channel == "stable" else VERSION
+    layout.emulebb_rust_repo_root.mkdir()
+    (layout.emulebb_rust_repo_root / "Cargo.toml").write_text('[workspace.package]\nversion="1.0.0"\n')
     sha = "1"*40
     provenance = {"source": {"emulebbRust": {"commit": sha}}}
     monkeypatch.setattr(release, "_emulebb_rust_package_provenance", lambda *args: provenance)
@@ -367,18 +371,18 @@ def test_nightly_build_receives_identity_before_fresh_release_link(tmp_path, mon
     monkeypatch.setattr(android, "LinuxDocker", Docker)
     def execute(docker, arguments, log, **kwargs):
         log.write_text("Synthetic compile")
-        assert "EMULEBB_RELEASE_VERSION="+VERSION in arguments
-        assert "EMULEBB_RELEASE_CHANNEL=nightly" in arguments
+        assert "EMULEBB_RELEASE_VERSION="+version in arguments
+        assert "EMULEBB_RELEASE_CHANNEL="+channel in arguments
         if arguments[-2:] == ["build", "--release"]:
             assert not binary.exists()
             binary.write_bytes(b"new nightly binary")
     monkeypatch.setattr(android, "run_owned_container", execute)
     monkeypatch.setattr(android, "audit_android_elf", lambda *args: {"verified": True})
-    path = android.validate_android(layout, abis=("arm64-v8a",), release_version=VERSION,
-                                    channel="nightly", expected_source_sha=sha)
+    path = android.validate_android(layout, abis=("arm64-v8a",), release_version=version,
+                                    channel=channel, expected_source_sha=sha)
     report = json.loads(path.read_text())
     assert report["binaries"]["arm64-v8a"]["sha256"] == release._sha256(binary)
-    assert report["version"] == VERSION and report["status"] == "passed"
+    assert report["version"] == version and report["channel"] == channel and report["status"] == "passed"
 
 
 @pytest.mark.parametrize("bad", [None, "missing", "duplicate", "outside", "wrong-source", "non-test", "wrong-kind"])

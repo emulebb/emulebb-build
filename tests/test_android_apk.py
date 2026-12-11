@@ -284,6 +284,14 @@ def test_api28_development_mode_cannot_produce_a_release():
                         channel="nightly", expected_source_sha="a" * 40, version_code=1, tv_development=True)
 
 
+@pytest.mark.parametrize("flags", [{}, {"universal_api28": True, "debug": True},
+                                    {"universal_api28": True, "reproducibility_input": True}])
+def test_stable_requires_the_production_universal_apk(flags):
+    with pytest.raises(ValueError, match="signed universal API 28 APK"):
+        apk.package_apk(SimpleNamespace(), release_version="1.0.0", channel="stable",
+                        expected_source_sha="a" * 40, version_code=1, **flags)
+
+
 def test_missing_release_signing_fails_before_build(monkeypatch):
     for name in apk.SIGNING_ENV:
         monkeypatch.delenv(name, raising=False)

@@ -699,7 +699,7 @@ def validate_rust_android_ci(*, abis: tuple[str, ...]) -> None:
 @main.command("package-rust-android-ci")
 @click.option("--abi", required=True, type=click.Choice(["arm64-v8a", "x86_64"]))
 @click.option("--release-version", required=True)
-@click.option("--channel", required=True, type=click.Choice(["nightly"]))
+@click.option("--channel", required=True, type=click.Choice(["nightly", "stable"]))
 @click.option("--expected-source-sha", required=True)
 def package_rust_android_ci(*, abi: str, release_version: str, channel: str, expected_source_sha: str) -> None:
     """Build source-bound native Android shell archives."""
@@ -718,7 +718,7 @@ def package_rust_android_ci(*, abi: str, release_version: str, channel: str, exp
 @main.command("package-rust-android")
 @click.option("--abi", required=True, type=click.Choice(["arm64-v8a", "x86_64"]))
 @click.option("--release-version", required=True)
-@click.option("--channel", required=True, type=click.Choice(["nightly"]))
+@click.option("--channel", required=True, type=click.Choice(["nightly", "stable"]))
 @click.option("--expected-source-sha", required=True)
 @_common_options
 def package_rust_android(*, abi: str, release_version: str, channel: str, expected_source_sha: str,
@@ -733,7 +733,7 @@ def package_rust_android(*, abi: str, release_version: str, channel: str, expect
 
 @main.command("package-rust-android-apk-ci")
 @click.option("--release-version", required=True)
-@click.option("--channel", required=True, type=click.Choice(["nightly"]))
+@click.option("--channel", required=True, type=click.Choice(["nightly", "stable"]))
 @click.option("--expected-source-sha", required=True)
 @click.option("--expected-cert-sha256", required=True)
 @click.option("--version-code", required=True, type=click.IntRange(1, 2_100_000_000))
@@ -752,7 +752,7 @@ def package_rust_android_apk_ci(*, release_version: str, channel: str,
         if github_output is not None:
             write_github_outputs(artifact, github_output, version=release_version, source_sha=expected_source_sha,
                                  signer_sha256=expected_cert_sha256, version_code=version_code,
-                                 universal_api28=universal_api28)
+                                 universal_api28=universal_api28, channel=channel)
         print(artifact)
     _locked("package-rust-android-apk-ci", package)(workspace_options=options, layout=layout)
 
@@ -828,6 +828,7 @@ def _apk_evidence_options(function):
     ):
         function = click.option(name, required=True, **options)(function)
     function = click.option("--universal-api28", is_flag=True)(function)
+    function = click.option("--channel", type=click.Choice(["nightly", "stable"]), default="nightly", show_default=True)(function)
     return click.option("--github-output", type=click.Path(path_type=Path, dir_okay=False))(function)
 
 
@@ -836,7 +837,7 @@ def _apk_evidence_arguments(values):
         "manifest_sha256": values["apk_manifest_sha256"], "source_sha": values["apk_source_sha"],
         "signer_sha256": values["expected_cert_sha256"], "version_code": values["apk_version_code"],
         "version": values["release_version"], "build_ref": values["apk_build_ref"], "harness_ref": values["apk_harness_ref"],
-        "universal_api28": values["universal_api28"]}
+        "universal_api28": values["universal_api28"], "channel": values["channel"]}
 
 
 def _apk_evidence_layout():
@@ -925,7 +926,7 @@ def diagnose_rust_android_apk_ci(**values) -> None:
 @click.option("--release-dir", required=True, type=click.Path(path_type=Path, file_okay=False))
 @_apk_evidence_options
 def assemble_rust_android_apk_evidence_ci(**values) -> None:
-    """Bind all four API receipts into the single canonical public APK proof."""
+    """Bind the selected API receipts into the single canonical public APK proof."""
     from .android_apk_qualification import assemble
     options, layout = _apk_evidence_layout()
     def combine(**kwargs):
@@ -941,15 +942,16 @@ def assemble_rust_android_apk_evidence_ci(**values) -> None:
 @click.option("--release-version", required=True)
 @click.option("--expected-source-sha", required=True)
 @click.option("--peer-build-ref", required=True)
+@click.option("--channel", type=click.Choice(["nightly", "stable"]), default="nightly", show_default=True)
 @_common_options
 def prepare_rust_android_apk_peer(*, abi: str, peer_artifacts: Path, release_version: str,
-        expected_source_sha: str, peer_build_ref: str, workspace_options, layout) -> None:
+        expected_source_sha: str, peer_build_ref: str, channel: str, workspace_options, layout) -> None:
     """Inspect and flatten a canonical same-source native archive without compiling."""
     from .android_apk_qualification import prepare_peer
     from .release import _sha256
     def prepare(**kwargs):
         directory = prepare_peer(kwargs["layout"], artifacts=peer_artifacts, abi=abi, version=release_version,
-            source_sha=expected_source_sha, peer_build_ref=peer_build_ref)
+            source_sha=expected_source_sha, peer_build_ref=peer_build_ref, channel=channel)
         print(json.dumps({"peer_payload": str(directory), "peer_manifest_sha256": _sha256(directory / "manifest.json")}))
     _locked("prepare-rust-android-apk-peer", prepare)(workspace_options=workspace_options, layout=layout)
 
@@ -1155,6 +1157,7 @@ def provision_rust_android_signing(*, workspace_options, layout) -> None:
 
 @main.command("package-rust-android-apk")
 @click.option("--release-version", required=True)
+@click.option("--channel", type=click.Choice(["nightly", "stable"]), default="nightly", show_default=True)
 @click.option("--expected-source-sha", required=True)
 @click.option("--expected-cert-sha256", help="Trusted public release certificate SHA-256; required for production.")
 @click.option("--version-code", required=True, type=click.IntRange(1, 2_100_000_000))
@@ -1170,7 +1173,7 @@ def provision_rust_android_signing(*, workspace_options, layout) -> None:
 @click.option("--lint-only", is_flag=True, help="Compile and lint the staged app; no native build, APK or runtime proof.")
 @click.option("--reproducibility-input", is_flag=True, help="Retain an unsigned release APK for independent comparison.")
 @_common_options
-def package_rust_android_apk(*, release_version: str, expected_source_sha: str,
+def package_rust_android_apk(*, release_version: str, expected_source_sha: str, channel: str,
                             expected_cert_sha256: str | None, version_code: int, debug: bool, retained_signing: bool,
                             author_gradle_verification: bool, kotlin_only: bool, lint_only: bool,
                             debug_abi: str | None, tv_development: bool, universal_api28: bool,
@@ -1179,7 +1182,7 @@ def package_rust_android_apk(*, release_version: str, expected_source_sha: str,
     """Build the universal APK through the selected registered source set."""
     from .android_apk import package_apk
     def package(**kwargs):
-        print(package_apk(kwargs["layout"], release_version=release_version, channel="nightly",
+        print(package_apk(kwargs["layout"], release_version=release_version, channel=channel,
               expected_source_sha=expected_source_sha, version_code=version_code, debug=debug,
               retained_signing=retained_signing, author_gradle_verification=author_gradle_verification,
               kotlin_only=kotlin_only, lint_only=lint_only, expected_cert_sha256=expected_cert_sha256,

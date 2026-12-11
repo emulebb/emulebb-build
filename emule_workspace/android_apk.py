@@ -208,8 +208,11 @@ def _apk_names(version: str, *, x86_diagnostic: bool = False) -> dict[str, str]:
 
 
 def write_github_outputs(apk: Path, destination: Path, *, version: str, source_sha: str, signer_sha256: str,
-                         version_code: int, universal_api28: bool = False) -> None:
+                         version_code: int, universal_api28: bool = False, channel: str = "nightly") -> None:
     """Expose only a completed production artifact's verified paths and identities."""
+    identity(version, channel, source_sha)
+    if channel == "stable" and not universal_api28:
+        raise ValueError("Stable Android publication requires the signed universal API 28 APK")
     names = public_names(version)
     root = apk.parent
     manifest = root / names["manifest"]
@@ -218,7 +221,7 @@ def write_github_outputs(apk: Path, destination: Path, *, version: str, source_s
     if (apk.name != names["apk"] or data.get("status") != "passed" or data.get("debug") is not False
             or data.get("minSdk") != (MIN_API if universal_api28 else MIN_SDK)
             or data.get("abis") != list(UNIVERSAL_API28_ABIS if universal_api28 else TARGETS)
-            or data.get("buildIdentity") != {"sourceRevision": source_sha, "version": version, "channel": "nightly"}
+            or data.get("buildIdentity") != {"sourceRevision": source_sha, "version": version, "channel": channel}
             or type(data.get("versionCode")) is not int or data["versionCode"] != version_code
             or data.get("signerSha256") != signer_sha256 or data.get("apk", {}).get("sha256") != release._sha256(apk)
             or data.get("sbomSha256") != release._sha256(root / names["sbom"])):
@@ -345,10 +348,12 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
                 cargo_jobs: int | None = None, reproducibility_input: bool = False) -> Path:
     """Build the selected JNI ABIs, bundled SPA and APK from immutable sources.
 
-    Debug builds are explicit local test inputs. Nightly publication always
-    requires configured production signing, regardless of any debug keystore.
+    Debug builds are explicit test inputs. Publication requires configured
+    production signing and stable publication uses the universal APK.
     """
     identity(release_version, channel, expected_source_sha)
+    if channel == "stable" and (not universal_api28 or debug or reproducibility_input or kotlin_only or lint_only):
+        raise ValueError("Stable Android publication requires the signed universal API 28 APK")
     if not 1 <= version_code <= 2_100_000_000:
         raise ValueError("APK versionCode must be between 1 and 2100000000")
     if (debug and retained_signing) or (author_gradle_verification and not debug):

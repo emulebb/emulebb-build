@@ -342,10 +342,17 @@ def validate_android(layout, *, abis: tuple[str, ...] = ("arm64-v8a", "x86_64"),
     rust = layout.emulebb_rust_repo_root
     provenance = release._emulebb_rust_package_provenance(layout, rust)
     version = release_version or release._emulebb_rust_workspace_version(rust)
-    if channel not in {"development", "nightly"} or not release._is_release_version(version):
+    if channel not in {"development", "nightly", "stable"} or not release._is_release_version(version):
         raise ValueError("Android compilation requires a valid explicit distribution identity")
     if channel == "nightly" and release_version is None:
         raise ValueError("Android nightly compilation requires its release version")
+    if channel == "stable":
+        from .android_package import identity
+
+        if release_version is None or expected_source_sha is None:
+            raise ValueError("Android stable compilation requires its release version and source revision")
+        identity(release_version, channel, expected_source_sha)
+        release._assert_emulebb_rust_version_matches(rust, release_version)
     if expected_source_sha is not None and provenance["source"]["emulebbRust"]["commit"] != expected_source_sha:
         raise RuntimeError("Android compilation source differs from the expected source revision")
     toolchain_report = prepare_toolchain(layout, wsl_distro=wsl_distro)

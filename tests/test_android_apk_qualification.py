@@ -14,27 +14,36 @@ from test_android_apk_candidate import evidence as apk_evidence
 
 
 @pytest.mark.parametrize("cpp", [False, True])
-def test_peer_exports_only_canonically_verified_same_source_native_bytes_and_target(tmp_path, monkeypatch, cpp):
-    artifacts, report, layout, _archive = synthetic_bundle(tmp_path / "peer", monkeypatch, abi="x86_64", cpp=cpp)
+@pytest.mark.parametrize(("version", "channel"), [(VERSION, "nightly"), ("1.0.0", "stable")])
+def test_peer_exports_only_canonically_verified_same_source_native_bytes_and_target(
+        tmp_path, monkeypatch, cpp, version, channel):
+    artifacts, report, layout, _archive = synthetic_bundle(
+        tmp_path / "peer", monkeypatch, abi="x86_64", cpp=cpp, version=version, channel=channel,
+    )
     monkeypatch.setattr(release, "_emulebb_rust_package_provenance", lambda *args: report["source"])
     monkeypatch.setattr(release, "_emulebb_rust_artifact_origin", lambda: {"origin": "local"})
-    directory = qualification.prepare_peer(layout, artifacts=artifacts, abi="x86_64", version=VERSION,
-        source_sha=SOURCE["emulebbRust"], peer_build_ref=SOURCE["emulebbBuild"])
+    directory = qualification.prepare_peer(layout, artifacts=artifacts, abi="x86_64", version=version,
+        source_sha=SOURCE["emulebbRust"], peer_build_ref=SOURCE["emulebbBuild"], channel=channel)
     manifest = json.loads((directory / "manifest.json").read_text())
     assert manifest["abi"] == "x86_64" and manifest["target"] == "x86_64-linux-android"
     assert manifest["sourceRevision"] == SOURCE["emulebbRust"]
+    assert manifest["buildIdentity"] == {"sourceRevision": SOURCE["emulebbRust"], "version": version, "channel": channel}
     assert set(manifest["files"]) == ({"emulebb-rust", "libc++_shared.so"} if cpp else {"emulebb-rust"})
     for name, value in manifest["files"].items():
         assert release._sha256(directory / name) == value["sha256"]
     with pytest.raises(RuntimeError, match="source authority"):
-        qualification.prepare_peer(layout, artifacts=artifacts, abi="x86_64", version=VERSION,
-            source_sha=SOURCE["emulebbRust"], peer_build_ref="a" * 40)
+        qualification.prepare_peer(layout, artifacts=artifacts, abi="x86_64", version=version,
+            source_sha=SOURCE["emulebbRust"], peer_build_ref="a" * 40, channel=channel)
 
 
 @pytest.mark.parametrize("missing", [False, True])
-def test_aggregation_requires_all_seven_actual_source_bound_api_receipts(apk_evidence, monkeypatch, missing):
+@pytest.mark.parametrize("apk_evidence", ["nightly", "stable"], indirect=True)
+def test_aggregation_requires_all_selected_source_bound_api_receipts(apk_evidence, monkeypatch, missing):
     root, context, metadata, proof, _save = apk_evidence
-    monkeypatch.setattr(qualification, "qualification_context", lambda *args, **kwargs: context)
+    def selected_context(*args, **kwargs):
+        assert kwargs["channel"] == context.channel
+        return context
+    monkeypatch.setattr(qualification, "qualification_context", selected_context)
     monkeypatch.setattr(qualification, "apk_contract", lambda context: candidate_apk.apk_contract(context))
     monkeypatch.setattr(release, "_emulebb_rust_artifact_origin", lambda: {"origin": "github-actions", "workflow": context.workflow})
     path = root / public_names(context.version)["proof"]
@@ -47,17 +56,22 @@ def test_aggregation_requires_all_seven_actual_source_bound_api_receipts(apk_evi
     parameters = dict(payload=root, manifest_name=public_names(context.version)["manifest"],
         manifest_sha256=release._sha256(root / public_names(context.version)["manifest"]), evidence_dir=evidence,
         release_dir=root, source_sha=context.source["emulebbRust"], signer_sha256=context.apk_signer_sha256,
-        version_code=2, version=context.version, build_ref=context.apk_sources.build_sha, harness_ref=context.apk_sources.harness_sha)
+        version_code=2, version=context.version, build_ref=context.apk_sources.build_sha, harness_ref=context.apk_sources.harness_sha,
+        channel=context.channel, universal_api28=context.apk_universal_api28)
     if missing:
         with pytest.raises(RuntimeError, match="one owned guest receipt file per selected Android API"):
             qualification.assemble(SimpleNamespace(output_root=root.parent), **parameters)
         assert not path.exists()
     else:
         assert qualification.assemble(SimpleNamespace(output_root=root.parent), **parameters) == path
-        assert candidate_apk.verify_apk(root, context)["androidApis"] == [31, 32, 33, 34, 35, 36, 37]
+        assert candidate_apk.verify_apk(root, context)["androidApis"] == sorted(
+            candidate_apk.qualification_apis(context.apk_universal_api28),
+        )
 
 
-def test_hosted_qualifier_cli_passes_explicit_authorities_through_lock_and_reports_verified_output(tmp_path, monkeypatch):
+@pytest.mark.parametrize("channel", ["nightly", "stable"])
+def test_hosted_qualifier_cli_passes_explicit_authorities_through_lock_and_reports_verified_output(
+        tmp_path, monkeypatch, channel):
     payload, peers = tmp_path / "payload", tmp_path / "peers"
     payload.mkdir()
     peers.mkdir()
@@ -75,6 +89,7 @@ def test_hosted_qualifier_cli_passes_explicit_authorities_through_lock_and_repor
         assert kwargs["image"] == "apk35" and kwargs["version_code"] == 123
         assert kwargs["peer_build_ref"] == "4" * 40 and kwargs["build_ref"] == "5" * 40
         assert kwargs["harness_ref"] == "6" * 40 and kwargs["signer_sha256"] == "3" * 64
+        assert kwargs["channel"] == channel and kwargs["universal_api28"] is (channel == "stable")
         return tmp_path / "validation.json"
     monkeypatch.setattr(qualification, "qualify", run)
     output = tmp_path / "github-output"
@@ -83,6 +98,8 @@ def test_hosted_qualifier_cli_passes_explicit_authorities_through_lock_and_repor
         "--expected-cert-sha256", "3" * 64, "--apk-version-code", "123", "--release-version", VERSION,
         "--peer-artifacts", str(peers), "--peer-build-ref", "4" * 40, "--apk-build-ref", "5" * 40,
         "--apk-harness-ref", "6" * 40, "--github-output", str(output)]
+    if channel == "stable":
+        arguments.extend(["--channel", channel, "--universal-api28"])
     result = CliRunner().invoke(cli.main, arguments)
     assert result.exit_code == 0, result.output
     assert output.read_text().strip() == "qualification_path=" + str(tmp_path / "validation.json")

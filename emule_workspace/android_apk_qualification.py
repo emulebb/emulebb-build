@@ -22,8 +22,9 @@ from .release_candidate import ApkSourceContext, CandidateContext, _checked_chec
 
 def qualification_context(layout, *, version: str, source_sha: str, signer_sha256: str,
                           version_code: int, build_ref: str, harness_ref: str,
-                          universal_api28: bool = False) -> CandidateContext:
+                          universal_api28: bool = False, channel: str = "nightly") -> CandidateContext:
     """Use selected clean source checkouts and caller pins, never artifact-chosen identities."""
+    android_package.identity(version, channel, source_sha)
     provenance = release._emulebb_rust_package_provenance(layout, layout.emulebb_rust_repo_root)
     materials = _material_commits(provenance["source"])
     if materials["emulebbRust"] != source_sha or materials["emulebbBuild"] != build_ref:
@@ -32,7 +33,7 @@ def qualification_context(layout, *, version: str, source_sha: str, signer_sha25
     origin = release._emulebb_rust_artifact_origin()
     if origin["origin"] != "github-actions":
         raise RuntimeError("Hosted APK qualification requires the actual GitHub workflow context")
-    return CandidateContext(version, "nightly", {**materials, "emulebbBuildTests": harness_ref}, origin["workflow"],
+    return CandidateContext(version, channel, {**materials, "emulebbBuildTests": harness_ref}, origin["workflow"],
         apk_sources=ApkSourceContext(build_ref, harness_ref), apk_signer_sha256=signer_sha256,
         release_validator_build_sha=build_ref, apk_harness_root=layout.tests_repo_root.resolve(),
         apk_version_code=version_code, apk_universal_api28=universal_api28).checked()
@@ -40,6 +41,8 @@ def qualification_context(layout, *, version: str, source_sha: str, signer_sha25
 
 def admitted_apk(payload: Path, *, manifest_name: str, manifest_sha256: str, context: CandidateContext,
                  legacy_metadata: bool = False) -> dict:
+    if legacy_metadata and context.channel != "nightly":
+        raise ValueError("Legacy APK diagnostic receipts require the Nightly channel")
     names = public_names(context.version)
     if manifest_name != names["manifest"] or not isinstance(manifest_sha256, str) or re.fullmatch(r"[0-9a-f]{64}", manifest_sha256) is None:
         raise RuntimeError("APK qualification requires the canonical independently hashed producer receipt")
@@ -54,7 +57,8 @@ def admitted_apk(payload: Path, *, manifest_name: str, manifest_sha256: str, con
         raise RuntimeError("APK producer qualification metadata does not match its schema")
     _fields(value, {"schema": schema, "status": "passed", "debug": False, "sourceDirty": False, "runtimeExecution": "not-run",
         "signerSha256": context.apk_signer_sha256, "versionCode": context.apk_version_code,
-        "buildIdentity": {"sourceRevision": context.source["emulebbRust"], "version": context.version, "channel": "nightly"}}, "APK qualification producer")
+        "buildIdentity": {"sourceRevision": context.source["emulebbRust"], "version": context.version,
+                          "channel": context.channel}}, "APK qualification producer")
     if not legacy_metadata:
         abis = UNIVERSAL_API28_ABIS if context.apk_universal_api28 else tuple(TARGETS)
         _fields(value, {"minSdk": MIN_API if context.apk_universal_api28 else MIN_SDK, "abis": list(abis)},
@@ -69,9 +73,12 @@ def admitted_apk(payload: Path, *, manifest_name: str, manifest_sha256: str, con
 
 def prepare_peer(layout, *, artifacts: Path, abi: str, version: str, source_sha: str, peer_build_ref: str,
                  producer_context: CandidateContext | None = None, legacy_metadata: bool = False,
-                 local_materials: dict[str, str] | None = None, local_directory: Path | None = None) -> Path:
+                 local_materials: dict[str, str] | None = None, local_directory: Path | None = None,
+                 channel: str = "nightly") -> Path:
     """Flatten only an already canonically inspected native archive, without compilation."""
-    android_package.identity(version, "nightly", source_sha)
+    android_package.identity(version, channel, source_sha)
+    if legacy_metadata and channel != "nightly":
+        raise ValueError("Legacy native peer receipts require the Nightly channel")
     if abi not in android_package.TARGETS or re.fullmatch(r"[0-9a-f]{40}", peer_build_ref) is None:
         raise ValueError("APK peer preparation requires a supported ABI and explicit native producer revision")
     if (local_materials is None) != (local_directory is None):
@@ -93,7 +100,7 @@ def prepare_peer(layout, *, artifacts: Path, abi: str, version: str, source_sha:
         _fields(metadata, {"experimental": True}, "Diagnostic original peer")
     elif "experimental" in metadata:
         raise RuntimeError("APK native peer receipt uses retired qualification metadata")
-    _fields(metadata, {"schema": schema, "version": version, "channel": "nightly", "abi": abi,
+    _fields(metadata, {"schema": schema, "version": version, "channel": channel, "abi": abi,
         "distribution": "developer-daemon" if legacy_metadata else "native-shell", "runtimeExecution": "not-run",
         "target": android_package.TARGETS[abi][0], "sourceDirty": False, "asset": names["archive"],
         "sha256": release._sha256(archive), "sbom": names["sbom"], "sbomSha256": release._sha256(artifacts / names["sbom"])}, "APK native peer archive")
@@ -128,7 +135,7 @@ def prepare_peer(layout, *, artifacts: Path, abi: str, version: str, source_sha:
     if release._sha256(archive) != metadata["sha256"]:
         raise RuntimeError("APK peer archive changed during preparation")
     manifest = {"schema": "emulebb.android.apk-peer/1", "sourceRevision": source_sha,
-        "buildIdentity": {"sourceRevision": source_sha, "version": version, "channel": "nightly"},
+        "buildIdentity": {"sourceRevision": source_sha, "version": version, "channel": channel},
         "abi": abi, "target": android_package.TARGETS[abi][0], "files": files}
     (directory / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     release._assert_emulebb_rust_package_provenance(layout, layout.emulebb_rust_repo_root, provenance)
@@ -309,7 +316,7 @@ def diagnose(layout, *, producer_run_id: str, producer_source_sha: str, manifest
 def qualify(layout, *, image: str, payload: Path, manifest_name: str, manifest_sha256: str,
             source_sha: str, signer_sha256: str, version_code: int, version: str,
             peer_artifacts: Path | None, peer_build_ref: str | None, build_ref: str, harness_ref: str,
-            soak_seconds: int = 0, universal_api28: bool = False) -> Path:
+            soak_seconds: int = 0, universal_api28: bool = False, channel: str = "nightly") -> Path:
     from .android_toolchain import probe_emulator_guest
     if image not in {"apk" + str(api) for api in qualification_apis(universal_api28)}:
         raise ValueError("Select an APK guest in the independently requested qualification matrix")
@@ -321,12 +328,13 @@ def qualify(layout, *, image: str, payload: Path, manifest_name: str, manifest_s
     if not older_guest and (peer_artifacts is None or peer_build_ref is None):
         raise ValueError("Full Android lifecycle requires the exact same-source peer")
     context = qualification_context(layout, version=version, source_sha=source_sha, signer_sha256=signer_sha256,
-        version_code=version_code, build_ref=build_ref, harness_ref=harness_ref, universal_api28=universal_api28)
+        version_code=version_code, build_ref=build_ref, harness_ref=harness_ref, universal_api28=universal_api28,
+        channel=channel)
     metadata = admitted_apk(payload, manifest_name=manifest_name, manifest_sha256=manifest_sha256, context=context)
     peer_inputs = {}
     if not older_guest:
         peer = prepare_peer(layout, artifacts=peer_artifacts, abi="x86_64", version=version,
-                            source_sha=source_sha, peer_build_ref=peer_build_ref)
+                            source_sha=source_sha, peer_build_ref=peer_build_ref, channel=channel)
         peer_inputs = {"peer": peer, "peerManifestSha256": release._sha256(peer / "manifest.json")}
     return probe_emulator_guest(layout, image=image, apk_payload={"context": context, "metadata": metadata,
         "payload": payload.resolve(), "manifestName": manifest_name, "manifestSha256": manifest_sha256,
@@ -336,9 +344,10 @@ def qualify(layout, *, image: str, payload: Path, manifest_name: str, manifest_s
 
 def assemble(layout, *, payload: Path, manifest_name: str, manifest_sha256: str, evidence_dir: Path,
              release_dir: Path, source_sha: str, signer_sha256: str, version_code: int, version: str,
-             build_ref: str, harness_ref: str, universal_api28: bool = False) -> Path:
+             build_ref: str, harness_ref: str, universal_api28: bool = False, channel: str = "nightly") -> Path:
     context = qualification_context(layout, version=version, source_sha=source_sha, signer_sha256=signer_sha256,
-        version_code=version_code, build_ref=build_ref, harness_ref=harness_ref, universal_api28=universal_api28)
+        version_code=version_code, build_ref=build_ref, harness_ref=harness_ref, universal_api28=universal_api28,
+        channel=channel)
     metadata = admitted_apk(payload, manifest_name=manifest_name, manifest_sha256=manifest_sha256, context=context)
     contract = apk_contract(context)
     apis = qualification_apis(universal_api28)

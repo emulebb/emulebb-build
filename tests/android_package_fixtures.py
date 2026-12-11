@@ -14,6 +14,15 @@ VERSION = "0.1.0-beta.2.nightly.20261109.g11111111"
 
 def native_elf(path: Path, abi="arm64-v8a", *, shared=False):
     data = bytearray(4096)
+    if abi == "armeabi-v7a" and shared:
+        data[:7] = b"\x7fELF\x01\x01\x01"
+        struct.pack_into("<HHI", data, 16, 3, 40, 1)
+        struct.pack_into("<I", data, 28, 52)
+        struct.pack_into("<HH", data, 42, 32, 1)
+        struct.pack_into("<IIIIIIII", data, 52, 1, 0, 0, 0, 4096, 4096, 0, 4096)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        return path
     data[:7] = b"\x7fELF\x02\x01\x01"
     struct.pack_into("<HH", data, 16, 3, 183 if abi == "arm64-v8a" else 62)
     struct.pack_into("<Q", data, 32, 64)
