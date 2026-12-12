@@ -20,12 +20,23 @@ on:
         required: false
         type: boolean
         default: false
+      baseline_build:
+        required: false
+        type: boolean
+        default: false
+      baseline_artifact_id:
+        required: false
+        type: string
+        default: ''
       prepare_only:
         required: true
         type: boolean
       exclusive:
         required: true
         type: boolean
+    outputs:
+      package_artifact_id:
+        value: ${{ jobs.native-package.outputs.package_artifact_id }}
 
 permissions:
   actions: read
@@ -36,6 +47,8 @@ jobs:
     name: Build and replay the exact FreeBSD ${{ inputs.architecture }} package
     runs-on: ${{ inputs.architecture == 'x64' && 'ubuntu-24.04' || 'ubuntu-24.04-arm' }}
     timeout-minutes: 100
+    outputs:
+      package_artifact_id: ${{ steps.native-artifact.outputs.artifact-id }}
     env:
       SOURCE_SHA: ${{ inputs.source_sha }}
       FREEBSD_ARCHITECTURE: ${{ inputs.architecture }}
@@ -53,6 +66,7 @@ jobs:
         env:
           EXCLUSIVE: ${{ inputs.exclusive }}
           PREPARE_ONLY: ${{ inputs.prepare_only }}
+          BASELINE_BUILD: ${{ inputs.baseline_build }}
           RESOLVED_BUILDER: ${{ fromJSON(toJSON(job)).workflow_sha }}
         run: |
           set -euo pipefail
@@ -70,6 +84,11 @@ jobs:
           esac
           if [[ "$FREEBSD_UPGRADE" == true ]]; then
             test "$FREEBSD_ARCHITECTURE" = x64 && test "$PREPARE_ONLY" = false
+          fi
+          if [[ "$BASELINE_BUILD" == true ]]; then
+            test "$FREEBSD_UPGRADE:$FREEBSD_ARCHITECTURE:$PREPARE_ONLY" = false:x64:false
+            test "$SOURCE_SHA" = 808e0c0191e73ca32bcb9abedbdd37c747152968
+            test "$RELEASE_VERSION" = 0.1.0-beta.2.nightly.20261210.g808e0c01
           fi
           output="$RUNNER_TEMP/freebsd-$FREEBSD_ARCHITECTURE-diagnostic"
           mkdir "$output"
@@ -159,6 +178,7 @@ jobs:
         if: inputs.upgrade
         env:
           GH_TOKEN: ${{ github.token }}
+          CURRENT_BASELINE_ID: ${{ inputs.baseline_artifact_id }}
         run: |
           set -euo pipefail
           repo=repos/emulebb/emulebb-build
@@ -167,16 +187,28 @@ jobs:
           asset=emulebb-rust-v0.1.0-beta.2.nightly.20261210.g808e0c01-freebsd-x64.pkg
           root="$EMULEBB_WORKSPACE_OUTPUT_ROOT/upgrade"
           mkdir "$root"
-          gh api "$repo/actions/runs/$run" | jq -e '
-            .conclusion == "success" and .event == "workflow_dispatch" and
-            .head_sha == "b952cf4a3148d9a685621011ce65774e50a72b48" and
-            .path == ".github/workflows/rust-distribution-candidates.yml"
-          ' >/dev/null
-          gh api "$repo/actions/runs/$run/artifacts" | jq -e '
-            [.artifacts[] | select(.name == "freebsd-x64-native-1" and .expired == false and
-              (.digest | test("^sha256:[0-9a-f]{64}$")) and .size_in_bytes <= 134217728)] |
-            if length == 1 then .[0] else error("expected one intact native baseline") end
-          ' > "$root/artifact.json"
+          if [[ -n "$CURRENT_BASELINE_ID" ]]; then
+            [[ "$CURRENT_BASELINE_ID" =~ ^[1-9][0-9]*$ ]]
+            run="$GITHUB_RUN_ID"
+            producer="$GITHUB_SHA"
+            name="freebsd-x64-native-baseline-$GITHUB_RUN_ATTEMPT"
+            gh api "$repo/actions/artifacts/$CURRENT_BASELINE_ID" > "$root/artifact.json"
+          else
+            producer=b952cf4a3148d9a685621011ce65774e50a72b48
+            name=freebsd-x64-native-1
+            gh api "$repo/actions/runs/$run" | jq -e --arg producer "$producer" '
+              .conclusion == "success" and .event == "workflow_dispatch" and .head_sha == $producer and
+              .path == ".github/workflows/rust-distribution-candidates.yml"
+            ' >/dev/null
+            gh api "$repo/actions/runs/$run/artifacts" | jq -e --arg name "$name" '
+              [.artifacts[] | select(.name == $name)] |
+              if length == 1 then .[0] else error("expected one intact native baseline") end
+            ' > "$root/artifact.json"
+          fi
+          jq -e --arg name "$name" --argjson run "$run" '
+            .name == $name and .workflow_run.id == $run and .expired == false and
+            (.digest | test("^sha256:[0-9a-f]{64}$")) and .size_in_bytes <= 134217728
+          ' "$root/artifact.json" >/dev/null
           id="$(jq -er .id "$root/artifact.json")"
           [[ "$id" =~ ^[1-9][0-9]*$ ]]
           gh api "$repo/actions/artifacts/$id/zip" > "$root/artifact.zip"
@@ -186,8 +218,8 @@ jobs:
             unzip -p "$root/artifact.zip" "native/$name" > "$root/$name"
           done
           (cd "$root" && sha256sum -c --strict SHA256SUMS)
-          jq -e --arg run "$run" --arg revision "$revision" '
-            .workflow.runId == $run and .source.emulebbRust.commit == $revision
+          jq -e --arg run "$run" --arg revision "$revision" --arg producer "$producer" '
+            .workflow.runId == $run and .workflow.workflowSha == $producer and .source.emulebbRust.commit == $revision
           ' "$root/$asset.manifest.json" >/dev/null
           git -C rust archive --format=tar --output="$root/rust-source.tar" "$revision"
           printf '%s\n' "$asset" > "$root/asset-name"
@@ -243,7 +275,7 @@ jobs:
       - name: Retain unpublished stage and media evidence
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: freebsd-${{ inputs.architecture }}-stage-${{ github.run_attempt }}
+          name: freebsd-${{ inputs.architecture }}-stage${{ inputs.baseline_build && '-baseline' || '' }}-${{ github.run_attempt }}
           path: |
             ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/portable/
             ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/stage/stage.json
@@ -302,10 +334,11 @@ jobs:
             --guest-receipt-sha256 "$(hash "$guest")" --pkg-tool-sha256 "$(jq -er .pkgToolSha256 "$media")" \
             --artifact-dir "$root/native"
       - name: Retain verified native package and sanitized guest evidence
+        id: native-artifact
         if: ${{ !inputs.prepare_only && success() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: freebsd-${{ inputs.architecture }}-native-${{ github.run_attempt }}
+          name: freebsd-${{ inputs.architecture }}-native${{ inputs.baseline_build && '-baseline' || '' }}-${{ github.run_attempt }}
           path: |
             ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/native/
             ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/replay/guest-packaging.json
@@ -317,7 +350,7 @@ jobs:
         if: ${{ !inputs.prepare_only && failure() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: freebsd-${{ inputs.architecture }}-failure-${{ github.run_attempt }}
+          name: freebsd-${{ inputs.architecture }}-failure${{ inputs.baseline_build && '-baseline' || '' }}-${{ github.run_attempt }}
           path: |
             ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/replay/runtime-exit.json
           if-no-files-found: ignore

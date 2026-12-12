@@ -44,7 +44,7 @@ on:
       freebsd_diagnostic_architecture:
         description: FreeBSD diagnostic CPU and optional x64 profile upgrade, with exact Rust and Build Tests inputs
         type: choice
-        options: [arm64, x64, x64-upgrade]
+        options: [arm64, x64, x64-upgrade, x64-upgrade-rebuild]
         default: arm64
       openbsd_harness_sha:
         description: OpenBSD guest Harness revision. Use a full SHA for x64 or arm64:<full SHA> for ARM64
@@ -107,12 +107,36 @@ jobs:
       harness_sha: ${{ inputs.openbsd_harness_sha }}
       architecture: ${{ startsWith(inputs.openbsd_harness_sha, 'arm64:') && 'arm64' || 'x64' }}
 
+  freebsd-upgrade-baseline:
+    if: inputs.openbsd_harness_sha == '' && inputs.freebsd_diagnostic_architecture == 'x64-upgrade-rebuild'
+    uses: ./.github/workflows/rust-freebsd-arm64-diagnostic.yml
+    with:
+      architecture: x64
+      source_sha: 808e0c0191e73ca32bcb9abedbdd37c747152968
+      harness_sha: ${{ inputs.freebsd_arm64_harness_sha }}
+      release_version: 0.1.0-beta.2.nightly.20261210.g808e0c01
+      baseline_build: true
+      prepare_only: false
+      exclusive: ${{ !inputs.freebsd_arm64_prepare_only && inputs.freebsd_arm64_source_sha != '' && inputs.gnu_port_preflight == 'none' &&
+        inputs.ibm_z_source_sha == '' && inputs.arch_arm_source_sha == '' && !inputs.arch_arm_only &&
+        inputs.nas_image == '' && !inputs.nas_only && inputs.loongarch_iso_sha256 == '' &&
+        inputs.loongarch_checksums_sha256 == '' && inputs.loongarch_harness_sha == '' && inputs.loongarch_source_sha == '' &&
+        inputs.loongarch_media_run_id == '' && inputs.loongarch_media_artifact_id == '' && inputs.loongarch_media_artifact_digest == '' &&
+        !inputs.chocolatey_only && !inputs.chocolatey_update_rollback && !inputs.openwrt_arm64_replay &&
+        !inputs.phase1_only && !inputs.retained_linux_smoke && !inputs.servercore_x64_baseline }}
+
   freebsd-arm64-diagnostic:
-    if: inputs.openbsd_harness_sha == '' && (inputs.freebsd_arm64_source_sha != '' || inputs.freebsd_arm64_harness_sha != '' || inputs.freebsd_arm64_prepare_only || startsWith(inputs.freebsd_diagnostic_architecture, 'x64'))
+    needs: freebsd-upgrade-baseline
+    if: ${{ !cancelled() && inputs.openbsd_harness_sha == '' &&
+      (inputs.freebsd_diagnostic_architecture == 'x64-upgrade-rebuild' && needs.freebsd-upgrade-baseline.result == 'success' ||
+       inputs.freebsd_diagnostic_architecture != 'x64-upgrade-rebuild' && needs.freebsd-upgrade-baseline.result == 'skipped') &&
+      (inputs.freebsd_arm64_source_sha != '' || inputs.freebsd_arm64_harness_sha != '' ||
+       inputs.freebsd_arm64_prepare_only || startsWith(inputs.freebsd_diagnostic_architecture, 'x64')) }}
     uses: ./.github/workflows/rust-freebsd-arm64-diagnostic.yml
     with:
       architecture: ${{ startsWith(inputs.freebsd_diagnostic_architecture, 'x64') && 'x64' || 'arm64' }}
-      upgrade: ${{ inputs.freebsd_diagnostic_architecture == 'x64-upgrade' }}
+      upgrade: ${{ startsWith(inputs.freebsd_diagnostic_architecture, 'x64-upgrade') }}
+      baseline_artifact_id: ${{ needs.freebsd-upgrade-baseline.outputs.package_artifact_id }}
       source_sha: ${{ inputs.freebsd_arm64_source_sha }}
       harness_sha: ${{ inputs.freebsd_arm64_harness_sha }}
       release_version: ${{ inputs.release_version }}
