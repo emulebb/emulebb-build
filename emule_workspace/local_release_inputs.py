@@ -350,7 +350,7 @@ def _identity(rust: Path, rust_sha: str, policy: Path | None) -> dict:
             "local_release_gnu.py", "local_release_inputs.py",
             "local_release_linux.py", "local_release_linux_driver.py", "local_release_oci.py", "local_release_prepared_linux.py",
             "local_release_prepared_linux_driver.py",
-            "local_release_native_driver.py", "release_candidate.py", "release_workflow_contract.py",
+            "local_release_native_driver.py", "release_candidate.py", "release_support.py", "release_workflow_contract.py",
         )},
         "python": platform.python_version(),
         "host": {"os": platform.system(), "machine": platform.machine()},
