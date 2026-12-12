@@ -586,7 +586,8 @@ def build_bsd_payload(
         )
         target_dir = stage / "target"
         cargo_log = stage / "cargo-build.log"
-        compile_timeout = 9900 if slug == "openbsd-arm64" else 5400
+        # Leave up to 30 minutes of the ARM64 guest window for provisioning and package checks.
+        compile_timeout = 16_200 if slug == "openbsd-arm64" else 5_400
         progress("cargo")
         try:
             _run([str(native_tools["cargo"]), "build", "--offline", "--locked", "--release",
