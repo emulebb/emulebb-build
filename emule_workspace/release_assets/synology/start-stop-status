@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+case "$1" in
+    start|stop|status)
+        exec "${SYNOPKG_PKGDEST:?DSM package target is missing}/package-control" "$1"
+        ;;
+    *) exit 0 ;;
+esac

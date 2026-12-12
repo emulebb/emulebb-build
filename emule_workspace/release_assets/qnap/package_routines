@@ -1,0 +1,29 @@
+# QDK reads the previous Enable field before this callback. Always finish
+# installation or replacement disabled and wait for an explicit App Center start.
+pkg_pre_install(){
+    SYS_QPKG_SERVICE_ENABLED="FALSE"
+    if [ -x "$SYS_INIT_DIR/$QPKG_SERVICE_PROGRAM" ]; then
+        "$SYS_INIT_DIR/$QPKG_SERVICE_PROGRAM" stop || err_log "Stop eMuleBB Rust before updating"
+    fi
+}
+
+pkg_post_install(){
+    local init="$SYS_INIT_DIR/$QPKG_SERVICE_PROGRAM"
+    [ -L "$init" ] && [ "$(readlink "$init")" = "$SYS_QPKG_DIR/$QPKG_SERVICE_PROGRAM" ] ||
+        err_log "The eMuleBB Rust App Center service link is missing"
+    local shutdown_num link
+    shutdown_num=$(printf '%03d' "$((1000 - QPKG_RC_NUM))")
+    for link in "$SYS_STARTUP_DIR/QS${QPKG_RC_NUM}${QPKG_NAME}" "$SYS_SHUTDOWN_DIR/QK${shutdown_num}${QPKG_NAME}"; do
+        if [ -L "$link" ] && [ "$(readlink "$link")" = "$init" ]; then
+            rm -- "$link" || err_log "Cannot disable automatic eMuleBB Rust launch"
+        fi
+    done
+}
+
+# QDK interpolates this body into its generated uninstall script.
+PKG_PRE_REMOVE='{
+    service=/etc/init.d/emulebb-rust.sh
+    if [ -x "$service" ]; then
+        "$service" stop || exit 1
+    fi
+}'
