@@ -106,15 +106,24 @@ def test_manual_freebsd_dispatch_is_exclusive_and_admits_the_returned_package():
     worker = yaml.safe_load((workflows / "rust-freebsd-arm64-diagnostic.yml").read_bytes())
     job = wrapper["jobs"]["freebsd-arm64-diagnostic"]
     assert job["uses"] == "./.github/workflows/rust-freebsd-arm64-diagnostic.yml"
+    assert "inputs.openbsd_harness_sha == ''" in job["if"]
+    assert "!startsWith(inputs.freebsd_diagnostic_architecture, 'netbsd-')" in job["if"]
+    assert "inputs.freebsd_diagnostic_architecture != 'dragonfly-x64'" in job["if"]
+    assert "inputs.openbsd_harness_sha != ''" in wrapper["jobs"]["openbsd-install"]["if"]
+    assert "inputs.freebsd_diagnostic_architecture == 'x64-upgrade-rebuild'" in wrapper["jobs"]["freebsd-upgrade-baseline"]["if"]
+    assert "startsWith(inputs.freebsd_diagnostic_architecture, 'netbsd-')" in wrapper["jobs"]["netbsd-toolchain"]["if"]
+    assert "inputs.freebsd_diagnostic_architecture == 'dragonfly-x64'" in wrapper["jobs"]["dragonfly-toolchain"]["if"]
     for name, other in wrapper["jobs"].items():
-        if name != "freebsd-arm64-diagnostic":
-            assert "inputs.freebsd_arm64_source_sha == ''" in other["if"]
+        if name in {"freebsd-arm64-diagnostic", "freebsd-upgrade-baseline", "openbsd-install"}:
+            continue
+        assert "inputs.freebsd_arm64_source_sha == ''" in other["if"]
+        assert "!inputs.freebsd_arm64_prepare_only" in other["if"]
+        if name not in {"netbsd-toolchain", "dragonfly-toolchain"}:
             assert "inputs.freebsd_arm64_harness_sha == ''" in other["if"]
-            assert "!inputs.freebsd_arm64_prepare_only" in other["if"]
             assert "inputs.freebsd_diagnostic_architecture == 'arm64'" in other["if"]
     for selected in ("architecture", "source_sha", "harness_sha", "release_version", "prepare_only", "exclusive"):
         assert selected in job["with"] and selected in worker[True]["workflow_call"]["inputs"]
-    assert worker["permissions"] == {"contents": "read"}
+    assert worker["permissions"] == {"actions": "read", "contents": "read"}
     native = worker["jobs"]["native-package"]
     assert native["runs-on"] == "${{ inputs.architecture == 'x64' && 'ubuntu-24.04' || 'ubuntu-24.04-arm' }}"
     steps = {step.get("name"): step for step in native["steps"] if "name" in step}

@@ -1,0 +1,105 @@
+name: DragonFly native Rust toolchain
+on:
+  workflow_call:
+    inputs:
+      harness_sha:
+        description: Exact Build Tests revision on the selected topic branch
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      HARNESS_SHA: ${{ inputs.harness_sha }}
+      EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
+    steps:
+      - name: Admit the unpublished topic branch and native x86-64 runner
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = emulebb/emulebb-build
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          test "$GITHUB_REF_TYPE" = branch
+          test "$GITHUB_REF_NAME" != main
+          test "$(uname -m)" = x86_64
+          [[ "$HARNESS_SHA" =~ ^[0-9a-f]{40}$ ]]
+          root="$RUNNER_TEMP/dragonfly-toolchain"
+          mkdir -p "$root/guest-volume" "$root/dports/All"
+          printf 'EMULEBB_WORKSPACE_OUTPUT_ROOT=%s\n' "$root" >> "$GITHUB_ENV"
+          printf 'EMULEBB_MECHANICAL_VOLUME_ROOT=%s/guest-volume\n' "$root" >> "$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: builder
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: emulebb/emulebb-build-tests
+          ref: ${{ inputs.harness_sha }}
+          fetch-depth: 0
+          path: harness
+          persist-credentials: false
+      - name: Admit the exact Harness revision
+        working-directory: harness
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$HARNESS_SHA"
+          git fetch --no-tags origin "$GITHUB_REF"
+          git merge-base --is-ancestor "$HARNESS_SHA" FETCH_HEAD
+          test -z "$(git status --porcelain)"
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.15.2'
+      - name: Stage verified release media and the reviewed DPorts closure
+        working-directory: harness
+        run: |
+          set -euo pipefail
+          root="$EMULEBB_WORKSPACE_OUTPUT_ROOT"
+          sudo apt-get -o APT::Update::Error-Mode=any update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils acl
+          printf '%s\n' 'pycdlib==1.14.0 --hash=sha256:a905827335f0066af3fd416c5cf9b1f29dffaf4d0914b714555213d1809f38d4' > "$root/requirements.txt"
+          python -m pip install --require-hashes -r "$root/requirements.txt"
+          python -B -m emule_test_harness.bsd_install_media dragonfly-x64 --report "$root/media.json"
+          manifest="$root/dports/toolchain.json"
+          cp ../builder/manifests/dragonfly-toolchain-6.4.2.json "$manifest"
+          printf '%s  %s\n' 053033a9496c46ff7045d0b177459b4c35fed11140ce1e24d27d91221313e59f "$manifest" | sha256sum -c -
+          jq -er '.packages[] | [.package, .version, .url, .bytes, .sha256] | @tsv' "$manifest" > "$root/dports/files.tsv"
+          while IFS=$'\t' read -r package version origin size digest; do
+            [[ "$package" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.+,-]*$ && "$version" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.+,-]*$ ]]
+            [[ "$origin" == https://mirror-master.dragonflybsd.org/dports/dragonfly:6.4:x86:64/LATEST/All/* ]]
+            [[ "$size" =~ ^[1-9][0-9]{0,8}$ && "$digest" =~ ^[a-f0-9]{64}$ ]]
+            file="$root/dports/All/$package-$version.pkg"
+            curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+              --retry 2 --max-time 180 --max-filesize "$size" --output "$file" "$origin"
+            test "$(stat -c %s "$file")" = "$size"
+            printf '%s  %s\n' "$digest" "$file" | sha256sum -c -
+          done < "$root/dports/files.tsv"
+      - name: Install and run the native compiler in the isolated guest
+        working-directory: harness
+        run: |
+          set -euo pipefail
+          root="$EMULEBB_WORKSPACE_OUTPUT_ROOT"
+          hash() { sha256sum "$1" | cut -d ' ' -f 1; }
+          qemu="$(command -v qemu-system-x86_64)"
+          image="$(command -v qemu-img)"
+          accelerator=tcg
+          if test -c /dev/kvm && sudo setfacl -m "u:$(id -un):rw" /dev/kvm && test -r /dev/kvm && test -w /dev/kvm; then
+            accelerator=kvm
+          fi
+          python -B -m emule_test_harness.dragonfly_guest_boot --accelerator "$accelerator" \
+            --qemu "$qemu" "$(hash "$qemu")" --scratch-qemu-img "$image" "$(hash "$image")" \
+            --media "$root/media.json" "$(hash "$root/media.json")" \
+            --toolchain "$root/dports/toolchain.json" "$(hash "$root/dports/toolchain.json")" \
+            --report-dir "$root/native" --deadline-seconds 840
+      - name: Retain bounded native evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: dragonfly-x64-native-toolchain-${{ github.run_attempt }}
+          path: |
+            ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/native/validation.json
+            ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/native/failure.json
+          if-no-files-found: ignore
+          retention-days: 7

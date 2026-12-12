@@ -1,0 +1,188 @@
+{
+  "catalogueOrigin": "https://mirror-master.dragonflybsd.org/dports/dragonfly:6.4:x86:64/LATEST/packagesite.pkg",
+  "catalogueSha256": "e6f2878b1ae84981b7d4a682d75db9545f4bf15dd6cbe1d84b3b6f00c3b9e6ae",
+  "catalogueSignatureVerified": false,
+  "abi": "dragonfly:6.4:x86:64",
+  "packages": [
+    {
+      "package": "brotli",
+      "origin": "archivers/brotli",
+      "version": "1.2.1,1",
+      "bytes": 322328,
+      "url": "https://mirror-master.dragonflybsd.org/dports/dragonfly:6.4:x86:64/LATEST/All/brotli-1.2.1%2C1.pkg",
+      "catalogueDigest": "2$eykxrh4abi8xujnha13ead66eg7eae1kwjhm4ojyc93g49wepq3z7dwu3t3s51ebiq8m9jtpytqhqc9wpnyzmut3yijf8nicmyhbjrd",
+      "sha256": "67c699daffcbd1414e059924cd8af7554e8e0623bfe889843d7f877f138f7cde"
+    },
+    {
+      "package": "indexinfo",
+      "origin": "print/indexinfo",
+      "version": "0.3.1_1",
+      "bytes": 5548,
+      "url": "https://mirror-master.dragonflybsd.org/dports/dragonfly:6.4:x86:64/LATEST/All/indexinfo-0.3.1_1.pkg",
+      "catalogueDigest": "2$3p9cr6837py3cpryx13fk8kemox1kn1ypgnxg9zs889kph58x55s5tom9ziuxxxsox569myzgtiq76rybe95ptdjxkhmaqst5prao5n",
+      "sha256": "528e08fc8aad54fc569dfd1ae3bc0a13002391741782767ceb1e8f16428d20ce"
+    },
+    {
+      "package": "libunistring",
+      "origin": "devel/libunistring",
+      "version": "1.4.2",
+      "bytes": 606444,
+      "url": "https://mirror-master.dragonflybsd.org/dports/dragonfly:6.4:x86:64/LATEST/All/libunistring-1.4.2.pkg",
+      "catalogueDigest": "2$kepijsfqtu5i3ki8b39dd9e87zmso37ods14hrophc3yfuqmpy51qeda4sd4bqxboaxbpumipmgae4sj184fe3bnbngcjrxhoxngo4n",
+      "sha256": "4b586388b8f0066f25fe9322aee78f38322d118fedd3dbced244693eb6830466"
+    },
+    {
+      "package": "libidn2",
+      "origin": "dns/libidn2",
+      "version": "2.3.8",
+      "bytes": 144620,
+      "url": "https://mirror-master.dragonflybsd.org/dports/dragonfly:6.4:x86:64/LATEST/All/libidn2-2.3.8.pkg",
+      "catalogueDigest": "2$byisn9bntx87k84ebqzt87h1i7jwpjfsd5pcfy8c1yigm9h68597p8urn13h574s986zkf6969eob6pgq1m3rkz4wh1gpbhioeoha7y",
+      "sha256": "05cd2a90b0520e43f5bd7de159fa4af29faef0e969d09335273ec4a06440a101"
+    },
+    {
+      "package": "libnghttp2",
+      "origin": "www/libnghttp2",
+      "version": "1.70.0",
+      "bytes": 128368,
+      "url": "https://mirror-master.dragonflybsd.org/dports/dragonfly:6.4:x86:64/LATEST/All/libnghttp2-1.70.0.pkg",
+      "catalogueDigest": "2$gibddkueep4jn88fw7mxtgi114ojeh7pkk6si96mn7zuuye6tr9fatt4fggqyikcznqdc9ikqaoue3stnhoemxmyn6tsb6z3ds41kcn",
+      "sha256": "41a23c49bc36a9e4c149a4aced49b17f9f8db4ae2cfd97b32332105fc72a13dc"
+    },
+    {
+      "package": "libpsl",
+      "origin": "dns/libpsl",
+      "version": "0.23.3",
+      "bytes": 64604,
+      "url": "https://mirror-master.dragonflybsd.org/dports/dragonfly:6.4:x86:64/LATEST/All/libpsl-0.23.3.pkg",
+      "catalogueDigest": "2$on4jpbcbnwhh6gd5t6nfp7xocc1p349ofkz5qzy6wjghjnxth9u6n1kd5fkmmtxoz6oc47pubtookeudkukn198j4ux8ncga9hrqcdn",
+      "sha256": "8e94dd14a819858b9bb469c76b11813f6988e975db9763b41b5fc378c702cf97"
+    },
+    {
+      "package": "openssl",
+      "origin": "security/openssl",
+      "version": "3.5.9,1",
+      "bytes": 7407960,
+      "url": "https://mirror-master.dragonflybsd.org/dports/dragonfly:6.4:x86:64/LATEST/All/openssl-3.5.9%2C1.pkg",
+      "catalogueDigest": "2$6fpnopgwhhc3njoweo4ge4r4m36y983as6fsk9kxwj13d6fptqyamo5ax8qmgdi9b47ciguwn9obcjkktnw4g7t76opsw1if681ejcb",
+      "sha256": "0fe76193898acfdce5ce83f422d2b0f7ac5a7e0a89bd186dd9bf7f476add51ff"
+    },
+    {
+      "package": "libssh2",
+      "origin": "security/libssh2",
+      "version": "1.11.1_1,3",
+      "bytes": 252640,
+      "url": "https://mirror-master.dragonflybsd.org/dports/dragonfly:6.4:x86:64/LATEST/All/libssh2-1.11.1_1%2C3.pkg",
+      "catalogueDigest": "2$9m7t9d35hj65zb44n7o444exx6noupdmk7zmrqbrkg185uyftz188nztnx9fsnzcac61grdan79oeud5qmncbrbx3finuguimjabgjy",
+      "sha256": "9918ecc13f2d1349d8eb776b8a00af6cb8a0db9ba0e48c556e41b6e0ff248ddf"
+    },
+    {
+      "package": "liblz4",
+      "origin": "archivers/liblz4",
+      "version": "1.10.0_2,1",
+      "bytes": 158112,
+      "url": "https://mirror-master.dragonflybsd.org/dports/dragonfly:6.4:x86:64/LATEST/All/liblz4-1.10.0_2%2C1.pkg",
+      "catalogueDigest": "2$com7hygcpop7mu6uicpxomrwbjro87f8inhb1ryrrt5rouuzy8cb4udozsmuahiysa53wcwkjaux9zfex7o1mccasjrsf5gyq386k8d",
+      "sha256": "3250576a53b1cb460bce6b5a69e5ea53cdd28b0930a3ae5fbfd11d8539d0a94d"
+    },
+    {
+      "package": "zstd",
+      "origin": "archivers/zstd",
+      "version": "1.5.7_2",
+      "bytes": 504028,
+      "url": "https://mirror-master.dragonflybsd.org/dports/dragonfly:6.4:x86:64/LATEST/All/zstd-1.5.7_2.pkg",
+      "catalogueDigest": "2$t7gx7nf5ndkwb1hxi6i68pzwiixw9yd4w6mr7wmnq4gqae8fom8qsqhiyawf84fgtq9y1zramohykztr9f1apnpgkxkbk3pjj5xjk3d",
+      "sha256": "3381db834a3dc307bf36d9e549dc150876e3ea133f5246d1212310414d02a4e4"
+    },
+    {
+      "package": "curl",
+      "origin": "ftp/curl",
+      "version": "8.23.0_1",
+      "bytes": 1956184,
+      "url": "https://mirror-master.dragonflybsd.org/dports/dragonfly:6.4:x86:64/LATEST/All/curl-8.23.0_1.pkg",
+      "catalogueDigest": "2$rex4isq5mntg48no6zobunwtimef3m9s4a796b489rd6d8ehoidx9ywqej49fnrfdt6dx4ynxuhwskrm7pdcayfadye4f5n9ct9k6rn",
+      "sha256": "e035ecaee298e9b308ccac46460f5479f0bab4f98eec81ab8d6c7604eaf3ca0f"
+    },
+    {
+      "package": "rust",
+      "origin": "lang/rust",
+      "version": "1.98.1",
+      "bytes": 194118508,
+      "url": "https://mirror-master.dragonflybsd.org/dports/dragonfly:6.4:x86:64/LATEST/All/rust-1.98.1.pkg",
+      "catalogueDigest": "2$qua8zjdgn1s8bfoozrqtawhdtk8zy8dohx948izo44ep58u33ap94guxa3ik8kip7fb4zegisao4zqk1fg5b7p7ioo7at1b8zrx5wxd",
+      "sha256": "f6a0b81af979ee58026f26c2f35cfb8c8dd5a64ff57e11d5ae7a82530eba638a"
+    },
+    {
+      "package": "expat",
+      "origin": "textproc/expat2",
+      "version": "2.9.0",
+      "bytes": 136452,
+      "url": "https://mirror-master.dragonflybsd.org/dports/dragonfly:6.4:x86:64/LATEST/All/expat-2.9.0.pkg",
+      "catalogueDigest": "2$9yb4iowh66naqezdco4kn47t3cfqoacwqrjbzpawi4zyutdbk8mg4wsb411xwmnyo6afrogxpt6zdn6ry97z9f4jr5e6jj76osf8hkb",
+      "sha256": "544a9dbddcb766b3bc572be03172ac1e99fb49a6ea0b8430a6148e686df5b48d"
+    },
+    {
+      "package": "gettext-runtime",
+      "origin": "devel/gettext-runtime",
+      "version": "1.0_1",
+      "bytes": 284208,
+      "url": "https://mirror-master.dragonflybsd.org/dports/dragonfly:6.4:x86:64/LATEST/All/gettext-runtime-1.0_1.pkg",
+      "catalogueDigest": "2$pb9dj6467knxchs1gixqgg6bzxxmah4ju4itjis93eb5mg1wy1heds5m3ddiixqd6us8qf1b9xkubt7b5s5snpfr6jt3zc8iuz5mfiy",
+      "sha256": "05ff7935a63943851d1e0de6ac771642c61a30f76d233c114ca57df9d3f3c7ee"
+    },
+    {
+      "package": "libffi",
+      "origin": "devel/libffi",
+      "version": "3.8.0",
+      "bytes": 55184,
+      "url": "https://mirror-master.dragonflybsd.org/dports/dragonfly:6.4:x86:64/LATEST/All/libffi-3.8.0.pkg",
+      "catalogueDigest": "2$xwe4qrdfjbdafiba7ssy5do3967mtcbdasmyettyx5m97wguwh3xjzkbuffsunsyciqy9g7wnc363b5swnig46hfc3caxfnc1keq4ob",
+      "sha256": "a89c0aa4d58bf38fd29fe92632ad77172b90ce82d171add0c2ea79ee76a801fe"
+    },
+    {
+      "package": "mpdecimal",
+      "origin": "math/mpdecimal",
+      "version": "4.0.1",
+      "bytes": 161348,
+      "url": "https://mirror-master.dragonflybsd.org/dports/dragonfly:6.4:x86:64/LATEST/All/mpdecimal-4.0.1.pkg",
+      "catalogueDigest": "2$7rjgmftw1c19zka8jhg8uhgynhkw9sz77p3zqwauu1iw815op87uagis4hd5ueid6h9tzaawzm6qg5nuwoyz87a5zm4qrnxrstgp5yb",
+      "sha256": "b46ccdc6b74ad0e51b619540e9e305d139c4493a3b87db8f5c8d2094c6bb3683"
+    },
+    {
+      "package": "ncurses",
+      "origin": "devel/ncurses",
+      "version": "6.6",
+      "bytes": 1320760,
+      "url": "https://mirror-master.dragonflybsd.org/dports/dragonfly:6.4:x86:64/LATEST/All/ncurses-6.6.pkg",
+      "catalogueDigest": "2$5suqx8np3ixjtqrtiio1cdcwor6gak4scezii8me1m5dr3s6aaesifmidyfs591pnjbh94uorpedq6weo3dygiz9krxeckfbueoaerb",
+      "sha256": "fc3923b986b726affaf804ec761513851820ac2cd9c05ba5d1e93392cc304138"
+    },
+    {
+      "package": "readline",
+      "origin": "devel/readline",
+      "version": "8.3.6",
+      "bytes": 457012,
+      "url": "https://mirror-master.dragonflybsd.org/dports/dragonfly:6.4:x86:64/LATEST/All/readline-8.3.6.pkg",
+      "catalogueDigest": "2$ec3x9956k6i9hzr5xtbiyw6acfcw75x9ofs68m7iakcfs3x7ksd6ekrk3p5utuk1mjh78p3fwnueocywj941dtomfyzqd1ia49w6dsy",
+      "sha256": "8728fee2a01d5fe535af94390de69a4616aab6bb6d0086df516fded4ae09ab28"
+    },
+    {
+      "package": "python314",
+      "origin": "lang/python314",
+      "version": "3.14.8",
+      "bytes": 88007360,
+      "url": "https://mirror-master.dragonflybsd.org/dports/dragonfly:6.4:x86:64/LATEST/All/python314-3.14.8.pkg",
+      "catalogueDigest": "2$stzggb5pm5fquqtunn4cui76x8nyquami5cguaabgsznkyt3jfq6xho63dj9n6i7hnqi6o1xue6g3dr99sdsrfi9ay9mkw7ga6qs74d",
+      "sha256": "bbda91124cc788371273bf1344c275149ac279ea21f1a4ce694a9883d4a9100e"
+    },
+    {
+      "package": "pkg",
+      "origin": "ports-mgmt/pkg",
+      "version": "2.9.2",
+      "bytes": 3930680,
+      "url": "https://mirror-master.dragonflybsd.org/dports/dragonfly:6.4:x86:64/LATEST/All/pkg-2.9.2.pkg",
+      "catalogueDigest": "2$65k6jouec1ao6wh9hdw86nif5w3d5dpkw6afsynissimz5eu8e8thfemz7djgqagpa7jq5oax5rnw963ekuk13uw94qhq3p38yp6n5d",
+      "sha256": "3d8d58bb0b1cbc64f86a4b51fa24f26b1378c4bb2363a4ed1592ecbda343310c"
+    }
+  ]
+}
