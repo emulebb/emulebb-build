@@ -15,9 +15,9 @@ import sys
 import tarfile
 from tempfile import TemporaryDirectory
 
-from . import release
-from .release_candidate import HASH, SHA, _fields, _object, _read
-from .workstreams import _safe_path
+from . import release_support as release
+from .release_support import HASH, SHA, _fields, _object, _read, _safe_path
+from .rust_release_version import RUST_NIGHTLY_VERSION_PATTERN, STABLE_VERSION_PATTERN, matches_rust_nightly
 
 
 OPENBSD_VERSION = "8.0"
@@ -46,10 +46,10 @@ def _match_file(path: Path, digest: object, label: str) -> None:
 
 
 def _pkg_version(version: str, channel: str, source_sha: str) -> str:
-    if release.STABLE_VERSION_PATTERN.fullmatch(version) is not None and channel in {"development", "stable"}:
+    if STABLE_VERSION_PATTERN.fullmatch(version) is not None and channel in {"development", "stable"}:
         return version
-    if channel == "nightly" and release.matches_rust_nightly(version, source=source_sha):
-        nightly = release.RUST_NIGHTLY_VERSION_PATTERN.fullmatch(version)
+    if channel == "nightly" and matches_rust_nightly(version, source=source_sha):
+        nightly = RUST_NIGHTLY_VERSION_PATTERN.fullmatch(version)
         base = nightly["numbered"] or nightly["beta"].split("-", 1)[0]
         revision = nightly["source"]
         # OpenBSD orders pre releases before the numbered version. Numeric

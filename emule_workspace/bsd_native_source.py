@@ -19,13 +19,11 @@ import tarfile
 from tempfile import TemporaryDirectory
 import tomllib
 
-from . import bsd_native_payload as bsd, release
+from . import bsd_native_payload as bsd, release_support as release
 from .dragonfly_native import DRAGONFLY_TARGET, DRAGONFLY_VERSION
-from .git import git_output
 from .netbsd_native import NETBSD_PORTS, NETBSD_VERSION
 from .openbsd_native import OPENBSD_PORTS, OPENBSD_VERSION, _base_libraries as openbsd_libraries
-from .release_candidate import HASH, SHA, _fields, _object, _read
-from .workstreams import _safe_path
+from .release_support import HASH, SHA, _fields, _object, _read, _safe_path
 
 
 BUNDLE_SCHEMA = "emulebb.rust.bsd-source-bundle/1"
@@ -149,6 +147,8 @@ def _pack(root: Path, archive: Path) -> dict:
 
 
 def _check_sources(repositories: dict[str, Path], expected: dict[str, str]) -> dict:
+    from .git import git_output
+
     if set(repositories) != set(bsd.SOURCES) or set(expected) != set(bsd.SOURCES):
         raise ValueError("BSD source preparation requires exactly the five named material repositories")
     sources = {}

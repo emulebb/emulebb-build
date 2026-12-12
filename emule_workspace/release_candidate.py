@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-import hashlib
 import json
 from pathlib import Path
 import re
@@ -26,9 +25,9 @@ from . import android_package
 from .android_inputs import tool_inputs
 from .android_validation import MIN_API, PAGE_SIZE, TARGETS, SYSTEM_LIBRARIES, needed_libraries
 
-SHA = re.compile(r"[0-9a-f]{40}")
+from .release_support import HASH as HASH, SHA as SHA, _fields as _fields, _object as _object, _read as _read
+
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
-HASH = re.compile(r"[0-9a-f]{64}")
 CANDIDATE_FORMAT_VERSION = 5
 SOURCE_NAMES = frozenset({
     "emulebbRust", "emulebbBuild", "emulebbBuildTests", "emulebbTooling",
@@ -100,12 +99,6 @@ _OPENWRT_FIRMWARE = {
 }
 
 
-def _object(value: object, label: str) -> dict:
-    if not isinstance(value, dict):
-        raise RuntimeError(f"{label} must be an object")
-    return value
-
-
 def _positive(value: object, label: str) -> int:
     if type(value) is not int or value <= 0:
         raise RuntimeError(f"{label} must be a positive integer")
@@ -118,12 +111,6 @@ def _counter(value: object, label: str) -> int:
     return int(value)
 
 
-def _fields(value: dict, expected: dict, label: str) -> None:
-    if any(type(value.get(key)) is not type(item) or value[key] != item
-           for key, item in expected.items()):
-        raise RuntimeError(f"{label} does not match the required release identity or proof")
-
-
 def _same(value: object, expected: object, label: str) -> None:
     # WHY: ordinary dictionary equality treats true, 1 and 1.0 as equal.
     # Comparing standard JSON encodings also preserves the evidence types.
@@ -131,18 +118,6 @@ def _same(value: object, expected: object, label: str) -> None:
         expected, sort_keys=True, separators=(",", ":")
     ):
         raise RuntimeError(f"{label} does not match the exact bound evidence")
-
-
-def _read(path: Path, *, expected_sha256: str | None = None) -> dict:
-    try:
-        if path.stat().st_size > 32 * 1024 * 1024:
-            raise RuntimeError(f"Release JSON exceeds the evidence limit: {path.name}")
-        raw = path.read_bytes()
-        if expected_sha256 is not None and hashlib.sha256(raw).hexdigest() != expected_sha256:
-            raise RuntimeError(f"Release evidence SHA-256 differs from its trusted pin: {path.name}")
-        return _object(json.loads(raw.decode("utf-8")), path.name)
-    except (OSError, UnicodeError, json.JSONDecodeError) as error:
-        raise RuntimeError(f"Cannot read release evidence: {path.name}") from error
 
 
 @dataclass(frozen=True)

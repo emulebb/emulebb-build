@@ -12,9 +12,9 @@ import struct
 import subprocess
 import tarfile
 
-from . import release
-from .release_candidate import HASH, SHA, _fields, _object, _read
-from .workstreams import _safe_path
+from . import release_support as release
+from .release_support import HASH, SHA, _fields, _object, _read, _safe_path
+from .rust_release_version import RUST_NIGHTLY_VERSION_PATTERN, STABLE_VERSION_PATTERN
 
 
 APP = "libexec/emulebb-rust"
@@ -38,9 +38,9 @@ def checked_hash(path: Path, digest: object, label: str) -> str:
 
 def package_version(version: str, channel: str, source: str) -> str:
     """Map source-bound release versions into BSD package manager version syntax."""
-    if release.STABLE_VERSION_PATTERN.fullmatch(version) and channel in {"stable", "development"}:
+    if STABLE_VERSION_PATTERN.fullmatch(version) and channel in {"stable", "development"}:
         return version
-    nightly = release.RUST_NIGHTLY_VERSION_PATTERN.fullmatch(version)
+    nightly = RUST_NIGHTLY_VERSION_PATTERN.fullmatch(version)
     if channel == "nightly" and nightly and source.startswith(nightly["source"]):
         base = nightly["numbered"] or nightly["beta"].split("-", 1)[0]
         revision = nightly["source"]

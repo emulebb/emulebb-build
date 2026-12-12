@@ -15,7 +15,6 @@ import sys
 import tarfile
 import tempfile
 import time
-import tomllib
 import uuid
 import xml.etree.ElementTree as ET
 import zipfile
@@ -46,10 +45,19 @@ from .git import git_output, repo_branch, repo_head, repo_status_lines
 from .layout import AppVariant, WorkspaceLayout
 from .msbuild import env_override, invoke_msbuild_project
 from .python_runtime import download_verified
+from .release_support import (
+    _assert_emulebb_rust_version_matches as _assert_emulebb_rust_version_matches,
+    _emulebb_rust_artifact_origin as _emulebb_rust_artifact_origin,
+    _emulebb_rust_workspace_version as _emulebb_rust_workspace_version,
+    _sha256 as _sha256,
+    _sha256sums_text as _sha256sums_text,
+    _stage_emulebb_rust_bootstrap as _stage_emulebb_rust_bootstrap,
+    _write_sha256sums as _write_sha256sums,
+)
 from .rust_release_version import (
     RUST_NIGHTLY_VERSION_PATTERN,
     STABLE_VERSION_PATTERN,
-    matches_rust_nightly,
+    matches_rust_nightly as matches_rust_nightly,
     rust_nightly_version as rust_nightly_version,
 )
 
@@ -691,14 +699,6 @@ def _write_emulebb_rust_dmg(app_root: Path, dmg: Path, *, image_size: str | None
             time.sleep(delay)
 
 
-def _stage_emulebb_rust_bootstrap(rust_root: Path, destination: Path) -> Path:
-    """@brief Copy the daemon's canonical ready bootstrap into an owned package stage."""
-    target = destination / "emulebb-rust-settings.toml"
-    shutil.copy2(rust_root / "emulebb-rust-settings.example.toml", target)
-    target.chmod(0o600)
-    return target
-
-
 def _write_emulebb_rust_portable_archive(stage: Path, archive: Path) -> None:
     """@brief Write portable bundle modes explicitly, independent of DrvFS permissions."""
     with tarfile.open(archive, "w:zst") as bundle:
@@ -1183,33 +1183,6 @@ def build_emulebb_rust_image_local(
                        version=version, image=image, architectures=architectures, wsl_distro=wsl_distro, variant=variant)
 
 
-def _assert_emulebb_rust_version_matches(rust_root: Path, release_version: str) -> None:
-    """Requires a promoted Rust version or a nightly derived from that version."""
-
-    version = _emulebb_rust_workspace_version(rust_root)
-    if version == release_version or matches_rust_nightly(release_version, base=version):
-        return
-    raise RuntimeError(
-        f"package emulebb-rust version mismatch: --release-version is '{release_version}' "
-        f"but Cargo.toml workspace.package.version is '{version}'. Nightly packages must use "
-        "a source suffix derived from that Cargo version."
-    )
-
-
-def _emulebb_rust_workspace_version(rust_root: Path) -> str:
-    """Returns the promoted Cargo workspace version used by a Rust package."""
-
-    cargo_toml = rust_root / "Cargo.toml"
-    if not cargo_toml.is_file():
-        raise RuntimeError(f"Cannot package missing Rust workspace manifest: {cargo_toml}")
-    with cargo_toml.open("rb") as stream:
-        manifest = tomllib.load(stream)
-    version = str(manifest.get("workspace", {}).get("package", {}).get("version", ""))
-    if not version:
-        raise RuntimeError(f"Rust workspace package version is missing from {cargo_toml}")
-    return version
-
-
 def _emulebb_rust_native_source_roots(layout: WorkspaceLayout) -> tuple[Path, Path]:
     """Returns the two native NAT source checkouts linked into Rust packages."""
 
@@ -1278,20 +1251,6 @@ def _assert_clean_emulebb_rust_package_inputs(layout: WorkspaceLayout, rust_root
             "package emulebb-rust requires clean provenance inputs before writing assets:\n"
             + "\n\n".join(dirty)
         )
-
-
-def _emulebb_rust_artifact_origin() -> dict[str, object]:
-    """Identify local evidence separately from the exact hosted producer run."""
-    if os.environ.get("GITHUB_ACTIONS") != "true":
-        return {"origin": "local-development", "workflow": None}
-    names = {"repository": "GITHUB_REPOSITORY", "runId": "GITHUB_RUN_ID",
-             "runAttempt": "GITHUB_RUN_ATTEMPT", "workflowSha": "GITHUB_WORKFLOW_SHA"}
-    context = {key: os.environ.get(name, "") for key, name in names.items()}
-    if (re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", context["repository"]) is None
-            or any(re.fullmatch(r"[1-9][0-9]*", context[key]) is None for key in ("runId", "runAttempt"))
-            or re.fullmatch(r"[0-9a-f]{40}", context["workflowSha"]) is None):
-        raise RuntimeError("GitHub artifact production requires a repository, positive run ID/attempt, and full workflow SHA")
-    return {"origin": "github-actions", "workflow": context}
 
 
 def _assert_emulebb_rust_hosted_artifact(data: dict) -> None:
@@ -1427,16 +1386,6 @@ def _build_emulebb_rust_manifest(
         "sbomSha256": sbom_hash,
         "perFileSha256": package_file_hashes,
     }
-
-
-def _sha256sums_text(root: Path, paths: tuple[Path, ...]) -> str:
-    """Render the canonical inventory shared by writers and strict verifiers."""
-    return "\n".join(f"{_sha256(path)}  {path.relative_to(root).as_posix()}" for path in paths) + "\n"
-
-
-def _write_sha256sums(sums_path: Path, paths: tuple[Path, ...]) -> None:
-    """Writes GNU-style SHA256SUMS for release assets."""
-    sums_path.write_text(_sha256sums_text(sums_path.parent, paths), encoding="ascii", newline="\n")
 
 
 def create_release_package(
@@ -2849,14 +2798,6 @@ def _assert_path_under_root(path: Path, root: Path, label: str) -> None:
         resolved_path.relative_to(resolved_root)
     except ValueError as exc:
         raise RuntimeError(f"{label} resolved outside expected root: {resolved_path}") from exc
-
-
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def _sha1(path: Path) -> str:

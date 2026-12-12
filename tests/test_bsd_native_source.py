@@ -4,12 +4,22 @@ import io
 import json
 from pathlib import Path
 import subprocess
+import sys
 import tarfile
 
 import pytest
 
 from emule_workspace import bsd_native_payload as bsd
 from emule_workspace import bsd_native_source as source
+
+
+def test_native_guest_commands_import_without_site_packages():
+    subprocess.run(
+        [sys.executable, "-S", "-B", "-c",
+         "from emule_workspace import bsd_native_source, dragonfly_native, netbsd_native, openbsd_native"],
+        cwd=Path(source.__file__).resolve().parents[1],
+        check=True,
+    )
 
 
 def _git(directory, *arguments):

@@ -12,7 +12,7 @@ import tarfile
 from tempfile import TemporaryDirectory
 
 from . import bsd_native_payload as bsd
-from .release_candidate import SHA, _fields, _object
+from .release_support import SHA, _fields, _object
 
 
 DRAGONFLY_VERSION = "6.4.2"
