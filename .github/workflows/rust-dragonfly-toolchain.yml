@@ -86,7 +86,6 @@ jobs:
           test "$(uname -m)" = x86_64
           [[ "$HARNESS_SHA" =~ ^[0-9a-f]{40}$ ]]
           if [[ "$BASELINE_BUILD" == true || -n "$BASELINE_ID" ]]; then
-            test "x64" = x64
             test -n "$SOURCE_SHA"
             [[ "$BASELINE_SOURCE" =~ ^[0-9a-f]{40}$ ]]
             [[ "$BASELINE_VERSION" =~ ^0\.1\.0-beta\.2\.nightly\.[0-9]{8}\.g[0-9a-f]{8}$ ]]
@@ -98,7 +97,7 @@ jobs:
               [[ "$BASELINE_ID" =~ ^[1-9][0-9]*$ ]]
               test "$SOURCE_SHA" != "$BASELINE_SOURCE"
             fi
-          elif [[ "$RELEASE_CHANNEL" == stable && "x64" == x64 ]]; then
+          elif [[ "$RELEASE_CHANNEL" == stable ]]; then
             exit 1
           fi
           if [[ "$RELEASE_CHANNEL" = nightly && -n "$SOURCE_SHA" ]]; then
