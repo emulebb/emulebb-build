@@ -210,6 +210,96 @@
       "url": "https://mirror-master.dragonflybsd.org/dports/dragonfly:6.4:x86:64/LATEST/All/py314-sqlite3-3.14.8_10.pkg",
       "catalogueDigest": "2$18iudi9nfec4qhc7cusnk5twoftud9i6p7pucpiqbrznyjzw3c8c1sfopabgbam5gicomb6zii4fewf9na54bdb93kjhiziahtfsbgd",
       "sha256": "5968fc7d2d8859ff2ccba2035c4d68845c92773b7788d2370b781d7059a71b9a"
+    },
+    {
+      "package": "python312",
+      "origin": "lang/python312",
+      "version": "3.12.15",
+      "bytes": 25134192,
+      "url": "https://mirror-master.dragonflybsd.org/dports/dragonfly:6.4:x86:64/LATEST/All/python312-3.12.15.pkg",
+      "catalogueDigest": "2$qxqai8ozjukd1y38di95aycoe4kepkgtkc4dnyquad3ukm5oa4obfga58rz1f7qntup3j8uak39ft69zhbof8xi7gsztu4rx51rgr7y",
+      "sha256": "bec2cc7a326ca21c0c3af1380355bbabbd3477cb68b2d6754a992e18ba5adc59"
+    },
+    {
+      "package": "py312-sqlite3",
+      "origin": "databases/py-sqlite3",
+      "version": "3.12.15_10",
+      "bytes": 40836,
+      "url": "https://mirror-master.dragonflybsd.org/dports/dragonfly:6.4:x86:64/LATEST/All/py312-sqlite3-3.12.15_10.pkg",
+      "catalogueDigest": "2$6jtbq5bx1uirdsi133c6a3o889fkbhnkcnjudbepiudnnmugm7gorqqa395z33zaagdd7rkcuk4a9ubbiscc9yfwzbj1foojbdmpafy",
+      "sha256": "49cd16db96be3465f46420f1a448eb81a29f30ab567002ef90b39bf815c78d25"
+    },
+    {
+      "package": "py312-attrs",
+      "origin": "devel/py-attrs",
+      "version": "26.1.0",
+      "bytes": 107840,
+      "url": "https://mirror-master.dragonflybsd.org/dports/dragonfly:6.4:x86:64/LATEST/All/py312-attrs-26.1.0.pkg",
+      "catalogueDigest": "2$wyyt7uanhg5gr5utunougx9em3kr9ky7nx88nnbydnq8s7hbjm7p6rb9tg541w61mzj6p7wqw9qeacyeu97i65apkc5iqh838qgp4kn",
+      "sha256": "869c6d66c38131df1e67ef0ac6c5a25b711da98e3052e0948cb10dd77f275f3b"
+    },
+    {
+      "package": "py312-rpds-py",
+      "origin": "devel/py-rpds-py",
+      "version": "2026.6.3",
+      "bytes": 238480,
+      "url": "https://mirror-master.dragonflybsd.org/dports/dragonfly:6.4:x86:64/LATEST/All/py312-rpds-py-2026.6.3.pkg",
+      "catalogueDigest": "2$fm6jcx9kb9rza5wxh55ufgi9m48xbfrirccck61k6wb7dxb5jpdnrxqgcdh59kzasdsgho8e63qrjnnyacopme8arcfjaqo6tparkpy",
+      "sha256": "50c9868e156e3421a2407fc57b0d51cf539e045ed5c77574df9effedb8379e61"
+    },
+    {
+      "package": "py312-typing-extensions",
+      "origin": "devel/py-typing-extensions",
+      "version": "4.16.0",
+      "bytes": 85912,
+      "url": "https://mirror-master.dragonflybsd.org/dports/dragonfly:6.4:x86:64/LATEST/All/py312-typing-extensions-4.16.0.pkg",
+      "catalogueDigest": "2$xykyrbg93cpwoq1ccfp1u3sqindh83psh6ysgonry51grzpgp819nyeeopuegnmmbsj19rucbjha9uoppfdynped7uc11kku89yq5qn",
+      "sha256": "457a75a9d38fc4291aff0a5a4f27e0e34ad898f15eb7a9131ba5f0e048f599ca"
+    },
+    {
+      "package": "py312-referencing",
+      "origin": "devel/py-referencing",
+      "version": "0.37.0",
+      "bytes": 63680,
+      "url": "https://mirror-master.dragonflybsd.org/dports/dragonfly:6.4:x86:64/LATEST/All/py312-referencing-0.37.0.pkg",
+      "catalogueDigest": "2$xm4p4cg4ikx6ixuz86848yscoh33aza1zcjosieeddih6n8to158z3m8ufntdrdjkhdxwmbocwuo9dq51gm7p8xrnz5qz9za4kzy6ub",
+      "sha256": "7bab2878fc32d3b8cf70dceeb20f2bf28ae291ad4e91c8e257d5db8d4df3cd7f"
+    },
+    {
+      "package": "py312-jsonschema-specifications",
+      "origin": "devel/py-jsonschema-specifications",
+      "version": "2025.9.1",
+      "bytes": 12596,
+      "url": "https://mirror-master.dragonflybsd.org/dports/dragonfly:6.4:x86:64/LATEST/All/py312-jsonschema-specifications-2025.9.1.pkg",
+      "catalogueDigest": "2$iyrmpyypcwi7rhdqu88mftdz8tuet6r6u143q3nqd3e8rif5abhfa58nkwhw8p351az45bsszrmtdfuaipk1oo7jrwm9kyy8xawn9kn",
+      "sha256": "931acb9620ceb8fc7ea534087868219d5dca850df6a55b0959f18784a88ad827"
+    },
+    {
+      "package": "py312-jsonschema",
+      "origin": "devel/py-jsonschema",
+      "version": "4.26.0",
+      "bytes": 182832,
+      "url": "https://mirror-master.dragonflybsd.org/dports/dragonfly:6.4:x86:64/LATEST/All/py312-jsonschema-4.26.0.pkg",
+      "catalogueDigest": "2$ceb7konc8beeeww9g1ne69f8u96wy4qk3oa9o6h9pccap5ajwsehsp8jb178zk6rwq1h8c91m8comufr6jjc7m9jrte33g1mtqn11wb",
+      "sha256": "f489879eb5ea7726892fc5e0d116cab56ee58ff6a2f422b0ab3460d6bde7efe8"
+    },
+    {
+      "package": "libyaml",
+      "origin": "textproc/libyaml",
+      "version": "0.2.5",
+      "bytes": 77380,
+      "url": "https://mirror-master.dragonflybsd.org/dports/dragonfly:6.4:x86:64/LATEST/All/libyaml-0.2.5.pkg",
+      "catalogueDigest": "2$r8hwkb199oac6oqmks5cnfam5dgd4nsoiaoicz6gs9jupet7tuxf7z56agaf6zjxg9o4g4ds17fas183nyms6bf5qn5z5bzzq1xjxyd",
+      "sha256": "0b9d5d8481b2b9c36e2efd8548df67a1180315d7ebc12655830b657a6dc0df0c"
+    },
+    {
+      "package": "py312-pyyaml",
+      "origin": "devel/py-pyyaml",
+      "version": "6.0.3_1",
+      "bytes": 179212,
+      "url": "https://mirror-master.dragonflybsd.org/dports/dragonfly:6.4:x86:64/LATEST/All/py312-pyyaml-6.0.3_1.pkg",
+      "catalogueDigest": "2$f1oesuegxnw8kor3ykakm7r4wajrb8gnno74355fxjgc6rfwq5r7c1no7ruxoiens8x6chfox3xwgxh45mecneyygonwsqpw48q7e7d",
+      "sha256": "8666f6a44c0178d34b77a7b46315d68254c4c770f3a2db303c447dbeaacbdc54"
     }
   ]
 }
