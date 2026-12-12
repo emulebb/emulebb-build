@@ -2,6 +2,13 @@ name: OpenBSD guest provisioning
 on:
   workflow_call:
     inputs:
+      builder_sha:
+        description: Exact Builder revision for a same-run Rust release qualification
+        type: string
+        default: ''
+      release_channel:
+        type: string
+        default: nightly
       harness_sha:
         required: true
         type: string
@@ -14,6 +21,9 @@ on:
       release_version:
         type: string
         default: ''
+    outputs:
+      package_artifact_id:
+        value: ${{ jobs.install.outputs.package_artifact_id }}
 permissions:
   contents: read
 jobs:
@@ -21,28 +31,46 @@ jobs:
     name: Install OpenBSD 8.0 and boot its ${{ inputs.architecture }} disk
     runs-on: ${{ inputs.architecture == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: ${{ inputs.source_sha != '' && 140 || 40 }}
+    outputs:
+      package_artifact_id: ${{ steps.native-artifact.outputs.artifact-id }}
     env:
+      BUILDER_SHA: ${{ inputs.builder_sha || github.workflow_sha }}
+      RELEASE_CHANNEL: ${{ inputs.release_channel }}
       HARNESS_SELECTION: ${{ inputs.harness_sha }}
       OPENBSD_ARCH: ${{ inputs.architecture }}
       SOURCE_SHA: ${{ inputs.source_sha }}
       RELEASE_VERSION: ${{ inputs.release_version }}
       EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
     steps:
-      - name: Admit the unpublished topic branch and immutable Harness revision
+      - name: Admit the exact workflow and immutable Harness revision
         id: authority
+        env:
+          REQUESTED_BUILDER: ${{ inputs.builder_sha }}
+          RESOLVED_BUILDER: ${{ fromJSON(toJSON(job)).workflow_sha }}
         run: |
           set -euo pipefail
-          test "$GITHUB_REPOSITORY" = emulebb/emulebb-build
           test "$GITHUB_EVENT_NAME" = workflow_dispatch
           test "$GITHUB_REF_TYPE" = branch
-          test "$GITHUB_REF_NAME" != main
+          [[ "$BUILDER_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$BUILDER_SHA" = "$RESOLVED_BUILDER"
+          if [[ -z "$REQUESTED_BUILDER" ]]; then
+            test "$GITHUB_WORKFLOW_REF" = "emulebb/emulebb-build/.github/workflows/rust-distribution-candidates.yml@$GITHUB_REF"
+            test "$GITHUB_REF" != refs/heads/main
+            test "$RELEASE_CHANNEL" = nightly
+          else
+            test "$GITHUB_WORKFLOW_REF" = "emulebb/emulebb-rust/.github/workflows/release.yml@$GITHUB_REF"
+            test "$GITHUB_REF" = refs/heads/main
+            test "$SOURCE_SHA" = "$GITHUB_SHA"
+            test "$RELEASE_CHANNEL" = stable
+            [[ "$RELEASE_VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          fi
           case "$OPENBSD_ARCH" in
             x64|arm64) ;;
             *) exit 1 ;;
           esac
           harness_sha="${HARNESS_SELECTION#"$OPENBSD_ARCH:"}"
           [[ "$harness_sha" =~ ^[0-9a-f]{40}$ ]]
-          if [[ -n "$SOURCE_SHA" ]]; then
+          if [[ "$RELEASE_CHANNEL" = nightly && -n "$SOURCE_SHA" ]]; then
             [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
             [[ "$RELEASE_VERSION" =~ ^0\.1\.0-beta\.2\.nightly\.[0-9]{8}\.g[0-9a-f]{8}$ ]]
             [[ "$RELEASE_VERSION" == *".g${SOURCE_SHA:0:8}" ]]
@@ -61,7 +89,8 @@ jobs:
       - name: Checkout the workflow-bound Builder
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.workflow_sha }}
+          repository: emulebb/emulebb-build
+          ref: ${{ env.BUILDER_SHA }}
           path: builder
           persist-credentials: false
       - name: Verify the Harness revision belongs to the topic branch
@@ -101,6 +130,7 @@ jobs:
         with:
           source_sha: ${{ inputs.source_sha }}
           release_version: ${{ inputs.release_version }}
+          release_channel: ${{ inputs.release_channel }}
       - name: Install from the verified ISO and run the native compiler in an isolated overlay
         id: guest
         working-directory: harness
@@ -179,7 +209,20 @@ jobs:
           path: ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/*/failure.json
           if-no-files-found: ignore
           retention-days: 7
+      - name: Bind the returned package proof to this hosted producer
+        if: ${{ inputs.source_sha != '' && success() }}
+        run: |
+          set -euo pipefail
+          root="$EMULEBB_WORKSPACE_OUTPUT_ROOT"
+          jq -n --arg platform "openbsd-$OPENBSD_ARCH" --arg source "$SOURCE_SHA" --arg builder "$BUILDER_SHA" \
+            --arg harness "$HARNESS_SHA" --arg version "$RELEASE_VERSION" --arg channel "$RELEASE_CHANNEL" \
+            --arg repository "$GITHUB_REPOSITORY" --arg runId "$GITHUB_RUN_ID" --arg runAttempt "$GITHUB_RUN_ATTEMPT" \
+            --arg workflowSha "$GITHUB_WORKFLOW_SHA" \
+            '{schema:"emulebb.rust.bsd-package-producer/1", $platform, sourceSha:$source, builderSha:$builder,
+              harnessSha:$harness, $version, $channel, origin:"github-actions",
+              workflow:{$repository,$runId,$runAttempt,$workflowSha}}' > "$root/first-boot/bsd-run.json"
       - name: Retain cold native package and source-bound lifecycle evidence
+        id: native-artifact
         if: inputs.source_sha != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
@@ -188,6 +231,8 @@ jobs:
             ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/first-boot/emulebb-rust-v*-openbsd-${{ inputs.architecture }}.tgz
             ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/first-boot/emulebb-rust-v*-openbsd-${{ inputs.architecture }}.tgz.manifest.json
             ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/first-boot/native-build.json
+            ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/first-boot/native-runtime.json
             ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/first-boot/validation.json
+            ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/first-boot/bsd-run.json
           if-no-files-found: error
           retention-days: 7

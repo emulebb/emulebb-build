@@ -5,8 +5,12 @@ inputs:
     description: Exact application revision from the selected topic branch
     required: true
   release_version:
-    description: Exact diagnostic release version
+    description: Exact package release version
     required: true
+  release_channel:
+    description: Package channel selected by the admitted caller
+    required: false
+    default: nightly
 runs:
   using: composite
   steps:
@@ -61,21 +65,22 @@ runs:
       env:
         SOURCE_SHA: ${{ inputs.source_sha }}
         RELEASE_VERSION: ${{ inputs.release_version }}
+        RELEASE_CHANNEL: ${{ inputs.release_channel }}
         TOOLING_SHA: ${{ steps.pins.outputs.emulebb-tooling }}
         MINIUPNP_SHA: ${{ steps.pins.outputs.emulebb-miniupnp }}
         PCP_SHA: ${{ steps.pins.outputs.emulebb-libpcpnatpmp }}
       run: |
         set -euo pipefail
         root="$EMULEBB_WORKSPACE_OUTPUT_ROOT"
-        test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+        test "$(git rev-parse HEAD)" = "$BUILDER_SHA"
         python -m pip install click==8.4.1 pydantic==2.14.3
         npm install --global npm@11.20.0
         rustup toolchain install 1.98.1 --profile minimal
-        python -B -m emule_workspace.bsd_native_source prepare --version "$RELEASE_VERSION" --channel nightly \
+        python -B -m emule_workspace.bsd_native_source prepare --version "$RELEASE_VERSION" --channel "$RELEASE_CHANNEL" \
           --repository emulebbRust=../rust --material-sha "emulebbRust=$SOURCE_SHA" \
-          --repository emulebbBuild=. --material-sha "emulebbBuild=$GITHUB_SHA" \
+          --repository emulebbBuild=. --material-sha "emulebbBuild=$BUILDER_SHA" \
           --repository emulebbTooling=../tooling --material-sha "emulebbTooling=$TOOLING_SHA" \
           --repository emulebbMiniupnp=../miniupnp --material-sha "emulebbMiniupnp=$MINIUPNP_SHA" \
           --repository emulebbLibpcpnatpmp=../pcpnatpmp --material-sha "emulebbLibpcpnatpmp=$PCP_SHA" \
           --output-root "$root" --destination "$root/source"
-        git archive --format=tar --output="$root/builder.tar" "$GITHUB_SHA"
+        git archive --format=tar --output="$root/builder.tar" "$BUILDER_SHA"

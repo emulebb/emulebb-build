@@ -221,7 +221,7 @@ def _checkout(path: Path, expected: str) -> None:
 
 def stage_diagnostic(*, stage: Path, rust: Path, builder: Path, harness: Path, tooling: Path, source_sha: str,
                      builder_sha: str, harness_sha: str, tooling_sha: str, release_version: str, output: Path,
-                     architecture: str = "arm64") -> None:
+                     architecture: str = "arm64", channel: str = "nightly") -> None:
     """Prepare fresh guest boot and CIDATA inputs under the configured output root."""
     guest = GUEST_INPUTS[architecture]
     workspace, root = resolve_required_workspace_roots()
@@ -231,7 +231,7 @@ def stage_diagnostic(*, stage: Path, rust: Path, builder: Path, harness: Path, t
         _checkout(_safe_path(workspace, path), expected)
     selected = json.loads((stage / "stage.json").read_bytes())
     if (selected["schema"] != "emulebb.rust.freebsd-native-stage/1" or selected["sourceDirty"] is not False
-            or selected["platform"] != f"freebsd-{architecture}" or selected["channel"] != "nightly"
+            or selected["platform"] != f"freebsd-{architecture}" or selected["channel"] != channel
             or selected["version"] != release_version
             or any(selected["source"][repo]["commit"] != pin for repo, pin in (
                 ("emulebbRust", source_sha), ("emulebbBuild", builder_sha), ("emulebbTooling", tooling_sha),
@@ -277,6 +277,7 @@ def stage_diagnostic(*, stage: Path, rust: Path, builder: Path, harness: Path, t
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--architecture", choices=GUEST_INPUTS, default="arm64")
+    parser.add_argument("--channel", choices=("nightly", "stable"), default="nightly")
     for name in ("stage", "rust", "builder", "harness", "tooling", "output"):
         parser.add_argument(f"--{name}", type=Path, required=True)
     for name in ("source-sha", "builder-sha", "harness-sha", "tooling-sha", "release-version"):

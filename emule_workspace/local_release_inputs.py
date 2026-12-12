@@ -345,7 +345,7 @@ def _identity(rust: Path, rust_sha: str, policy: Path | None) -> dict:
         "deliveryPolicySha256": _file_sha256(policy) if policy is not None else None,
         "checkers": {name: _file_sha256(source_dir / name) for name in (
             "android_apk_candidate.py", "android_apk_qualification.py", "android_release_contract.py", "android_toolchain.py",
-            "cli.py", "linux_containers.py",
+            "bsd_candidate.py", "cli.py", "linux_containers.py",
             "local_prepared_image.py", "local_release_android.py", "local_release_apk_runtime.py", "local_release_assembly.py",
             "local_release_gnu.py", "local_release_inputs.py",
             "local_release_linux.py", "local_release_linux_driver.py", "local_release_oci.py", "local_release_prepared_linux.py",

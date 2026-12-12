@@ -3,6 +3,13 @@ name: Rust FreeBSD native package diagnostic
 on:
   workflow_call:
     inputs:
+      builder_sha:
+        description: Exact Builder revision for a same-run Rust release qualification
+        type: string
+        default: ''
+      release_channel:
+        type: string
+        default: nightly
       source_sha:
         required: true
         type: string
@@ -54,7 +61,8 @@ jobs:
       FREEBSD_ARCHITECTURE: ${{ inputs.architecture }}
       HARNESS_SHA: ${{ inputs.harness_sha }}
       RELEASE_VERSION: ${{ inputs.release_version }}
-      RELEASE_CHANNEL: nightly
+      RELEASE_CHANNEL: ${{ inputs.release_channel }}
+      BUILDER_SHA: ${{ inputs.builder_sha || github.workflow_sha }}
       FREEBSD_UPGRADE: ${{ inputs.upgrade }}
       EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
       EMULEBB_RUST_REPO: ${{ github.workspace }}/rust
@@ -62,22 +70,40 @@ jobs:
       MINIUPNP_ROOT: ${{ github.workspace }}/miniupnp
       PCPNATPMP_ROOT: ${{ github.workspace }}/pcpnatpmp
     steps:
-      - name: Require the exclusive unpublished topic-branch diagnostic
+      - name: Admit the exact caller and its selected FreeBSD package
         env:
           EXCLUSIVE: ${{ inputs.exclusive }}
           PREPARE_ONLY: ${{ inputs.prepare_only }}
           BASELINE_BUILD: ${{ inputs.baseline_build }}
+          BASELINE_ARTIFACT_ID: ${{ inputs.baseline_artifact_id }}
+          REQUESTED_BUILDER: ${{ inputs.builder_sha }}
           RESOLVED_BUILDER: ${{ fromJSON(toJSON(job)).workflow_sha }}
         run: |
           set -euo pipefail
           test "$EXCLUSIVE" = true
-          test "$GITHUB_REPOSITORY" = emulebb/emulebb-build
           test "$GITHUB_EVENT_NAME" = workflow_dispatch
           test "$GITHUB_REF_TYPE" = branch
-          test "$GITHUB_REF" != refs/heads/main
-          test "$GITHUB_WORKFLOW_REF" = "emulebb/emulebb-build/.github/workflows/rust-distribution-candidates.yml@$GITHUB_REF"
-          test "$RESOLVED_BUILDER" = "$GITHUB_SHA"
-          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ && "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ && "$HARNESS_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$BUILDER_SHA" =~ ^[0-9a-f]{40}$ && "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ && "$HARNESS_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$BUILDER_SHA" = "$RESOLVED_BUILDER"
+          if [[ -z "$REQUESTED_BUILDER" ]]; then
+            test "$GITHUB_WORKFLOW_REF" = "emulebb/emulebb-build/.github/workflows/rust-distribution-candidates.yml@$GITHUB_REF"
+            test "$GITHUB_REF" != refs/heads/main
+            test "$RELEASE_CHANNEL" = nightly
+          else
+            test "$GITHUB_WORKFLOW_REF" = "emulebb/emulebb-rust/.github/workflows/release.yml@$GITHUB_REF"
+            test "$GITHUB_REF" = refs/heads/main
+            test "$PREPARE_ONLY" = false
+            if [[ "$FREEBSD_UPGRADE" == true ]]; then
+              [[ "$BASELINE_ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]
+            fi
+            if [[ "$BASELINE_BUILD" == false ]]; then
+              test "$SOURCE_SHA" = "$GITHUB_SHA"
+              test "$RELEASE_CHANNEL" = stable
+              [[ "$RELEASE_VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+            else
+              test "$RELEASE_CHANNEL" = nightly
+            fi
+          fi
           case "$FREEBSD_ARCHITECTURE:$(uname -m)" in
             arm64:aarch64|x64:x86_64) ;;
             *) exit 1 ;;
@@ -95,7 +121,8 @@ jobs:
           printf 'EMULEBB_WORKSPACE_OUTPUT_ROOT=%s\n' "$output" >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ${{ github.sha }}
+          repository: emulebb/emulebb-build
+          ref: ${{ env.BUILDER_SHA }}
           path: builder
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -189,10 +216,13 @@ jobs:
           mkdir "$root"
           if [[ -n "$CURRENT_BASELINE_ID" ]]; then
             [[ "$CURRENT_BASELINE_ID" =~ ^[1-9][0-9]*$ ]]
+            repo="repos/$GITHUB_REPOSITORY"
             run="$GITHUB_RUN_ID"
-            producer="$GITHUB_SHA"
-            name="freebsd-x64-native-baseline-$GITHUB_RUN_ATTEMPT"
+            producer="$GITHUB_WORKFLOW_SHA"
             gh api "$repo/actions/artifacts/$CURRENT_BASELINE_ID" > "$root/artifact.json"
+            name="$(jq -er .name "$root/artifact.json")"
+            [[ "$name" =~ ^freebsd-x64-native-baseline-([1-9][0-9]*)$ ]]
+            (( BASH_REMATCH[1] <= GITHUB_RUN_ATTEMPT ))
           else
             producer=b952cf4a3148d9a685621011ce65774e50a72b48
             name=freebsd-x64-native-1
@@ -211,6 +241,7 @@ jobs:
           ' "$root/artifact.json" >/dev/null
           id="$(jq -er .id "$root/artifact.json")"
           [[ "$id" =~ ^[1-9][0-9]*$ ]]
+          producer_attempt="${name##*-}"
           gh api "$repo/actions/artifacts/$id/zip" > "$root/artifact.zip"
           digest="$(jq -er '.digest | sub("^sha256:"; "")' "$root/artifact.json")"
           printf '%s  %s\n' "$digest" "$root/artifact.zip" | sha256sum -c --strict
@@ -218,8 +249,9 @@ jobs:
             unzip -p "$root/artifact.zip" "native/$name" > "$root/$name"
           done
           (cd "$root" && sha256sum -c --strict SHA256SUMS)
-          jq -e --arg run "$run" --arg revision "$revision" --arg producer "$producer" '
-            .workflow.runId == $run and .workflow.workflowSha == $producer and .source.emulebbRust.commit == $revision
+          jq -e --arg run "$run" --arg revision "$revision" --arg producer "$producer" --arg attempt "$producer_attempt" '
+            .workflow.runId == $run and .workflow.workflowSha == $producer and .workflow.runAttempt == $attempt and
+            .source.emulebbRust.commit == $revision
           ' "$root/$asset.manifest.json" >/dev/null
           git -C rust archive --format=tar --output="$root/rust-source.tar" "$revision"
           printf '%s\n' "$asset" > "$root/asset-name"
@@ -228,13 +260,13 @@ jobs:
         run: |
           set -euo pipefail
           root="$EMULEBB_WORKSPACE_OUTPUT_ROOT"
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = "$BUILDER_SHA"
           python -B -m emule_workspace package-rust-freebsd-port-ci --architecture "$FREEBSD_ARCHITECTURE" --release-version "$RELEASE_VERSION" \
             --expected-source-sha "$SOURCE_SHA" --artifact-dir "$root/portable"
           archive="$root/portable/emulebb-rust-v$RELEASE_VERSION-freebsd-$FREEBSD_ARCHITECTURE.tar.zst"
           (cd "$root/portable" && sha256sum -c --strict SHA256SUMS)
           python -B -m emule_workspace stage-rust-freebsd-native --architecture "$FREEBSD_ARCHITECTURE" --release-version "$RELEASE_VERSION" \
-            --channel nightly --expected-source-sha "$SOURCE_SHA" --archive "$archive" \
+            --channel "$RELEASE_CHANNEL" --expected-source-sha "$SOURCE_SHA" --archive "$archive" \
             --archive-manifest-sha256 "$(sha256sum "$archive.manifest.json" | cut -d ' ' -f 1)" --stage-dir "$root/stage"
       - name: Verify the signed package closure and exact boot inputs
         working-directory: builder
@@ -247,8 +279,8 @@ jobs:
             --architecture "$FREEBSD_ARCHITECTURE" \
             --stage "$root/stage" --rust "$EMULEBB_RUST_REPO" --builder "$PWD" \
             --harness "$GITHUB_WORKSPACE/harness" --tooling "$EMULEBB_TOOLING_REPO" \
-            --source-sha "$SOURCE_SHA" --builder-sha "$GITHUB_SHA" --harness-sha "$HARNESS_SHA" --tooling-sha "$TOOLING_SHA" \
-            --release-version "$RELEASE_VERSION" --output "$root/media"
+            --source-sha "$SOURCE_SHA" --builder-sha "$BUILDER_SHA" --harness-sha "$HARNESS_SHA" --tooling-sha "$TOOLING_SHA" \
+            --release-version "$RELEASE_VERSION" --channel "$RELEASE_CHANNEL" --output "$root/media"
       - name: Seal and read back the native FreeBSD CIDATA
         working-directory: harness
         run: |
@@ -333,6 +365,18 @@ jobs:
             --package "$root/replay/$(jq -er .file "$guest")" --guest-receipt "$guest" \
             --guest-receipt-sha256 "$(hash "$guest")" --pkg-tool-sha256 "$(jq -er .pkgToolSha256 "$media")" \
             --artifact-dir "$root/native"
+      - name: Bind the returned package proof to this hosted producer
+        if: ${{ inputs.source_sha != '' && success() && !inputs.prepare_only }}
+        run: |
+          set -euo pipefail
+          root="$EMULEBB_WORKSPACE_OUTPUT_ROOT"
+          jq -n --arg platform "freebsd-$FREEBSD_ARCHITECTURE" --arg source "$SOURCE_SHA" --arg builder "$BUILDER_SHA" \
+            --arg harness "$HARNESS_SHA" --arg version "$RELEASE_VERSION" --arg channel "$RELEASE_CHANNEL" \
+            --arg repository "$GITHUB_REPOSITORY" --arg runId "$GITHUB_RUN_ID" --arg runAttempt "$GITHUB_RUN_ATTEMPT" \
+            --arg workflowSha "$GITHUB_WORKFLOW_SHA" \
+            '{schema:"emulebb.rust.bsd-package-producer/1", $platform, sourceSha:$source, builderSha:$builder,
+              harnessSha:$harness, $version, $channel, origin:"github-actions",
+              workflow:{$repository,$runId,$runAttempt,$workflowSha}}' > "$root/native/bsd-run.json"
       - name: Retain verified native package and sanitized guest evidence
         id: native-artifact
         if: ${{ !inputs.prepare_only && success() }}

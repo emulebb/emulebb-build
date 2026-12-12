@@ -1596,13 +1596,22 @@ def _images(root: Path, archives: Path, context: CandidateContext,
     return images
 
 
+def admit_native_bsd(release_dir: Path, downloads: Path, context: CandidateContext, base_sha256: str) -> None:
+    from .bsd_candidate import admit_native_bsd as admit
+
+    admit(release_dir, downloads, context, base_sha256)
+
+
 def candidate_manifest(*, release_dir: Path, archives_dir: Path, context: CandidateContext,
                        archive_identity: ArchiveIdentity, existing_manifest: bool = False) -> dict:
     """Validate all public evidence and actual OCI bytes against caller identities."""
+    from .bsd_candidate import verify_native_bsd
+
     context.checked(require_stable_apk=True)
     _checked_reader(context)
     optional, optional_names = _included_distributions(release_dir, context)
-    names = public_names(context) | optional_names
+    native_bsd, bsd_names = verify_native_bsd(release_dir, context)
+    names = public_names(context) | optional_names | bsd_names
     manifest = candidate_path(release_dir, context)
     _inventory(release_dir, names | ({manifest.name} if existing_manifest else set()))
     packages = _packages(release_dir, context)
@@ -1622,6 +1631,8 @@ def candidate_manifest(*, release_dir: Path, archives_dir: Path, context: Candid
         result["portableProfileUpgrades"] = verify_portable_upgrades(release_dir, context)
     if optional:
         result["optionalDistributions"] = optional
+    if native_bsd:
+        result["nativeBsdPackages"] = native_bsd
     result.update(_authority_record(context))
     if context.apk_sources is not None:
         from .android_apk_candidate import verify_apk
@@ -1676,6 +1687,8 @@ def verify_public_candidate(*, release_dir: Path, context: CandidateContext,
     The expected candidate SHA must come from the image publisher's full
     verification, never from an adjacent downloaded file.
     """
+    from .bsd_candidate import verify_native_bsd
+
     if not isinstance(verified_candidate_sha256, str) or HASH.fullmatch(verified_candidate_sha256) is None:
         raise RuntimeError("Public verification requires the image publisher's candidate SHA-256")
     context.checked()
@@ -1691,7 +1704,10 @@ def verify_public_candidate(*, release_dir: Path, context: CandidateContext,
         from .portable_upgrade_candidate import verify_portable_upgrades
         _same(saved.get("nativeNasPackages"), verify_native_nas(release_dir, original), "Native NAS packages")
         _same(saved.get("portableProfileUpgrades"), verify_portable_upgrades(release_dir, original), "Portable upgrades")
-    names = public_names(original) | optional_names
+    native_bsd, bsd_names = verify_native_bsd(release_dir, original, required=original.channel == "stable")
+    if native_bsd:
+        _same(saved.get("nativeBsdPackages"), native_bsd, "Public native BSD packages")
+    names = public_names(original) | optional_names | bsd_names
     _inventory(release_dir, names | {path.name})
     _same(saved.get("artifacts"), _records(release_dir, names), "Public candidate artifact bytes")
     _sums(release_dir, "SHA256SUMS", names - {"SHA256SUMS"})

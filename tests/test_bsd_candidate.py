@@ -1,0 +1,68 @@
+import json
+
+import pytest
+
+from emule_workspace.bsd_candidate import _LANES, admit_native_bsd, verify_native_bsd
+from emule_workspace.release_candidate import CandidateContext, SOURCE_NAMES, _record, _sha256
+
+
+@pytest.fixture
+def sealed_bsd(tmp_path):
+    context = CandidateContext(
+        "0.1.0", "stable", {name: "a" * 40 for name in SOURCE_NAMES},
+        {"repository": "emulebb/emulebb-rust", "runId": "7", "runAttempt": "1", "workflowSha": "a" * 40},
+    )
+    packages = {}
+    for lane, (version, _, target, suffix) in _LANES.items():
+        family = lane.split("-", 1)[0]
+        archive = tmp_path / f"{context.stem}-{lane}.{suffix}"
+        archive.write_bytes(lane.encode())
+        manifest = archive.with_name(archive.name + ".manifest.json")
+        manifest.write_text(json.dumps({
+            "schema": f"emulebb.rust.{family}-native-package/1", "version": context.version,
+            "source": {name: {"commit": sha} for name, sha in context.materials.items()}, "sourceDirty": False,
+            "channel": context.channel, "target": target, "platform": lane, "asset": archive.name,
+            "sha256": _sha256(archive),
+        }), encoding="utf-8")
+        packages[lane] = {"asset": _record(archive), "manifest": _record(manifest), "producer": context.workflow,
+                          "osVersion": version, **{name: "b" * 64 for name in (
+                              "producerSha256", "serialSha256", "guestProofSha256", "guestExitSha256",
+                              "bootMediaSha256", "runtimeSha256", "upgradeSha256",
+                          )}}
+    receipt = tmp_path / f"{context.stem}-native-bsd.json"
+    data = {"schema": "emulebb.rust.native-bsd-seal/1", "version": context.version, "source": context.source.copy(),
+            "origin": "github-actions", "workflow": context.workflow, "baseCandidateManifestSha256": "c" * 64,
+            "packages": packages}
+    receipt.write_text(json.dumps(data), encoding="utf-8")
+    return context, receipt, data
+
+
+def test_stable_bsd_seal_must_match_all_seven_packages(sealed_bsd):
+    context, receipt, data = sealed_bsd
+    found, names = verify_native_bsd(receipt.parent, context, required=True)
+    assert found == data and len(names) == 15
+
+
+@pytest.mark.parametrize("fault", ["missing-lane", "source", "package", "upgrade"])
+def test_stable_bsd_seal_rejects_incomplete_or_mismatched_evidence(sealed_bsd, fault):
+    context, receipt, data = sealed_bsd
+    if fault == "missing-lane":
+        del data["packages"]["freebsd-x64"]
+    elif fault == "source":
+        data["source"]["emulebbRust"] = "d" * 40
+    elif fault == "package":
+        (receipt.parent / data["packages"]["dragonfly-x64"]["asset"]["name"]).write_bytes(b"wrong package")
+    else:
+        del data["packages"]["netbsd-x64"]["upgradeSha256"]
+    receipt.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(RuntimeError):
+        verify_native_bsd(receipt.parent, context, required=True)
+
+
+def test_stable_bsd_requires_all_same_run_downloads(sealed_bsd):
+    context, receipt, _ = sealed_bsd
+    downloads = receipt.parent / "incoming"
+    downloads.mkdir()
+    (downloads / "freebsd-arm64").mkdir()
+    with pytest.raises(RuntimeError, match="all seven"):
+        admit_native_bsd(receipt.parent, downloads, context, "c" * 64)

@@ -1,0 +1,115 @@
+name: Stable native BSD packages
+on:
+  workflow_call:
+    inputs:
+      builder_sha:
+        required: true
+        type: string
+      harness_sha:
+        required: true
+        type: string
+      source_sha:
+        required: true
+        type: string
+      release_version:
+        required: true
+        type: string
+    outputs:
+      freebsd-x64_artifact_id:
+        value: ${{ jobs.freebsd-x64.outputs.package_artifact_id }}
+      freebsd-arm64_artifact_id:
+        value: ${{ jobs.freebsd-arm64.outputs.package_artifact_id }}
+      openbsd-x64_artifact_id:
+        value: ${{ jobs.openbsd-x64.outputs.package_artifact_id }}
+      openbsd-arm64_artifact_id:
+        value: ${{ jobs.openbsd-arm64.outputs.package_artifact_id }}
+      netbsd-x64_artifact_id:
+        value: ${{ jobs.netbsd-x64.outputs.package_artifact_id }}
+      netbsd-arm64_artifact_id:
+        value: ${{ jobs.netbsd-arm64.outputs.package_artifact_id }}
+      dragonfly-x64_artifact_id:
+        value: ${{ jobs.dragonfly-x64.outputs.package_artifact_id }}
+permissions:
+  contents: read
+  actions: read
+jobs:
+  freebsd-x64-baseline:
+    uses: ./.github/workflows/rust-freebsd-arm64-diagnostic.yml
+    with:
+      builder_sha: ${{ inputs.builder_sha }}
+      harness_sha: ${{ inputs.harness_sha }}
+      source_sha: 808e0c0191e73ca32bcb9abedbdd37c747152968
+      release_version: 0.1.0-beta.2.nightly.20261210.g808e0c01
+      architecture: x64
+      baseline_build: true
+      prepare_only: false
+      exclusive: true
+  freebsd-x64:
+    needs: freebsd-x64-baseline
+    uses: ./.github/workflows/rust-freebsd-arm64-diagnostic.yml
+    with:
+      builder_sha: ${{ inputs.builder_sha }}
+      harness_sha: ${{ inputs.harness_sha }}
+      source_sha: ${{ inputs.source_sha }}
+      release_version: ${{ inputs.release_version }}
+      release_channel: stable
+      architecture: x64
+      prepare_only: false
+      exclusive: true
+      upgrade: true
+      baseline_artifact_id: ${{ needs.freebsd-x64-baseline.outputs.package_artifact_id }}
+  freebsd-arm64:
+    uses: ./.github/workflows/rust-freebsd-arm64-diagnostic.yml
+    with:
+      builder_sha: ${{ inputs.builder_sha }}
+      harness_sha: ${{ inputs.harness_sha }}
+      source_sha: ${{ inputs.source_sha }}
+      release_version: ${{ inputs.release_version }}
+      release_channel: stable
+      architecture: arm64
+      prepare_only: false
+      exclusive: true
+  openbsd-x64:
+    uses: ./.github/workflows/rust-openbsd-install.yml
+    with:
+      builder_sha: ${{ inputs.builder_sha }}
+      harness_sha: ${{ inputs.harness_sha }}
+      source_sha: ${{ inputs.source_sha }}
+      release_version: ${{ inputs.release_version }}
+      release_channel: stable
+      architecture: x64
+  openbsd-arm64:
+    uses: ./.github/workflows/rust-openbsd-install.yml
+    with:
+      builder_sha: ${{ inputs.builder_sha }}
+      harness_sha: ${{ inputs.harness_sha }}
+      source_sha: ${{ inputs.source_sha }}
+      release_version: ${{ inputs.release_version }}
+      release_channel: stable
+      architecture: arm64
+  netbsd-x64:
+    uses: ./.github/workflows/rust-netbsd-toolchain.yml
+    with:
+      builder_sha: ${{ inputs.builder_sha }}
+      harness_sha: ${{ inputs.harness_sha }}
+      source_sha: ${{ inputs.source_sha }}
+      release_version: ${{ inputs.release_version }}
+      release_channel: stable
+      architecture: x64
+  netbsd-arm64:
+    uses: ./.github/workflows/rust-netbsd-toolchain.yml
+    with:
+      builder_sha: ${{ inputs.builder_sha }}
+      harness_sha: ${{ inputs.harness_sha }}
+      source_sha: ${{ inputs.source_sha }}
+      release_version: ${{ inputs.release_version }}
+      release_channel: stable
+      architecture: arm64
+  dragonfly-x64:
+    uses: ./.github/workflows/rust-dragonfly-toolchain.yml
+    with:
+      builder_sha: ${{ inputs.builder_sha }}
+      harness_sha: ${{ inputs.harness_sha }}
+      source_sha: ${{ inputs.source_sha }}
+      release_version: ${{ inputs.release_version }}
+      release_channel: stable
