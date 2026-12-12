@@ -439,6 +439,19 @@ def test_boot_failure_diagnostics_use_only_fixed_reason_codes(tmp_path, message,
     assert subject._guest_failure_details(tmp_path) == {"phase": "guest-boot", "reason": reason}
 
 
+def test_upgrade_failure_keeps_only_the_current_owned_stage_and_reason(tmp_path):
+    (tmp_path / "guest").mkdir()
+    report = tmp_path / "guest/report.json"
+    report.write_text(json.dumps({"schema": "emulebb.android.emulator-boot/1",
+                                  "phase": "apk-upgrade-partial-admission", "error": "private tool output"}))
+    assert subject._guest_failure_details(tmp_path) == {"phase": "apk-upgrade-partial-admission"}
+    report.write_text(json.dumps({"schema": "emulebb.android.emulator-boot/1",
+                                  "phase": "apk-upgrade-baseline-profile-capture",
+                                  "error": "Android baseline did not leave the selected schema-147 profile"}))
+    assert subject._guest_failure_details(tmp_path) == {"phase": "apk-upgrade-baseline-profile-capture",
+                                                      "reason": "upgrade-baseline-profile"}
+
+
 @pytest.mark.parametrize("fault", [None, "private-case", "duplicate", "private-enums", "oversize", "malformed", "schema"])
 def test_apk_failure_progress_projects_only_source_owned_completed_cases(tmp_path, fault):
     (tmp_path / "guest").mkdir()

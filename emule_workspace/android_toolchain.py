@@ -590,7 +590,9 @@ def _guest_failure_details(directory: Path, *, apk_case_names: frozenset[str] = 
         "guest", "adb-root", "install", "private-data", "save", "remove", "load", "readback", "cleanup",
     ))
     phases.update("apk-upgrade-" + stage for stage in (
-        "guest", "adb-root", "baseline", "profile", "partial", "save", "install", "backup", "load", "resume", "cleanup",
+        "guest", "adb-root", "baseline", "profile", "partial", "baseline-peer", "history-admission", "history-delivery",
+        "partial-admission", "partial-verification", "partial-stop", "baseline-peer-shutdown",
+        "baseline-profile-capture", "save", "install", "backup", "load", "resume", "cleanup",
     ))
     properties = {"sdk", "codename", "abis64", "qemu", "machine", "pageSize"}
     phase = guest.get("phase")
@@ -626,6 +628,15 @@ def _guest_failure_details(directory: Path, *, apk_case_names: frozenset[str] = 
         "Android generated bootstrap must provide a valid private API key": "bootstrap-key-contract",
         "Android generated bootstrap is not valid TOML": "bootstrap-toml",
         "Android production daemon did not exit gracefully after SIGTERM": "daemon-ungraceful-exit",
+        "Android upgrade destination did not survive service restart": "upgrade-destination-restart",
+        "Android upgrade fixture requires its private guest IPv4 binding": "upgrade-guest-bind",
+        "Android upgrade fixture has a different admitted size": "upgrade-transfer-size",
+        "Android upgrade stop or resume did not change the captured job": "upgrade-transfer-intent",
+        "Android upgraded delivery does not match the seeded bytes": "upgrade-delivery-bytes",
+        "Android baseline did not leave the selected schema-147 profile": "upgrade-baseline-profile",
+        "Android update changed the stopped partial download or its bytes": "upgrade-partial-preservation",
+        "Android update changed completed transfer history": "upgrade-history-preservation",
+        "The old Android APK could not reopen the restored profile": "upgrade-restored-profile",
     }
     progress = guest.get("tlsProgress")
     message = progress.get("failureMessage") if isinstance(progress, dict) else None

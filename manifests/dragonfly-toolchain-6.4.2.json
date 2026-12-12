@@ -183,6 +183,33 @@
       "url": "https://mirror-master.dragonflybsd.org/dports/dragonfly:6.4:x86:64/LATEST/All/pkg-2.9.2.pkg",
       "catalogueDigest": "2$65k6jouec1ao6wh9hdw86nif5w3d5dpkw6afsynissimz5eu8e8thfemz7djgqagpa7jq5oax5rnw963ekuk13uw94qhq3p38yp6n5d",
       "sha256": "3d8d58bb0b1cbc64f86a4b51fa24f26b1378c4bb2363a4ed1592ecbda343310c"
+    },
+    {
+      "package": "libedit",
+      "origin": "devel/libedit",
+      "version": "3.1.20260512,1",
+      "bytes": 147580,
+      "url": "https://mirror-master.dragonflybsd.org/dports/dragonfly:6.4:x86:64/LATEST/All/libedit-3.1.20260512%2C1.pkg",
+      "catalogueDigest": "2$4hwfqbntpuo67g3hy6c78d6ti7yhs6oge8ajzrcatabganok4wntdayw3iada39zhtu4q9ur71ix5roht8m8ounxrfe4notq54r9a5n",
+      "sha256": "150433dd3c451245fcde775675d87c74332447f3b426e7462f60713b51328190"
+    },
+    {
+      "package": "sqlite3",
+      "origin": "databases/sqlite3",
+      "version": "3.54.1,1",
+      "bytes": 1112520,
+      "url": "https://mirror-master.dragonflybsd.org/dports/dragonfly:6.4:x86:64/LATEST/All/sqlite3-3.54.1%2C1.pkg",
+      "catalogueDigest": "2$gayftswpk5c8997pmrwr55y5z7x9miqpnh7n4z1f1he7xz4bo7uc1w94k5e4yj6r86jbd5rpx1y9jrgtf137rug7rqkr3sndt5swzib",
+      "sha256": "55c255285967a7cc60ef63b942216c809bb8609600fb4ebf03fa56bc00d62ce3"
+    },
+    {
+      "package": "py314-sqlite3",
+      "origin": "databases/py-sqlite3",
+      "version": "3.14.8_10",
+      "bytes": 42880,
+      "url": "https://mirror-master.dragonflybsd.org/dports/dragonfly:6.4:x86:64/LATEST/All/py314-sqlite3-3.14.8_10.pkg",
+      "catalogueDigest": "2$18iudi9nfec4qhc7cusnk5twoftud9i6p7pucpiqbrznyjzw3c8c1sfopabgbam5gicomb6zii4fewf9na54bdb93kjhiziahtfsbgd",
+      "sha256": "5968fc7d2d8859ff2ccba2035c4d68845c92773b7788d2370b781d7059a71b9a"
     }
   ]
 }

@@ -64,7 +64,7 @@ jobs:
           python -B -m emule_test_harness.bsd_install_media dragonfly-x64 --report "$root/media.json"
           manifest="$root/dports/toolchain.json"
           cp ../builder/manifests/dragonfly-toolchain-6.4.2.json "$manifest"
-          printf '%s  %s\n' 053033a9496c46ff7045d0b177459b4c35fed11140ce1e24d27d91221313e59f "$manifest" | sha256sum -c -
+          printf '%s  %s\n' c45d69910a5197b246d9188897db7edb74cb8ea2442d2d75d4eff63fa249057c "$manifest" | sha256sum -c -
           jq -er '.packages[] | [.package, .version, .url, .bytes, .sha256] | @tsv' "$manifest" > "$root/dports/files.tsv"
           while IFS=$'\t' read -r package version origin size digest; do
             [[ "$package" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.+,-]*$ && "$version" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.+,-]*$ ]]

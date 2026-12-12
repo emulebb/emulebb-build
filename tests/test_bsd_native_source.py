@@ -165,7 +165,7 @@ def test_frozen_source_emits_existing_native_receipt(tmp_path, source_bundle, mo
         if Path(command[0]).name == "rustc":
             return f"release: 1.98.1\nhost: {target}\ncommit-hash: {'a' * 40}\n"
         if Path(command[0]).name == "cargo":
-            return "cargo 1.98.1 (1234abcd 2026-01-01)\n"
+            return f"cargo 1.98.1 (1234abcd 2026-01-01)\nrelease: 1.98.1\nhost: {target}\n"
         assert command[1:] == ["--version"]
         return f"emulebb-rust 0.1.0 (stable; arm64; {release_sha})\n"
 
