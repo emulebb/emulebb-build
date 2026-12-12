@@ -305,3 +305,18 @@ def test_native_cargo_failure_reports_build_script_and_c_location(tmp_path):
     log.write_text("error: could not compile `emulebb-daemon`\n"
                    "  process exited (signal: 10, SIGBUS)\n")
     assert source._cargo_failure_identity(log) == "cargo signal sigbus emulebb-daemon"
+
+
+@pytest.mark.parametrize(("note", "identity"), [
+    ("ld: cannot find -lutil: No such file", "missing-library emulebb-rust util"),
+    ("ld: undefined reference to 'getifaddrs'", "undefined-symbol emulebb-rust getifaddrs"),
+    ("ld: undefined reference to /private/build/file", "undefined-symbol emulebb-rust"),
+    ("ld: unrecognized option '/private/build/flag'", "unsupported-option emulebb-rust"),
+])
+def test_native_cargo_linker_failure_preserves_only_reviewed_fields(tmp_path, note, identity):
+    log = tmp_path / "cargo.log"
+    message = {"level": "error", "message": "linking with cc failed: exit status: 1",
+               "children": [{"level": "note", "message": note}], "spans": []}
+    log.write_text(json.dumps({"reason": "compiler-message", "target": {"name": "emulebb-rust"},
+                               "message": message}) + "\n")
+    assert source._cargo_failure_identity(log) == f"cargo linker {identity}"

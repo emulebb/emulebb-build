@@ -219,6 +219,27 @@ def _run(command: list[str], *, cwd: Path, timeout: int, log: Path | None = None
         raise RuntimeError(f"BSD source operation failed in {Path(command[0]).name}") from error
 
 
+def _linker_failure_identity(message: dict, target: str) -> str:
+    """Extract only known linker failure classes and bounded identifiers."""
+    notes = "\n".join(child["message"] for child in message.get("children", ())
+                      if child.get("level") == "note" and isinstance(child.get("message"), str))
+    for reason, pattern in (
+        ("missing-library", r"(?:cannot find -l|unable to find library -l)([a-zA-Z0-9_.+-]{1,72})(?=[:\s]|$)"),
+        ("undefined-symbol", r"(?:undefined reference to|undefined symbol:)\s+[\x60\x27\x22]?([a-zA-Z_][a-zA-Z0-9_.$]{0,71})(?=[\x60\x27\x22\s]|$)"),
+        ("undefined-symbol", r"undefined (?:reference to|symbol:)"),
+        ("unsupported-option", r"(?:unrecognized option|unknown argument|unknown option)"),
+        ("relocation", r"(?:relocation truncated|unsupported relocation|relocation .* cannot be used)"),
+        ("wrong-format", r"(?:file format not recognized|incompatible with .* output|wrong ELF class)"),
+        ("memory", r"(?:out of memory|cannot allocate memory|memory exhausted)"),
+        ("signal", r"(?:signal [0-9]+|SIGSEGV|SIGBUS|SIGABRT|SIGKILL|segmentation fault)"),
+    ):
+        match = re.search(pattern, notes, re.IGNORECASE)
+        if match:
+            fields = ["cargo", "linker", reason, target, *match.groups()]
+            return " ".join(fields)
+    return f"cargo linker unknown {target}"
+
+
 def _cargo_failure_identity(log: Path) -> str:
     """Report bounded compiler, build-script or Cargo error evidence."""
     if not log.is_file():
@@ -244,6 +265,8 @@ def _cargo_failure_identity(log: Path) -> str:
                     continue
                 if message.get("level") != "error" or re.fullmatch(r"[a-zA-Z0-9_-]{1,72}", target) is None:
                     continue
+                if message.get("message", "").startswith("linking with "):
+                    return _linker_failure_identity(message, target)
                 code = (message.get("code") or {}).get("code", "")
                 code = code if re.fullmatch(r"E[0-9]{4}", code) else "none"
                 crate = target
@@ -254,8 +277,6 @@ def _cargo_failure_identity(log: Path) -> str:
                             and re.fullmatch(r"[a-zA-Z0-9_-]{1,72}\.rs", name)
                             and type(number) is int and 1 <= number <= 999999):
                         return f"rust {code} {target} {name} {number}"
-                if message.get("message", "").startswith("linking with "):
-                    category = "linker"
                 continue
             match = re.search(rb"failed to run custom build command for `([a-zA-Z0-9_-]{1,72}) v[0-9]", line)
             if match:
