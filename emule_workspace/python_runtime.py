@@ -255,7 +255,12 @@ def main() -> None:
         arguments = parser.parse_args(sys.argv[2:])
         bootstrap(update_lock=arguments.update_lock, reinstall=arguments.reinstall)
         return
-    if os.environ.get("GITHUB_ACTIONS") == "true":
+    if sys.platform.startswith("freebsd") and sys.argv[1:2] == ["package-rust-freebsd-native"]:
+        # WHY: uv has no reviewed FreeBSD bootstrap. The packaging guest
+        # provisions the pinned native interpreter and locked dependencies.
+        if platform.python_version() != python_version() or platform.python_implementation() != "CPython":
+            raise RuntimeError(f"FreeBSD package guests require the provisioned workspace CPython {python_version()}")
+    elif os.environ.get("GITHUB_ACTIONS") == "true":
         # Hosted jobs select an exact native interpreter through their workflow.
         if platform.python_version() != python_version():
             raise RuntimeError(f"GitHub must select workspace Python {python_version()}")

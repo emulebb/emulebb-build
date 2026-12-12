@@ -80,7 +80,8 @@ def test_freebsd_cross_build_stages_audited_archive(tmp_path, monkeypatch, archi
             calls.append("build")
         else:
             assert command[2] == str(rust / "tools/build_webui.py")
-            assets = Path(command[-1])
+            assets = Path(command[command.index("--stage-dir") + 1])
+            assert assets.parent == Path(command[command.index("--output-root") + 1])
             assets.mkdir()
             (assets / "index.html").write_text("<html></html>", encoding="utf-8")
             calls.append("webui")
@@ -180,9 +181,5 @@ def test_hosted_port_commands_require_exact_source_and_use_selected_layout(
     assert runner.invoke(cli.main, stable_arguments).exit_code == 1
     origin["workflow"]["workflowSha"] = source
     stable = runner.invoke(cli.main, stable_arguments)
-    if command == "package-rust-linux-port-ci":
-        assert stable.exit_code == 0, stable.output
-        assert calls == ["produced", "produced"]
-    else:
-        assert stable.exit_code == 1
-        assert calls == ["produced"]
+    assert stable.exit_code == 0, stable.output
+    assert calls == ["produced", "produced"]

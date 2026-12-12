@@ -2967,13 +2967,13 @@ def package_rust_linux_port(*, target: str, release_version: str, expected_sourc
     click.echo(path)
 
 
-def _portable_port_ci_layout(version: str, source: str, *, allow_stable: bool = False) -> tuple[WorkspaceOptions, WorkspaceLayout]:
+def _portable_port_ci_layout(version: str, source: str) -> tuple[WorkspaceOptions, WorkspaceLayout]:
     """Resolve the explicit checkouts used by an isolated release producer."""
     from .release import STABLE_VERSION_PATTERN, _emulebb_rust_artifact_origin, matches_rust_nightly
 
     origin = _emulebb_rust_artifact_origin()
     channel = os.environ.get("RELEASE_CHANNEL")
-    stable = allow_stable and channel == "stable"
+    stable = channel == "stable"
     if origin["origin"] != "github-actions" or (channel != "nightly" and not stable):
         raise RuntimeError("Portable port CI packaging requires a GitHub Actions Nightly or supported Stable run")
     if re.fullmatch(r"[0-9a-f]{40}", source) is None:
@@ -3009,7 +3009,7 @@ def package_rust_linux_port_ci(*, target: str, release_version: str, expected_so
     from .linux_port_preflight import package_linux_port
 
     try:
-        options, layout = _portable_port_ci_layout(release_version, expected_source_sha, allow_stable=True)
+        options, layout = _portable_port_ci_layout(release_version, expected_source_sha)
         path = _locked("package Rust Linux port CI", lambda **kwargs: package_linux_port(
             kwargs["layout"], target=target, version=release_version, expected_source_sha=expected_source_sha,
             destination=artifact_dir,
@@ -3057,6 +3057,37 @@ def package_rust_freebsd_port_ci(*, architecture: str, release_version: str, exp
             expected_source_sha=expected_source_sha, destination=artifact_dir,
         ))(workspace_options=options, layout=layout)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        raise click.ClickException(str(error)) from error
+    click.echo(path)
+
+
+@main.command("package-rust-freebsd-native")
+@click.option("--architecture", type=click.Choice(tuple(FREEBSD_PORTS)), required=True)
+@click.option("--release-version", required=True)
+@click.option("--channel", type=click.Choice(("development", "nightly", "stable")), required=True)
+@click.option("--expected-source-sha", required=True)
+@click.option("--archive", type=click.Path(path_type=Path, dir_okay=False, exists=True), required=True)
+@click.option("--archive-manifest-sha256", required=True)
+@click.option("--pkg-tool", type=click.Path(path_type=Path, dir_okay=False, exists=True), required=True)
+@click.option("--pkg-tool-sha256", required=True)
+@click.option("--artifact-dir", type=click.Path(path_type=Path, file_okay=False), required=True)
+def package_rust_freebsd_native(*, architecture: str, release_version: str, channel: str,
+                                expected_source_sha: str, archive: Path, archive_manifest_sha256: str,
+                                pkg_tool: Path, pkg_tool_sha256: str, artifact_dir: Path) -> None:
+    """Convert an exact portable archive into a native FreeBSD package on the matching guest."""
+    from .freebsd_native import build_freebsd_native
+
+    try:
+        root, output = resolve_required_workspace_roots()
+        options = WorkspaceOptions(workspace_root=root, output_root=output, workspace_name="ci")
+        layout = replace(build_ci_layout(output_root=output), emule_workspace_root=root)
+        path = _locked("package Rust FreeBSD native", lambda **_: build_freebsd_native(
+            archive=archive, expected_manifest_sha256=archive_manifest_sha256,
+            expected_source_sha=expected_source_sha, version=release_version, channel=channel,
+            architecture=architecture, pkg=pkg_tool, pkg_sha256=pkg_tool_sha256,
+            output_root=output, destination=artifact_dir,
+        ))(workspace_options=options, layout=layout)
+    except (OSError, ValueError, RuntimeError) as error:
         raise click.ClickException(str(error)) from error
     click.echo(path)
 
