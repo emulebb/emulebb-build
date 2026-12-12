@@ -91,7 +91,7 @@ jobs:
               --max-time 180 --max-filesize 419430400 --output "$root/rust/$2" "$1/$2"
           }
           if [[ "$NETBSD_ARCH" == arm64 ]]; then
-            base=https://cdn.netbsd.org/pub/pkgsrc/distfiles/LOCAL_PORTS/rust
+            base=https://ftp.netbsd.org/pub/pkgsrc/distfiles/LOCAL_PORTS/rust
             download "$base" rust-1.98.1-aarch64-unknown-netbsd.tar.xz
             download "$base" rust-std-1.98.1-aarch64-unknown-netbsd.tar.xz
           else
@@ -116,7 +116,7 @@ jobs:
             file="$root/pkgsrc/All/$name"
             curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
               --retry 2 --max-time 120 --max-filesize "$size" --output "$file" \
-              "https://cdn.netbsd.org/pub/pkgsrc/packages/NetBSD/$arch/11.0_2026Q3/All/$name"
+              "https://ftp.netbsd.org/pub/pkgsrc/packages/NetBSD/$arch/11.0_2026Q3/All/$name"
             test "$(stat -c %s "$file")" = "$size"
             printf '%s  %s\n' "$digest" "$file" | sha512sum -c -
           done < "$root/pkgsrc/packages.tsv"
