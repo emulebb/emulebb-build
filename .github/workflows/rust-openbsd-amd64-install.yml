@@ -64,6 +64,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python -m pip install click==8.4.1 pydantic==2.14.3
           python -B -m emule_workspace.openbsd_native_inputs --platform x64 \
             --signify "$(command -v signify-openbsd)" --output-root "$EMULEBB_WORKSPACE_OUTPUT_ROOT" \
             --destination "$EMULEBB_WORKSPACE_OUTPUT_ROOT/toolchain"
