@@ -107,6 +107,27 @@ def test_archive_requires_regular_non_redirected_members(tmp_path):
         source._extract(archive, tmp_path / "stage")
 
 
+@pytest.mark.parametrize("link_target", ["../LICENSE", "../../LICENSE", "../missing"])
+def test_miniupnp_alias_requires_a_regular_target_in_the_archive(tmp_path, link_target):
+    archive = tmp_path / "miniupnp.tar"
+    with tarfile.open(archive, "w") as bundle:
+        alias = tarfile.TarInfo("miniupnpc/LICENSE")
+        alias.type = tarfile.SYMTYPE
+        alias.linkname = link_target
+        bundle.addfile(alias)
+        license_file = tarfile.TarInfo("LICENSE")
+        license_file.size = 7
+        bundle.addfile(license_file, io.BytesIO(b"license"))
+    destination = tmp_path / "stage"
+    if link_target != "../LICENSE":
+        with pytest.raises(RuntimeError, match="unsafe member|archived regular file"):
+            source._extract(archive, destination, internal_file_links=True)
+        return
+    source._extract(archive, destination, internal_file_links=True)
+    alias = destination / "miniupnpc/LICENSE"
+    assert alias.read_bytes() == b"license" and not alias.is_symlink()
+
+
 def test_bundle_requires_clean_approved_revisions(material_repositories):
     repos, expected = material_repositories
     assert source._check_sources(repos, expected)["emulebbRust"]["commit"] == expected["emulebbRust"]

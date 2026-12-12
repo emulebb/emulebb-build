@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import platform
+import posixpath
 import re
 import shutil
 import subprocess
@@ -61,9 +62,11 @@ def _safe_tar_name(name: str) -> PurePosixPath:
     return PurePosixPath(name)
 
 
-def _extract(archive: Path, root: Path, inventory: dict | None = None) -> None:
-    """Read only regular files under the owned destination and verify pinned bytes."""
+def _extract(archive: Path, root: Path, inventory: dict | None = None, *, internal_file_links: bool = False) -> None:
+    """Verify pinned archive bytes and materialize only regular files in the destination."""
     seen = set()
+    regular = set()
+    links = {}
     total = 0
     with tarfile.open(archive, "r|*") as bundle:
         for member in bundle:
@@ -73,8 +76,15 @@ def _extract(archive: Path, root: Path, inventory: dict | None = None) -> None:
             seen.add(member.name)
             if member.isdir() and inventory is None:
                 continue
+            if member.issym() and inventory is None and internal_file_links:
+                if not member.linkname or member.linkname.startswith("/"):
+                    raise RuntimeError("BSD material file link must have a relative target")
+                target = posixpath.normpath(posixpath.join(posixpath.dirname(member.name), member.linkname))
+                links[member.name] = _safe_tar_name(target)
+                continue
             if not member.isfile():
                 raise RuntimeError("BSD source archive requires regular files")
+            regular.add(PurePosixPath(member.name))
             total += member.size
             if total > MAX_INPUT_BYTES:
                 raise RuntimeError("BSD source archive exceeds the staging limit")
@@ -88,6 +98,18 @@ def _extract(archive: Path, root: Path, inventory: dict | None = None) -> None:
             if expected is not None:
                 bsd.checked_hash(destination, expected.get("sha256"), "BSD source member")
             destination.chmod(0o755 if member.mode & 0o111 else 0o644)
+    for name, target in links.items():
+        if target not in regular:
+            raise RuntimeError("BSD material file link must identify an archived regular file")
+        source = root.joinpath(*target.parts)
+        total += source.stat().st_size
+        if total > MAX_INPUT_BYTES:
+            raise RuntimeError("BSD source archive exceeds the staging limit")
+        destination = root.joinpath(*PurePosixPath(name).parts)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        with source.open("rb") as contents, destination.open("xb") as copy:
+            shutil.copyfileobj(contents, copy)
+        shutil.copymode(source, destination)
     if inventory is not None and seen != inventory.keys():
         raise RuntimeError("BSD source archive omits members from its input manifest")
 
@@ -136,8 +158,9 @@ def _check_sources(repositories: dict[str, Path], expected: dict[str, str]) -> d
         if git_output(repo, "status", "--porcelain", "--untracked-files=all").strip():
             raise RuntimeError(f"BSD material worktree must be clean: {name}")
         entries = git_output(repo, "ls-tree", "-r", expected[name])
-        if any(row.startswith(("120000 ", "160000 ")) for row in entries.splitlines()):
-            raise RuntimeError(f"BSD material requires a link-free, self-contained revision: {name}")
+        if any(row.startswith("160000 ") or (name != "emulebbMiniupnp" and row.startswith("120000 "))
+               for row in entries.splitlines()):
+            raise RuntimeError(f"BSD material requires a self-contained revision: {name}")
         sources[name] = {"commit": expected[name]}
     return sources
 
@@ -217,6 +240,8 @@ def prepare_bsd_source_bundle(
         rust = scratch / "rust"
         rust.mkdir()
         _extract(archived_sources / "emulebbRust.tar", rust)
+        # The pinned MiniUPnP tree uses relative aliases for licenses and sources.
+        _extract(archived_sources / "emulebbMiniupnp.tar", scratch / "miniupnp", internal_file_links=True)
         release._assert_emulebb_rust_version_matches(rust, version)
         pins, ci = _frozen_inputs(rust)
         for material, name in COMPANION_PINS.items():
@@ -403,7 +428,7 @@ def build_bsd_payload(
             with tarfile.open(material, "r:") as git_archive:
                 if git_archive.pax_headers.get("comment") != materials[name]["commit"]:
                     raise RuntimeError(f"BSD Git source bundle changes its declared commit: {name}")
-            _extract(material, directory)
+            _extract(material, directory, internal_file_links=name == "emulebbMiniupnp")
             sources[name] = directory
         rust = sources["emulebbRust"]
         release._assert_emulebb_rust_version_matches(rust, version)
