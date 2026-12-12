@@ -1,8 +1,9 @@
-"""Prepare signed FreeBSD ARM64 inputs for the hosted native package replay."""
+"""Prepare signed inputs for the hosted FreeBSD native package replay."""
 
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
 import hashlib
 import json
 import lzma
@@ -19,23 +20,62 @@ from .python_runtime import download_verified, sha256
 from .workstreams import _safe_path
 
 
-_FTP = "https://download.freebsd.org/releases/VM-IMAGES/15.1-RELEASE/aarch64/Latest"
-_IMAGE = "FreeBSD-15.1-RELEASE-arm64-aarch64-BASIC-CLOUDINIT-ufs.qcow2"
-_IMAGE_XZ_SHA = "9722aea499610802de9a14bb645707fc4f6df49ff765cd9ce372b783c4693963"
-_IMAGE_SHA = "ae13edc018ad2d862020de3fdccc24581fae12b3323bfd800db73cb2b7fce23c"
-_REPOSITORY = "https://pkg.FreeBSD.org/FreeBSD:15:aarch64/quarterly/"
-_CATALOG_SHA = "211c0501a7303d1afe4e6d062660f2d9edb90baa709a5cf21016a99cd2e9c94c"
-_CATALOG_PAYLOAD_SHA = "8634da71cbfa11c5acf9414a3d0c18ff80f0c4b9f27221477ac290ce16915e87"
 _TRUSTED_SIGNER = "b0170035af3acc5f3f3ae1859dc717101b4e6c1d0a794ad554928ca0cbb2f438"
-_PKG_STATIC_SHA = "297b89c1c9da44360cb3f8f9129f9620fb48ae9393171e788b32403165ec03c6"
 _ROOTS = ("pkg", "indexinfo", "python312", "py312-pyyaml", "py312-jsonschema", "py312-sqlite3", "py312-psutil")
-_FIRMWARE_URL = "https://deb.debian.org/debian/pool/main/e/edk2/qemu-efi-aarch64_2025.02-8+deb13u1_all.deb"
-_FIRMWARE_SHA = "5d3147294c56ce8cb636c57c181776a89bc7ba254274c35698dc5795758052d3"
-_FIRMWARE_VARS_SHA = "b3b855c5a80310168051164986855692d1bdb06e67619856177965cd87c6774f"
+_FIRMWARE_POOL = "https://deb.debian.org/debian/pool/main/e/edk2/"
 _OPENAPI = "docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml"
 _SHA = re.compile(r"[0-9a-f]{40}")
 _HASH = re.compile(r"[0-9a-f]{64}")
 _SIZE = 64 * 1024**2
+
+
+@dataclass(frozen=True)
+class GuestInputs:
+    architecture: str
+    cpu: str
+    image: str
+    image_xz_sha: str
+    image_sha: str
+    catalog_sha: str
+    catalog_payload_sha: str
+    pkg_static_sha: str
+    firmware_package: str
+    firmware_code: tuple[str, str]
+    firmware_vars: tuple[str, str]
+
+    @property
+    def abi(self) -> str:
+        return f"FreeBSD:15:{self.cpu}"
+
+    @property
+    def repository(self) -> str:
+        return f"https://pkg.FreeBSD.org/{self.abi}/quarterly/"
+
+
+GUEST_INPUTS = {
+    "arm64": GuestInputs(
+        "arm64", "aarch64", "FreeBSD-15.1-RELEASE-arm64-aarch64-BASIC-CLOUDINIT-ufs.qcow2",
+        "9722aea499610802de9a14bb645707fc4f6df49ff765cd9ce372b783c4693963",
+        "ae13edc018ad2d862020de3fdccc24581fae12b3323bfd800db73cb2b7fce23c",
+        "211c0501a7303d1afe4e6d062660f2d9edb90baa709a5cf21016a99cd2e9c94c",
+        "8634da71cbfa11c5acf9414a3d0c18ff80f0c4b9f27221477ac290ce16915e87",
+        "297b89c1c9da44360cb3f8f9129f9620fb48ae9393171e788b32403165ec03c6",
+        "qemu-efi-aarch64_2025.02-8+deb13u1_all.deb",
+        ("AAVMF/AAVMF_CODE.fd", "5d3147294c56ce8cb636c57c181776a89bc7ba254274c35698dc5795758052d3"),
+        ("AAVMF/AAVMF_VARS.fd", "b3b855c5a80310168051164986855692d1bdb06e67619856177965cd87c6774f"),
+    ),
+    "x64": GuestInputs(
+        "x64", "amd64", "FreeBSD-15.1-RELEASE-amd64-BASIC-CLOUDINIT-ufs.qcow2",
+        "e4ca4db889f8559c9b9dfcacc70405c038476f4b6d41649b152d3809a2ed9e1f",
+        "a5289152ea5b9145cc89e58ab83186173e43b5ba1ed4e9358b8f357241476229",
+        "67e4c2d66593f6c5057672f59499c15ea1e68597868f699d9c382c899af05811",
+        "c6ac0b5ad948b3064d326a1392b148607edb34ea793ccd976c9e3bdef9fa7ee1",
+        "3415f873453d4c6b99daba0de328a30e0ce046fabe177938a9b09f742d87e761",
+        "ovmf_2025.02-8+deb13u1_all.deb",
+        ("OVMF/OVMF_CODE_4M.fd", "624e06de18b4fa535e90db7160d00d3d07d206422b89999bf1e27d920264e4e0"),
+        ("OVMF/OVMF_VARS_4M.fd", "5d2ac383371b408398accee7ec27c8c09ea5b74a0de0ceea6513388b15be5d1e"),
+    ),
+}
 
 
 def _write_json(path: Path, value: dict) -> None:
@@ -52,21 +92,21 @@ def _download_bounded(url: str, limit: int) -> bytes:
     return raw
 
 
-def _verified_catalog(scratch: Path) -> dict[str, list[dict]]:
+def _verified_catalog(scratch: Path, guest: GuestInputs) -> dict[str, list[dict]]:
     catalog = scratch / "packagesite.pkg"
-    download_verified(_REPOSITORY + catalog.name, catalog, _CATALOG_SHA)
+    download_verified(guest.repository + catalog.name, catalog, guest.catalog_sha)
     with tarfile.open(catalog, "r:*") as archive:
         key, signature, payload = (archive.extractfile(name).read(limit + 1) for name, limit in (
             ("packagesite.yaml.pub", 4096), ("packagesite.yaml.sig", 4096), ("packagesite.yaml", 96 * 1024**2),
         ))
     if (hashlib.sha256(key).hexdigest() != _TRUSTED_SIGNER
-            or hashlib.sha256(payload).hexdigest() != _CATALOG_PAYLOAD_SHA):
+            or hashlib.sha256(payload).hexdigest() != guest.catalog_payload_sha):
         raise RuntimeError("FreeBSD package catalog differs from the pinned signer or payload")
     key_path, signature_path = scratch / "catalog.pem", scratch / "catalog.sig"
     key_path.write_bytes(key)
     signature_path.write_bytes(signature)
     subprocess.run(["openssl", "dgst", "-sha256", "-verify", str(key_path), "-signature", str(signature_path)],
-                   input=_CATALOG_PAYLOAD_SHA.encode("ascii"), check=True, timeout=30)
+                   input=guest.catalog_payload_sha.encode("ascii"), check=True, timeout=30)
     records = {}
     for line in payload.splitlines():
         row = json.loads(line)
@@ -74,7 +114,7 @@ def _verified_catalog(scratch: Path) -> dict[str, list[dict]]:
     return records
 
 
-def _closure(catalog: dict[str, list[dict]]) -> list[dict]:
+def _closure(catalog: dict[str, list[dict]], guest: GuestInputs) -> list[dict]:
     """Resolve the signed package catalog to dependency-first roots and pinned versions."""
     done, visiting = {}, set()
 
@@ -91,7 +131,7 @@ def _closure(catalog: dict[str, list[dict]]) -> list[dict]:
             return
         if name in visiting:
             raise RuntimeError("The FreeBSD package catalog contains a dependency cycle")
-        if row["abi"] not in {"FreeBSD:15:aarch64", "FreeBSD:15:*"}:
+        if row["abi"] not in {guest.abi, "FreeBSD:15:*"}:
             raise RuntimeError(f"FreeBSD package has the wrong ABI: {name}")
         visiting.add(name)
         for dependency, required in row.get("deps", {}).items():
@@ -111,8 +151,8 @@ def _catalog_checksum(raw: bytes) -> str:
     return "2$" + "".join(alphabet[(value >> index) & 31] for index in range(0, 512, 5))
 
 
-def _write_closure(directory: Path, catalog: dict[str, dict]) -> None:
-    ordered = _closure(catalog)
+def _write_closure(directory: Path, catalog: dict[str, list[dict]], guest: GuestInputs) -> None:
+    ordered = _closure(catalog, guest)
     if (any(type(row["pkgsize"]) is not int or row["pkgsize"] <= 0 for row in ordered)
             or sum(row["pkgsize"] for row in ordered) > _SIZE or ordered[0]["name"] != "pkg"):
         raise RuntimeError("FreeBSD package closure violates its size limit or bootstrap order")
@@ -124,7 +164,7 @@ def _write_closure(directory: Path, catalog: dict[str, dict]) -> None:
         if (re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.+,~-]*\.pkg", name) is None
                 or re.fullmatch(r"All/Hashed/[a-zA-Z0-9_.+,~$-]+\.pkg", row["path"]) is None):
             raise RuntimeError("FreeBSD catalog contains an invalid package path")
-        url = _REPOSITORY + row["path"]
+        url = guest.repository + row["path"]
         raw = _download_bounded(url, row["pkgsize"])
         if len(raw) != row["pkgsize"] or _catalog_checksum(raw) != row["sum"]:
             raise RuntimeError(f"FreeBSD package differs from the signed catalog: {name}")
@@ -135,31 +175,32 @@ def _write_closure(directory: Path, catalog: dict[str, dict]) -> None:
         if row["name"] == "pkg":
             with tarfile.open(path, "r:*") as archive, archive.extractfile("/usr/local/sbin/pkg-static") as stream:
                 pkg_static = stream.read(16 * 1024**2 + 1)
-            if hashlib.sha256(pkg_static).hexdigest() != _PKG_STATIC_SHA:
+            if hashlib.sha256(pkg_static).hexdigest() != guest.pkg_static_sha:
                 raise RuntimeError("FreeBSD pkg-static differs from the independently verified tool")
             (directory / "pkg-static").write_bytes(pkg_static)
     _write_json(directory / "closure.json", {
-        "schema": "emulebb.freebsd-arm64-pkg-closure/1", "status": "passed", "abi": "FreeBSD:15:aarch64",
-        "source": _REPOSITORY, "catalogArchiveSha256": _CATALOG_SHA, "catalogPayloadSha256": _CATALOG_PAYLOAD_SHA,
+        "schema": f"emulebb.freebsd-{guest.architecture}-pkg-closure/1", "status": "passed", "abi": guest.abi,
+        "source": guest.repository, "catalogArchiveSha256": guest.catalog_sha, "catalogPayloadSha256": guest.catalog_payload_sha,
         "trustedSignerFingerprint": _TRUSTED_SIGNER, "rootPackages": list(_ROOTS), "installationOrder": entries,
     })
     (directory / "install-order.txt").write_text("".join(f"{row['file']}\n" for row in entries), encoding="ascii", newline="\n")
 
 
-def _boot_media(media: Path, scratch: Path) -> None:
-    compressed = scratch / (_IMAGE + ".xz")
-    download_verified(f"{_FTP}/{compressed.name}", compressed, _IMAGE_XZ_SHA)
+def _boot_media(media: Path, scratch: Path, guest: GuestInputs) -> None:
+    compressed = scratch / (guest.image + ".xz")
+    image_url = f"https://download.freebsd.org/releases/VM-IMAGES/15.1-RELEASE/{guest.cpu}/Latest/{compressed.name}"
+    download_verified(image_url, compressed, guest.image_xz_sha)
     with lzma.open(compressed) as stream, (media / "base.qcow2").open("xb") as target:
         shutil.copyfileobj(stream, target)
-    if sha256(media / "base.qcow2") != _IMAGE_SHA:
+    if sha256(media / "base.qcow2") != guest.image_sha:
         raise RuntimeError("FreeBSD boot image differs after decompression")
     firmware = scratch / "firmware.deb"
     # The retained release receipt pins both consumed blobs, independently of the Debian container metadata.
-    firmware.write_bytes(_download_bounded(_FIRMWARE_URL, 16 * 1024**2))
+    firmware.write_bytes(_download_bounded(_FIRMWARE_POOL + guest.firmware_package, 16 * 1024**2))
     extracted = scratch / "firmware"
     subprocess.run(["dpkg-deb", "--extract", str(firmware), str(extracted)], check=True, timeout=60)
-    for name, digest in (("AAVMF_CODE.fd", _FIRMWARE_SHA), ("AAVMF_VARS.fd", _FIRMWARE_VARS_SHA)):
-        path = (extracted / "usr/share/AAVMF" / name).resolve(strict=True)
+    for name, (member, digest) in (("firmware-code.fd", guest.firmware_code), ("firmware-vars.fd", guest.firmware_vars)):
+        path = (extracted / "usr/share" / member).resolve(strict=True)
         if not path.is_relative_to(extracted) or not path.is_file() or sha256(path) != digest:
             raise RuntimeError("FreeBSD replay firmware differs from the verified release inputs")
         shutil.copyfile(path, media / name)
@@ -173,8 +214,10 @@ def _checkout(path: Path, expected: str) -> None:
 
 
 def stage_diagnostic(*, stage: Path, rust: Path, builder: Path, harness: Path, tooling: Path, source_sha: str,
-                     builder_sha: str, harness_sha: str, tooling_sha: str, release_version: str, output: Path) -> None:
+                     builder_sha: str, harness_sha: str, tooling_sha: str, release_version: str, output: Path,
+                     architecture: str = "arm64") -> None:
     """Prepare fresh guest boot and CIDATA inputs under the configured output root."""
+    guest = GUEST_INPUTS[architecture]
     workspace, root = resolve_required_workspace_roots()
     output = _safe_path(root, output)
     stage = _safe_path(root, stage)
@@ -182,7 +225,7 @@ def stage_diagnostic(*, stage: Path, rust: Path, builder: Path, harness: Path, t
         _checkout(_safe_path(workspace, path), expected)
     selected = json.loads((stage / "stage.json").read_bytes())
     if (selected["schema"] != "emulebb.rust.freebsd-native-stage/1" or selected["sourceDirty"] is not False
-            or selected["platform"] != "freebsd-arm64" or selected["channel"] != "nightly"
+            or selected["platform"] != f"freebsd-{architecture}" or selected["channel"] != "nightly"
             or selected["version"] != release_version
             or any(selected["source"][repo]["commit"] != pin for repo, pin in (
                 ("emulebbRust", source_sha), ("emulebbBuild", builder_sha), ("emulebbTooling", tooling_sha),
@@ -193,14 +236,14 @@ def stage_diagnostic(*, stage: Path, rust: Path, builder: Path, harness: Path, t
         raise RuntimeError("FreeBSD diagnostic requires the selected Rust OpenAPI contract")
     if output.exists():
         raise RuntimeError("Select a fresh FreeBSD diagnostic output directory")
-    with TemporaryDirectory(prefix=".freebsd-arm64-diagnostic-", dir=output.parent) as temporary:
+    with TemporaryDirectory(prefix=f".freebsd-{architecture}-diagnostic-", dir=output.parent) as temporary:
         scratch = Path(temporary)
         pending = scratch / "ready"
         files, media = pending / "input", pending / "boot"
         files.mkdir(parents=True)
         media.mkdir()
-        _write_closure(files, _verified_catalog(scratch))
-        _boot_media(media, scratch)
+        _write_closure(files, _verified_catalog(scratch, guest), guest)
+        _boot_media(media, scratch, guest)
         shutil.copyfile(stage / "stage.json", files / "stage.json")
         shutil.copyfile(tooling / _OPENAPI, files / "contract.yaml")
         with tarfile.open(files / "native-stage.tar", "x:") as archive:
@@ -210,8 +253,8 @@ def stage_diagnostic(*, stage: Path, rust: Path, builder: Path, harness: Path, t
             subprocess.run(["git", "-C", str(repo), "archive", "--format=tar", f"--output={files / (name + '.tar')}", pin],
                            check=True, timeout=90)
         _write_json(files / "inputs.json", {
-            "schema": "emulebb.freebsd-arm64-native-runtime-inputs/1", "sourceSha": source_sha,
-            "builderSha": builder_sha, "harnessSha": harness_sha, "toolingSha": tooling_sha, "bootImageSha256": _IMAGE_SHA,
+            "schema": f"emulebb.freebsd-{architecture}-native-runtime-inputs/1", "sourceSha": source_sha,
+            "builderSha": builder_sha, "harnessSha": harness_sha, "toolingSha": tooling_sha, "bootImageSha256": guest.image_sha,
             **{key: selected[key] for key in ("version", "channel", "nativeFilename", "daemonSha256")},
             **{key: sha256(files / name) for name, key in {
                 "contract.yaml": "openApiSha256", "closure.json": "nativePackageClosureSha256", "harness.tar": "harnessArchiveSha256",
@@ -227,6 +270,7 @@ def stage_diagnostic(*, stage: Path, rust: Path, builder: Path, harness: Path, t
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--architecture", choices=GUEST_INPUTS, default="arm64")
     for name in ("stage", "rust", "builder", "harness", "tooling", "output"):
         parser.add_argument(f"--{name}", type=Path, required=True)
     for name in ("source-sha", "builder-sha", "harness-sha", "tooling-sha", "release-version"):

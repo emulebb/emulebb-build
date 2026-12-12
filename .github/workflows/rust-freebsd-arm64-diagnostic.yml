@@ -1,4 +1,4 @@
-name: Rust FreeBSD ARM64 native package diagnostic
+name: Rust FreeBSD native package diagnostic
 
 on:
   workflow_call:
@@ -6,6 +6,10 @@ on:
       source_sha:
         required: true
         type: string
+      architecture:
+        required: false
+        type: string
+        default: arm64
       harness_sha:
         required: true
         type: string
@@ -24,11 +28,12 @@ permissions:
 
 jobs:
   native-package:
-    name: Build and replay the exact FreeBSD ARM64 package
-    runs-on: ubuntu-24.04-arm
+    name: Build and replay the exact FreeBSD ${{ inputs.architecture }} package
+    runs-on: ${{ inputs.architecture == 'x64' && 'ubuntu-24.04' || 'ubuntu-24.04-arm' }}
     timeout-minutes: 100
     env:
       SOURCE_SHA: ${{ inputs.source_sha }}
+      FREEBSD_ARCHITECTURE: ${{ inputs.architecture }}
       HARNESS_SHA: ${{ inputs.harness_sha }}
       RELEASE_VERSION: ${{ inputs.release_version }}
       RELEASE_CHANNEL: nightly
@@ -52,8 +57,11 @@ jobs:
           test "$GITHUB_WORKFLOW_REF" = "emulebb/emulebb-build/.github/workflows/rust-distribution-candidates.yml@$GITHUB_REF"
           test "$RESOLVED_BUILDER" = "$GITHUB_SHA"
           [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ && "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ && "$HARNESS_SHA" =~ ^[0-9a-f]{40}$ ]]
-          test "$(uname -m)" = aarch64
-          output="$RUNNER_TEMP/freebsd-arm64-diagnostic"
+          case "$FREEBSD_ARCHITECTURE:$(uname -m)" in
+            arm64:aarch64|x64:x86_64) ;;
+            *) exit 1 ;;
+          esac
+          output="$RUNNER_TEMP/freebsd-$FREEBSD_ARCHITECTURE-diagnostic"
           mkdir "$output"
           printf 'EMULEBB_WORKSPACE_OUTPUT_ROOT=%s\n' "$output" >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -91,8 +99,8 @@ jobs:
         run: |
           set -euo pipefail
           python -m pip install PyYAML==6.0.4 click==8.4.1 pydantic==2.14.3
-          printf '%s\n' 'pycdlib==1.14.0 --hash=sha256:a905827335f0066af3fd416c5cf9b1f29dffaf4d0914b714555213d1809f38d4' > "$RUNNER_TEMP/freebsd-arm64-requirements.txt"
-          python -m pip install --require-hashes -r "$RUNNER_TEMP/freebsd-arm64-requirements.txt"
+          printf '%s\n' 'pycdlib==1.14.0 --hash=sha256:a905827335f0066af3fd416c5cf9b1f29dffaf4d0914b714555213d1809f38d4' > "$RUNNER_TEMP/freebsd-requirements.txt"
+          python -m pip install --require-hashes -r "$RUNNER_TEMP/freebsd-requirements.txt"
       - name: Select the release dependencies from the exact Rust checkout
         id: pins
         shell: python
@@ -143,11 +151,11 @@ jobs:
           set -euo pipefail
           root="$EMULEBB_WORKSPACE_OUTPUT_ROOT"
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          python -B -m emule_workspace package-rust-freebsd-port-ci --architecture arm64 --release-version "$RELEASE_VERSION" \
+          python -B -m emule_workspace package-rust-freebsd-port-ci --architecture "$FREEBSD_ARCHITECTURE" --release-version "$RELEASE_VERSION" \
             --expected-source-sha "$SOURCE_SHA" --artifact-dir "$root/portable"
-          archive="$root/portable/emulebb-rust-v$RELEASE_VERSION-freebsd-arm64.tar.zst"
+          archive="$root/portable/emulebb-rust-v$RELEASE_VERSION-freebsd-$FREEBSD_ARCHITECTURE.tar.zst"
           (cd "$root/portable" && sha256sum -c --strict SHA256SUMS)
-          python -B -m emule_workspace stage-rust-freebsd-native --architecture arm64 --release-version "$RELEASE_VERSION" \
+          python -B -m emule_workspace stage-rust-freebsd-native --architecture "$FREEBSD_ARCHITECTURE" --release-version "$RELEASE_VERSION" \
             --channel nightly --expected-source-sha "$SOURCE_SHA" --archive "$archive" \
             --archive-manifest-sha256 "$(sha256sum "$archive.manifest.json" | cut -d ' ' -f 1)" --stage-dir "$root/stage"
       - name: Verify the signed package closure and exact boot inputs
@@ -158,6 +166,7 @@ jobs:
           set -euo pipefail
           root="$EMULEBB_WORKSPACE_OUTPUT_ROOT"
           python -B -m emule_workspace.freebsd_arm64_diagnostic \
+            --architecture "$FREEBSD_ARCHITECTURE" \
             --stage "$root/stage" --rust "$EMULEBB_RUST_REPO" --builder "$PWD" \
             --harness "$GITHUB_WORKSPACE/harness" --tooling "$EMULEBB_TOOLING_REPO" \
             --source-sha "$SOURCE_SHA" --builder-sha "$GITHUB_SHA" --harness-sha "$HARNESS_SHA" --tooling-sha "$TOOLING_SHA" \
@@ -168,14 +177,14 @@ jobs:
           set -euo pipefail
           root="$EMULEBB_WORKSPACE_OUTPUT_ROOT"
           hash() { sha256sum "$1" | cut -d ' ' -f 1; }
-          python -B -m emule_test_harness.freebsd_arm64_replay_media --native --directory "$root/media/input" \
+          python -B -m emule_test_harness.freebsd_arm64_replay_media --native --architecture "$FREEBSD_ARCHITECTURE" --directory "$root/media/input" \
             --checksums "$root/media/SHA256SUMS" "$(hash "$root/media/SHA256SUMS")" \
             --runtime-inputs-sha256 "$(hash "$root/media/input/inputs.json")" \
             --output "$root/cidata.iso" --receipt "$root/media.json"
       - name: Retain unpublished stage and media evidence
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: freebsd-arm64-stage-${{ github.run_attempt }}
+          name: freebsd-${{ inputs.architecture }}-stage-${{ github.run_attempt }}
           path: |
             ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/portable/
             ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/stage/stage.json
@@ -184,11 +193,16 @@ jobs:
             ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/media.json
           if-no-files-found: error
           retention-days: 7
-      - name: Install tools for ARM64 software emulation
+      - name: Install tools for FreeBSD guest emulation
         if: ${{ !inputs.prepare_only }}
         run: |
           set -euo pipefail
-          sudo apt-get install --yes --no-install-recommends qemu-system-arm qemu-utils
+          case "$FREEBSD_ARCHITECTURE" in
+            arm64) qemu_package=qemu-system-arm ;;
+            x64) qemu_package=qemu-system-x86 ;;
+            *) exit 1 ;;
+          esac
+          sudo apt-get install --yes --no-install-recommends "$qemu_package" qemu-utils
       - name: Install, smoke and remove the package in the offline guest
         if: ${{ !inputs.prepare_only }}
         working-directory: harness
@@ -197,14 +211,14 @@ jobs:
           root="$EMULEBB_WORKSPACE_OUTPUT_ROOT"
           boot="$root/media/boot"
           hash() { sha256sum "$1" | cut -d ' ' -f 1; }
-          qemu="$(command -v qemu-system-aarch64)"
+          qemu="$(command -v "qemu-system-$(uname -m)")"
           qemu_img="$(command -v qemu-img)"
-          python -B -m emule_test_harness.portable_guest_replay freebsd-arm64-native \
+          python -B -m emule_test_harness.portable_guest_replay "freebsd-$FREEBSD_ARCHITECTURE-native" \
             --freebsd-accelerator tcg \
             --native-media-receipt "$root/media.json" "$(hash "$root/media.json")" \
             --iso "$root/cidata.iso" "$(hash "$root/cidata.iso")" --base "$boot/base.qcow2" "$(hash "$boot/base.qcow2")" \
-            --firmware "$boot/AAVMF_CODE.fd" "$(hash "$boot/AAVMF_CODE.fd")" \
-            --firmware-vars "$boot/AAVMF_VARS.fd" "$(hash "$boot/AAVMF_VARS.fd")" \
+            --firmware "$boot/firmware-code.fd" "$(hash "$boot/firmware-code.fd")" \
+            --firmware-vars "$boot/firmware-vars.fd" "$(hash "$boot/firmware-vars.fd")" \
             --qemu "$qemu" "$(hash "$qemu")" --qemu-img "$qemu_img" "$(hash "$qemu_img")" \
             --work-dir "$root/guest-work" --output-dir "$root/replay"
       - name: Independently admit the cold package readback
@@ -225,7 +239,7 @@ jobs:
         if: ${{ !inputs.prepare_only && success() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: freebsd-arm64-native-${{ github.run_attempt }}
+          name: freebsd-${{ inputs.architecture }}-native-${{ github.run_attempt }}
           path: |
             ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/native/
             ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/replay/guest-packaging.json
@@ -237,7 +251,7 @@ jobs:
         if: ${{ !inputs.prepare_only && failure() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: freebsd-arm64-failure-${{ github.run_attempt }}
+          name: freebsd-${{ inputs.architecture }}-failure-${{ github.run_attempt }}
           path: |
             ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/replay/runtime-exit.json
           if-no-files-found: ignore
