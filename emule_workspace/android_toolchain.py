@@ -589,6 +589,9 @@ def _guest_failure_details(directory: Path, *, apk_case_names: frozenset[str] = 
     phases.update("apk-rollback-" + stage for stage in (
         "guest", "adb-root", "install", "private-data", "save", "remove", "load", "readback", "cleanup",
     ))
+    phases.update("apk-upgrade-" + stage for stage in (
+        "guest", "adb-root", "baseline", "profile", "partial", "save", "install", "backup", "load", "resume", "cleanup",
+    ))
     properties = {"sdk", "codename", "abis64", "qemu", "machine", "pageSize"}
     phase = guest.get("phase")
     value = {"phase": phase if isinstance(phase, str) and phase in phases else "unknown"}
@@ -873,10 +876,12 @@ def probe_emulator_guest(layout, *, image: str, wsl_distro: str = "Ubuntu", tls_
     older_basic = universal_api28 and image in {f"apk{api}" for api in OLDER_APIS}
     apk_role = image in APK_IMAGES or older_basic
     has_apk = apk_payload is not None or local_apk_payload is not None
-    apk_scope = "apk-basic" if older_basic else "apk-lifecycle"
+    upgrade_baseline = apk_payload.get("upgradeBaseline") if apk_payload is not None else None
+    apk_scope = "apk-profile-upgrade" if upgrade_baseline is not None else "apk-basic" if older_basic else "apk-lifecycle"
     if (image not in {"min", "current", *APK_IMAGES} and not older_basic
             or tls_startup and (has_apk or apk_role) or has_apk and not apk_role
-            or apk_payload is not None and local_apk_payload is not None):
+            or apk_payload is not None and local_apk_payload is not None
+            or upgrade_baseline is not None and (image != "apk34" or not universal_api28 or "diagnosticReplay" in apk_payload)):
         raise ValueError("Select one native or APK guest qualification mode")
     inputs = emulator_subset(emulator_inputs(), (image,))
     workspace, output = resolve_required_workspace_roots()
@@ -1006,6 +1011,8 @@ def probe_emulator_guest(layout, *, image: str, wsl_distro: str = "Ubuntu", tls_
         if apk_payload is not None and "diagnosticReplay" in apk_payload:
             value.update(scope="apk-diagnostic-replay", applicationQualification="not-run", publicationEligible=False,
                 diagnosticReplay=apk_payload["diagnosticReplay"])
+        if upgrade_baseline is not None:
+            value["baseline"] = {key: item for key, item in upgrade_baseline.items() if key != "payload"}
     rollback_preflight = value.get("diagnosticReplay", {}).get("apk34RollbackPreflight") is True
     try:
         if _guest_sources(layout) != source:
@@ -1029,6 +1036,8 @@ def probe_emulator_guest(layout, *, image: str, wsl_distro: str = "Ubuntu", tls_
                   if tls_startup else []),
                 *(["--mount", f"type=bind,source={docker.path(apk_inputs['payload'])},target=/apk-payload,readonly"]
                   if has_apk else []),
+                *(["--mount", f"type=bind,source={docker.path(upgrade_baseline['payload'])},target=/apk-baseline,readonly"]
+                  if upgrade_baseline is not None else []),
                 *(["--mount", f"type=bind,source={docker.path(apk_inputs['peer'])},target=/apk-peer-payload,readonly",
                    "--mount", f"type=bind,source={docker.path(rust_root)},target=/rust-source,readonly",
                    "--env", "EMULEBB_RUST_REPO=/rust-source",
@@ -1047,6 +1056,9 @@ def probe_emulator_guest(layout, *, image: str, wsl_distro: str = "Ubuntu", tls_
                 *(["--exercise-apk36-recovery"] if apk_payload is not None
                   and apk_payload.get("diagnosticReplay", {}).get("exerciseApk36Recovery") is True else []),
                 *(["--apk34-rollback-preflight"] if rollback_preflight else []),
+                *(["--upgrade-baseline-source-sha", upgrade_baseline["sourceSha"],
+                   "--upgrade-baseline-manifest-sha256", upgrade_baseline["manifestSha256"],
+                   "--upgrade-baseline-manifest-name", upgrade_baseline["manifestName"]] if upgrade_baseline is not None else []),
                 *(["--apk-peer-manifest-sha256", apk_inputs["peerManifestSha256"], "--apk-rust-source", "/rust-source",
                    "--apk-soak-seconds", str(apk_inputs["soakSeconds"])] if has_apk and not older_basic else [])],
                 directory / "container.log", timeout=(1800 + apk_inputs["soakSeconds"]) if has_apk else 900 if tls_startup else 480)
@@ -1088,7 +1100,16 @@ def probe_emulator_guest(layout, *, image: str, wsl_distro: str = "Ubuntu", tls_
             from .android_apk_qualification import admitted_apk
             from .release import _assert_emulebb_rust_package_provenance
             value.update(status="passed", guest=expected, kvm=True, apk=guest.get("apk"))
-            if "diagnosticReplay" in apk_payload:
+            if upgrade_baseline is not None:
+                from .android_apk_qualification import profile_upgrade_baseline, validate_profile_upgrade
+
+                proof = (guest.get("apk") or {}).get("profileUpgrade")
+                validate_profile_upgrade(proof, metadata)
+                if profile_upgrade_baseline(output, signer_sha256, payload=upgrade_baseline["payload"]) != upgrade_baseline:
+                    raise RuntimeError("Android profile baseline changed during qualification")
+                value.pop("apk")
+                value["profileUpgrade"] = proof
+            elif "diagnosticReplay" in apk_payload:
                 # WHY: new executor diagnostics may replay old verified bytes,
                 # but their different run/provider authority cannot qualify a
                 # release. Run every unchanged runtime gate without relabeling

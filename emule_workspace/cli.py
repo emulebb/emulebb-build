@@ -863,6 +863,7 @@ def _apk_evidence_output(path, destination, name):
 @click.option("--peer-artifacts", type=click.Path(path_type=Path, exists=True, file_okay=False))
 @click.option("--peer-build-ref")
 @click.option("--soak-seconds", default=0, show_default=True, type=click.IntRange(0, 7 * 86400))
+@click.option("--profile-upgrade", is_flag=True, help="Exercise a signed upgrade from the published schema-147 APK.")
 @_apk_evidence_options
 def qualify_rust_android_apk_ci(**values) -> None:
     """Qualify one exact signed APK on one pinned API through the existing guest owner."""
@@ -870,7 +871,8 @@ def qualify_rust_android_apk_ci(**values) -> None:
     options, layout = _apk_evidence_layout()
     def probe(**kwargs):
         report = qualify(kwargs["layout"], **_apk_evidence_arguments(values), image=values["image"],
-            peer_artifacts=values["peer_artifacts"], peer_build_ref=values["peer_build_ref"], soak_seconds=values["soak_seconds"])
+            peer_artifacts=values["peer_artifacts"], peer_build_ref=values["peer_build_ref"],
+            soak_seconds=values["soak_seconds"], profile_upgrade=values["profile_upgrade"])
         _apk_evidence_output(report, values["github_output"], "qualification_path")
     _locked("qualify-rust-android-apk-ci", probe)(workspace_options=options, layout=layout)
 

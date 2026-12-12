@@ -312,6 +312,11 @@ def check_workflow(workflow: dict, *, require_apk_admission: bool = False,
     call_inputs = ((events.get("workflow_call") or {}).get("inputs") or {})
     dispatch_inputs = ((events.get("workflow_dispatch") or {}).get("inputs") or {})
     stable_on_main = "publish_stable" in dispatch_inputs
+    profile_upgrade_job = "android-apk-profile-upgrade"
+    if profile_upgrade_job in jobs or "android_profile_upgrade" in dispatch_inputs:
+        checkouts = {**checkouts, profile_upgrade_job: checkouts["android-apk-qualification"]}
+        dependencies = {**dependencies, profile_upgrade_job: dependencies["android-apk-qualification"],
+                        "assemble-candidate": dependencies["assemble-candidate"] | {profile_upgrade_job}}
     native_nas_job = "native-nas-package"
     if native_nas_job in jobs or "native_nas_packages" in dispatch_inputs:
         checkouts = {**checkouts, native_nas_job: {".ci/nas-builder": VALIDATOR}}
