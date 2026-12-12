@@ -217,6 +217,7 @@ jobs:
             --lane netbsd-x64 --version "$BASELINE_VERSION" --source-sha "$BASELINE_SOURCE" \
             --builder-sha "$BUILDER_SHA" --harness-sha "$HARNESS_SHA"
       - name: Install and run the pinned compiler on the isolated native guest
+        id: native-guest
         working-directory: harness
         run: |
           set -euo pipefail
@@ -244,11 +245,34 @@ jobs:
             fi
             deadline=6000
           fi
-          python -B -m emule_test_harness.netbsd_guest_boot --architecture "$NETBSD_ARCH" --accelerator "$accelerator" \
-            --qemu "$qemu" "$(hash "$qemu")" --qemu-img "$image" "$(hash "$image")" "${firmware[@]}" \
-            --media "$root/media.json" "$(hash "$root/media.json")" --report-dir "$root/native" \
-            --deadline-seconds "$deadline" --rust-input-dir "$root/rust" \
-            --pkgsrc "$root/pkgsrc/toolchain.json" "$(hash "$root/pkgsrc/toolchain.json")" "${source_inputs[@]}"
+          run_native() {
+            python -B -m emule_test_harness.netbsd_guest_boot --architecture "$NETBSD_ARCH" --accelerator "$1" \
+              --qemu "$qemu" "$(hash "$qemu")" --qemu-img "$image" "$(hash "$image")" "${firmware[@]}" \
+              --media "$root/media.json" "$(hash "$root/media.json")" --report-dir "$root/native" \
+              --deadline-seconds "$deadline" --rust-input-dir "$root/rust" \
+              --pkgsrc "$root/pkgsrc/toolchain.json" "$(hash "$root/pkgsrc/toolchain.json")" "${source_inputs[@]}"
+          }
+          if run_native "$accelerator"; then
+            exit 0
+          fi
+          # The harness writes a failure receipt only after shutdown, scratch cleanup and lease release.
+          if [[ "$accelerator" != kvm ]] || ! jq -e '
+            .status == "failed" and .nativeRoot == false and
+            .serialSha256 == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          ' "$root/native/failure.json" >/dev/null; then
+            exit 1
+          fi
+          mv -- "$root/native" "$root/native-kvm"
+          printf 'kvm_no_serial=true\n' >> "$GITHUB_OUTPUT"
+          run_native tcg
+      - name: Retain the KVM boot failure before the software-emulated retry
+        if: ${{ !cancelled() && steps.native-guest.outputs.kvm_no_serial == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: netbsd-${{ inputs.architecture }}-kvm-no-serial-${{ github.run_attempt }}
+          path: ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/native-kvm/failure.json
+          if-no-files-found: error
+          retention-days: 7
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: netbsd-${{ inputs.architecture }}-native-toolchain-${{ github.run_attempt }}
