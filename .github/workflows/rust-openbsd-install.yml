@@ -2,6 +2,18 @@ name: OpenBSD guest provisioning
 on:
   workflow_call:
     inputs:
+      schema147_baseline:
+        type: boolean
+        default: false
+      baseline_artifact_id:
+        type: string
+        default: ''
+      baseline_source_sha:
+        type: string
+        default: ''
+      baseline_version:
+        type: string
+        default: ''
       builder_sha:
         description: Exact Builder revision for a same-run Rust release qualification
         type: string
@@ -26,6 +38,7 @@ on:
         value: ${{ jobs.install.outputs.package_artifact_id }}
 permissions:
   contents: read
+  actions: read
 jobs:
   install:
     name: Install OpenBSD 8.0 and boot its ${{ inputs.architecture }} disk
@@ -47,6 +60,10 @@ jobs:
         env:
           REQUESTED_BUILDER: ${{ inputs.builder_sha }}
           RESOLVED_BUILDER: ${{ fromJSON(toJSON(job)).workflow_sha }}
+          BASELINE_BUILD: ${{ inputs.schema147_baseline }}
+          BASELINE_ID: ${{ inputs.baseline_artifact_id }}
+          BASELINE_SOURCE: ${{ inputs.baseline_source_sha }}
+          BASELINE_VERSION: ${{ inputs.baseline_version }}
         run: |
           set -euo pipefail
           test "$GITHUB_EVENT_NAME" = workflow_dispatch
@@ -54,15 +71,21 @@ jobs:
           [[ "$BUILDER_SHA" =~ ^[0-9a-f]{40}$ ]]
           test "$BUILDER_SHA" = "$RESOLVED_BUILDER"
           if [[ -z "$REQUESTED_BUILDER" ]]; then
-            test "$GITHUB_WORKFLOW_REF" = "emulebb/emulebb-build/.github/workflows/rust-distribution-candidates.yml@$GITHUB_REF"
+            case "$GITHUB_WORKFLOW_REF" in
+              "emulebb/emulebb-build/.github/workflows/rust-distribution-candidates.yml@$GITHUB_REF" | \
+              "emulebb/emulebb-build/.github/workflows/rust-bsd-upgrade-diagnostic.yml@$GITHUB_REF") ;;
+              *) exit 1 ;;
+            esac
             test "$GITHUB_REF" != refs/heads/main
             test "$RELEASE_CHANNEL" = nightly
           else
             test "$GITHUB_WORKFLOW_REF" = "emulebb/emulebb-rust/.github/workflows/release.yml@$GITHUB_REF"
             test "$GITHUB_REF" = refs/heads/main
-            test "$SOURCE_SHA" = "$GITHUB_SHA"
-            test "$RELEASE_CHANNEL" = stable
-            [[ "$RELEASE_VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+            if [[ "$BASELINE_BUILD" == false ]]; then
+              test "$SOURCE_SHA" = "$GITHUB_SHA"
+              test "$RELEASE_CHANNEL" = stable
+              [[ "$RELEASE_VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+            fi
           fi
           case "$OPENBSD_ARCH" in
             x64|arm64) ;;
@@ -70,6 +93,22 @@ jobs:
           esac
           harness_sha="${HARNESS_SELECTION#"$OPENBSD_ARCH:"}"
           [[ "$harness_sha" =~ ^[0-9a-f]{40}$ ]]
+          if [[ "$BASELINE_BUILD" == true || -n "$BASELINE_ID" ]]; then
+            test "$OPENBSD_ARCH" = x64
+            test -n "$SOURCE_SHA"
+            [[ "$BASELINE_SOURCE" =~ ^[0-9a-f]{40}$ ]]
+            [[ "$BASELINE_VERSION" =~ ^0\.1\.0-beta\.2\.nightly\.[0-9]{8}\.g[0-9a-f]{8}$ ]]
+            [[ "$BASELINE_VERSION" == *".g${BASELINE_SOURCE:0:8}" ]]
+            if [[ "$BASELINE_BUILD" == true ]]; then
+              test -z "$BASELINE_ID"
+              test "$SOURCE_SHA:$RELEASE_VERSION:$RELEASE_CHANNEL" = "$BASELINE_SOURCE:$BASELINE_VERSION:nightly"
+            else
+              [[ "$BASELINE_ID" =~ ^[1-9][0-9]*$ ]]
+              test "$SOURCE_SHA" != "$BASELINE_SOURCE"
+            fi
+          elif [[ "$RELEASE_CHANNEL" == stable && "$OPENBSD_ARCH" == x64 ]]; then
+            exit 1
+          fi
           if [[ "$RELEASE_CHANNEL" = nightly && -n "$SOURCE_SHA" ]]; then
             [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
             [[ "$RELEASE_VERSION" =~ ^0\.1\.0-beta\.2\.nightly\.[0-9]{8}\.g[0-9a-f]{8}$ ]]
@@ -131,6 +170,26 @@ jobs:
           source_sha: ${{ inputs.source_sha }}
           release_version: ${{ inputs.release_version }}
           release_channel: ${{ inputs.release_channel }}
+          schema147_baseline: ${{ inputs.schema147_baseline }}
+      - name: Download the exact earlier native package from this run
+        if: inputs.baseline_artifact_id != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ inputs.baseline_artifact_id }}
+          path: ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/baseline-download
+      - name: Verify and stage the earlier x64 package for native upgrade
+        if: inputs.baseline_artifact_id != ''
+        working-directory: builder
+        env:
+          BASELINE_SOURCE: ${{ inputs.baseline_source_sha }}
+          BASELINE_VERSION: ${{ inputs.baseline_version }}
+        run: |
+          set -euo pipefail
+          root="$EMULEBB_WORKSPACE_OUTPUT_ROOT"
+          python -B -m emule_workspace.bsd_candidate \
+            --download "$root/baseline-download" --destination "$root/upgrade" \
+            --lane openbsd-x64 --version "$BASELINE_VERSION" --source-sha "$BASELINE_SOURCE" \
+            --builder-sha "$BUILDER_SHA" --harness-sha "$HARNESS_SHA"
       - name: Install from the verified ISO and run the native compiler in an isolated overlay
         id: guest
         working-directory: harness
@@ -155,6 +214,9 @@ jobs:
             source_inputs+=(--builder "$root/builder.tar" "$(hash "$root/builder.tar")")
             source_inputs+=(--source-bundle "$root/source/source-bundle.tar.gz" "$(hash "$root/source/source-bundle.tar.gz")")
             source_inputs+=(--source-manifest "$root/source/source-bundle.json" "$(hash "$root/source/source-bundle.json")")
+            if [[ -f "$root/upgrade/upgrade-baseline.json" ]]; then
+              source_inputs+=(--upgrade-inputs "$root/upgrade/upgrade-baseline.json" "$(hash "$root/upgrade/upgrade-baseline.json")")
+            fi
             deadline=6000
             disk_capacity=64
           fi
@@ -209,6 +271,11 @@ jobs:
           path: ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/*/failure.json
           if-no-files-found: ignore
           retention-days: 7
+      - name: Retain the independently selected baseline source
+        if: inputs.schema147_baseline
+        run: |
+          set -euo pipefail
+          git -C rust archive --format=tar --output="$EMULEBB_WORKSPACE_OUTPUT_ROOT/first-boot/upgrade-rust.tar" "$SOURCE_SHA"
       - name: Bind the returned package proof to this hosted producer
         if: ${{ inputs.source_sha != '' && success() }}
         run: |
@@ -232,6 +299,8 @@ jobs:
             ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/first-boot/emulebb-rust-v*-openbsd-${{ inputs.architecture }}.tgz.manifest.json
             ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/first-boot/native-build.json
             ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/first-boot/native-runtime.json
+            ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/first-boot/native-upgrade.json
+            ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/first-boot/upgrade-rust.tar
             ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/first-boot/validation.json
             ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/first-boot/bsd-run.json
           if-no-files-found: error

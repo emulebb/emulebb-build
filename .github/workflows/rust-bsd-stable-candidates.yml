@@ -69,7 +69,19 @@ jobs:
       architecture: arm64
       prepare_only: false
       exclusive: true
+  openbsd-x64-baseline:
+    uses: ./.github/workflows/rust-openbsd-install.yml
+    with:
+      builder_sha: ${{ inputs.builder_sha }}
+      harness_sha: ${{ inputs.harness_sha }}
+      source_sha: cdbee7b8369fdf6ad08ebc4c2c2c04c272cc639c
+      release_version: 0.1.0-beta.2.nightly.20261212.gcdbee7b8
+      architecture: x64
+      schema147_baseline: true
+      baseline_source_sha: cdbee7b8369fdf6ad08ebc4c2c2c04c272cc639c
+      baseline_version: 0.1.0-beta.2.nightly.20261212.gcdbee7b8
   openbsd-x64:
+    needs: openbsd-x64-baseline
     uses: ./.github/workflows/rust-openbsd-install.yml
     with:
       builder_sha: ${{ inputs.builder_sha }}
@@ -78,6 +90,9 @@ jobs:
       release_version: ${{ inputs.release_version }}
       release_channel: stable
       architecture: x64
+      baseline_artifact_id: ${{ needs.openbsd-x64-baseline.outputs.package_artifact_id }}
+      baseline_source_sha: cdbee7b8369fdf6ad08ebc4c2c2c04c272cc639c
+      baseline_version: 0.1.0-beta.2.nightly.20261212.gcdbee7b8
   openbsd-arm64:
     uses: ./.github/workflows/rust-openbsd-install.yml
     with:
@@ -87,7 +102,19 @@ jobs:
       release_version: ${{ inputs.release_version }}
       release_channel: stable
       architecture: arm64
+  netbsd-x64-baseline:
+    uses: ./.github/workflows/rust-netbsd-toolchain.yml
+    with:
+      builder_sha: ${{ inputs.builder_sha }}
+      harness_sha: ${{ inputs.harness_sha }}
+      source_sha: cdbee7b8369fdf6ad08ebc4c2c2c04c272cc639c
+      release_version: 0.1.0-beta.2.nightly.20261212.gcdbee7b8
+      architecture: x64
+      schema147_baseline: true
+      baseline_source_sha: cdbee7b8369fdf6ad08ebc4c2c2c04c272cc639c
+      baseline_version: 0.1.0-beta.2.nightly.20261212.gcdbee7b8
   netbsd-x64:
+    needs: netbsd-x64-baseline
     uses: ./.github/workflows/rust-netbsd-toolchain.yml
     with:
       builder_sha: ${{ inputs.builder_sha }}
@@ -96,6 +123,9 @@ jobs:
       release_version: ${{ inputs.release_version }}
       release_channel: stable
       architecture: x64
+      baseline_artifact_id: ${{ needs.netbsd-x64-baseline.outputs.package_artifact_id }}
+      baseline_source_sha: cdbee7b8369fdf6ad08ebc4c2c2c04c272cc639c
+      baseline_version: 0.1.0-beta.2.nightly.20261212.gcdbee7b8
   netbsd-arm64:
     uses: ./.github/workflows/rust-netbsd-toolchain.yml
     with:
@@ -105,7 +135,18 @@ jobs:
       release_version: ${{ inputs.release_version }}
       release_channel: stable
       architecture: arm64
+  dragonfly-x64-baseline:
+    uses: ./.github/workflows/rust-dragonfly-toolchain.yml
+    with:
+      builder_sha: ${{ inputs.builder_sha }}
+      harness_sha: ${{ inputs.harness_sha }}
+      source_sha: cdbee7b8369fdf6ad08ebc4c2c2c04c272cc639c
+      release_version: 0.1.0-beta.2.nightly.20261212.gcdbee7b8
+      schema147_baseline: true
+      baseline_source_sha: cdbee7b8369fdf6ad08ebc4c2c2c04c272cc639c
+      baseline_version: 0.1.0-beta.2.nightly.20261212.gcdbee7b8
   dragonfly-x64:
+    needs: dragonfly-x64-baseline
     uses: ./.github/workflows/rust-dragonfly-toolchain.yml
     with:
       builder_sha: ${{ inputs.builder_sha }}
@@ -113,3 +154,6 @@ jobs:
       source_sha: ${{ inputs.source_sha }}
       release_version: ${{ inputs.release_version }}
       release_channel: stable
+      baseline_artifact_id: ${{ needs.dragonfly-x64-baseline.outputs.package_artifact_id }}
+      baseline_source_sha: cdbee7b8369fdf6ad08ebc4c2c2c04c272cc639c
+      baseline_version: 0.1.0-beta.2.nightly.20261212.gcdbee7b8

@@ -1,13 +1,17 @@
-"""Read back an exact BSD native package and its same-run guest evidence."""
+"""Read back exact BSD native packages and their same-run guest evidence."""
 
-from pathlib import Path
+import argparse
 import json
+from pathlib import Path
 import re
 import shutil
+import tarfile
+from tempfile import TemporaryDirectory
 
 from .image_security import _material_commits
+from .portable_upgrade_candidate import verify_profile_upgrade
 from .release_candidate import CandidateContext, _fields, _hosted, _inventory, _object, _read, _record, _regular_artifact, _same, _sha256
-from .release_support import HASH, _write_sha256sums
+from .release_support import HASH, _emulebb_rust_artifact_origin, _safe_path, _write_sha256sums
 
 
 # FreeBSD records kernel names, OpenBSD records uname -m, and NetBSD records its input CPU lane.
@@ -26,6 +30,8 @@ _BOOT_SCHEMAS = {
     "dragonfly": ("emulebb.dragonfly.installer-boot/1", "installerSha256"),
 }
 _UPGRADE_LANES = {"openbsd-x64", "netbsd-x64", "dragonfly-x64"}
+_SCHEMA147_SOURCE = "cdbee7b8369fdf6ad08ebc4c2c2c04c272cc639c"
+_SCHEMA147_VERSION = "0.1.0-beta.2.nightly.20261212.gcdbee7b8"
 
 
 def _digest(value: object, label: str) -> str:
@@ -65,9 +71,13 @@ def _freebsd_guest(root: Path, lane: str, context: CandidateContext, manifest: d
         upgrade = _object(smoke.get("nativeUpgrade"), f"{lane} upgrade")
         _fields(upgrade, {**identity, "status": "passed", "schema": "emulebb.freebsd.native-profile-upgrade/1",
                           "candidatePackageSha256": manifest["sha256"], "packageManager": "pkg"}, lane)
-        _fields(_object(upgrade.get("upgrade"), lane),
-                {"sameProfile": True, "backupBeforeMigration": True, "manualRestore": True,
-                 "bootstrapBytesPreserved": True, "savedOverridesPreserved": True}, lane)
+        witness = _object(upgrade.get("upgrade"), lane)
+        earlier = _object(witness.get("baseline"), lane)
+        verify_profile_upgrade(
+            witness, lane, baseline_source="808e0c0191e73ca32bcb9abedbdd37c747152968",
+            baseline_version="0.1.0-beta.2.nightly.20261210.g808e0c01",
+            baseline_digest=_digest(earlier.get("assetSha256"), "earlier native FreeBSD package"),
+        )
     return {"osVersion": package["osVersion"], "serialSha256": _digest(cold.get("serialSha256"), "guest serial"),
             "guestProofSha256": _sha256(smoke_path), "guestExitSha256": _sha256(cold_path)}
 
@@ -111,9 +121,11 @@ def _source_built_guest(root: Path, family: str, lane: str, context: CandidateCo
         _fields(upgrade, {"schema": "emulebb.rust.bsd-native-profile-upgrade/1", "platform": lane,
                           "status": "passed", "sourceSha": context.source["emulebbRust"],
                           "candidatePackageSha256": manifest["sha256"]}, lane)
-        _fields(_object(upgrade.get("upgrade"), lane),
-                {"sameProfile": True, "backupBeforeMigration": True, "manualRestore": True,
-                 "bootstrapBytesPreserved": True, "savedOverridesPreserved": True}, lane)
+        witness = _object(upgrade.get("upgrade"), lane)
+        earlier = _object(witness.get("baseline"), lane)
+        verify_profile_upgrade(witness, lane, baseline_source=_SCHEMA147_SOURCE,
+                               baseline_version=_SCHEMA147_VERSION,
+                               baseline_digest=_digest(earlier.get("assetSha256"), "earlier native BSD package"))
         evidence["upgradeSha256"] = upgrade_digest
     return evidence
 
@@ -216,3 +228,80 @@ def verify_native_bsd(root: Path, context: CandidateContext, *, required: bool =
                            "sha256": row["asset"]["sha256"], "sourceDirty": False}, lane)
         _same(_material_commits(manifest.get("source")), context.materials, lane)
     return seal, names
+
+
+def stage_upgrade_baseline(download: Path, destination: Path, *, lane: str, version: str,
+                           source_sha: str, builder_sha: str, harness_sha: str) -> Path:
+    """Seal a same-run exact earlier native package and its schema-147 source into guest inputs."""
+    if ((source_sha, version) != (_SCHEMA147_SOURCE, _SCHEMA147_VERSION)
+            or lane not in _UPGRADE_LANES or download.is_symlink() or not download.is_dir()):
+        raise RuntimeError("Select a real x64 native BSD baseline artifact directory")
+    if destination.exists() or destination.is_symlink():
+        raise RuntimeError("Select a fresh BSD baseline staging directory")
+    origin = _emulebb_rust_artifact_origin()
+    if origin["origin"] != "github-actions":
+        raise RuntimeError("BSD upgrade baseline staging requires the authorized hosted workflow")
+    _, _, _, suffix = _LANES[lane]
+    package_name = f"emulebb-rust-v{version}-{lane}.{suffix}"
+    manifest = _read(_regular_artifact(download, package_name + ".manifest.json"))
+    materials = _material_commits(manifest.get("source"))
+    _fields(materials, {"emulebbRust": source_sha, "emulebbBuild": builder_sha}, lane)
+    context = CandidateContext(version, "nightly", {**materials, "emulebbBuildTests": harness_sha}, origin["workflow"])
+    package, _, _ = read_bsd_candidate(download, lane, context)
+    build = _read(_regular_artifact(download, "native-build.json"))
+    daemon = _object(_object(build.get("files"), lane).get("emulebb-rust"), lane)
+    source = _regular_artifact(download, "upgrade-rust.tar")
+    if not 0 < source.stat().st_size <= 512 * 1024**2 or not 0 < package.stat().st_size <= 128 * 1024**2:
+        raise RuntimeError("BSD upgrade baseline exceeds the guest input sizes")
+    source_digest = _sha256(source)
+    with tarfile.open(source, "r:") as archive:
+        if archive.pax_headers.get("comment") != source_sha:
+            raise RuntimeError("BSD upgrade baseline source archive belongs to a different revision")
+        schema = archive.getmember("crates/emulebb-metadata/src/schema.rs")
+        if (not schema.isfile() or not 0 < schema.size <= 1024**2
+                or not re.search(rb"(?m)^pub const SCHEMA_VERSION: i64 = 147;$", archive.extractfile(schema).read())):
+            raise RuntimeError("BSD upgrade baseline does not preserve schema 147")
+    native_version = manifest.get("pkgVersion")
+    if not isinstance(native_version, str) or re.fullmatch(r"[0-9][0-9A-Za-z.]*", native_version) is None:
+        raise RuntimeError("BSD upgrade baseline package manager version is invalid")
+    native_name = f"emulebb-rust-{native_version}.{suffix}"
+    with TemporaryDirectory(prefix=".bsd-upgrade-baseline-", dir=destination.parent) as temporary:
+        staged = Path(temporary) / "ready"
+        staged.mkdir()
+        shutil.copyfile(source, staged / source.name)
+        shutil.copyfile(package, staged / native_name)
+        if _sha256(staged / native_name) != manifest["sha256"] or _sha256(staged / source.name) != source_digest:
+            raise RuntimeError("BSD baseline package changed while staging")
+        receipt = {
+            "schema": "emulebb.rust.bsd-native-upgrade-baseline/1", "platform": lane,
+            "profileSchema": 147, "sourceSha": source_sha, "version": version, "file": native_name,
+            "pkgVersion": native_version, "packageSha256": manifest["sha256"],
+            "sourceArchiveSha256": source_digest,
+            "daemonSha256": _digest(daemon.get("sha256"), "earlier daemon"),
+        }
+        (staged / "upgrade-baseline.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+        staged.rename(destination)
+    return destination / "upgrade-baseline.json"
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--download", type=Path, required=True)
+    parser.add_argument("--destination", type=Path, required=True)
+    parser.add_argument("--lane", choices=sorted(_UPGRADE_LANES), required=True)
+    for name in ("version", "source-sha", "builder-sha", "harness-sha"):
+        parser.add_argument(f"--{name}", required=True)
+    args = parser.parse_args()
+    try:
+        from .config import resolve_required_workspace_roots
+
+        _, root = resolve_required_workspace_roots()
+        args.download = _safe_path(root, args.download)
+        args.destination = _safe_path(root, args.destination)
+        print(stage_upgrade_baseline(**vars(args)))
+    except (OSError, RuntimeError, ValueError, KeyError, tarfile.TarError) as error:
+        parser.error(str(error))
+
+
+if __name__ == "__main__":
+    main()

@@ -17,6 +17,48 @@ _ROUTES = {
 UPGRADE_REPORTS = frozenset(route[0] for route in _ROUTES.values())
 
 
+def verify_profile_upgrade(upgrade: dict, label: str, *,
+                           baseline_source: str, baseline_version: str, baseline_digest: str) -> int:
+    """Require the full schema migration, exclusive profile and durable transfer witness."""
+    baseline = _object(upgrade.get("baseline"), label)
+    _fields(baseline, {
+        "version": baseline_version, "sourceRevision": baseline_source, "assetSha256": baseline_digest, "schema": 147,
+    }, label)
+    _fields(upgrade, {name: True for name in (
+        "sameProfile", "backupBeforeMigration", "bootstrapBytesPreserved", "savedOverridesPreserved",
+        "manualRestore", "gracefulShutdown",
+    )}, label)
+    _same(upgrade.get("targetDefaults"),
+          ["transfers.maxConcurrentDownloads", "transfers.maxSourcesPerFile"], label)
+    concurrency = _object(upgrade.get("automaticConcurrency"), label)
+    _fields(concurrency, {"mode": "automatic", "configuredLimit": None}, label)
+    _positive(concurrency.get("target"), label)
+    ownership = upgrade.get("profileOwnership")
+    if (not isinstance(ownership, list) or len(ownership) != 4
+            or any(not isinstance(probe, dict) or probe.get("profileBusy") is not True
+                   or type(probe.get("exitCode")) is not int or probe["exitCode"] == 0 for probe in ownership)):
+        raise RuntimeError(f"{label} lacks successful exclusive profile ownership checks")
+    _fields(_object(upgrade.get("completedHistory"), label),
+            {"state": "completed", "sharedFileRegistered": True}, label)
+    target_schema = _positive(upgrade.get("targetSchema"), label)
+    if target_schema <= baseline["schema"]:
+        raise RuntimeError(f"{label} did not advance the baseline schema")
+    partial = _object(upgrade.get("partialDownload"), label)
+    _fields(partial, {"payloadBytesPreserved": True}, label)
+    before = _object(partial.get("before"), label)
+    _same(partial.get("after"), before, label)
+    _fields(before, {"state": "stopped", "intent": "stopped"}, label)
+    partial_bytes = _positive(before.get("verifiedBytes"), label)
+    delivery = _object(partial.get("delivery"), label)
+    final_bytes = _positive(delivery.get("completedBytes"), label)
+    digest = delivery.get("deliveredSha256")
+    _fields(delivery, {"state": "completed", "sharedFileRegistered": True, "deliveredPathWithinIncoming": True},
+            label)
+    if partial_bytes >= final_bytes or not isinstance(digest, str) or HASH.fullmatch(digest) is None:
+        raise RuntimeError(f"{label} lacks a verified partial download and its completed payload digest")
+    return target_schema
+
+
 def verify_portable_upgrades(root: Path, context: CandidateContext) -> dict:
     """Verify each retained witness against its workflow, old package and selected release asset."""
     verified = {}
@@ -39,42 +81,10 @@ def verify_portable_upgrades(root: Path, context: CandidateContext) -> dict:
                          "appVersion": context.version, "appChannel": context.channel,
                          "appSourceRevision": context.source["emulebbRust"], "status": "passed"}, report_name)
         upgrade = _object(result.get("upgrade"), report_name)
-        baseline = _object(upgrade.get("baseline"), report_name)
-        _fields(baseline, {
-            "version": _BASELINE_VERSION, "sourceRevision": _BASELINE_SOURCE, "assetSha256": old_digest, "schema": 147,
-        }, report_name)
-        _fields(upgrade, {name: True for name in (
-            "sameProfile", "backupBeforeMigration", "bootstrapBytesPreserved", "savedOverridesPreserved",
-            "manualRestore", "gracefulShutdown",
-        )}, report_name)
-        _same(upgrade.get("targetDefaults"),
-              ["transfers.maxConcurrentDownloads", "transfers.maxSourcesPerFile"], report_name)
-        concurrency = _object(upgrade.get("automaticConcurrency"), report_name)
-        _fields(concurrency, {"mode": "automatic", "configuredLimit": None}, report_name)
-        _positive(concurrency.get("target"), report_name)
-        ownership = upgrade.get("profileOwnership")
-        if (not isinstance(ownership, list) or len(ownership) != 4
-                or any(not isinstance(probe, dict) or probe.get("profileBusy") is not True
-                       or type(probe.get("exitCode")) is not int or probe["exitCode"] == 0 for probe in ownership)):
-            raise RuntimeError(f"{report_name} lacks successful exclusive profile ownership checks")
-        _fields(_object(upgrade.get("completedHistory"), report_name),
-                {"state": "completed", "sharedFileRegistered": True}, report_name)
-        target_schema = _positive(upgrade.get("targetSchema"), report_name)
-        if target_schema <= baseline["schema"]:
-            raise RuntimeError(f"{report_name} did not advance the baseline schema")
-        partial = _object(upgrade.get("partialDownload"), report_name)
-        _fields(partial, {"payloadBytesPreserved": True}, report_name)
-        before = _object(partial.get("before"), report_name)
-        _same(partial.get("after"), before, report_name)
-        _fields(before, {"state": "stopped", "intent": "stopped"}, report_name)
-        partial_bytes = _positive(before.get("verifiedBytes"), report_name)
-        delivery = _object(partial.get("delivery"), report_name)
-        final_bytes = _positive(delivery.get("completedBytes"), report_name)
-        digest = delivery.get("deliveredSha256")
-        _fields(delivery, {"state": "completed", "sharedFileRegistered": True, "deliveredPathWithinIncoming": True},
-                report_name)
-        if partial_bytes >= final_bytes or not isinstance(digest, str) or HASH.fullmatch(digest) is None:
-            raise RuntimeError(f"{report_name} lacks a verified partial download and its completed payload digest")
+        target_schema = verify_profile_upgrade(
+            upgrade, report_name, baseline_source=_BASELINE_SOURCE, baseline_version=_BASELINE_VERSION,
+            baseline_digest=old_digest,
+        )
         verified[platform] = {"asset": asset, "assetSha256": result["assetSha256"],
                               "receipt": report_name, "receiptSha256": _sha256(receipt),
                               "baselineSha256": old_digest, "targetSchema": target_schema}

@@ -1,0 +1,96 @@
+name: BSD native profile upgrade diagnostic
+on:
+  workflow_dispatch:
+    inputs:
+      family:
+        description: Native x86-64 guest for the earlier-package replacement
+        type: choice
+        options: [openbsd, netbsd, dragonfly]
+        required: true
+      source_sha:
+        description: Exact Rust candidate source on this topic branch
+        type: string
+        required: true
+      harness_sha:
+        description: Exact Harness source on this topic branch
+        type: string
+        required: true
+      release_version:
+        description: Dated Nightly version for the candidate source
+        type: string
+        required: true
+      baseline_only:
+        description: Build and verify the earlier native package without replacing a candidate
+        type: boolean
+        default: false
+permissions:
+  contents: read
+  actions: read
+jobs:
+  openbsd-x64-baseline:
+    if: inputs.family == 'openbsd'
+    uses: ./.github/workflows/rust-openbsd-install.yml
+    with:
+      harness_sha: ${{ inputs.harness_sha }}
+      source_sha: cdbee7b8369fdf6ad08ebc4c2c2c04c272cc639c
+      release_version: 0.1.0-beta.2.nightly.20261212.gcdbee7b8
+      architecture: x64
+      schema147_baseline: true
+      baseline_source_sha: cdbee7b8369fdf6ad08ebc4c2c2c04c272cc639c
+      baseline_version: 0.1.0-beta.2.nightly.20261212.gcdbee7b8
+  openbsd-x64:
+    if: ${{ !inputs.baseline_only }}
+    needs: openbsd-x64-baseline
+    uses: ./.github/workflows/rust-openbsd-install.yml
+    with:
+      harness_sha: ${{ inputs.harness_sha }}
+      source_sha: ${{ inputs.source_sha }}
+      release_version: ${{ inputs.release_version }}
+      architecture: x64
+      baseline_artifact_id: ${{ needs.openbsd-x64-baseline.outputs.package_artifact_id }}
+      baseline_source_sha: cdbee7b8369fdf6ad08ebc4c2c2c04c272cc639c
+      baseline_version: 0.1.0-beta.2.nightly.20261212.gcdbee7b8
+  netbsd-x64-baseline:
+    if: inputs.family == 'netbsd'
+    uses: ./.github/workflows/rust-netbsd-toolchain.yml
+    with:
+      harness_sha: ${{ inputs.harness_sha }}
+      source_sha: cdbee7b8369fdf6ad08ebc4c2c2c04c272cc639c
+      release_version: 0.1.0-beta.2.nightly.20261212.gcdbee7b8
+      architecture: x64
+      schema147_baseline: true
+      baseline_source_sha: cdbee7b8369fdf6ad08ebc4c2c2c04c272cc639c
+      baseline_version: 0.1.0-beta.2.nightly.20261212.gcdbee7b8
+  netbsd-x64:
+    if: ${{ !inputs.baseline_only }}
+    needs: netbsd-x64-baseline
+    uses: ./.github/workflows/rust-netbsd-toolchain.yml
+    with:
+      harness_sha: ${{ inputs.harness_sha }}
+      source_sha: ${{ inputs.source_sha }}
+      release_version: ${{ inputs.release_version }}
+      architecture: x64
+      baseline_artifact_id: ${{ needs.netbsd-x64-baseline.outputs.package_artifact_id }}
+      baseline_source_sha: cdbee7b8369fdf6ad08ebc4c2c2c04c272cc639c
+      baseline_version: 0.1.0-beta.2.nightly.20261212.gcdbee7b8
+  dragonfly-x64-baseline:
+    if: inputs.family == 'dragonfly'
+    uses: ./.github/workflows/rust-dragonfly-toolchain.yml
+    with:
+      harness_sha: ${{ inputs.harness_sha }}
+      source_sha: cdbee7b8369fdf6ad08ebc4c2c2c04c272cc639c
+      release_version: 0.1.0-beta.2.nightly.20261212.gcdbee7b8
+      schema147_baseline: true
+      baseline_source_sha: cdbee7b8369fdf6ad08ebc4c2c2c04c272cc639c
+      baseline_version: 0.1.0-beta.2.nightly.20261212.gcdbee7b8
+  dragonfly-x64:
+    if: ${{ !inputs.baseline_only }}
+    needs: dragonfly-x64-baseline
+    uses: ./.github/workflows/rust-dragonfly-toolchain.yml
+    with:
+      harness_sha: ${{ inputs.harness_sha }}
+      source_sha: ${{ inputs.source_sha }}
+      release_version: ${{ inputs.release_version }}
+      baseline_artifact_id: ${{ needs.dragonfly-x64-baseline.outputs.package_artifact_id }}
+      baseline_source_sha: cdbee7b8369fdf6ad08ebc4c2c2c04c272cc639c
+      baseline_version: 0.1.0-beta.2.nightly.20261212.gcdbee7b8
