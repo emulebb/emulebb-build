@@ -126,21 +126,38 @@ def stage_payload(payload: Path, expected: dict, destination: Path, *, prefix: s
     return installed
 
 
-def audit_elf(daemon: Path, *, machine: int, interpreter: str, library_roots: tuple[Path, ...]) -> list[str]:
+class ElfAuditError(RuntimeError):
+    """Report an ABI failure without including guest paths or raw tool output."""
+
+
+def audit_elf(daemon: Path, *, machine: int, interpreter: str, library_roots: tuple[Path, ...],
+              allowed_runpath: str | None = None) -> list[str]:
     """Audit the installed binary and require every direct library to come from the base system."""
     with daemon.open("rb") as stream:
         header = stream.read(64)
     if (len(header) != 64 or header[:7] != b"\x7fELF\x02\x01\x01"
             or struct.unpack_from("<H", header, 18)[0] != machine):
-        raise RuntimeError("BSD daemon has the wrong ELF architecture")
-    audit = subprocess.check_output(["/usr/bin/readelf", "-l", "-d", str(daemon)], text=True, timeout=30)
+        raise ElfAuditError("architecture")
+    try:
+        audit = subprocess.check_output(["/usr/bin/readelf", "-l", "-d", str(daemon)], text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError, UnicodeError) as error:
+        raise ElfAuditError("reader") from error
     actual = re.findall(r"Requesting program interpreter:\s*([^\]\s]+)", audit)
     needed = re.findall(r"\(NEEDED\).*?\[([^\]]+)\]", audit)
-    if (actual != [interpreter] or re.search(r"\((?:RPATH|RUNPATH)\)", audit)
-            or not any(library.startswith("libc.so.") for library in needed)
-            or any(not re.fullmatch(r"lib[a-zA-Z0-9_+.-]+\.so(?:\.[0-9]+)+", library)
-                   or not any((root / library).is_file() for root in library_roots) for library in needed)):
-        raise RuntimeError("BSD daemon must use the selected native loader and base shared libraries")
+    if actual != [interpreter]:
+        raise ElfAuditError("loader")
+    runpaths = re.findall(r"\(RUNPATH\)[^\n]*", audit)
+    if (re.search(r"\(RPATH\)", audit) or
+            (runpaths and (allowed_runpath is None or len(runpaths) != 1
+                           or re.findall(r"\[([^\]]*)\]", runpaths[0]) != [allowed_runpath]))):
+        raise ElfAuditError("search-path")
+    if not any(library.startswith("libc.so.") for library in needed):
+        raise ElfAuditError("libc")
+    for library in needed:
+        if not re.fullmatch(r"lib[a-zA-Z0-9_+.-]{1,60}\.so(?:\.[0-9]+)+", library) or len(library) > 96:
+            raise ElfAuditError("soname")
+        if not any((root / library).is_file() for root in library_roots):
+            raise ElfAuditError(f"library {library}")
     return sorted(set(needed))
 
 

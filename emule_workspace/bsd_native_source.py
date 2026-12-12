@@ -20,7 +20,7 @@ from tempfile import TemporaryDirectory
 import tomllib
 
 from . import bsd_native_payload as bsd, release_support as release
-from .dragonfly_native import DRAGONFLY_TARGET, DRAGONFLY_VERSION
+from .dragonfly_native import DRAGONFLY_TARGET, DRAGONFLY_VERSION, audit_dragonfly_elf
 from .netbsd_native import NETBSD_PORTS, NETBSD_VERSION
 from .openbsd_native import OPENBSD_PORTS, OPENBSD_VERSION, _base_libraries as openbsd_libraries
 from .release_support import HASH, SHA, _fields, _object, _read, _safe_path
@@ -608,9 +608,10 @@ def build_bsd_payload(
         progress("abi")
         if family == "openbsd":
             libraries = openbsd_libraries(executable, machine)
+        elif family == "dragonfly":
+            libraries = audit_dragonfly_elf(executable)
         else:
-            interpreter = "/libexec/ld.elf_so" if family == "netbsd" else "/libexec/ld-elf.so.2"
-            libraries = bsd.audit_elf(executable, machine=machine, interpreter=interpreter,
+            libraries = bsd.audit_elf(executable, machine=machine, interpreter="/libexec/ld.elf_so",
                                       library_roots=(Path("/lib"), Path("/usr/lib")))
         if release._sha256(rust / "Cargo.lock") != cargo_lock:
             raise RuntimeError("Cargo.lock changed during the native build")
@@ -693,6 +694,8 @@ def main() -> None:
                 if arguments.pop("diagnostics"):
                     arguments["progress"] = lambda stage: print(f"EMULEBB_BSD_NATIVE_STAGE {stage}", flush=True)
                 result = build_bsd_payload(**arguments)
+    except bsd.ElfAuditError as error:
+        parser.exit(1, f"EMULEBB_BSD_NATIVE_DIAGNOSTIC abi {error}\n")
     except (OSError, RuntimeError, ValueError) as error:
         parser.exit(1, f"{error}\n")
     print(result)

@@ -19,8 +19,14 @@ DRAGONFLY_VERSION = "6.4.2"
 DRAGONFLY_ABI = "dragonfly:6.4:x86:64"
 DRAGONFLY_TARGET = "x86_64-unknown-dragonfly"
 _PREFIX = "/usr/local"
-_BASE_LIBRARIES = (Path("/lib"), Path("/usr/lib"))
+_GCC_RUNTIME = "/usr/lib/gcc80"
+_BASE_LIBRARIES = (Path("/lib"), Path("/usr/lib"), Path(_GCC_RUNTIME))
 _METADATA = {"+COMPACT_MANIFEST", "+MANIFEST"}
+
+
+def audit_dragonfly_elf(daemon: Path) -> list[str]:
+    return bsd.audit_elf(daemon, machine=62, interpreter="/libexec/ld-elf.so.2",
+                         library_roots=_BASE_LIBRARIES, allowed_runpath=_GCC_RUNTIME)
 
 
 def _unique_fields(items: list[tuple[str, object]]) -> dict:
@@ -91,8 +97,7 @@ def build_dragonfly_native(*, payload: Path, build_receipt: Path, expected_recei
         stage, output = scratch / "stage", scratch / "package"
         output.mkdir()
         installed = bsd.stage_payload(payload, inventory, stage / _PREFIX.lstrip("/"), prefix=_PREFIX)
-        libraries = bsd.audit_elf(stage / _PREFIX.lstrip("/") / bsd.DAEMON, machine=62,
-                                  interpreter="/libexec/ld-elf.so.2", library_roots=_BASE_LIBRARIES)
+        libraries = audit_dragonfly_elf(stage / _PREFIX.lstrip("/") / bsd.DAEMON)
         identity = {
             "name": "emulebb-rust", "origin": "net-p2p/emulebb-rust", "version": native_version,
             "comment": "eMuleBB Rust eD2K and Kad daemon", "maintainer": "emulebb@users.noreply.github.com",

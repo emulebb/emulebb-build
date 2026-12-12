@@ -54,6 +54,31 @@ def inputs(tmp_path, monkeypatch):
     }
 
 
+@pytest.mark.parametrize("dynamic_tag,runpath,allowed", [
+    ("RUNPATH", "/usr/lib/gcc80", True),
+    ("RUNPATH", "/usr/lib/gcc80:/usr/local/lib", False),
+    ("RUNPATH", "/usr/lib/gcc80:", False),
+    ("RPATH", "/usr/lib/gcc80", False),
+])
+def test_dragonfly_elf_allows_only_the_base_gcc_runpath(dynamic_tag, runpath, allowed, inputs, monkeypatch):
+    base = inputs["output_root"]
+    gcc = base / "gcc80"
+    gcc.mkdir()
+    (gcc / "libgcc_s.so.1").touch()
+    monkeypatch.setattr(native, "_BASE_LIBRARIES", (base, gcc))
+    monkeypatch.setattr(native.subprocess, "check_output", lambda *args, **kwargs:
+                        "[Requesting program interpreter: /libexec/ld-elf.so.2]\n"
+                        " (NEEDED) Shared library: [libc.so.8]\n"
+                        " (NEEDED) Shared library: [libgcc_s.so.1]\n"
+                        f" ({dynamic_tag}) Library search path: [{runpath}]\n")
+    daemon = inputs["payload"] / "emulebb-rust"
+    if allowed:
+        assert native.audit_dragonfly_elf(daemon) == ["libc.so.8", "libgcc_s.so.1"]
+    else:
+        with pytest.raises(bsd.ElfAuditError, match="^search-path$"):
+            native.audit_dragonfly_elf(daemon)
+
+
 def _pkg_create(*, tamper=None):
     def run(command, *, check, timeout):
         assert command[1:6] == ["create", "-n", "-f", "txz", "-M"]
