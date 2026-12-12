@@ -32,7 +32,7 @@ on:
         required: false
         type: string
       freebsd_arm64_source_sha:
-        description: Exact Rust revision for the exclusive native FreeBSD diagnostic
+        description: Exact Rust revision for a native BSD application build
         type: string
       freebsd_arm64_harness_sha:
         description: Exact Build Tests revision for the native FreeBSD or NetBSD diagnostic
@@ -100,12 +100,14 @@ permissions:
 jobs:
   openbsd-install:
     if: inputs.openbsd_harness_sha != '' && inputs.gnu_port_preflight == 'none' &&
-      inputs.freebsd_arm64_source_sha == '' && inputs.freebsd_arm64_harness_sha == '' &&
+      inputs.freebsd_arm64_harness_sha == '' &&
       !inputs.freebsd_arm64_prepare_only && inputs.freebsd_diagnostic_architecture == 'arm64'
     uses: ./.github/workflows/rust-openbsd-install.yml
     with:
       harness_sha: ${{ inputs.openbsd_harness_sha }}
       architecture: ${{ startsWith(inputs.openbsd_harness_sha, 'arm64:') && 'arm64' || 'x64' }}
+      source_sha: ${{ inputs.freebsd_arm64_source_sha }}
+      release_version: ${{ inputs.release_version }}
 
   netbsd-toolchain:
     if: startsWith(inputs.freebsd_diagnostic_architecture, 'netbsd-') && inputs.openbsd_harness_sha == '' &&
