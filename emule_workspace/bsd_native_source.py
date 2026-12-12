@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
 import gzip
 import hashlib
 import json
@@ -216,6 +217,33 @@ def _run(command: list[str], *, cwd: Path, timeout: int, log: Path | None = None
                                stdout=stream, stderr=subprocess.STDOUT)
     except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
         raise RuntimeError(f"BSD source operation failed in {Path(command[0]).name}") from error
+
+
+def _cargo_failure_identity(log: Path) -> str:
+    """Report one compiler code and location without exposing raw diagnostics."""
+    if log.is_file():
+        with log.open("rb") as stream:
+            for line in stream:
+                if not line.startswith(b'{"reason":"compiler-message",'):
+                    continue
+                try:
+                    record = json.loads(line)
+                    message = record["message"]
+                    target = record["target"]["name"]
+                except (ValueError, KeyError, TypeError):
+                    continue
+                if message.get("level") != "error":
+                    continue
+                code = (message.get("code") or {}).get("code", "")
+                for span in message.get("spans", ()):
+                    name = PurePosixPath(span.get("file_name", "")).name
+                    number = span.get("line_start")
+                    if (span.get("is_primary") and re.fullmatch(r"E[0-9]{4}", code)
+                            and re.fullmatch(r"[a-zA-Z0-9_-]{1,72}", target)
+                            and re.fullmatch(r"[a-zA-Z0-9_-]{1,72}\.rs", name)
+                            and type(number) is int and 1 <= number <= 999999):
+                        return f"rust {code} {target} {name} {number}"
+    return "cargo"
 
 
 def prepare_bsd_source_bundle(
@@ -433,10 +461,12 @@ def build_bsd_payload(
     *, archive: Path, expected_archive_sha256: str, manifest: Path, expected_manifest_sha256: str,
     toolchain_receipt: Path, expected_toolchain_sha256: str, tools: dict[str, Path], slug: str,
     output_root: Path, scratch_root: Path, destination: Path, minimum_free_bytes: int, jobs: int = 2,
+    progress: Callable[[str], None] = lambda _stage: None,
 ) -> Path:
     """Produce a native daemon and the existing BSD package input receipt."""
     if slug not in PORTS or not 1 <= jobs <= 8 or minimum_free_bytes <= 0:
         raise ValueError("Select a supported BSD guest and a bounded build allocation")
+    progress("authority")
     os_version, target, machine = _check_native_host(slug)
     bsd.checked_hash(archive, expected_archive_sha256, "BSD source bundle")
     bsd.checked_hash(manifest, expected_manifest_sha256, "BSD source bundle manifest")
@@ -461,6 +491,7 @@ def build_bsd_payload(
             or shutil.disk_usage(scratch_root).free < minimum_free_bytes):
         raise RuntimeError("BSD native build requires its provisioned scratch capacity and separate output")
     destination.parent.mkdir(parents=True, exist_ok=True)
+    progress("extract")
     with TemporaryDirectory(prefix=".bsd-native-source-", dir=scratch_root) as temporary:
         stage = Path(temporary)
         frozen = stage / "frozen"
@@ -477,6 +508,7 @@ def build_bsd_payload(
             _extract(material, directory, internal_file_links=name == "emulebbMiniupnp")
             sources[name] = directory
         rust = sources["emulebbRust"]
+        progress("pins")
         release._assert_emulebb_rust_version_matches(rust, version)
         pins, ci = _frozen_inputs(rust)
         _fields(bundle, {"toolchain": pins, "producerSha256": _producer_digest(sources["emulebbBuild"])},
@@ -500,18 +532,25 @@ def build_bsd_payload(
             encoding="utf-8", newline="\n",
         )
         target_dir = stage / "target"
-        _run([str(native_tools["cargo"]), "build", "--offline", "--locked", "--release",
-              "--target", target, "--target-dir", str(target_dir), "--jobs", str(jobs),
-              "-p", "emulebb-daemon", "--bin", "emulebb-rust"],
-             cwd=rust, timeout=5400, log=stage / "cargo-build.log",
-             env=_build_environment(tools=native_tools, sources=sources, cargo_home=cargo_home,
-                                    version=version, channel=channel, source=source, target=target))
+        cargo_log = stage / "cargo-build.log"
+        progress("cargo")
+        try:
+            _run([str(native_tools["cargo"]), "build", "--offline", "--locked", "--release",
+                  "--target", target, "--target-dir", str(target_dir), "--jobs", str(jobs),
+                  "-p", "emulebb-daemon", "--bin", "emulebb-rust", "--message-format=json"],
+                 cwd=rust, timeout=5400, log=cargo_log,
+                 env=_build_environment(tools=native_tools, sources=sources, cargo_home=cargo_home,
+                                        version=version, channel=channel, source=source, target=target))
+        except RuntimeError as error:
+            raise RuntimeError(f"EMULEBB_BSD_NATIVE_DIAGNOSTIC {_cargo_failure_identity(cargo_log)}") from error
         executable = target_dir / target / "release/emulebb-rust"
+        progress("identity")
         arch = slug.rsplit("-", 1)[1]
         identity = subprocess.check_output([str(executable), "--version"], text=True, timeout=30).strip()
         if identity != f"emulebb-rust {version} ({channel}; {arch}; {source})":
             raise RuntimeError("Native BSD daemon does not identify the selected release and platform")
         family = slug.rsplit("-", 1)[0]
+        progress("abi")
         if family == "openbsd":
             libraries = openbsd_libraries(executable, machine)
         else:
@@ -520,6 +559,7 @@ def build_bsd_payload(
                                       library_roots=(Path("/lib"), Path("/usr/lib")))
         if release._sha256(rust / "Cargo.lock") != cargo_lock:
             raise RuntimeError("Cargo.lock changed during the native build")
+        progress("payload")
         with TemporaryDirectory(prefix=".bsd-native-output-", dir=destination.parent) as publication:
             result = Path(publication) / "result"
             inventory = _stage_payload(sources, webui, executable, result / "payload")
@@ -578,6 +618,7 @@ def main() -> None:
         command.add_argument("--slug", required=True, choices=PORTS)
     build.add_argument("--minimum-free-bytes", type=int, required=True)
     build.add_argument("--jobs", type=int, default=2)
+    build.add_argument("--diagnostics", action="store_true", help="Report bounded native build stages.")
     for command in (prepare, toolchain, build):
         command.add_argument("--output-root", type=Path, required=True)
         command.add_argument("--destination", type=Path, required=True)
@@ -594,6 +635,8 @@ def main() -> None:
                 arguments["materials"] = [(Path(path), algorithm, digest) for path, algorithm, digest in arguments.pop("material")]
                 result = admit_bsd_toolchain(**arguments)
             else:
+                if arguments.pop("diagnostics"):
+                    arguments["progress"] = lambda stage: print(f"EMULEBB_BSD_NATIVE_STAGE {stage}", flush=True)
                 result = build_bsd_payload(**arguments)
     except (OSError, RuntimeError, ValueError) as error:
         parser.exit(1, f"{error}\n")

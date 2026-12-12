@@ -265,3 +265,14 @@ def test_guest_rejects_wrong_bundle_digest_before_running_tools(tmp_path, source
             destination=tmp_path / "blocked", minimum_free_bytes=1,
         )
     assert not (tmp_path / "blocked").exists()
+
+
+def test_native_cargo_failure_reports_only_bounded_rust_identity(tmp_path):
+    log = tmp_path / "cargo.log"
+    record = {"reason": "compiler-message", "target": {"name": "emulebb_daemon"},
+              "message": {"level": "error", "code": {"code": "E0308"}, "rendered": "raw developer path",
+                          "spans": [{"is_primary": True, "file_name": "/sensitive/work/crates/network.rs",
+                                     "line_start": 23}]}}
+    log.write_text('{"reason":"compiler-message",\n' + json.dumps(record, separators=(",", ":")) + "\n")
+    assert source._cargo_failure_identity(log) == "rust E0308 emulebb_daemon network.rs 23"
+    assert source._cargo_failure_identity(tmp_path / "absent") == "cargo"
