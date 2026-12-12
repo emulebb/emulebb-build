@@ -22,6 +22,8 @@ from .release import _sha256
 
 ARCHITECTURES = {"x64": "amd64", "arm64": "aarch64"}
 PACKAGES = ("python-3.14.7p0.tgz", "rust-1.98.1.tgz")
+BUILD_PACKAGES = ("py3-pydantic-2.12.5p0.tgz", "py3-yaml-6.0.3p0.tgz",
+                  "py3-jsonschema-4.24.0p0.tgz", "py3-psutil-7.2.2p0.tgz")
 KEY_REVISION = "48ea1ff8df9da911b8f4f7f984b1af31093772b6"
 KEY_SHA256 = "804471d1d0888a9a5e5240db3816517943fafb6c926a6bd9397521e629c77d82"
 KEY_URL = f"https://raw.githubusercontent.com/openbsd/src/{KEY_REVISION}/etc/signify/openbsd-80-pkg.pub"
@@ -81,7 +83,8 @@ def _dependencies(archive: Path, architecture: str) -> list[str]:
     return [line.rsplit(":", 1)[-1] + ".tgz" for line in lines if line.startswith("@depend ")]
 
 
-def stage_toolchain(*, platform: str, signify: Path, output_root: Path, destination: Path, cache: Path | None = None) -> Path:
+def stage_toolchain(*, platform: str, signify: Path, output_root: Path, destination: Path, cache: Path | None = None,
+                    with_build_dependencies: bool = False) -> Path:
     """Verify the package catalogue and each dependency before exposing the closed install order."""
     if platform not in ARCHITECTURES:
         raise ValueError("Select one supported OpenBSD package CPU")
@@ -121,7 +124,8 @@ def stage_toolchain(*, platform: str, signify: Path, output_root: Path, destinat
             active.remove(name)
             visited[name] = {"file": name, "sha256": hashes[name], "sizeBytes": archive.stat().st_size}
 
-        for name in PACKAGES:
+        requested = PACKAGES + BUILD_PACKAGES if with_build_dependencies else PACKAGES
+        for name in requested:
             visit(name)
         if destination.exists():
             raise RuntimeError("OpenBSD toolchain output appeared during staging")
@@ -130,6 +134,8 @@ def stage_toolchain(*, platform: str, signify: Path, output_root: Path, destinat
                    "rustVersion": "1.98.1", "pythonVersion": "3.14.7", "catalogueUrl": base_url + signature.name,
                    "catalogueSha256": _sha256(signature), "signingKeySha256": KEY_SHA256,
                    "signifySha256": _sha256(signify), "packagesInInstallOrder": list(visited.values())}
+        if with_build_dependencies:
+            receipt["buildPackages"] = list(BUILD_PACKAGES)
         (stage / "toolchain-inputs.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
         stage.rename(destination)
     return destination / "toolchain-inputs.json"
@@ -140,6 +146,8 @@ def main() -> None:
     parser.add_argument("--platform", choices=ARCHITECTURES, required=True)
     parser.add_argument("--signify", type=Path, required=True)
     parser.add_argument("--cache", type=Path)
+    parser.add_argument("--with-build-dependencies", action="store_true",
+                        help="Include the signed Python modules required by Builder and package smoke.")
     parser.add_argument("--output-root", type=Path, required=True)
     parser.add_argument("--destination", type=Path, required=True)
     args = parser.parse_args()
