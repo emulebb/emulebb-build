@@ -507,7 +507,7 @@ def test_gnu_readiness_dispatch_keeps_media_and_package_independent():
     for port, workflow in (("ibm-z", "rust-ibm-z-diagnostic.yml"), ("loongarch64", "rust-loongarch-install.yml")):
         job = "loongarch" if port == "loongarch64" else port
         call = preflight["jobs"][job + "-readiness"]
-        assert call["if"] == f"inputs.gnu_port_preflight == '{port}'"
+        assert call["if"].split(" && ")[0] == f"inputs.gnu_port_preflight == '{port}'"
         assert call["uses"] == f"./.github/workflows/{workflow}"
         assert call["with"]["preflight_only"] is True
         jobs = yaml.safe_load((root / workflow).read_text(encoding="utf-8"))["jobs"]

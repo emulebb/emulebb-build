@@ -31,6 +31,16 @@ on:
         description: Exact Rust Phase 3 revision for an unpublished IBM Z diagnostic build and guest replay
         required: false
         type: string
+      freebsd_arm64_source_sha:
+        description: Exact Rust revision for the exclusive native FreeBSD ARM64 diagnostic
+        type: string
+      freebsd_arm64_harness_sha:
+        description: Exact Build Tests revision for the native FreeBSD ARM64 diagnostic
+        type: string
+      freebsd_arm64_prepare_only:
+        description: Verify the exact FreeBSD package stage and guest media before booting a guest
+        type: boolean
+        default: false
       loongarch_iso_sha256:
         description: Run only the LoongArch Debian installer for this independently selected ISO SHA-256
         type: string
@@ -80,8 +90,24 @@ permissions:
   actions: read
   contents: read
 jobs:
+  freebsd-arm64-diagnostic:
+    if: inputs.freebsd_arm64_source_sha != '' || inputs.freebsd_arm64_harness_sha != '' || inputs.freebsd_arm64_prepare_only
+    uses: ./.github/workflows/rust-freebsd-arm64-diagnostic.yml
+    with:
+      source_sha: ${{ inputs.freebsd_arm64_source_sha }}
+      harness_sha: ${{ inputs.freebsd_arm64_harness_sha }}
+      release_version: ${{ inputs.release_version }}
+      prepare_only: ${{ inputs.freebsd_arm64_prepare_only }}
+      exclusive: ${{ inputs.gnu_port_preflight == 'none' && inputs.ibm_z_source_sha == '' &&
+        inputs.arch_arm_source_sha == '' && !inputs.arch_arm_only && inputs.nas_image == '' && !inputs.nas_only &&
+        inputs.loongarch_iso_sha256 == '' && inputs.loongarch_checksums_sha256 == '' && inputs.loongarch_harness_sha == '' &&
+        inputs.loongarch_source_sha == '' && inputs.loongarch_media_run_id == '' && inputs.loongarch_media_artifact_id == '' &&
+        inputs.loongarch_media_artifact_digest == '' && !inputs.chocolatey_only && !inputs.chocolatey_update_rollback &&
+        !inputs.openwrt_arm64_replay && !inputs.phase1_only && !inputs.retained_linux_smoke && !inputs.servercore_x64_baseline }}
+
   ibm-z-readiness:
-    if: inputs.gnu_port_preflight == 'ibm-z'
+    if: inputs.gnu_port_preflight == 'ibm-z' && inputs.freebsd_arm64_source_sha == '' &&
+      inputs.freebsd_arm64_harness_sha == '' && !inputs.freebsd_arm64_prepare_only
     uses: ./.github/workflows/rust-ibm-z-diagnostic.yml
     with:
       source_sha: ''
@@ -90,7 +116,8 @@ jobs:
       preflight_only: true
 
   loongarch-readiness:
-    if: inputs.gnu_port_preflight == 'loongarch64'
+    if: inputs.gnu_port_preflight == 'loongarch64' && inputs.freebsd_arm64_source_sha == '' &&
+      inputs.freebsd_arm64_harness_sha == '' && !inputs.freebsd_arm64_prepare_only
     uses: ./.github/workflows/rust-loongarch-install.yml
     with:
       source_sha: ${{ inputs.loongarch_source_sha }}
@@ -106,6 +133,7 @@ jobs:
 
   loongarch-install:
     if: inputs.gnu_port_preflight == 'none' &&
+      inputs.freebsd_arm64_source_sha == '' && inputs.freebsd_arm64_harness_sha == '' && !inputs.freebsd_arm64_prepare_only &&
       (inputs.loongarch_iso_sha256 != '' || inputs.loongarch_checksums_sha256 != '' ||
        inputs.loongarch_harness_sha != '' || inputs.loongarch_source_sha != '')
     uses: ./.github/workflows/rust-loongarch-install.yml
@@ -121,6 +149,7 @@ jobs:
 
   ibm-z-diagnostic:
     if: inputs.gnu_port_preflight == 'none' && inputs.ibm_z_source_sha != '' && inputs.loongarch_iso_sha256 == '' &&
+      inputs.freebsd_arm64_source_sha == '' && inputs.freebsd_arm64_harness_sha == '' && !inputs.freebsd_arm64_prepare_only &&
       inputs.loongarch_checksums_sha256 == '' && inputs.loongarch_harness_sha == '' && inputs.loongarch_source_sha == ''
     uses: ./.github/workflows/rust-ibm-z-diagnostic.yml
     with:
@@ -133,6 +162,7 @@ jobs:
   arch-arm-musl:
     name: Produce the exact diagnostic ARM64 musl input
     if: inputs.gnu_port_preflight == 'none' && inputs.ibm_z_source_sha == '' && inputs.arch_arm_source_sha != '' &&
+      inputs.freebsd_arm64_source_sha == '' && inputs.freebsd_arm64_harness_sha == '' && !inputs.freebsd_arm64_prepare_only &&
       inputs.loongarch_iso_sha256 == '' && inputs.loongarch_checksums_sha256 == '' &&
       inputs.loongarch_harness_sha == '' && inputs.loongarch_source_sha == ''
     runs-on: ubuntu-24.04-arm
@@ -268,6 +298,7 @@ jobs:
   qualify:
     needs: arch-arm-musl
     if: ${{ !cancelled() && inputs.gnu_port_preflight == 'none' &&
+      inputs.freebsd_arm64_source_sha == '' && inputs.freebsd_arm64_harness_sha == '' && !inputs.freebsd_arm64_prepare_only &&
       inputs.ibm_z_source_sha == '' && inputs.loongarch_iso_sha256 == '' &&
       inputs.loongarch_checksums_sha256 == '' && inputs.loongarch_harness_sha == '' && inputs.loongarch_source_sha == '' &&
       (needs.arch-arm-musl.result == 'success' || (inputs.arch_arm_source_sha == '' && needs.arch-arm-musl.result == 'skipped')) }}
