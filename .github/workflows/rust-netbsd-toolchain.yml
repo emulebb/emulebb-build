@@ -1,0 +1,100 @@
+name: NetBSD native Rust toolchain
+
+on:
+  workflow_call:
+    inputs:
+      harness_sha:
+        required: true
+        type: string
+      architecture:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    runs-on: ${{ inputs.architecture == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 30
+    env:
+      HARNESS_SHA: ${{ inputs.harness_sha }}
+      NETBSD_ARCH: ${{ inputs.architecture }}
+      EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
+    steps:
+      - name: Require the unpublished topic branch and exact native runner CPU
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = emulebb/emulebb-build
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          test "$GITHUB_REF_TYPE" = branch
+          test "$GITHUB_REF_NAME" != main
+          [[ "$HARNESS_SHA" =~ ^[0-9a-f]{40}$ ]]
+          case "$NETBSD_ARCH:$(uname -m)" in
+            arm64:aarch64|x64:x86_64) ;;
+            *) exit 1 ;;
+          esac
+          root="$RUNNER_TEMP/netbsd-toolchain"
+          mkdir -p "$root/guest-volume" "$root/rust"
+          printf 'EMULEBB_WORKSPACE_OUTPUT_ROOT=%s\n' "$root" >> "$GITHUB_ENV"
+          printf 'EMULEBB_MECHANICAL_VOLUME_ROOT=%s/guest-volume\n' "$root" >> "$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: emulebb/emulebb-build-tests
+          ref: ${{ inputs.harness_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require the Harness revision from the selected topic branch
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$HARNESS_SHA"
+          git fetch --no-tags origin "$GITHUB_REF"
+          git merge-base --is-ancestor "$HARNESS_SHA" FETCH_HEAD
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.15.2'
+      - name: Stage official NetBSD boot media and pinned Rust packages
+        run: |
+          set -euo pipefail
+          root="$EMULEBB_WORKSPACE_OUTPUT_ROOT"
+          apt_args=(qemu-system-x86)
+          if [[ "$NETBSD_ARCH" == arm64 ]]; then apt_args=(qemu-system-arm qemu-efi-aarch64); fi
+          sudo apt-get -o APT::Update::Error-Mode=any update
+          sudo apt-get install -y --no-install-recommends "${apt_args[@]}" qemu-utils
+          printf '%s\n' 'pycdlib==1.14.0 --hash=sha256:a905827335f0066af3fd416c5cf9b1f29dffaf4d0914b714555213d1809f38d4' > "$RUNNER_TEMP/netbsd-requirements.txt"
+          python -m pip install --require-hashes -r "$RUNNER_TEMP/netbsd-requirements.txt"
+          python -B -m emule_test_harness.bsd_install_media "netbsd-$NETBSD_ARCH-boot" --report "$root/media.json"
+          download() {
+            curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+              --max-time 180 --max-filesize 419430400 --output "$root/rust/$2" "$1/$2"
+          }
+          if [[ "$NETBSD_ARCH" == arm64 ]]; then
+            base=https://cdn.netbsd.org/pub/pkgsrc/distfiles/LOCAL_PORTS/rust
+            download "$base" rust-1.98.1-aarch64-unknown-netbsd.tar.xz
+            download "$base" rust-std-1.98.1-aarch64-unknown-netbsd.tar.xz
+          else
+            download https://static.rust-lang.org/dist rust-1.98.1-x86_64-unknown-netbsd.tar.xz
+          fi
+      - name: Install and run the pinned compiler on the isolated native guest
+        run: |
+          set -euo pipefail
+          root="$EMULEBB_WORKSPACE_OUTPUT_ROOT"
+          hash() { sha256sum "$1" | cut -d ' ' -f 1; }
+          qemu="$(command -v "qemu-system-$(uname -m)")"
+          image="$(command -v qemu-img)"
+          firmware=()
+          if [[ "$NETBSD_ARCH" == arm64 ]]; then
+            code=/usr/share/AAVMF/AAVMF_CODE.fd
+            vars=/usr/share/AAVMF/AAVMF_VARS.fd
+            firmware=(--firmware-code "$code" "$(hash "$code")" --firmware-vars "$vars" "$(hash "$vars")")
+          fi
+          python -B -m emule_test_harness.netbsd_guest_boot --architecture "$NETBSD_ARCH" \
+            --qemu "$qemu" "$(hash "$qemu")" --qemu-img "$image" "$(hash "$image")" "${firmware[@]}" \
+            --media "$root/media.json" "$(hash "$root/media.json")" --report-dir "$root/native" \
+            --deadline-seconds 720 --rust-input-dir "$root/rust"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: netbsd-${{ inputs.architecture }}-native-toolchain-${{ github.run_attempt }}
+          path: ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/native/validation.json
+          if-no-files-found: error
+          retention-days: 7
