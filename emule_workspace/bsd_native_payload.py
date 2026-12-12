@@ -130,7 +130,7 @@ class ElfAuditError(RuntimeError):
     """Report an ABI failure without including guest paths or raw tool output."""
 
 
-def audit_elf(daemon: Path, *, machine: int, interpreter: str, library_roots: tuple[Path, ...],
+def audit_elf(daemon: Path, *, machine: int, interpreters: tuple[str, ...], library_roots: tuple[Path, ...],
               allowed_runpath: str | None = None) -> list[str]:
     """Audit the installed binary and require every direct library to come from the base system."""
     with daemon.open("rb") as stream:
@@ -144,7 +144,7 @@ def audit_elf(daemon: Path, *, machine: int, interpreter: str, library_roots: tu
         raise ElfAuditError("reader") from error
     actual = re.findall(r"Requesting program interpreter:\s*([^\]\s]+)", audit)
     needed = re.findall(r"\(NEEDED\).*?\[([^\]]+)\]", audit)
-    if actual != [interpreter]:
+    if len(actual) != 1 or actual[0] not in interpreters:
         raise ElfAuditError("loader")
     runpaths = re.findall(r"\(RUNPATH\)[^\n]*", audit)
     if (re.search(r"\(RPATH\)", audit) or

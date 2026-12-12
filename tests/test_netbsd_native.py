@@ -28,7 +28,8 @@ def inputs(tmp_path, monkeypatch, request):
         if command == [str(tool), "-V"]:
             return "20250513\n"
         assert command[:3] == ["/usr/bin/readelf", "-l", "-d"]
-        return "[Requesting program interpreter: /libexec/ld.elf_so]\n (NEEDED) Shared library: [libc.so.12]\n"
+        interpreter = "/usr/libexec/ld.elf_so" if architecture == "x64" else "/libexec/ld.elf_so"
+        return f"[Requesting program interpreter: {interpreter}]\n (NEEDED) Shared library: [libc.so.12]\n"
 
     monkeypatch.setattr(native.subprocess, "check_output", read)
     payload = tmp_path / "payload"

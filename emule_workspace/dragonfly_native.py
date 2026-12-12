@@ -25,7 +25,7 @@ _METADATA = {"+COMPACT_MANIFEST", "+MANIFEST"}
 
 
 def audit_dragonfly_elf(daemon: Path) -> list[str]:
-    return bsd.audit_elf(daemon, machine=62, interpreter="/libexec/ld-elf.so.2",
+    return bsd.audit_elf(daemon, machine=62, interpreters=("/libexec/ld-elf.so.2",),
                          library_roots=_BASE_LIBRARIES, allowed_runpath=_GCC_RUNTIME)
 
 

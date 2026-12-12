@@ -21,7 +21,13 @@ NETBSD_PORTS = {
 }
 _PREFIX = "/usr/pkg"
 _BASE_LIBRARIES = (Path("/lib"), Path("/usr/lib"))
+_BASE_INTERPRETERS = ("/usr/libexec/ld.elf_so", "/libexec/ld.elf_so")
 _METADATA = {"+CONTENTS", "+COMMENT", "+DESC", "+BUILD_INFO"}
+
+
+def audit_netbsd_elf(daemon: Path, machine: int) -> list[str]:
+    # NetBSD's compiler selects /usr/libexec; the base install also supplies /libexec.
+    return bsd.audit_elf(daemon, machine=machine, interpreters=_BASE_INTERPRETERS, library_roots=_BASE_LIBRARIES)
 
 
 def _check_contents(lines: list[str], package_name: str, installed: dict) -> None:
@@ -92,8 +98,7 @@ def build_netbsd_native(*, payload: Path, build_receipt: Path, expected_receipt_
         stage, output = scratch / "stage", scratch / "package"
         output.mkdir()
         installed = bsd.stage_payload(payload, inventory, stage, prefix=_PREFIX)
-        libraries = bsd.audit_elf(stage / bsd.DAEMON, machine=elf_machine, interpreter="/libexec/ld.elf_so",
-                                  library_roots=_BASE_LIBRARIES)
+        libraries = audit_netbsd_elf(stage / bsd.DAEMON, elf_machine)
         build_info = (
             f"OPSYS=NetBSD\nOS_VERSION={NETBSD_VERSION}\nMACHINE_ARCH={machine_arch}\n"
             f"MACHINE_GNU_ARCH={machine_arch}\nPKGPATH=net/emulebb-rust\nPKGTOOLS_VERSION={tool_version}\n"
