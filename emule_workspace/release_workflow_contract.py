@@ -58,6 +58,16 @@ WINDOWS_X86_GUEST_CONDITION = (
     "github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && "
     "needs.prepare.outputs.source_sha == github.sha"
 )
+_PORT_MODE = "needs.prepare.outputs.port_mode"
+_LOONG_ISO = "needs.prepare.outputs.loongarch_iso_sha256"
+STABLE_WINDOWS_X86_CANDIDATE_CONDITION = (
+    "!inputs.android_api28_candidate && needs.prepare.outputs.platform_profile == 'full' && "
+    f"({_PORT_MODE} == 'full' || (inputs.channel == 'nightly' && (inputs.publish || inputs.rehearse_optional_distributions)))"
+)
+STABLE_WINDOWS_X86_GUEST_CONDITION = (
+    f"github.repository == 'emulebb/emulebb-rust' && {_PORT_MODE} == 'full' && "
+    "needs.prepare.outputs.source_sha == github.sha"
+)
 SMOKE = {".ci/emulebb-build-tests": HARNESS, ".ci/emulebb-tooling": TOOLING}
 APK = {**NATIVE, ".ci/emulebb-build": APK_BUILDER}
 PUBLICATION = {
@@ -148,7 +158,7 @@ def _condition(job: dict) -> str:
 
 def _check_distribution_jobs(jobs: dict, validator: str | None, harness: str | None, errors: list[str],
                              *, stable_mode: bool = False, split_oci: bool = False,
-                             gnu_ports: bool = False) -> None:
+                             gnu_ports: bool = False, stable_ports: bool = False) -> None:
     producers = {
         "optional-distributions": ("rust-distribution-qualification", None),
         "optional-nas": ("rust-nas-candidate", None),
@@ -190,6 +200,12 @@ def _check_distribution_jobs(jobs: dict, validator: str | None, harness: str | N
             "(!(inputs.require_phase3_ports || (inputs.rehearse_optional_distributions && inputs.loongarch_iso_sha256 != '')) || "
             "needs.loongarch-guest.result == 'success') && "
         )
+        if stable_ports:
+            ports = (
+                f"({_PORT_MODE} != 'full' || needs.windows-x86-guest.result == 'success') && "
+                f"({_PORT_MODE} == 'none' || needs.ibm-z-guest.result == 'success') && "
+                f"({_PORT_MODE} == 'none' || {_LOONG_ISO} == '' || needs.loongarch-guest.result == 'success') && "
+            )
         if not set(_GNU_PORT_WORKFLOWS) <= set(seal.get("needs", ())):
             errors.append("seal-distributions: both GNU verifiers must be upstream dependencies")
         exact_dispatch = "inputs.channel == 'nightly' && github.event_name == 'workflow_dispatch' && "
@@ -207,8 +223,15 @@ def _check_distribution_jobs(jobs: dict, validator: str | None, harness: str | N
                 "release_version": "${{ needs.prepare.outputs.release_version }}",
                 "exclusive": False, "builder_sha": validator, "harness_sha": harness,
             }
+            if stable_ports:
+                guard = f"{_PORT_MODE} != 'none'"
+                if name == "loongarch-guest":
+                    guard += f" && {_LOONG_ISO} != ''"
+                guard += exact_source
+                arguments["release_channel"] = "${{ needs.prepare.outputs.channel }}"
             if name == "loongarch-guest":
-                arguments.update({key.removeprefix("loongarch_"): "${{ inputs." + key + " }}"
+                origin = "needs.prepare.outputs." if stable_ports else "inputs."
+                arguments.update({key.removeprefix("loongarch_"): "${{ " + origin + key + " }}"
                                   for key in _GNU_PORT_MEDIA})
                 if job.get("secrets") != _LOONGARCH_MEDIA_SECRET:
                     errors.append(f"{name}: pass only the optional Builder media reader credential")
@@ -284,11 +307,22 @@ def check_workflow(workflow: dict, *, require_apk_admission: bool = False,
     events = workflow.get("on", workflow.get(True, {}))
     authorities = workflow.get("env", {})
     call_inputs = ((events.get("workflow_call") or {}).get("inputs") or {})
+    prepare = jobs.get("prepare", {})
+    stable_ports = "port_mode" in prepare.get("outputs", {})
+    if stable_ports:
+        expected = {"port_mode": "${{ steps.ports.outputs.mode }}", **{
+            key: "${{ steps.ports.outputs." + key.removeprefix("loongarch_") + " }}" for key in _GNU_PORT_MEDIA
+        }}
+        steps = [step for step in prepare.get("steps", ()) if step.get("id") == "ports"]
+        if (any(prepare["outputs"].get(key) != value for key, value in expected.items())
+                or len(steps) != 1 or steps[0].get("if") or steps[0].get("continue-on-error")
+                or 'git -C .ci/candidate merge-base --is-ancestor "$SOURCE_SHA" FETCH_HEAD' not in steps[0].get("run", "")):
+            errors.append("prepare: extended ports require validated inputs and exact Stable source ancestry")
     if WINDOWS_X86_GUEST_JOB in jobs or "require_phase3_ports" in call_inputs:
         guest = jobs.get(WINDOWS_X86_GUEST_JOB, {})
         checkouts = {**checkouts, WINDOWS_X86_GUEST_JOB: WINDOWS_X86_GUEST_CHECKOUTS}
         if (call_inputs.get("require_phase3_ports", {}).get("type") != "boolean"
-                or _condition(guest) != WINDOWS_X86_GUEST_CONDITION
+                or _condition(guest) != (STABLE_WINDOWS_X86_GUEST_CONDITION if stable_ports else WINDOWS_X86_GUEST_CONDITION)
                 or set(guest.get("needs", ())) != {"prepare", "verify-source", WINDOWS_X86_CANDIDATE_JOB}
                 or guest.get("runs-on") != {"group": "rust-release-x86", "labels": ["self-hosted", "windows", "x64"]}
                 or guest.get("permissions") != {"actions": "read", "contents": "read"}
@@ -308,7 +342,7 @@ def check_workflow(workflow: dict, *, require_apk_admission: bool = False,
                 or x86_candidate.get("env", {}).get(PRODUCER[1]) != x86_producer
                 or x86_candidate.get("env", {}).get("NATIVE_PAYLOAD_PREFIX") != "emulebb-rust-port-candidate"
                 or x86_candidate.get("strategy", {}).get("matrix") != matrix
-                or _condition(x86_candidate) != WINDOWS_X86_CANDIDATE_CONDITION):
+                or _condition(x86_candidate) != (STABLE_WINDOWS_X86_CANDIDATE_CONDITION if stable_ports else WINDOWS_X86_CANDIDATE_CONDITION)):
             errors.append(f"{WINDOWS_X86_CANDIDATE_JOB}: require the pinned distribution producer and isolated Windows x86 candidate")
     sealed = "seal-distributions" in jobs
     stable_mode = has_stable_rehearsal(workflow)
@@ -365,7 +399,7 @@ def check_workflow(workflow: dict, *, require_apk_admission: bool = False,
                                                "optional-fedora", "optional-nas", "optional-scoop"} | required_lanes,
                         "publish-image": dependencies["publish-image"] | {"seal-distributions"}}
         _check_distribution_jobs(jobs, authorities.get(VALIDATOR[1]), authorities.get(HARNESS[1]), errors,
-                                 stable_mode=stable_mode, split_oci=split_oci,
+                                 stable_mode=stable_mode, split_oci=split_oci, stable_ports=stable_ports,
                                  gnu_ports=any(key in call_inputs for key in _GNU_PORT_MEDIA)
                                  or any(name in jobs for name in _GNU_PORT_WORKFLOWS))
     pin_names = {pin for roles in checkouts.values() for _, pin in roles.values()}
