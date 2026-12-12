@@ -338,7 +338,9 @@ def public_names(context: CandidateContext) -> set[str]:
         names.update(apk_names(context.version).values())
     if context.channel == "stable":
         from .native_nas_candidate import native_nas_names
+        from .portable_upgrade_candidate import UPGRADE_REPORTS
         names.update(native_nas_names(context.version))
+        names.update(UPGRADE_REPORTS)
     return names
 
 
@@ -1640,7 +1642,9 @@ def candidate_manifest(*, release_dir: Path, archives_dir: Path, context: Candid
         result["androidNativePackages"] = _android_packages(release_dir, context)
     if context.channel == "stable":
         from .native_nas_candidate import verify_native_nas
+        from .portable_upgrade_candidate import verify_portable_upgrades
         result["nativeNasPackages"] = verify_native_nas(release_dir, context)
+        result["portableProfileUpgrades"] = verify_portable_upgrades(release_dir, context)
     if optional:
         result["optionalDistributions"] = optional
     result.update(_authority_record(context))
@@ -1709,7 +1713,9 @@ def verify_public_candidate(*, release_dir: Path, context: CandidateContext,
     _same(saved.get("optionalDistributions", {}), optional, "Public optional distributions")
     if original.channel == "stable":
         from .native_nas_candidate import verify_native_nas
+        from .portable_upgrade_candidate import verify_portable_upgrades
         _same(saved.get("nativeNasPackages"), verify_native_nas(release_dir, original), "Native NAS packages")
+        _same(saved.get("portableProfileUpgrades"), verify_portable_upgrades(release_dir, original), "Portable upgrades")
     names = public_names(original) | optional_names
     _inventory(release_dir, names | {path.name})
     _same(saved.get("artifacts"), _records(release_dir, names), "Public candidate artifact bytes")
