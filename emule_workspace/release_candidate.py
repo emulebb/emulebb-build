@@ -1277,7 +1277,8 @@ def verify_windows_x86_package(root: Path, smoke: Path, *, version: str, source:
     if (not isinstance(version, str) or not _is_release_version(version)
             or not isinstance(source, dict) or set(source) != SOURCE_NAMES
             or any(not isinstance(value, str) or SHA.fullmatch(value) is None for value in source.values())
-            or not isinstance(channel, str) or channel not in {"beta", "candidate", "nightly"}
+            or not isinstance(channel, str) or channel not in {"beta", "candidate", "nightly", "stable"}
+            or (channel == "stable" and STABLE_VERSION_PATTERN.fullmatch(version) is None)
             or any(not isinstance(value, str) or HASH.fullmatch(value) is None
                    for value in (package_sha256, manifest_sha256, smoke_sha256))):
         raise RuntimeError("Windows x86 verification requires exact version, channel, source and SHA-256 pins")
@@ -1328,8 +1329,8 @@ def verify_windows_x86_package(root: Path, smoke: Path, *, version: str, source:
 
 def _windows_x86_payload_proof(root: Path, context: CandidateContext) -> dict:
     producer = context.release_validator_build_sha
-    if context.channel != "nightly" or context.platform_profile != "full" or producer is None:
-        raise RuntimeError("Windows x86 distribution requires full Nightly scope and the exact validator Builder pin")
+    if context.channel not in {"nightly", "stable"} or context.platform_profile != "full" or producer is None:
+        raise RuntimeError("Windows x86 distribution requires a full Nightly or Stable release and the exact validator Builder pin")
     asset = f"{context.stem}-windows-x86.zip"
     smoke = _regular_artifact(root, _distribution_smoke_name(context, _WINDOWS_X86_LANE, "x86"))
     manifest = _regular_artifact(root, asset + ".manifest.json")
@@ -1368,9 +1369,9 @@ def _windows_x86_distribution_evidence(root: Path, context: CandidateContext, da
 
 def write_qualified_windows_x86(destination: Path, core: Path, package: Path, smoke: Path, *,
                                 version: str, source: str, digest: str, workflow: dict[str, str],
-                                validator_build_sha: str) -> Path:
+                                validator_build_sha: str, channel: str = "nightly") -> Path:
     """Stage same-run hosted Windows x86 bytes with the independently executed guest proof."""
-    base, _ = _base_distribution_context(core, version, source, digest, workflow)
+    base, _ = _base_distribution_context(core, version, source, digest, workflow, channel=channel)
     context = replace(base, release_validator_build_sha=validator_build_sha).checked()
     receipt, _, files = _distribution_files(context, _WINDOWS_X86_LANE)
     smoke_name = _distribution_smoke_name(context, _WINDOWS_X86_LANE, "x86")
@@ -1400,8 +1401,8 @@ def write_qualified_windows_x86(destination: Path, core: Path, package: Path, sm
 def _gnu_port_bundle(root: Path, context: CandidateContext, lane: str, files: set[str]) -> tuple[list[dict], dict]:
     cpu, target, proof_schema = _GNU_NIGHTLY_PORTS[lane]
     producer = context.release_validator_build_sha
-    if context.channel != "nightly" or context.platform_profile != "full" or producer is None:
-        raise RuntimeError("GNU ports require full Nightly scope and the exact validator Builder pin")
+    if context.channel not in {"nightly", "stable"} or context.platform_profile != "full" or producer is None:
+        raise RuntimeError("GNU ports require a full Nightly or Stable release and the exact validator Builder pin")
     platform = f"linux-{cpu}-gnu"
     asset = f"{context.stem}-{platform}.tar.zst"
     manifest = _regular_artifact(root, asset + ".manifest.json")
@@ -1410,7 +1411,7 @@ def _gnu_port_bundle(root: Path, context: CandidateContext, lane: str, files: se
     # An unrelated job rerun may advance assembly. The guest verifier must
     # still be from the package's own attempt of this exact workflow run.
     producer_workflow = metadata["workflow"]
-    _fields(metadata, {"channel": "nightly", "platform": platform, "target": target, "libc": "gnu"}, asset)
+    _fields(metadata, {"channel": context.channel, "platform": platform, "target": target, "libc": "gnu"}, asset)
     _validate_package(root, asset, platform, context.version, {**context.materials, "emulebbBuild": producer}, metadata)
     key = context.source
     proof_name = _distribution_smoke_name(context, lane, cpu)
@@ -1432,9 +1433,9 @@ def _gnu_port_bundle(root: Path, context: CandidateContext, lane: str, files: se
 
 def write_qualified_gnu_port(destination: Path, core: Path, package: Path, proof: Path, *, lane: str,
                              proof_sha256: str, version: str, source: str, digest: str,
-                             workflow: dict[str, str], validator_build_sha: str) -> Path:
+                             workflow: dict[str, str], validator_build_sha: str, channel: str = "nightly") -> Path:
     """Stage an exact same-run GNU archive and its independent guest readback."""
-    base, _ = _base_distribution_context(core, version, source, digest, workflow)
+    base, _ = _base_distribution_context(core, version, source, digest, workflow, channel=channel)
     context = replace(base, release_validator_build_sha=validator_build_sha).checked()
     receipt, _, files = _distribution_files(context, lane)
     cpu, _, _ = _GNU_NIGHTLY_PORTS[lane]

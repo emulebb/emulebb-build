@@ -161,15 +161,28 @@ def test_hosted_port_commands_require_exact_source_and_use_selected_layout(
     monkeypatch.setattr(cli, "_locked", lambda name, operation: operation)
     monkeypatch.setattr(module, producer, produce)
     arguments = [command, option, target, "--expected-source-sha", source, "--artifact-dir", str(archive.parent)]
-    version = "0.1.0.nightly.20261208.gaaaaaaa"
+    version = "0.1.0-nightly.20261208.gaaaaaaa"
     runner = CliRunner()
     local = runner.invoke(cli.main, [*arguments, "--release-version", version])
     assert local.exit_code == 1 and "requires a GitHub Actions Nightly" in local.output
     origin["origin"] = "github-actions"
-    mismatched = runner.invoke(cli.main, [*arguments, "--release-version", "0.1.0.nightly.20261208.gbbbbbbb"])
+    mismatched = runner.invoke(cli.main, [*arguments, "--release-version", "0.1.0-nightly.20261208.gbbbbbbb"])
     assert mismatched.exit_code == 1 and "bound to the exact Rust source" in mismatched.output
     assert calls == []
 
     accepted = runner.invoke(cli.main, [*arguments, "--release-version", version])
     assert accepted.exit_code == 0, accepted.output
     assert calls == ["produced"] and str(archive) in accepted.output
+
+    monkeypatch.setenv("RELEASE_CHANNEL", "stable")
+    origin["workflow"] = {"repository": "emulebb/emulebb-rust", "workflowSha": "b" * 40}
+    stable_arguments = [*arguments, "--release-version", "0.1.0"]
+    assert runner.invoke(cli.main, stable_arguments).exit_code == 1
+    origin["workflow"]["workflowSha"] = source
+    stable = runner.invoke(cli.main, stable_arguments)
+    if command == "package-rust-linux-port-ci":
+        assert stable.exit_code == 0, stable.output
+        assert calls == ["produced", "produced"]
+    else:
+        assert stable.exit_code == 1
+        assert calls == ["produced"]

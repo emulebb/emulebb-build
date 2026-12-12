@@ -808,11 +808,12 @@ def _parallel_package_report():
 @pytest.fixture
 def windows_x86_evidence(evidence):
     root = evidence["release_dir"]
-    source = evidence["context"].source
-    asset = f"{STEM}-windows-x86.zip"
+    context = evidence["context"]
+    source = context.source
+    asset = f"{context.stem}-windows-x86.zip"
     manifest = asset + ".manifest.json"
     sbom = candidate.package_sbom(asset)
-    smoke = f"{STEM}-package-smoke-windows-x86.json"
+    smoke = f"{context.stem}-package-smoke-windows-x86.json"
 
     def write_zip(*, machine=0x014C, optional_magic=0x010B):
         pe = bytearray(0x40 + 24 + 96)
@@ -829,7 +830,7 @@ def windows_x86_evidence(evidence):
 
     write_zip()
     evidence["save"](sbom, {"spdxVersion": "SPDX-2.3"})
-    report = evidence["read"](f"{STEM}-package-smoke-windows-x64.json")
+    report = evidence["read"](f"{context.stem}-package-smoke-windows-x64.json")
     report.update(platform="windows-x86", origin="local-development", workflow=None, windowsHost={
         "nativeMachine": 0x014C, "validatorProcessMachine": 0, "majorVersion": 10,
         "minorVersion": 0, "build": 19044, "productType": 1,
@@ -838,7 +839,7 @@ def windows_x86_evidence(evidence):
     result.update(asset=asset, appPlatform="x86", appChannel="nightly", appSourceRevision=source["emulebbRust"],
                   renderedWebui=False)
     result["parallelDownloads"] = _parallel_package_report()
-    metadata = evidence["read"](f"{STEM}-windows-x64.zip.manifest.json")
+    metadata = evidence["read"](f"{context.stem}-windows-x64.zip.manifest.json")
     metadata.update(asset=asset, target="i686-pc-windows-msvc", sbom=sbom, origin="local-development", workflow=None)
 
     def persist():
@@ -852,7 +853,7 @@ def windows_x86_evidence(evidence):
 
     def verify(*, pins=None, **overrides):
         return candidate.verify_windows_x86_package(root, root / smoke, **{
-            "version": VERSION, "source": source, "channel": "nightly",
+            "version": context.version, "source": source, "channel": "nightly",
             **(persist() if pins is None else pins), **overrides,
         })
 
@@ -877,12 +878,14 @@ def test_windows_x86_accepts_native_local_client_without_changing_public_invento
 
 
 @pytest.fixture
-def windows_x86_seal_inputs(windows_x86_evidence, evidence, tmp_path):
+def windows_x86_seal_inputs(windows_x86_evidence, evidence, tmp_path, request):
     fixture = windows_x86_evidence
-    context = replace(evidence["context"], channel="nightly", release_validator_build_sha="8" * 40)
+    channel = getattr(request, "param", "nightly")
+    context = replace(evidence["context"], channel=channel, release_validator_build_sha="8" * 40)
     fixture["metadata"].update(origin="github-actions", workflow={**context.workflow, "runAttempt": "1"},
                                source={**fixture["metadata"]["source"],
                                        "emulebbBuild": {"commit": context.release_validator_build_sha}})
+    fixture["result"]["appChannel"] = channel
     fixture["persist"]()
     core = fixture["root"]
     package = tmp_path / "hosted-package"
@@ -890,24 +893,25 @@ def windows_x86_seal_inputs(windows_x86_evidence, evidence, tmp_path):
     for name in ("asset", "manifest", "sbom", "smoke"):
         (core / fixture[name]).rename(package / fixture[name])
     existing = {path.name for path in core.iterdir()}
-    nightly = candidate.public_names(context)
-    for name in existing - nightly:
+    expected = candidate.public_names(context)
+    for name in existing - expected:
         (core / name).unlink()
-    for name in nightly - existing:
-        (core / name).write_text("Synthetic nightly member", encoding="ascii")
+    for name in expected - existing:
+        (core / name).write_text("Synthetic release member", encoding="ascii")
     evidence["refresh_root"]()
     manifest = candidate.candidate_path(core, context)
     manifest.write_text(json.dumps({
-        "formatVersion": candidate.CANDIDATE_FORMAT_VERSION, "releaseVersion": VERSION,
-        "channel": "nightly", "platformProfile": "full", "source": context.source,
+        "formatVersion": candidate.CANDIDATE_FORMAT_VERSION, "releaseVersion": context.version,
+        "channel": channel, "platformProfile": "full", "source": context.source,
         "workflow": context.workflow,
     }), encoding="utf-8")
     bundle = tmp_path / "incoming" / (candidate.DISTRIBUTION_ARTIFACT_PREFIX + "windows-x86")
-    options = {"version": VERSION, "source": context.source["emulebbRust"], "digest": _sha256(manifest),
+    options = {"version": context.version, "channel": channel, "source": context.source["emulebbRust"], "digest": _sha256(manifest),
                "workflow": context.workflow, "validator_build_sha": context.release_validator_build_sha}
     return core, manifest, package, package / fixture["smoke"], bundle, options, context
 
 
+@pytest.mark.parametrize(("evidence", "windows_x86_seal_inputs"), [(VERSION, "nightly"), ("0.1.0", "stable")], indirect=True)
 def test_windows_x86_seal_admits_exact_native_proof_and_publishes_checksum_inventory(windows_x86_seal_inputs):
     core, manifest, package, smoke, bundle, options, context = windows_x86_seal_inputs
     receipt = candidate.write_qualified_windows_x86(bundle, core, package, smoke, **options)
@@ -918,11 +922,13 @@ def test_windows_x86_seal_admits_exact_native_proof_and_publishes_checksum_inven
     admitted, new_names = candidate._included_distributions(core, context)
     assert admitted["windows-x86"]["receipt"] == receipt.name
     assert len(new_names) == 5
-    assert (core / f"{STEM}-windows-x86.zip").read_bytes() == (package / f"{STEM}-windows-x86.zip").read_bytes()
+    asset = f"{context.stem}-windows-x86.zip"
+    assert (core / asset).read_bytes() == (package / asset).read_bytes()
     candidate._sums(core, "SHA256SUMS", (candidate.public_names(context) | new_names) - {"SHA256SUMS"})
 
 
 @pytest.mark.parametrize("lane", ["gnu-s390x", "gnu-loong64"])
+@pytest.mark.parametrize(("evidence", "windows_x86_seal_inputs"), [(VERSION, "nightly"), ("0.1.0", "stable")], indirect=True)
 @pytest.mark.parametrize("producer_attempt,fault", [
     ("2", None), ("1", None), ("2", "mismatched-attempt"), ("1", "other-run"), ("3", "future-attempt"),
     ("2", "wrong-archive"), ("2", "wrong-receipt-digest"),
@@ -933,7 +939,7 @@ def test_gnu_port_seals_only_same_run_verified_bytes(windows_x86_seal_inputs, tm
     package = tmp_path / "gnu-package"
     package.mkdir()
     platform = f"linux-{cpu}-gnu"
-    asset = f"{STEM}-{platform}.tar.zst"
+    asset = f"{context.stem}-{platform}.tar.zst"
     manifest = package / (asset + ".manifest.json")
     sbom = candidate.package_sbom(asset)
     (package / asset).write_bytes(b"exact hosted GNU archive")
@@ -944,9 +950,9 @@ def test_gnu_port_seals_only_same_run_verified_bytes(windows_x86_seal_inputs, tm
     if fault == "other-run":
         producer_workflow["runId"] = "999"
     manifest.write_text(json.dumps({
-        "schema": "emulebb.rust.package/2", "package": "emulebb-rust", "version": VERSION, "origin": "github-actions",
+        "schema": "emulebb.rust.package/2", "package": "emulebb-rust", "version": context.version, "origin": "github-actions",
         "workflow": producer_workflow, "sourceDirty": False, "platform": platform, "libc": "gnu", "target": target,
-        "asset": asset, "sha256": package_sha, "sbom": sbom, "sbomSha256": sbom_sha, "channel": "nightly",
+        "asset": asset, "sha256": package_sha, "sbom": sbom, "sbomSha256": sbom_sha, "channel": context.channel,
         "source": {name: {"commit": revision} for name, revision in materials.items()},
     }), encoding="utf-8")
     proof = tmp_path / "verified-guest.json"

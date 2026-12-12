@@ -2967,15 +2967,24 @@ def package_rust_linux_port(*, target: str, release_version: str, expected_sourc
     click.echo(path)
 
 
-def _portable_port_ci_layout(version: str, source: str) -> tuple[WorkspaceOptions, WorkspaceLayout]:
-    """Resolve the explicit checkouts used by an isolated Nightly producer."""
-    from .release import _emulebb_rust_artifact_origin, matches_rust_nightly
+def _portable_port_ci_layout(version: str, source: str, *, allow_stable: bool = False) -> tuple[WorkspaceOptions, WorkspaceLayout]:
+    """Resolve the explicit checkouts used by an isolated release producer."""
+    from .release import STABLE_VERSION_PATTERN, _emulebb_rust_artifact_origin, matches_rust_nightly
 
     origin = _emulebb_rust_artifact_origin()
-    if origin["origin"] != "github-actions" or os.environ.get("RELEASE_CHANNEL") != "nightly":
-        raise RuntimeError("Portable port CI packaging requires a GitHub Actions Nightly")
-    if re.fullmatch(r"[0-9a-f]{40}", source) is None or not matches_rust_nightly(version, source=source):
-        raise RuntimeError("Portable port CI packaging requires a Nightly version bound to the exact Rust source")
+    channel = os.environ.get("RELEASE_CHANNEL")
+    stable = allow_stable and channel == "stable"
+    if origin["origin"] != "github-actions" or (channel != "nightly" and not stable):
+        raise RuntimeError("Portable port CI packaging requires a GitHub Actions Nightly or supported Stable run")
+    if re.fullmatch(r"[0-9a-f]{40}", source) is None:
+        raise RuntimeError("Portable port CI packaging requires the exact Rust source revision")
+    if stable:
+        workflow = origin["workflow"]
+        if (STABLE_VERSION_PATTERN.fullmatch(version) is None or workflow["repository"] != "emulebb/emulebb-rust"
+                or workflow["workflowSha"] != source):
+            raise RuntimeError("Portable Stable packaging requires a numbered version and the exact Rust release workflow")
+    elif not matches_rust_nightly(version, source=source):
+        raise RuntimeError("Portable Nightly packaging requires a version bound to the exact Rust source")
     workspace, output = resolve_required_workspace_roots()
     keys = ("EMULEBB_RUST_REPO", "EMULEBB_TOOLING_REPO", "MINIUPNP_ROOT", "PCPNATPMP_ROOT")
     missing = [key for key in keys if not os.environ.get(key)]
@@ -3000,7 +3009,7 @@ def package_rust_linux_port_ci(*, target: str, release_version: str, expected_so
     from .linux_port_preflight import package_linux_port
 
     try:
-        options, layout = _portable_port_ci_layout(release_version, expected_source_sha)
+        options, layout = _portable_port_ci_layout(release_version, expected_source_sha, allow_stable=True)
         path = _locked("package Rust Linux port CI", lambda **kwargs: package_linux_port(
             kwargs["layout"], target=target, version=release_version, expected_source_sha=expected_source_sha,
             destination=artifact_dir,
@@ -3646,6 +3655,7 @@ def verify_rust_windows_x86_package(*, release_dir: Path, smoke_report: Path, re
 
 
 @main.command("stage-rust-windows-x86-distribution-ci")
+@click.option("--channel", type=click.Choice(["nightly", "stable"]), default="nightly")
 @click.option("--base-release-dir", required=True, type=click.Path(path_type=Path, exists=True, file_okay=False))
 @click.option("--base-manifest-sha256", required=True)
 @click.option("--package-dir", required=True, type=click.Path(path_type=Path, exists=True, file_okay=False))
@@ -3656,7 +3666,8 @@ def verify_rust_windows_x86_package(*, release_dir: Path, smoke_report: Path, re
 @click.option("--validator-build-sha", required=True)
 def stage_rust_windows_x86_distribution_ci(*, base_release_dir: Path, base_manifest_sha256: str,
                                            package_dir: Path, smoke_report: Path, qualified_dir: Path,
-                                           release_version: str, source_sha: str, validator_build_sha: str) -> None:
+                                           release_version: str, source_sha: str, validator_build_sha: str,
+                                           channel: str) -> None:
     """Qualify the current Actions run's Windows x86 package with a native guest receipt."""
     from .release import _emulebb_rust_artifact_origin
     from .release_candidate import DISTRIBUTION_ARTIFACT_PREFIX, write_qualified_windows_x86
@@ -3664,11 +3675,12 @@ def stage_rust_windows_x86_distribution_ci(*, base_release_dir: Path, base_manif
     try:
         origin = _emulebb_rust_artifact_origin()
         if origin["origin"] != "github-actions":
-            raise RuntimeError("Windows x86 Nightly staging requires the current GitHub Actions run")
+            raise RuntimeError("Windows x86 release staging requires the current GitHub Actions run")
         path = write_qualified_windows_x86(
             qualified_dir / (DISTRIBUTION_ARTIFACT_PREFIX + "windows-x86"),
             base_release_dir, package_dir, smoke_report, version=release_version, source=source_sha,
             digest=base_manifest_sha256, workflow=origin["workflow"], validator_build_sha=validator_build_sha,
+            channel=channel,
         )
     except (OSError, ValueError, RuntimeError) as error:
         raise click.ClickException(str(error)) from error
@@ -3676,6 +3688,7 @@ def stage_rust_windows_x86_distribution_ci(*, base_release_dir: Path, base_manif
 
 
 @main.command("stage-rust-gnu-port-distribution-ci")
+@click.option("--channel", type=click.Choice(["nightly", "stable"]), default="nightly")
 @click.option("--lane", required=True, type=click.Choice(["gnu-s390x", "gnu-loong64"]))
 @click.option("--base-release-dir", required=True, type=click.Path(path_type=Path, exists=True, file_okay=False))
 @click.option("--base-manifest-sha256", required=True)
@@ -3689,8 +3702,8 @@ def stage_rust_windows_x86_distribution_ci(*, base_release_dir: Path, base_manif
 def stage_rust_gnu_port_distribution_ci(*, lane: str, base_release_dir: Path, base_manifest_sha256: str,
                                         package_dir: Path, guest_verification: Path, guest_verification_sha256: str,
                                         qualified_dir: Path, release_version: str, source_sha: str,
-                                        validator_build_sha: str) -> None:
-    """Stage a GNU Nightly port from a same-run independent guest verifier."""
+                                        validator_build_sha: str, channel: str) -> None:
+    """Stage a GNU release port from a same-run independent guest verifier."""
     from .release import _emulebb_rust_artifact_origin
     from .release_candidate import DISTRIBUTION_ARTIFACT_PREFIX, write_qualified_gnu_port
 
@@ -3702,7 +3715,7 @@ def stage_rust_gnu_port_distribution_ci(*, lane: str, base_release_dir: Path, ba
             qualified_dir / (DISTRIBUTION_ARTIFACT_PREFIX + lane),
             base_release_dir, package_dir, guest_verification, lane=lane, proof_sha256=guest_verification_sha256,
             version=release_version, source=source_sha, digest=base_manifest_sha256, workflow=origin["workflow"],
-            validator_build_sha=validator_build_sha,
+            validator_build_sha=validator_build_sha, channel=channel,
         )
     except (OSError, ValueError, RuntimeError) as error:
         raise click.ClickException(str(error)) from error

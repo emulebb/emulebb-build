@@ -9,6 +9,9 @@ on:
       release_version:
         required: true
         type: string
+      release_channel:
+        type: string
+        default: nightly
       exclusive:
         required: true
         type: boolean
@@ -50,9 +53,9 @@ permissions:
 env:
   SOURCE_SHA: ${{ inputs.source_sha }}
   RELEASE_VERSION: ${{ inputs.release_version }}
-  RELEASE_CHANNEL: nightly
+  RELEASE_CHANNEL: ${{ inputs.release_channel }}
   HARNESS_SHA: ${{ inputs.harness_sha || '36ee684133e49ef9060dff77bb34ec4dac34c079' }}
-  PORT_MODE: ${{ github.repository == 'emulebb/emulebb-rust' && 'nightly' || 'diagnostic' }}
+  PORT_MODE: ${{ github.repository == 'emulebb/emulebb-rust' && inputs.release_channel || 'diagnostic' }}
   OPENAPI_PATH: docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml
 
 jobs:
@@ -62,6 +65,7 @@ jobs:
     with:
       source_sha: ${{ inputs.source_sha }}
       release_version: ${{ inputs.release_version }}
+      release_channel: ${{ inputs.release_channel }}
       target: s390x-unknown-linux-gnu
       exclusive: ${{ inputs.exclusive }}
       builder_sha: ${{ inputs.builder_sha }}
@@ -240,7 +244,7 @@ jobs:
           contract="$GITHUB_WORKSPACE/tooling/$OPENAPI_PATH"
           package="$root/package/emulebb-rust-v$RELEASE_VERSION-linux-s390x-gnu.tar.zst"
           package_sha="$(digest "$package")"
-          python -B -m emule_test_harness.portable_cidata_media s390x --hosted-run \
+          python -B -m emule_test_harness.portable_cidata_media s390x --hosted-run --channel "$RELEASE_CHANNEL" \
             --native-debs "$root/debs" --contract "$contract" "$OPENAPI_SHA" \
             --package "$package" "$package_sha" --manifest-sha256 "$MANIFEST_SHA" \
             --rust-git "$root/rust-git.tar.gz" "$(digest "$root/rust-git.tar.gz")" \
@@ -352,7 +356,7 @@ jobs:
               "emulebbRust": "SOURCE_SHA", "emulebbBuild": "BUILDER_SHA", "emulebbBuildTests": "HARNESS_SHA",
               "emulebbTooling": "TOOLING_SHA", "emulebbMiniupnp": "MINIUPNP_SHA", "emulebbLibpcpnatpmp": "PCP_SHA",
           }.items()}
-          context = CandidateContext(env["RELEASE_VERSION"], "nightly", source, workflow).checked()
+          context = CandidateContext(env["RELEASE_VERSION"], env["RELEASE_CHANNEL"], source, workflow).checked()
           root = Path(env["RUNNER_TEMP"]) / "ibm-z-readback"
           package = root / "package"
           package.mkdir(parents=True)

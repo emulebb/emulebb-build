@@ -9,6 +9,9 @@ on:
       release_version:
         required: true
         type: string
+      release_channel:
+        type: string
+        default: nightly
       target:
         required: true
         type: string
@@ -50,7 +53,7 @@ permissions:
 env:
   SOURCE_SHA: ${{ inputs.source_sha }}
   RELEASE_VERSION: ${{ inputs.release_version }}
-  RELEASE_CHANNEL: nightly
+  RELEASE_CHANNEL: ${{ inputs.release_channel }}
   TARGET: ${{ inputs.target }}
   OPENAPI_PATH: docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml
 
@@ -88,6 +91,11 @@ jobs:
             ${{ github.repository == 'emulebb/emulebb-rust' && !inputs.exclusive &&
                 (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
                 startsWith(github.workflow_ref, 'emulebb/emulebb-rust/.github/workflows/nightly.yml@refs/heads/') }}
+          STABLE: >-
+            ${{ github.repository == 'emulebb/emulebb-rust' && !inputs.exclusive &&
+                startsWith(github.workflow_ref, 'emulebb/emulebb-rust/.github/workflows/release.yml@') &&
+                ((github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch') ||
+                 (github.ref_type == 'tag' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch'))) }}
           BUILDER_PIN: ${{ inputs.builder_sha }}
           HARNESS_PIN: ${{ inputs.harness_sha }}
           # The resolved reusable workflow revision supplies the Builder checkout authority.
@@ -96,15 +104,16 @@ jobs:
           set -euo pipefail
           [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
           [[ "$BUILDER_WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]]
-          if [[ "$DIAGNOSTIC" == true ]]; then
+          if [[ "$DIAGNOSTIC" == true && "$RELEASE_CHANNEL" == nightly ]]; then
             [[ -z "$BUILDER_PIN" && -z "$HARNESS_PIN" && "$BUILDER_WORKFLOW_SHA" == "$GITHUB_SHA" ]]
             mode=diagnostic
-          elif [[ "$NIGHTLY" == true ]]; then
+          elif [[ "$NIGHTLY" == true && "$RELEASE_CHANNEL" == nightly ||
+                  "$STABLE" == true && "$RELEASE_CHANNEL" == stable ]]; then
             [[ "$SOURCE_SHA" == "$GITHUB_SHA" && "$SOURCE_SHA" == "$GITHUB_WORKFLOW_SHA" ]]
             [[ "$BUILDER_PIN" == "$BUILDER_WORKFLOW_SHA" && "$HARNESS_PIN" =~ ^[0-9a-f]{40}$ ]]
-            mode=nightly
+            mode="$RELEASE_CHANNEL"
           else
-            echo '::error::Select an exclusive Builder diagnostic or the exact Rust Nightly caller'
+            echo '::error::Select an exclusive Builder diagnostic or the exact Rust release caller'
             exit 1
           fi
           case "$TARGET" in
@@ -156,13 +165,26 @@ jobs:
           if subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip() != source:
               raise SystemExit("Portable packaging requires the exact selected Rust checkout")
           base = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
-          if re.fullmatch(re.escape(base) + r"\.nightly\.[0-9]{8}\.g" + source[:8], os.environ["RELEASE_VERSION"]) is None:
-              raise SystemExit("Select the exact Nightly-style version for the requested Rust revision")
+          version = os.environ["RELEASE_VERSION"]
+          numbered = re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", base) is not None
+          if os.environ["RELEASE_CHANNEL"] == "stable":
+              if not numbered or version != base:
+                  raise SystemExit("Select the numbered Cargo version for Stable port packaging")
+              ref = os.environ["GITHUB_REF"]
+              if ref.startswith("refs/tags/"):
+                  if ref != f"refs/tags/rust-v{version}":
+                      raise SystemExit("Stable port packaging requires the matching numbered tag")
+                  subprocess.run(["git", "fetch", "--no-tags", "origin", "refs/heads/main"], check=True)
+                  subprocess.run(["git", "merge-base", "--is-ancestor", source, "FETCH_HEAD"], check=True)
+          else:
+              separator = "-" if numbered else "."
+              if re.fullmatch(re.escape(base + separator) + r"nightly\.[0-9]{8}\.g" + source[:8], version) is None:
+                  raise SystemExit("Select the exact Nightly-style version for the requested Rust revision")
           pins = yaml.safe_load(Path(".github/workflows/release.yml").read_bytes())["env"]
           if os.environ["GITHUB_REPOSITORY"] == "emulebb/emulebb-rust" and (
               pins["EMULEBB_RELEASE_VALIDATOR_REF"], pins["EMULEBB_BUILD_TESTS_REF"]
           ) != (os.environ["BUILDER_PIN"], os.environ["HARNESS_PIN"]):
-              raise SystemExit("Portable Nightly requires the Builder and Harness pins from the exact Rust source")
+              raise SystemExit("Portable releases require the Builder and Harness pins from the exact Rust source")
           openapi_sha = json.loads(Path("tools/ci-toolchain.json").read_bytes())["openapi_sha256"]
           if re.fullmatch(r"[0-9a-f]{64}", openapi_sha) is None:
               raise SystemExit("Portable guest replay requires the exact OpenAPI digest from the Rust source")

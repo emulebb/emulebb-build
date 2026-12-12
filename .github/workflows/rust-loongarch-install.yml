@@ -22,6 +22,9 @@ on:
         description: Exact version for an optional same-run GNU package replay
         type: string
         required: true
+      release_channel:
+        type: string
+        default: nightly
       exclusive:
         description: The caller selected no other distribution mode
         type: boolean
@@ -78,6 +81,7 @@ jobs:
     with:
       source_sha: ${{ inputs.source_sha }}
       release_version: ${{ inputs.release_version }}
+      release_channel: ${{ inputs.release_channel }}
       target: loongarch64-unknown-linux-gnu
       exclusive: ${{ inputs.exclusive }}
       builder_sha: ${{ inputs.builder_sha }}
@@ -105,7 +109,7 @@ jobs:
       MEDIA_ARTIFACT_DIGEST: ${{ inputs.media_artifact_digest }}
       SOURCE_SHA: ${{ inputs.source_sha }}
       RELEASE_VERSION: ${{ inputs.release_version }}
-      PORT_MODE: ${{ github.repository == 'emulebb/emulebb-rust' && 'nightly' || 'diagnostic' }}
+      PORT_MODE: ${{ github.repository == 'emulebb/emulebb-rust' && inputs.release_channel || 'diagnostic' }}
       EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
       OPENAPI_PATH: docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml
     steps:
@@ -465,7 +469,7 @@ jobs:
         if: ${{ !cancelled() && env.EMULEBB_WORKSPACE_OUTPUT_ROOT != '' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ${{ github.repository == 'emulebb/emulebb-rust' && format('loongarch-nightly-evidence-{0}', github.run_attempt) || format('loongarch-debian-install-evidence-{0}', github.run_attempt) }}
+          name: ${{ github.repository == 'emulebb/emulebb-rust' && format('loongarch-{0}-evidence-{1}', inputs.release_channel, github.run_attempt) || format('loongarch-debian-install-evidence-{0}', github.run_attempt) }}
           path: ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/evidence/
           if-no-files-found: error
           retention-days: 14
@@ -500,6 +504,7 @@ jobs:
           EMULEBB_WORKSPACE_OUTPUT_ROOT: ${{ runner.temp }}/loongarch-readback
           SOURCE_SHA: ${{ inputs.source_sha }}
           RELEASE_VERSION: ${{ inputs.release_version }}
+          RELEASE_CHANNEL: ${{ inputs.release_channel }}
           HARNESS_SHA: ${{ inputs.harness_sha }}
           ISO_SHA: ${{ inputs.iso_sha256 }}
           CHECKSUMS_SHA: ${{ inputs.checksums_sha256 }}
@@ -528,7 +533,7 @@ jobs:
           env = os.environ
           source_sha = env["SOURCE_SHA"]
           if source_sha != env["GITHUB_SHA"] or source_sha != env["GITHUB_WORKFLOW_SHA"]:
-              raise SystemExit("LoongArch readback requires the exact Rust Nightly source")
+              raise SystemExit("LoongArch readback requires the exact Rust release source")
           if subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip() != env["HARNESS_SHA"]:
               raise SystemExit("LoongArch readback requires the selected Harness revision")
           for key in ("ISO_SHA", "CHECKSUMS_SHA", "BASE_SHA", "PACKAGE_SHA", "MANIFEST_SHA"):
@@ -540,7 +545,8 @@ jobs:
               "runAttempt": "GITHUB_RUN_ATTEMPT", "workflowSha": "GITHUB_WORKFLOW_SHA",
           }.items()}
           attempt = workflow["runAttempt"]
-          prefix = "loongarch-nightly"
+          channel = env["RELEASE_CHANNEL"]
+          prefix = f"loongarch-{channel}"
           root = Path(env["EMULEBB_WORKSPACE_OUTPUT_ROOT"])
           root.mkdir()
 
@@ -598,11 +604,11 @@ jobs:
                   raise SystemExit("LoongArch package manifest differs from its pinned digest")
               manifest = json.loads(manifest_bytes)
               sbom_sha = manifest["sbomSha256"]
-              expected = (asset, env["PACKAGE_SHA"], sbom_name, "linux-loong64-gnu", "nightly", workflow, source_sha)
+              expected = (asset, env["PACKAGE_SHA"], sbom_name, "linux-loong64-gnu", channel, workflow, source_sha)
               observed = (manifest["asset"], manifest["sha256"], manifest["sbom"], manifest["platform"],
                           manifest["channel"], manifest["workflow"], manifest["source"]["emulebbRust"]["commit"])
               if observed != expected or re.fullmatch(r"[0-9a-f]{64}", sbom_sha) is None:
-                  raise SystemExit("LoongArch package manifest differs from the exact Nightly identity")
+                  raise SystemExit("LoongArch package manifest differs from the exact release identity")
               for member, digest, limit in ((asset, env["PACKAGE_SHA"], 256 * 1024**2), (sbom_name, sbom_sha, 8 * 1024**2)):
                   if not 0 < archive.getinfo(member).file_size <= limit:
                       raise SystemExit(f"Unexpected LoongArch package member size: {member}")
@@ -614,6 +620,7 @@ jobs:
           subprocess.run([
               sys.executable, "-B", "scripts/verify-loongarch-guest.py",
               "--guest-archive", str(guest), env["GUEST_DIGEST"], "--asset", asset,
+              "--channel", channel,
               "--source-sha", source_sha, "--harness-sha", env["HARNESS_SHA"],
               "--package-sha256", env["PACKAGE_SHA"], "--manifest-sha256", env["MANIFEST_SHA"],
               "--sbom-sha256", sbom_sha, "--base-sha256", env["BASE_SHA"],
