@@ -586,6 +586,9 @@ def _guest_failure_details(directory: Path, *, apk_case_names: frozenset[str] = 
     if not isinstance(guest, dict) or guest.get("schema") != "emulebb.android.emulator-boot/1":
         return {"phase": "unknown"}
     phases = {"adb-start", "emulator-start", "guest-boot", "guest-properties", "guest-validation", "tls-execution", "apk-lifecycle", "complete"}
+    phases.update("apk-rollback-" + stage for stage in (
+        "guest", "adb-root", "install", "private-data", "save", "remove", "load", "readback", "cleanup",
+    ))
     properties = {"sdk", "codename", "abis64", "qemu", "machine", "pageSize"}
     phase = guest.get("phase")
     value = {"phase": phase if isinstance(phase, str) and phase in phases else "unknown"}
@@ -596,6 +599,10 @@ def _guest_failure_details(directory: Path, *, apk_case_names: frozenset[str] = 
         "Owned Android emulator exited before boot; inspect the private emulator log": "emulator-exited-before-boot",
         "Owned Android emulator cleanup failed": "owned-emulator-cleanup-failed",
         "Owned Android ADB command failed": "owned-adb-command-failed",
+        "Rollback snapshot preflight requires a fresh debuggable API 34 emulator": "rollback-guest-not-debuggable",
+        "Owned Android adbd did not grant private app-data access": "rollback-adb-root-failed",
+        "Owned Android baseline APK could not be installed for snapshot restore": "rollback-install-failed",
+        "Owned Android snapshot did not recover app-private data and its permissions": "rollback-private-data-not-restored",
         "Android TLS proof did not execute exactly one successful required test": "tls-case-incomplete",
         "Android guest TLS payload hash differs from its source-bound bytes": "guest-payload-hash-mismatch",
         "Android production daemon exited before fresh-profile REST readiness": "daemon-exited-before-rest",
