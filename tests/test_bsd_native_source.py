@@ -214,6 +214,44 @@ def test_frozen_source_emits_existing_native_receipt(tmp_path, source_bundle, mo
     assert not list(scratch.iterdir())
 
 
+@pytest.mark.parametrize(("cargo_release", "cargo_host"), [
+    ("1.98.1", "x86_64-unknown-openbsd"),
+    ("1.98.0", "x86_64-unknown-openbsd"),
+    ("1.98.1", "aarch64-unknown-openbsd"),
+])
+def test_openbsd_cargo_admits_source_tarball_version_with_exact_host(tmp_path, monkeypatch, cargo_release, cargo_host):
+    target = "x86_64-unknown-openbsd"
+    tools = {name: tmp_path / name for name in source.TOOLS}
+    for name in tools:
+        _write(tmp_path, name, name)
+    material = tmp_path / "toolchain-inputs.json"
+    _write(tmp_path, material.name, "{}")
+    output = tmp_path / "toolchain.json"
+
+    def version(command, **_kwargs):
+        assert command[1:] == ["--version", "--verbose"]
+        if Path(command[0]).name == "rustc":
+            return f"release: 1.98.1\nhost: {target}\ncommit-hash: {'a' * 40}\n"
+        return f"cargo 1.98.1 (built from a source tarball)\nrelease: {cargo_release}\nhost: {cargo_host}\n"
+
+    monkeypatch.setattr(source, "_check_native_host", lambda _slug: ("8.0", target, 62))
+    monkeypatch.setattr(source.subprocess, "check_output", version)
+
+    def admit():
+        return source.admit_bsd_toolchain(
+            slug="openbsd-x64", rust_version="1.98.1", tools=tools,
+            materials=[(material, "sha256", source.release._sha256(material))],
+            output_root=tmp_path, destination=output,
+        )
+
+    if (cargo_release, cargo_host) == ("1.98.1", target):
+        assert admit() == output
+    else:
+        with pytest.raises(RuntimeError, match="Cargo differs"):
+            admit()
+        assert not output.exists()
+
+
 def test_guest_rejects_wrong_bundle_digest_before_running_tools(tmp_path, source_bundle, monkeypatch):
     archive = source_bundle / "source-bundle.tar.gz"
     manifest = source_bundle / "source-bundle.json"

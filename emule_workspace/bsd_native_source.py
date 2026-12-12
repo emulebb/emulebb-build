@@ -335,12 +335,18 @@ def _check_toolchain(authority: Path, digest: str, *, slug: str, target: str, ru
     if (version_fields.get("release") != rust_version or version_fields.get("host") != target
             or SHA.fullmatch(version_fields.get("commit-hash", "")) is None):
         raise RuntimeError("Rust compiler differs from the exact native platform toolchain")
-    cargo = subprocess.check_output([str(paths["cargo"]), "--version"], text=True, timeout=30).strip()
-    cargo_identity = r" \([0-9a-f]+ [0-9-]+\)"
     if slug.startswith("openbsd-"):
-        # The verified OpenBSD port may omit Cargo's Git metadata.
-        cargo_identity = f"(?:{cargo_identity})?"
-    if re.fullmatch(r"cargo " + re.escape(rust_version) + cargo_identity, cargo) is None:
+        # The signed port builds Cargo from a source tarball. Its first line can omit Git metadata.
+        cargo, _, details = subprocess.check_output(
+            [str(paths["cargo"]), "--version", "--verbose"], text=True, timeout=30,
+        ).strip().partition("\n")
+        cargo_fields = dict(line.split(": ", 1) for line in details.splitlines() if ": " in line)
+        cargo_matches = (cargo.split(" ", 2)[:2] == ["cargo", rust_version]
+                         and cargo_fields.get("release") == rust_version and cargo_fields.get("host") == target)
+    else:
+        cargo = subprocess.check_output([str(paths["cargo"]), "--version"], text=True, timeout=30).strip()
+        cargo_matches = re.fullmatch(r"cargo " + re.escape(rust_version) + r" \([0-9a-f]+ [0-9-]+\)", cargo) is not None
+    if not cargo_matches:
         raise RuntimeError("Cargo differs from the exact native compiler release")
     return paths, {"receiptSha256": digest, "materials": materials, "files": binaries,
                    "rustVersion": rust_version, "rustCommit": version_fields["commit-hash"], "cargo": cargo}
