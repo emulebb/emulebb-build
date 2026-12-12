@@ -475,6 +475,27 @@ def test_apk_failure_progress_projects_only_source_owned_completed_cases(tmp_pat
     assert "synthetic-private" not in json.dumps(result)
 
 
+def test_upgrade_install_failure_projects_its_closed_adb_reason(tmp_path):
+    (tmp_path / "guest").mkdir()
+    (tmp_path / "guest/report.json").write_text(json.dumps({
+        "schema": "emulebb.android.emulator-boot/1", "phase": "apk-upgrade-resume-install",
+        "error": "Owned Android ADB command failed",
+    }))
+    (tmp_path / "guest/apk-lifecycle.json").write_text(json.dumps({
+        "schema": "emulebb.android.apk-lifecycle/1", "status": "failed",
+        "failure": {"stage": "signed-upgrade", "code": "adb-command-failed", "adb": {
+            "operation": "install", "reason": "apk-update-incompatible", "exitCategory": "nonzero",
+            "detail": "private APK path",
+        }},
+    }))
+    result = subject._guest_failure_details(tmp_path, apk_case_names=frozenset({"install"}),
+        apk_failure_stages=frozenset({"signed-upgrade"}), apk_failure_codes=frozenset({"adb-command-failed"}))
+    assert result["phase"] == "apk-upgrade-resume-install"
+    assert result["apkProgress"]["failure"]["adb"] == {
+        "operation": "install", "reason": "apk-update-incompatible", "exitCategory": "nonzero",
+    }
+
+
 @pytest.mark.parametrize("fault", [None, "stage", "code", "phase", "control-bool", "control-name"])
 def test_apk_failure_substage_and_ui_facts_are_enum_and_bool_only(tmp_path, fault):
     (tmp_path / "guest").mkdir()

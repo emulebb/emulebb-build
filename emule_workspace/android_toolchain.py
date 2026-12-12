@@ -117,7 +117,13 @@ TRANSFER_FAILURE_PHASES = frozenset({
     "directed-connect", "connect-acknowledgement", "ready", "owned-server-disable-precondition", "owned-server-disable",
     "owned-disabled-row-verification", "preexisting-server-configuration-preservation")})
 ADB_OPERATIONS = frozenset({"shell-mkdir", "shell-chmod", "shell-sha256", "shell-cat", "shell-script", "shell-input", "shell-dumpsys", "binary-read", "push", "forward", "install", "device-command"})
-ADB_REASONS = frozenset({"unclassified-command-failure", "output-bound-exceeded", "command-timeout", "permission-denied", "operation-not-permitted", "missing-file", "already-exists", "no-space", "connection-reset", "unclassified-os-error", "unsupported-option", "device-offline", "device-not-found", "transport-closed"})
+ADB_REASONS = frozenset({
+    "unclassified-command-failure", "output-bound-exceeded", "command-timeout", "permission-denied",
+    "operation-not-permitted", "missing-file", "already-exists", "no-space", "connection-reset",
+    "unclassified-os-error", "unsupported-option", "device-offline", "device-not-found", "transport-closed",
+    "apk-update-incompatible", "apk-version-downgrade", "apk-insufficient-storage", "apk-invalid",
+    "apk-no-matching-abis", "apk-user-restricted", "apk-uid-changed", "apk-inconsistent-certificates",
+})
 REST_CODES = frozenset({"BAD_REQUEST", "INVALID_ARGUMENT", "NOT_FOUND", "EMULE_ERROR", "INTERNAL_SERVER_ERROR", "UNAUTHORIZED", "FORBIDDEN", "DOWNLOAD_CONFLICT", "unrecognized"})
 REST_CONTEXTS = frozenset({"ed2k-not-configured", "ed2k-disabled", "ed2k-no-server", "vpn-guard-blocked", "client-udp-version", "kad-listener-initialization", "ed2k-listener-bind", "nat-initial-reconcile", "nat-initial-timeout", "local-bind-interface-missing", "server-not-found", "unrecognized"})
 FIXTURE_CODES = frozenset({"inventory-invalid", "inventory-limit", "nonce-invalid", "payload-authority-invalid", "protected-root", "unsafe-directory-type", "directory-redirected", "unknown-contents", "unsafe-entry-type", "entry-changed-before-delete", "entry-delete-failed", "directory-remove-failed"})
@@ -592,7 +598,9 @@ def _guest_failure_details(directory: Path, *, apk_case_names: frozenset[str] = 
     phases.update("apk-upgrade-" + stage for stage in (
         "guest", "adb-root", "baseline", "profile", "partial", "baseline-peer", "history-admission", "history-delivery",
         "partial-admission", "partial-verification", "partial-stop", "baseline-peer-shutdown",
-        "baseline-profile-capture", "save", "install", "backup", "load", "resume", "cleanup",
+        "baseline-profile-capture", "save", "install", "candidate-start", "candidate-identity", "candidate-profile",
+        "candidate-ownership", "backup", "load", "restore-profile", "restore-start", "restore-readback",
+        "resume-install", "resume-start", "resume", "cleanup",
     ))
     properties = {"sdk", "codename", "abis64", "qemu", "machine", "pageSize"}
     phase = guest.get("phase")
@@ -607,6 +615,9 @@ def _guest_failure_details(directory: Path, *, apk_case_names: frozenset[str] = 
         "Rollback snapshot preflight requires a fresh debuggable API 34 emulator": "rollback-guest-not-debuggable",
         "Owned Android adbd did not grant private app-data access": "rollback-adb-root-failed",
         "Owned Android baseline APK could not be installed for snapshot restore": "rollback-install-failed",
+        "Owned Android APK replacement did not report success": "upgrade-install-not-successful",
+        "Owned Android snapshot requires one installed APK": "upgrade-installed-apk-path",
+        "Owned Android installed APK differs from the signed fixture": "upgrade-installed-apk-hash",
         "Owned Android snapshot did not recover app-private data and its permissions": "rollback-private-data-not-restored",
         "Android TLS proof did not execute exactly one successful required test": "tls-case-incomplete",
         "Android guest TLS payload hash differs from its source-bound bytes": "guest-payload-hash-mismatch",
@@ -634,6 +645,7 @@ def _guest_failure_details(directory: Path, *, apk_case_names: frozenset[str] = 
         "Android upgrade stop or resume did not change the captured job": "upgrade-transfer-intent",
         "Android upgraded delivery does not match the seeded bytes": "upgrade-delivery-bytes",
         "Android baseline did not leave the selected schema-147 profile": "upgrade-baseline-profile",
+        "Android upgrade changed the profile API authentication": "upgrade-api-authentication",
         "Android update changed the stopped partial download or its bytes": "upgrade-partial-preservation",
         "Android update changed completed transfer history": "upgrade-history-preservation",
         "The old Android APK could not reopen the restored profile": "upgrade-restored-profile",
@@ -704,7 +716,7 @@ def _guest_failure_details(directory: Path, *, apk_case_names: frozenset[str] = 
     code = guest.get("emulatorExitCode")
     if type(code) is int and -255 <= code <= 255:
         value["emulatorExitCode"] = code
-    if apk_case_names and phase == "apk-lifecycle":
+    if apk_case_names and (value["phase"] == "apk-lifecycle" or value["phase"].startswith("apk-upgrade-")):
         # WHY: exercise() retains its receipt even when it raises, before the
         # outer guest can assign its successful result. Publish only contract
         # case names and closed facts, never raw UI, REST or exception contents.
