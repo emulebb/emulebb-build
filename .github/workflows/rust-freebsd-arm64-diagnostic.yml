@@ -203,6 +203,11 @@ jobs:
             *) exit 1 ;;
           esac
           sudo apt-get install --yes --no-install-recommends "$qemu_package" qemu-utils
+          if [[ "$FREEBSD_ARCHITECTURE" == x64 ]]; then
+            test -c /dev/kvm
+            sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+            test -r /dev/kvm && test -w /dev/kvm
+          fi
       - name: Install, smoke and remove the package in the offline guest
         if: ${{ !inputs.prepare_only }}
         working-directory: harness
@@ -213,8 +218,10 @@ jobs:
           hash() { sha256sum "$1" | cut -d ' ' -f 1; }
           qemu="$(command -v "qemu-system-$(uname -m)")"
           qemu_img="$(command -v qemu-img)"
+          accelerator=tcg
+          if [[ "$FREEBSD_ARCHITECTURE" == x64 ]]; then accelerator=kvm; fi
           python -B -m emule_test_harness.portable_guest_replay "freebsd-$FREEBSD_ARCHITECTURE-native" \
-            --freebsd-accelerator tcg \
+            --freebsd-accelerator "$accelerator" \
             --native-media-receipt "$root/media.json" "$(hash "$root/media.json")" \
             --iso "$root/cidata.iso" "$(hash "$root/cidata.iso")" --base "$boot/base.qcow2" "$(hash "$boot/base.qcow2")" \
             --firmware "$boot/firmware-code.fd" "$(hash "$boot/firmware-code.fd")" \

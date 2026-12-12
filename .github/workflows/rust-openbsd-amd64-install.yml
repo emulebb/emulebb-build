@@ -49,9 +49,10 @@ jobs:
         run: |
           set -euo pipefail
           test -c /dev/kvm
-          sudo setfacl -m "u:$(id -un):rw" /dev/kvm
           sudo apt-get -o APT::Update::Error-Mode=any update
           sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils
+          sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+          test -r /dev/kvm && test -w /dev/kvm
           mkdir -p "$EMULEBB_MECHANICAL_VOLUME_ROOT"
       - name: Verify the ISO, install without networking and boot an isolated overlay
         working-directory: harness

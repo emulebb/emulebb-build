@@ -124,7 +124,10 @@ def test_manual_freebsd_dispatch_is_exclusive_and_admits_the_returned_package():
     install_tools = steps["Install tools for FreeBSD guest emulation"]
     assert "qemu_package=qemu-system-arm" in install_tools["run"]
     assert "qemu_package=qemu-system-x86" in install_tools["run"]
-    assert "--freebsd-accelerator tcg" in steps["Install, smoke and remove the package in the offline guest"]["run"]
+    replay = steps["Install, smoke and remove the package in the offline guest"]["run"]
+    assert 'accelerator=tcg' in replay
+    assert 'if [[ "$FREEBSD_ARCHITECTURE" == x64 ]]; then accelerator=kvm; fi' in replay
+    assert '--freebsd-accelerator "$accelerator"' in replay
     assert 'portable_guest_replay "freebsd-$FREEBSD_ARCHITECTURE-native"' in steps["Install, smoke and remove the package in the offline guest"]["run"]
     admit = steps["Independently admit the cold package readback"]
     assert "admit-rust-freebsd-native" in admit["run"] and "--stage-sha256" in admit["run"]
