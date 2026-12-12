@@ -194,6 +194,22 @@ def _check_distribution_jobs(jobs: dict, validator: str | None, harness: str | N
                 or _condition(job) != f"!cancelled() && needs.assemble-candidate.result == 'success' && {eligible}"):
             errors.append(f"{name}: require the trusted workflow and exact same-run base candidate")
     seal = jobs.get("seal-distributions", {})
+    bsd = ""
+    if "bsd-packages" in jobs or "bsd-packages" in seal.get("needs", ()):
+        job = jobs.get("bsd-packages", {})
+        guard = "needs.prepare.outputs.channel == 'stable'"
+        arguments = {
+            "source_sha": "${{ needs.prepare.outputs.source_sha }}",
+            "release_version": "${{ needs.prepare.outputs.release_version }}",
+            "builder_sha": validator,
+            "harness_sha": harness,
+        }
+        if ("bsd-packages" not in seal.get("needs", ())
+                or job.get("uses") != f"emulebb/emulebb-build/.github/workflows/rust-bsd-stable-candidates.yml@{validator}"
+                or job.get("with") != arguments or job.get("permissions") != {"actions": "read", "contents": "read"}
+                or set(job.get("needs", ())) != {"prepare", "verify-source"} or _condition(job) != guard):
+            errors.append("bsd-packages: require the pinned read-only exact-source Stable native BSD producer")
+        bsd = "(needs.prepare.outputs.channel != 'stable' || needs.bsd-packages.result == 'success') && "
     gluetun = "needs.gluetun-controlled.result == 'success' && " if split_oci else ""
     ports = ""
     if gnu_ports:
@@ -244,7 +260,7 @@ def _check_distribution_jobs(jobs: dict, validator: str | None, harness: str | N
                 errors.append(f"{name}: require the pinned read-only exact-source GNU verifier")
     eligible = (DISTRIBUTIONS_REQUESTED if stable_mode else
                 "(inputs.rehearse_optional_distributions || (inputs.channel == 'nightly' && inputs.publish))")
-    if _condition(seal) != f"!cancelled() && {_BASE_READY} && {gluetun}{ports}{eligible}":
+    if _condition(seal) != f"!cancelled() && {_BASE_READY} && {bsd}{gluetun}{ports}{eligible}":
         errors.append("seal-distributions: require successful base assembly and applicable recovery on an eligible run")
     if seal.get("permissions") != {"actions": "read", "contents": "read"}:
         errors.append("seal-distributions: must be read-only")
