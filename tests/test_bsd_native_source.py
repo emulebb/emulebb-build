@@ -71,6 +71,8 @@ def source_bundle(tmp_path, material_repositories, monkeypatch):
             real_run(command, **kwargs)
         elif command[2].endswith("build_webui.py"):
             webui = Path(command[command.index("--stage-dir") + 1])
+            output = Path(command[command.index("--output-root") + 1])
+            assert webui.is_relative_to(output) and not kwargs["cwd"].is_relative_to(output)
             _write(webui, "index.html", "same-source WebUI\n")
             _write(webui, "assets/app.js", "same-source asset\n")
         else:

@@ -232,8 +232,11 @@ def prepare_bsd_source_bundle(
             raise RuntimeError("BSD WebUI preparation requires the exact source-pinned Python, Node and npm")
         frozen_cargo_lock = release._sha256(rust / "Cargo.lock")
         frozen_webui_lock = release._sha256(rust / "webui/package-lock.json")
-        _run([sys.executable, "-B", str(rust / "tools/build_webui.py"), "--stage-dir", str(content / "webui"),
-              "--output-root", str(scratch)], cwd=rust, timeout=900, log=scratch / "webui.log")
+        webui_output = scratch / "webui-output"
+        webui_stage = webui_output / "stage"
+        _run([sys.executable, "-B", str(rust / "tools/build_webui.py"), "--stage-dir", str(webui_stage),
+              "--output-root", str(webui_output)], cwd=rust, timeout=900, log=scratch / "webui.log")
+        webui_stage.rename(content / "webui")
         webui = _inventory(content / "webui")
         if "index.html" not in webui or not any(name.startswith("assets/") for name in webui):
             raise RuntimeError("BSD source bundle requires a complete built WebUI")
