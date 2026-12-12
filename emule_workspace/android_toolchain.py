@@ -999,6 +999,7 @@ def probe_emulator_guest(layout, *, image: str, wsl_distro: str = "Ubuntu", tls_
         if apk_payload is not None and "diagnosticReplay" in apk_payload:
             value.update(scope="apk-diagnostic-replay", applicationQualification="not-run", publicationEligible=False,
                 diagnosticReplay=apk_payload["diagnosticReplay"])
+    rollback_preflight = value.get("diagnosticReplay", {}).get("apk34RollbackPreflight") is True
     try:
         if _guest_sources(layout) != source:
             raise RuntimeError("Android guest boot sources changed during tool preparation")
@@ -1038,6 +1039,7 @@ def probe_emulator_guest(layout, *, image: str, wsl_distro: str = "Ubuntu", tls_
                 *(["--universal-api28"] if universal_api28 else []),
                 *(["--exercise-apk36-recovery"] if apk_payload is not None
                   and apk_payload.get("diagnosticReplay", {}).get("exerciseApk36Recovery") is True else []),
+                *(["--apk34-rollback-preflight"] if rollback_preflight else []),
                 *(["--apk-peer-manifest-sha256", apk_inputs["peerManifestSha256"], "--apk-rust-source", "/rust-source",
                    "--apk-soak-seconds", str(apk_inputs["soakSeconds"])] if has_apk and not older_basic else [])],
                 directory / "container.log", timeout=(1800 + apk_inputs["soakSeconds"]) if has_apk else 900 if tls_startup else 480)
@@ -1054,6 +1056,13 @@ def probe_emulator_guest(layout, *, image: str, wsl_distro: str = "Ubuntu", tls_
             raise RuntimeError("Android boot harness did not prove the requested stable guest")
         if _guest_sources(layout) != source:
             raise RuntimeError("Android guest boot sources changed during qualification")
+        if rollback_preflight:
+            preflight = {"schema": "emulebb.android.apk-rollback-preflight/1", "status": "passed",
+                "apkSha256": metadata["apk"]["sha256"], "guestApi": 34, "privateDataAccess": True,
+                "snapshotRestoredAppData": True, "snapshotRestoredExactApk": True}
+            if guest.get("rollbackPreflight") != preflight:
+                raise RuntimeError("Android rollback preflight did not restore the exact signed APK and its private data")
+            value["rollbackPreflight"] = preflight
         if local_apk_payload is not None:
             from .android_apk_candidate import validate_guest_execution
 

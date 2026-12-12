@@ -903,7 +903,7 @@ def qualify_rust_android_apk_local(*, workspace_options: WorkspaceOptions, layou
 @click.option("--producer-run-id", required=True)
 @click.option("--producer-source-sha", required=True)
 @click.option("--apk-manifest-sha256", required=True)
-@click.option("--image", required=True, type=click.Choice((*APK_IMAGES, "apk36-recovery")))
+@click.option("--image", required=True, type=click.Choice((*APK_IMAGES, "apk36-recovery", "apk34-rollback-preflight")))
 @click.option("--expected-cert-sha256", required=True)
 @click.option("--diagnostic-build-ref", required=True)
 @click.option("--diagnostic-harness-ref", required=True)
