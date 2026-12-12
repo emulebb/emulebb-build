@@ -342,6 +342,42 @@ def _check_toolchain(authority: Path, digest: str, *, slug: str, target: str, ru
                    "rustVersion": rust_version, "rustCommit": version_fields["commit-hash"], "cargo": cargo}
 
 
+def admit_bsd_toolchain(*, slug: str, rust_version: str, tools: dict[str, Path],
+                       materials: list[tuple[Path, str, str]], output_root: Path, destination: Path) -> Path:
+    """Record verified installer or compiler inputs and the matching tools inside their native guest."""
+    if slug not in PORTS or set(tools) != set(TOOLS) or not materials or re.fullmatch(r"\d+\.\d+\.\d+", rust_version) is None:
+        raise ValueError("Select a supported BSD guest, the exact Rust version and toolchain materials")
+    os_version, target, _ = _check_native_host(slug)
+    destination = bsd.fresh_destination(output_root, destination)
+    inventory: dict[str, dict[str, str]] = {}
+    for file, algorithm, expected in materials:
+        name = file.name
+        if (re.fullmatch(r"[a-zA-Z0-9_.-]+", name) is None or not file.is_file() or file.is_symlink()
+                or algorithm not in {"sha256", "sha512"}
+                or re.fullmatch(r"[0-9a-f]+", expected) is None or len(expected) != int(algorithm[3:]) // 4
+                or algorithm in inventory.get(name, {})):
+            raise ValueError("Select unique regular BSD materials with independently verified SHA-256 or SHA-512")
+        with file.open("rb") as stream:
+            if hashlib.file_digest(stream, algorithm).hexdigest() != expected:
+                raise RuntimeError(f"BSD toolchain material differs from its selected {algorithm}: {name}")
+        inventory.setdefault(name, {})[algorithm] = expected
+
+    paths = {name: path.resolve(strict=True) for name, path in tools.items()}
+    if not all(path.is_file() for path in paths.values()):
+        raise ValueError("The selected BSD tools must resolve to regular executables")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=".bsd-native-toolchain-", dir=destination.parent) as temporary:
+        pending = Path(temporary) / "toolchain.json"
+        _write_json(pending, {
+            "schema": TOOLCHAIN_SCHEMA, "status": "passed", "platform": slug, "osVersion": os_version,
+            "target": target, "rustVersion": rust_version, "materials": inventory,
+            "files": {name: release._sha256(path) for name, path in paths.items()},
+        })
+        _check_toolchain(pending, release._sha256(pending), slug=slug, target=target, rust_version=rust_version, tools=paths)
+        os.link(pending, _safe_path(output_root.resolve(strict=True), destination))
+    return destination
+
+
 def _build_environment(*, tools: dict[str, Path], sources: dict[str, Path], cargo_home: Path,
                        version: str, channel: str, source: str, target: str) -> dict:
     # Use a fresh Cargo home and explicit pinned tools. Retain the operator's
@@ -519,27 +555,36 @@ def main() -> None:
     prepare.add_argument("--material-sha", action="append", required=True, metavar="MATERIAL=SHA")
     prepare.add_argument("--version", required=True)
     prepare.add_argument("--channel", choices=("development", "nightly", "stable"), required=True)
+    toolchain = commands.add_parser("admit-toolchain", help="Verify the compiler and provisioned toolchain inputs in a BSD guest.")
+    toolchain.add_argument("--rust-version", required=True)
+    toolchain.add_argument("--material", action="append", required=True, nargs=3, metavar=("PATH", "ALGORITHM", "DIGEST"))
     build = commands.add_parser("build", help="Compile and audit the selected BSD payload inside the native guest.")
     for option in ("archive", "manifest", "toolchain-receipt", "scratch-root"):
         build.add_argument(f"--{option}", type=Path, required=True)
     for option in ("expected-archive-sha256", "expected-manifest-sha256", "expected-toolchain-sha256"):
         build.add_argument(f"--{option}", required=True)
-    build.add_argument("--tool", action="append", required=True, metavar="TOOL=PATH")
-    build.add_argument("--slug", required=True, choices=PORTS)
+    for command in (toolchain, build):
+        command.add_argument("--tool", action="append", required=True, metavar="TOOL=PATH")
+        command.add_argument("--slug", required=True, choices=PORTS)
     build.add_argument("--minimum-free-bytes", type=int, required=True)
     build.add_argument("--jobs", type=int, default=2)
-    for command in (prepare, build):
+    for command in (prepare, toolchain, build):
         command.add_argument("--output-root", type=Path, required=True)
         command.add_argument("--destination", type=Path, required=True)
     arguments = vars(parser.parse_args())
     try:
-        if arguments.pop("command") == "prepare":
+        command = arguments.pop("command")
+        if command == "prepare":
             arguments["repositories"] = _mapping(arguments.pop("repository"), bsd.SOURCES, Path)
             arguments["expected_materials"] = _mapping(arguments.pop("material_sha"), bsd.SOURCES, str)
             result = prepare_bsd_source_bundle(**arguments)
         else:
             arguments["tools"] = _mapping(arguments.pop("tool"), TOOLS, Path)
-            result = build_bsd_payload(**arguments)
+            if command == "admit-toolchain":
+                arguments["materials"] = [(Path(path), algorithm, digest) for path, algorithm, digest in arguments.pop("material")]
+                result = admit_bsd_toolchain(**arguments)
+            else:
+                result = build_bsd_payload(**arguments)
     except (OSError, RuntimeError, ValueError) as error:
         parser.exit(1, f"{error}\n")
     print(result)

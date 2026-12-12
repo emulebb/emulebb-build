@@ -157,11 +157,8 @@ def test_frozen_source_emits_existing_native_receipt(tmp_path, source_bundle, mo
     tools = {name: tmp_path / name for name in source.TOOLS}
     for name, path in tools.items():
         path.write_bytes(name.encode("ascii"))
-    toolchain.write_text(json.dumps({
-        "schema": source.TOOLCHAIN_SCHEMA, "status": "passed", "platform": "netbsd-arm64", "target": target,
-        "rustVersion": "1.98.1", "files": {name: source.release._sha256(path) for name, path in tools.items()},
-        "materials": {"native-rust.tar.xz": {"sha512": "e" * 128}},
-    }), encoding="utf-8")
+    compiler_archive = tmp_path / "native-rust.tar.xz"
+    compiler_archive.write_bytes(b"synthetic reviewed compiler archive")
     release_sha = bundle["source"]["emulebbRust"]["commit"]
 
     def output(command, **_kwargs):
@@ -184,6 +181,16 @@ def test_frozen_source_emits_existing_native_receipt(tmp_path, source_bundle, mo
 
     monkeypatch.setattr(source, "_check_native_host", lambda slug: ("11.1", target, 183))
     monkeypatch.setattr(source.subprocess, "check_output", output)
+    def admit(digest):
+        return source.admit_bsd_toolchain(slug="netbsd-arm64", rust_version="1.98.1", tools=tools,
+                                          materials=[(compiler_archive, "sha256", digest)],
+                                          output_root=tmp_path, destination=toolchain)
+
+    with pytest.raises(RuntimeError, match="material differs"):
+        admit("e" * 64)
+    assert not toolchain.exists()
+    assert admit(source.release._sha256(compiler_archive)) == toolchain
+    assert source._read(toolchain)["osVersion"] == "11.1"
     monkeypatch.setattr(source, "_run", build)
     monkeypatch.setattr(source.bsd, "audit_elf", lambda *_args, **_kwargs: ["libc.so.1"])
     scratch = tmp_path / "scratch"
