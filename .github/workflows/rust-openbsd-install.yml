@@ -241,3 +241,15 @@ jobs:
           path: ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/*/failure.json
           if-no-files-found: ignore
           retention-days: 7
+      - name: Retain cold native package and source-bound lifecycle evidence
+        if: inputs.source_sha != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: openbsd-${{ inputs.architecture }}-native-package-${{ github.run_attempt }}
+          path: |
+            ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/first-boot/emulebb-rust-v*-openbsd-${{ inputs.architecture }}.tgz
+            ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/first-boot/emulebb-rust-v*-openbsd-${{ inputs.architecture }}.tgz.manifest.json
+            ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/first-boot/native-build.json
+            ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/first-boot/validation.json
+          if-no-files-found: error
+          retention-days: 7
