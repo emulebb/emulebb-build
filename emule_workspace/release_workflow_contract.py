@@ -312,6 +312,14 @@ def check_workflow(workflow: dict, *, require_apk_admission: bool = False,
     call_inputs = ((events.get("workflow_call") or {}).get("inputs") or {})
     dispatch_inputs = ((events.get("workflow_dispatch") or {}).get("inputs") or {})
     stable_on_main = "publish_stable" in dispatch_inputs
+    linux_upgrade_job = "linux-profile-upgrade"
+    if linux_upgrade_job in jobs:
+        checkouts = {**checkouts, linux_upgrade_job: SMOKE}
+        dependencies = {**dependencies, linux_upgrade_job: {"prepare", "musl-package"},
+                        "assemble-candidate": dependencies["assemble-candidate"] | {linux_upgrade_job}}
+        if "(needs.prepare.outputs.channel != 'stable' || needs.linux-profile-upgrade.result == 'success')" not in _condition(
+                jobs.get("assemble-candidate", {})):
+            errors.append("assemble-candidate: Stable must require the Linux profile upgrade")
     profile_upgrade_job = "android-apk-profile-upgrade"
     if profile_upgrade_job in jobs or "android_profile_upgrade" in dispatch_inputs:
         checkouts = {**checkouts, profile_upgrade_job: checkouts["android-apk-qualification"]}

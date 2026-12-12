@@ -33,6 +33,12 @@ jobs:
           ref: ${{ inputs.harness_sha }}
           path: harness
           persist-credentials: false
+      - name: Checkout the workflow-bound Builder
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: builder
+          persist-credentials: false
       - name: Verify the Harness revision belongs to the topic branch
         working-directory: harness
         run: |
@@ -48,13 +54,20 @@ jobs:
       - name: Install QEMU from the signed Ubuntu package repositories
         run: |
           set -euo pipefail
-          test -c /dev/kvm
           sudo apt-get -o APT::Update::Error-Mode=any update
-          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils
-          sudo setfacl -m "u:$(id -un):rw" /dev/kvm
-          test -r /dev/kvm && test -w /dev/kvm
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils signify-openbsd
           mkdir -p "$EMULEBB_MECHANICAL_VOLUME_ROOT"
-      - name: Verify the ISO, install without networking and boot an isolated overlay
+          printf '%s\n' 'pycdlib==1.14.0 --hash=sha256:a905827335f0066af3fd416c5cf9b1f29dffaf4d0914b714555213d1809f38d4' > "$RUNNER_TEMP/openbsd-requirements.txt"
+          python -m pip install --require-hashes -r "$RUNNER_TEMP/openbsd-requirements.txt"
+      - name: Prepare the signed OpenBSD compiler and its offline dependencies
+        working-directory: builder
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python -B -m emule_workspace.openbsd_native_inputs --platform x64 \
+            --signify "$(command -v signify-openbsd)" --output-root "$EMULEBB_WORKSPACE_OUTPUT_ROOT" \
+            --destination "$EMULEBB_WORKSPACE_OUTPUT_ROOT/toolchain"
+      - name: Install from the verified ISO and run the native compiler in an isolated overlay
         working-directory: harness
         run: |
           set -euo pipefail
@@ -62,15 +75,28 @@ jobs:
           hash() { sha256sum "$1" | cut -d ' ' -f 1; }
           qemu="$(command -v qemu-system-x86_64)"
           img="$(command -v qemu-img)"
+          inputs="$root/toolchain/toolchain-inputs.json"
+          input_cd="$EMULEBB_MECHANICAL_VOLUME_ROOT/toolchain.iso"
+          python -B -m emule_test_harness.openbsd_toolchain_media --inputs "$inputs" "$(hash "$inputs")" \
+            --output "$input_cd" --receipt "$root/toolchain-media.json"
           python -B scripts/stage-bsd-install-media.py openbsd-x64 --report "$root/media-admission.json"
-          python -B -m emule_test_harness.openbsd_installer --accelerator kvm \
+          accelerator=tcg
+          if test -c /dev/kvm; then
+            sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+            if python -c 'import os, platform; assert platform.machine() == "x86_64" and os.access("/dev/kvm", os.R_OK | os.W_OK)'; then
+              accelerator=kvm
+            fi
+          fi
+          echo "OpenBSD QEMU accelerator $accelerator"
+          python -B -m emule_test_harness.openbsd_installer --accelerator "$accelerator" \
             --qemu "$qemu" "$(hash "$qemu")" --qemu-img "$img" "$(hash "$img")" \
             --media "$root/media-admission.json" "$(hash "$root/media-admission.json")" \
             --install-disk openbsd-80-amd64.qcow2 --report-dir "$root/install" --deadline-seconds 900
-          python -B -m emule_test_harness.openbsd_installer --accelerator kvm \
+          python -B -m emule_test_harness.openbsd_installer --accelerator "$accelerator" \
             --qemu "$qemu" "$(hash "$qemu")" --qemu-img "$img" "$(hash "$img")" \
             --installed "$root/install/validation.json" "$(hash "$root/install/validation.json")" \
-            --report-dir "$root/first-boot" --deadline-seconds 180
+            --with-toolchain "$input_cd" "$(hash "$input_cd")" "$root/toolchain-media.json" "$(hash "$root/toolchain-media.json")" \
+            --report-dir "$root/first-boot" --deadline-seconds 900
       - name: Retain the cold native disk and first-boot receipts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -78,7 +104,17 @@ jobs:
           path: |
             ${{ env.EMULEBB_MECHANICAL_VOLUME_ROOT }}/bsd-installed/openbsd-80-amd64.qcow2
             ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/media-admission.json
+            ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/toolchain/toolchain-inputs.json
+            ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/toolchain-media.json
             ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/install/validation.json
             ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/first-boot/validation.json
           if-no-files-found: error
+          retention-days: 7
+      - name: Retain sanitized provisioning failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: openbsd-amd64-guest-failure-${{ github.run_attempt }}
+          path: ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/*/failure.json
+          if-no-files-found: ignore
           retention-days: 7
