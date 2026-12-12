@@ -62,6 +62,27 @@ def test_qpkg_payload_readback_rejects_changed_bytes_modes_and_links(tmp_path):
                 qnap_native._verify_payload_archive(archive, expected)
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Requires Linux dd and shell")
+@pytest.mark.parametrize("size", [1201, 24839 * 2, 24839 * 2 + 613])
+def test_qdk_staged_extractor_reads_exact_payload_and_skips_footer(tmp_path, size):
+    offset = 24839
+    payload = hashlib.shake_256(b"QTS payload").digest(size)
+    package = tmp_path / "package.qpkg"
+    package.write_bytes(b"\0" * offset + payload + b"QDK footer" * 128)
+    upstream = tmp_path / "upstream"
+    upstream.write_bytes(
+        b"#!/bin/bash\ndata_len=$1\nQDK_COMPRESS_FILE=data.tar.gz\ncat <<EOF\n"
+        + qnap_native._QDK_DATA_EXTRACTOR + b"EOF\n"
+    )
+    staged = qnap_native._stage_qbuild(upstream, tmp_path / "qbuild")
+    commands = subprocess.check_output([str(staged), str(size)], text=True)
+    subprocess.run(
+        ["/bin/sh", "-ec", f"offset={offset}\n_EXTRACT_DIR=.\n{commands}", str(package)],
+        cwd=tmp_path, check=True,
+    )
+    assert (tmp_path / "data.tar.gz").read_bytes() == payload
+
+
 def test_qpkg_requires_the_independently_admitted_source_manifest(tmp_path, monkeypatch):
     monkeypatch.setattr(qnap_native, "sys", SimpleNamespace(platform="linux"))
     archive = tmp_path / "emulebb-rust-v0.1.0-linux-amd64-musl.tar.zst"

@@ -24,6 +24,12 @@ _ARCHITECTURES = {"x64": ("amd64", "x86_64", "x86_64"), "arm64": ("arm64", "aarc
 _PACKAGE = "emulebb-rust"
 _ASSETS = Path(__file__).parent / "release_assets" / "qnap"
 _SCRIPTS = ("emulebb-rust.sh", "profile-bootstrap.sh")
+_QDK_DATA_EXTRACTOR = br'''	/bin/dd if="\${0}" bs=\$offset skip=1 | /bin/cat | /bin/dd bs=1024 count=$((($data_len + 1023) / 1024)) of=\$_EXTRACT_DIR/$QDK_COMPRESS_FILE || exit 1
+	[ -f /usr/local/bin/python ] && /usr/local/bin/python -c "with open('\$_EXTRACT_DIR/$QDK_COMPRESS_FILE', 'rw+') as f: f.seek($data_len); f.truncate()"
+'''
+_QDK_EXACT_DATA_EXTRACTOR = br'''	/bin/dd if="\${0}" bs=\$offset skip=1 count=\$(($data_len/offset)) of=\$_EXTRACT_DIR/$QDK_COMPRESS_FILE || exit 1
+	/bin/dd if="\${0}" bs=1 skip=\$((offset+$data_len-$data_len%offset)) count=\$(($data_len%offset)) seek=\$(($data_len-$data_len%offset)) conv=notrunc of=\$_EXTRACT_DIR/$QDK_COMPRESS_FILE || exit 1
+'''
 
 
 def _verified_qdk(repo: Path) -> tuple[Path, dict[str, str]]:
@@ -63,6 +69,17 @@ def _verified_qdk(repo: Path) -> tuple[Path, dict[str, str]]:
     return qbuild, environment
 
 
+def _stage_qbuild(qbuild: Path, destination: Path) -> Path:
+    # Pipe reads can be short, and dd counts each short read against its block limit.
+    # Read the full blocks and the remaining bytes directly from the regular QPKG file.
+    script = qbuild.read_bytes()
+    if script.count(_QDK_DATA_EXTRACTOR) != 1:
+        raise RuntimeError("The pinned QDK data extraction template changed")
+    destination.write_bytes(script.replace(_QDK_DATA_EXTRACTOR, _QDK_EXACT_DATA_EXTRACTOR))
+    destination.chmod(0o700)
+    return destination
+
+
 def _payload_inventory(root: Path) -> dict[str, tuple[int, str | None]]:
     return {
         file.relative_to(root).as_posix(): (file.stat().st_mode & 0o777, None if file.is_dir() else release._sha256(file))
@@ -92,6 +109,7 @@ def _verify_payload_archive(archive: Path, expected: dict[str, tuple[int, str | 
 
 def _build_qpkg(work: Path, payload: Path, qdk_repo: Path, version: str, architecture: str) -> tuple[Path, dict]:
     qbuild, environment = _verified_qdk(qdk_repo)
+    qbuild = _stage_qbuild(qbuild, work / "qbuild")
     sdk_bin = work / "sdk-bin"
     sdk_bin.mkdir()
     checksum_tool = sdk_bin / "qpkg_encrypt"
