@@ -76,7 +76,9 @@ def test_boot_media_checks_uncompressed_base_and_both_firmware_files(monkeypatch
     boot.mkdir()
     material = {"base.qcow2": b"base", "firmware-code.fd": b"UEFI", "firmware-vars.fd": b"variables"}
     guest = diagnostic.GUEST_INPUTS[architecture]
+    firmware = b"verified firmware container"
     guest = replace(guest, image_sha=hashlib.sha256(material["base.qcow2"]).hexdigest(),
+                    firmware_package_sha=hashlib.sha256(firmware).hexdigest(),
                     firmware_code=(guest.firmware_code[0], hashlib.sha256(material["firmware-code.fd"]).hexdigest()),
                     firmware_vars=(guest.firmware_vars[0], hashlib.sha256(material["firmware-vars.fd"]).hexdigest()))
 
@@ -92,7 +94,7 @@ def test_boot_media_checks_uncompressed_base_and_both_firmware_files(monkeypatch
             target.write_bytes(material[name])
 
     monkeypatch.setattr(diagnostic, "download_verified", stage_xz)
-    monkeypatch.setattr(diagnostic, "_download_bounded", lambda *_args: b"verified firmware container")
+    monkeypatch.setattr(diagnostic, "_download_bounded", lambda *_args: firmware)
     monkeypatch.setattr(diagnostic.subprocess, "run", unpack)
     diagnostic._boot_media(boot, tmp_path, guest)
     assert {path.name: path.read_bytes() for path in boot.iterdir()} == material

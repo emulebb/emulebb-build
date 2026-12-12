@@ -40,6 +40,7 @@ class GuestInputs:
     catalog_payload_sha: str
     pkg_static_sha: str
     firmware_package: str
+    firmware_package_sha: str
     firmware_code: tuple[str, str]
     firmware_vars: tuple[str, str]
 
@@ -61,6 +62,7 @@ GUEST_INPUTS = {
         "8634da71cbfa11c5acf9414a3d0c18ff80f0c4b9f27221477ac290ce16915e87",
         "297b89c1c9da44360cb3f8f9129f9620fb48ae9393171e788b32403165ec03c6",
         "qemu-efi-aarch64_2025.02-8+deb13u1_all.deb",
+        "a00b2411a79c8aeafd95a7c868ac3cd1aab592f1af9fff965f02d81a625276ed",
         ("AAVMF/AAVMF_CODE.fd", "5d3147294c56ce8cb636c57c181776a89bc7ba254274c35698dc5795758052d3"),
         ("AAVMF/AAVMF_VARS.fd", "b3b855c5a80310168051164986855692d1bdb06e67619856177965cd87c6774f"),
     ),
@@ -72,6 +74,7 @@ GUEST_INPUTS = {
         "c6ac0b5ad948b3064d326a1392b148607edb34ea793ccd976c9e3bdef9fa7ee1",
         "3415f873453d4c6b99daba0de328a30e0ce046fabe177938a9b09f742d87e761",
         "ovmf_2025.02-8+deb13u1_all.deb",
+        "78e0d54df11fc77406cb7a0bc9a39e5bca6d1cbe06556b91d9a73491c52decdf",
         ("OVMF/OVMF_CODE_4M.fd", "624e06de18b4fa535e90db7160d00d3d07d206422b89999bf1e27d920264e4e0"),
         ("OVMF/OVMF_VARS_4M.fd", "5d2ac383371b408398accee7ec27c8c09ea5b74a0de0ceea6513388b15be5d1e"),
     ),
@@ -195,8 +198,11 @@ def _boot_media(media: Path, scratch: Path, guest: GuestInputs) -> None:
     if sha256(media / "base.qcow2") != guest.image_sha:
         raise RuntimeError("FreeBSD boot image differs after decompression")
     firmware = scratch / "firmware.deb"
-    # The retained release receipt pins both consumed blobs, independently of the Debian container metadata.
-    firmware.write_bytes(_download_bounded(_FIRMWARE_POOL + guest.firmware_package, 16 * 1024**2))
+    raw_firmware = _download_bounded(_FIRMWARE_POOL + guest.firmware_package, 16 * 1024**2)
+    # WHY: check Debian's published package digest before extracting its members.
+    if hashlib.sha256(raw_firmware).hexdigest() != guest.firmware_package_sha:
+        raise RuntimeError("FreeBSD firmware container differs from Debian's published SHA-256")
+    firmware.write_bytes(raw_firmware)
     extracted = scratch / "firmware"
     subprocess.run(["dpkg-deb", "--extract", str(firmware), str(extracted)], check=True, timeout=60)
     for name, (member, digest) in (("firmware-code.fd", guest.firmware_code), ("firmware-vars.fd", guest.firmware_vars)):
