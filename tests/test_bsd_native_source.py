@@ -301,4 +301,7 @@ def test_native_cargo_failure_reports_build_script_and_c_location(tmp_path):
     log.write_text("error: could not compile `emulebb-daemon` (bin `emulebb-rust`)\n")
     assert source._cargo_failure_identity(log) == "cargo crate emulebb-daemon"
     log.write_text("process didn't exit successfully: `/private/rustc ...` (signal: 11, SIGSEGV)\n")
-    assert source._cargo_failure_identity(log) == "cargo signal"
+    assert source._cargo_failure_identity(log) == "cargo signal sigsegv"
+    log.write_text("error: could not compile `emulebb-daemon`\n"
+                   "  process exited (signal: 10, SIGBUS)\n")
+    assert source._cargo_failure_identity(log) == "cargo signal sigbus emulebb-daemon"

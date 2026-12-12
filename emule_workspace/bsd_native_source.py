@@ -229,10 +229,9 @@ def _cargo_failure_identity(log: Path) -> str:
         b"no matching package named": "dependency", b"attempting to make an http request": "offline",
         b"could not execute process": "execute", b"failed to run `rustc`": "rustprobe",
         b"sigkill": "killed", b"exec format error": "execformat",
-        b"sigsegv": "signal", b"sigbus": "signal", b"sigabrt": "signal",
         b"linker command failed": "linker",
     }
-    category = script = compiler = crate = None
+    category = script = compiler = crate = signal = None
     with log.open("rb") as stream:
         for line in stream:
             if line.startswith(b"{"):
@@ -267,12 +266,18 @@ def _cargo_failure_identity(log: Path) -> str:
             match = re.search(rb"(?:^|[/ \\])([a-zA-Z0-9_-]{1,72}\.[ch]):([0-9]{1,6}):[0-9]{1,6}: (?:fatal )?error:", line)
             if match and compiler is None:
                 compiler = (match[1].decode("ascii"), match[2].decode("ascii"))
+            if signal is None:
+                match = re.search(rb"\b(SIGSEGV|SIGBUS|SIGABRT)\b", line)
+                if match:
+                    signal = match[1].decode("ascii").lower()
             if category is None:
                 category = next((name for phrase, name in classes.items() if phrase in line.lower()), None)
     if script and compiler:
         return f"native {script} {' '.join(compiler)}"
     if script:
         return f"buildscript {script}"
+    if signal:
+        return " ".join(part for part in ("cargo", "signal", signal, crate) if part)
     if category:
         return f"cargo {category}"
     return f"cargo crate {crate}" if crate else "cargo"
