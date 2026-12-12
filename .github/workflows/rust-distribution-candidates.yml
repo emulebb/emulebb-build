@@ -111,11 +111,13 @@ jobs:
 
   netbsd-toolchain:
     if: startsWith(inputs.freebsd_diagnostic_architecture, 'netbsd-') && inputs.openbsd_harness_sha == '' &&
-      inputs.gnu_port_preflight == 'none' && inputs.freebsd_arm64_source_sha == '' && !inputs.freebsd_arm64_prepare_only
+      inputs.gnu_port_preflight == 'none' && !inputs.freebsd_arm64_prepare_only
     uses: ./.github/workflows/rust-netbsd-toolchain.yml
     with:
       harness_sha: ${{ inputs.freebsd_arm64_harness_sha }}
       architecture: ${{ inputs.freebsd_diagnostic_architecture == 'netbsd-arm64' && 'arm64' || 'x64' }}
+      source_sha: ${{ inputs.freebsd_arm64_source_sha }}
+      release_version: ${{ inputs.release_version }}
 
   dragonfly-toolchain:
     if: inputs.freebsd_diagnostic_architecture == 'dragonfly-x64' && inputs.openbsd_harness_sha == '' &&

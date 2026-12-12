@@ -9,6 +9,12 @@ on:
       architecture:
         required: true
         type: string
+      source_sha:
+        type: string
+        default: ''
+      release_version:
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -16,10 +22,12 @@ permissions:
 jobs:
   native:
     runs-on: ${{ inputs.architecture == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
-    timeout-minutes: 30
+    timeout-minutes: ${{ inputs.source_sha != '' && 135 || 40 }}
     env:
       HARNESS_SHA: ${{ inputs.harness_sha }}
       NETBSD_ARCH: ${{ inputs.architecture }}
+      SOURCE_SHA: ${{ inputs.source_sha }}
+      RELEASE_VERSION: ${{ inputs.release_version }}
       EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
     steps:
       - name: Require the unpublished topic branch and exact native runner CPU
@@ -30,37 +38,51 @@ jobs:
           test "$GITHUB_REF_TYPE" = branch
           test "$GITHUB_REF_NAME" != main
           [[ "$HARNESS_SHA" =~ ^[0-9a-f]{40}$ ]]
+          if [[ -n "$SOURCE_SHA" ]]; then
+            [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+            [[ "$RELEASE_VERSION" =~ ^0\.1\.0-beta\.2\.nightly\.[0-9]{8}\.g[0-9a-f]{8}$ ]]
+            [[ "$RELEASE_VERSION" == *".g${SOURCE_SHA:0:8}" ]]
+          fi
           case "$NETBSD_ARCH:$(uname -m)" in
             arm64:aarch64|x64:x86_64) ;;
             *) exit 1 ;;
           esac
           root="$RUNNER_TEMP/netbsd-toolchain"
-          mkdir -p "$root/guest-volume" "$root/rust"
+          mkdir -p "$root/guest-volume" "$root/rust" "$root/pkgsrc/All"
           printf 'EMULEBB_WORKSPACE_OUTPUT_ROOT=%s\n' "$root" >> "$GITHUB_ENV"
           printf 'EMULEBB_MECHANICAL_VOLUME_ROOT=%s/guest-volume\n' "$root" >> "$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: builder
+          persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: emulebb/emulebb-build-tests
           ref: ${{ inputs.harness_sha }}
           fetch-depth: 0
+          path: harness
           persist-credentials: false
       - name: Require the Harness revision from the selected topic branch
+        working-directory: harness
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$HARNESS_SHA"
           git fetch --no-tags origin "$GITHUB_REF"
           git merge-base --is-ancestor "$HARNESS_SHA" FETCH_HEAD
+          test -z "$(git status --porcelain)"
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: '3.15.2'
       - name: Stage official NetBSD boot media and pinned Rust packages
+        working-directory: harness
         run: |
           set -euo pipefail
           root="$EMULEBB_WORKSPACE_OUTPUT_ROOT"
           apt_args=(qemu-system-x86)
           if [[ "$NETBSD_ARCH" == arm64 ]]; then apt_args=(qemu-system-arm qemu-efi-aarch64); fi
           sudo apt-get -o APT::Update::Error-Mode=any update
-          sudo apt-get install -y --no-install-recommends "${apt_args[@]}" qemu-utils
+          sudo apt-get install -y --no-install-recommends "${apt_args[@]}" qemu-utils acl
           printf '%s\n' 'pycdlib==1.14.0 --hash=sha256:a905827335f0066af3fd416c5cf9b1f29dffaf4d0914b714555213d1809f38d4' > "$RUNNER_TEMP/netbsd-requirements.txt"
           python -m pip install --require-hashes -r "$RUNNER_TEMP/netbsd-requirements.txt"
           python -B -m emule_test_harness.bsd_install_media "netbsd-$NETBSD_ARCH-boot" --report "$root/media.json"
@@ -75,7 +97,37 @@ jobs:
           else
             download https://static.rust-lang.org/dist rust-1.98.1-x86_64-unknown-netbsd.tar.xz
           fi
+      - name: Stage the verified pkgsrc prerequisite closure
+        run: |
+          set -euo pipefail
+          root="$EMULEBB_WORKSPACE_OUTPUT_ROOT"
+          manifest="$root/pkgsrc/toolchain.json"
+          case "$NETBSD_ARCH" in
+            x64) arch=x86_64; expected=73ff9aa7dbc9a286bf03905557d3f72e2f6404d4dacb958c1ff7bd052e91f4a7 ;;
+            arm64) arch=aarch64; expected=ef41edf0bd1655cbe507037cc7f9eaff5fe1d8e48d6ac56809a040304a0d5ffb ;;
+            *) exit 1 ;;
+          esac
+          cp "builder/manifests/netbsd-pkgsrc-11.1-$NETBSD_ARCH.json" "$manifest"
+          printf '%s  %s\n' "$expected" "$manifest" | sha256sum -c -
+          jq -er '.packagesInInstallOrder[] | [.file, .sizeBytes, .sha512] | @tsv' "$manifest" > "$root/pkgsrc/packages.tsv"
+          while IFS=$'\t' read -r name size digest; do
+            [[ "$name" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.+-]{0,100}\.tgz$ ]]
+            [[ "$size" =~ ^[1-9][0-9]{0,8}$ && "$digest" =~ ^[a-f0-9]{128}$ ]]
+            file="$root/pkgsrc/All/$name"
+            curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+              --retry 2 --max-time 120 --max-filesize "$size" --output "$file" \
+              "https://cdn.netbsd.org/pub/pkgsrc/packages/NetBSD/$arch/11.0_2026Q3/All/$name"
+            test "$(stat -c %s "$file")" = "$size"
+            printf '%s  %s\n' "$digest" "$file" | sha512sum -c -
+          done < "$root/pkgsrc/packages.tsv"
+      - name: Freeze the exact application inputs
+        if: inputs.source_sha != ''
+        uses: ./builder/.github/actions/freeze-bsd-source
+        with:
+          source_sha: ${{ inputs.source_sha }}
+          release_version: ${{ inputs.release_version }}
       - name: Install and run the pinned compiler on the isolated native guest
+        working-directory: harness
         run: |
           set -euo pipefail
           root="$EMULEBB_WORKSPACE_OUTPUT_ROOT"
@@ -83,19 +135,43 @@ jobs:
           qemu="$(command -v "qemu-system-$(uname -m)")"
           image="$(command -v qemu-img)"
           firmware=()
+          accelerator=tcg
           if [[ "$NETBSD_ARCH" == arm64 ]]; then
             code=/usr/share/AAVMF/AAVMF_CODE.fd
             vars=/usr/share/AAVMF/AAVMF_VARS.fd
             firmware=(--firmware-code "$code" "$(hash "$code")" --firmware-vars "$vars" "$(hash "$vars")")
+          elif test -c /dev/kvm && sudo setfacl -m "u:$(id -un):rw" /dev/kvm && test -r /dev/kvm && test -w /dev/kvm; then
+            accelerator=kvm
           fi
-          python -B -m emule_test_harness.netbsd_guest_boot --architecture "$NETBSD_ARCH" \
+          source_inputs=()
+          deadline=850
+          if [[ -n "$SOURCE_SHA" ]]; then
+            source_inputs+=(--builder "$root/builder.tar" "$(hash "$root/builder.tar")")
+            source_inputs+=(--source-bundle "$root/source/source-bundle.tar.gz" "$(hash "$root/source/source-bundle.tar.gz")")
+            source_inputs+=(--source-manifest "$root/source/source-bundle.json" "$(hash "$root/source/source-bundle.json")")
+            deadline=6000
+          fi
+          python -B -m emule_test_harness.netbsd_guest_boot --architecture "$NETBSD_ARCH" --accelerator "$accelerator" \
             --qemu "$qemu" "$(hash "$qemu")" --qemu-img "$image" "$(hash "$image")" "${firmware[@]}" \
             --media "$root/media.json" "$(hash "$root/media.json")" --report-dir "$root/native" \
-            --deadline-seconds 720 --rust-input-dir "$root/rust"
+            --deadline-seconds "$deadline" --rust-input-dir "$root/rust" \
+            --pkgsrc "$root/pkgsrc/toolchain.json" "$(hash "$root/pkgsrc/toolchain.json")" "${source_inputs[@]}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: netbsd-${{ inputs.architecture }}-native-toolchain-${{ github.run_attempt }}
           path: ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/native/validation.json
+          if-no-files-found: error
+          retention-days: 7
+      - name: Retain the authenticated native NetBSD package
+        if: inputs.source_sha != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: netbsd-${{ inputs.architecture }}-native-package-${{ github.run_attempt }}
+          path: |
+            ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/native/emulebb-rust-v*-netbsd-${{ inputs.architecture }}.tgz
+            ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/native/emulebb-rust-v*-netbsd-${{ inputs.architecture }}.tgz.manifest.json
+            ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/native/native-build.json
+            ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/native/validation.json
           if-no-files-found: error
           retention-days: 7
       - name: Retain bounded guest failure stages

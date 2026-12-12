@@ -89,76 +89,12 @@ jobs:
             test "$(stat -c %s "$file")" = "$size"
             printf '%s  %s\n' "$digest" "$file" | sha256sum -c -
           done < "$root/dports/files.tsv"
-      - name: Checkout the exact Rust application
+      - name: Freeze the exact application inputs
         if: inputs.source_sha != ''
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        uses: ./builder/.github/actions/freeze-bsd-source
         with:
-          repository: emulebb/emulebb-rust
-          ref: ${{ inputs.source_sha }}
-          fetch-depth: 0
-          path: rust
-          persist-credentials: false
-      - name: Admit the exact application and its source dependencies
-        if: inputs.source_sha != ''
-        id: pins
-        run: |
-          set -euo pipefail
-          test "$(git -C rust rev-parse HEAD)" = "$SOURCE_SHA"
-          git -C rust fetch --no-tags origin "$GITHUB_REF"
-          git -C rust merge-base --is-ancestor "$SOURCE_SHA" FETCH_HEAD
-          for repo in emulebb-tooling emulebb-miniupnp emulebb-libpcpnatpmp; do
-            pin="$(jq -er --arg repo "$repo" '.inputs[$repo]' rust/tools/ci-toolchain.json)"
-            [[ "$pin" =~ ^[0-9a-f]{40}$ ]]
-            printf '%s=%s\n' "$repo" "$pin" >> "$GITHUB_OUTPUT"
-          done
-      - if: inputs.source_sha != ''
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          repository: emulebb/emulebb-tooling
-          ref: ${{ steps.pins.outputs.emulebb-tooling }}
-          path: tooling
-          persist-credentials: false
-      - if: inputs.source_sha != ''
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          repository: emulebb/emulebb-miniupnp
-          ref: ${{ steps.pins.outputs.emulebb-miniupnp }}
-          path: miniupnp
-          persist-credentials: false
-      - if: inputs.source_sha != ''
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          repository: emulebb/emulebb-libpcpnatpmp
-          ref: ${{ steps.pins.outputs.emulebb-libpcpnatpmp }}
-          path: pcpnatpmp
-          persist-credentials: false
-      - if: inputs.source_sha != ''
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
-        with:
-          node-version: '26.13.0'
-          package-manager-cache: false
-      - name: Freeze the exact sources, WebUI and Cargo dependencies
-        if: inputs.source_sha != ''
-        working-directory: builder
-        env:
-          TOOLING_SHA: ${{ steps.pins.outputs.emulebb-tooling }}
-          MINIUPNP_SHA: ${{ steps.pins.outputs.emulebb-miniupnp }}
-          PCP_SHA: ${{ steps.pins.outputs.emulebb-libpcpnatpmp }}
-        run: |
-          set -euo pipefail
-          root="$EMULEBB_WORKSPACE_OUTPUT_ROOT"
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          python -m pip install click==8.4.1 pydantic==2.14.3
-          npm install --global npm@11.20.0
-          rustup toolchain install 1.98.1 --profile minimal
-          python -B -m emule_workspace.bsd_native_source prepare --version "$RELEASE_VERSION" --channel nightly \
-            --repository emulebbRust=../rust --material-sha "emulebbRust=$SOURCE_SHA" \
-            --repository emulebbBuild=. --material-sha "emulebbBuild=$GITHUB_SHA" \
-            --repository emulebbTooling=../tooling --material-sha "emulebbTooling=$TOOLING_SHA" \
-            --repository emulebbMiniupnp=../miniupnp --material-sha "emulebbMiniupnp=$MINIUPNP_SHA" \
-            --repository emulebbLibpcpnatpmp=../pcpnatpmp --material-sha "emulebbLibpcpnatpmp=$PCP_SHA" \
-            --output-root "$root" --destination "$root/source"
-          git archive --format=tar --output="$root/builder.tar" "$GITHUB_SHA"
+          source_sha: ${{ inputs.source_sha }}
+          release_version: ${{ inputs.release_version }}
       - name: Install and run the native compiler in the isolated guest
         working-directory: harness
         run: |
