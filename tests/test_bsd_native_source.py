@@ -1,0 +1,199 @@
+from __future__ import annotations
+
+import io
+import json
+from pathlib import Path
+import subprocess
+import tarfile
+
+import pytest
+
+from emule_workspace import bsd_native_payload as bsd
+from emule_workspace import bsd_native_source as source
+
+
+def _git(directory, *arguments):
+    return subprocess.check_output(
+        ["git", "-c", "user.name=Synthetic Fixture", "-c", "user.email=fixture@example.invalid",
+         "-C", str(directory), *arguments], text=True, stderr=subprocess.DEVNULL,
+    ).strip()
+
+
+def _write(root, name, content):
+    path = root / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8", newline="\n")
+
+
+@pytest.fixture
+def material_repositories(tmp_path):
+    repositories = {name: tmp_path / name for name in bsd.SOURCES}
+    files = {
+        "emulebbRust": {
+            "LICENSE": "synthetic license\n", "Cargo.toml": '[workspace.package]\nversion = "0.1.0"\n',
+            "Cargo.lock": '[[package]]\nname = "synthetic"\nversion = "1.0.0"\n'
+                          f'source = "{source.REGISTRY}"\nchecksum = "{"d" * 64}"\n',
+            "emulebb-rust-settings.example.toml": "[rest]\n",
+            "rust-toolchain.toml": '[toolchain]\nchannel = "1.98.1"\n',
+            "webui/package-lock.json": "{}\n",
+        },
+        "emulebbBuild": {source.PRODUCER_PATH: Path(source.__file__).read_text(encoding="utf-8")},
+        "emulebbTooling": {"docs/products/emulebb-rust/RELEASE-SCOPE.md": "synthetic scope\n"},
+        "emulebbMiniupnp": {"miniupnpc/LICENSE": "synthetic MiniUPnP license\n"},
+        "emulebbLibpcpnatpmp": {"COPYING": "synthetic PCP/NAT-PMP license\n"},
+    }
+    shas = {}
+    for name in ("emulebbBuild", "emulebbTooling", "emulebbMiniupnp", "emulebbLibpcpnatpmp", "emulebbRust"):
+        repo = repositories[name]
+        repo.mkdir()
+        if name == "emulebbRust":
+            files[name]["tools/ci-toolchain.json"] = json.dumps({
+                "python": "3.15.2", "node": "26.13.0", "npm": "11.20.0",
+                "inputs": {tool: shas[material] for material, tool in source.COMPANION_PINS.items()},
+            })
+        for file, content in files[name].items():
+            _write(repo, file, content)
+        _git(repo, "init")
+        _git(repo, "add", "--", *files[name])
+        _git(repo, "commit", "-m", "Make synthetic BSD input")
+        shas[name] = _git(repo, "rev-parse", "HEAD")
+    return repositories, shas
+
+
+@pytest.fixture
+def source_bundle(tmp_path, material_repositories, monkeypatch):
+    repos, expected = material_repositories
+    real_run = source._run
+    real_output = source.subprocess.check_output
+
+    def run(command, **kwargs):
+        if command[0] == "git":
+            real_run(command, **kwargs)
+        elif command[2].endswith("build_webui.py"):
+            webui = Path(command[command.index("--stage-dir") + 1])
+            _write(webui, "index.html", "same-source WebUI\n")
+            _write(webui, "assets/app.js", "same-source asset\n")
+        else:
+            assert command[:5] == ["cargo", "+1.98.1", "vendor", "--locked", "--versioned-dirs"]
+            vendor = Path(command[-1])
+            _write(vendor, "synthetic-1.0.0/.cargo-checksum.json", json.dumps({"package": "d" * 64, "files": {}}))
+
+    def output(command, **kwargs):
+        if command[0] == "node-fixture":
+            return "v26.13.0\n"
+        if command[0] == "npm-fixture":
+            return "11.20.0\n"
+        return real_output(command, **kwargs)
+
+    monkeypatch.setattr(source, "_run", run)
+    monkeypatch.setattr(source.platform, "python_version", lambda: "3.15.2")
+    monkeypatch.setattr(source.shutil, "which", lambda name: f"{name}-fixture")
+    monkeypatch.setattr(source.subprocess, "check_output", output)
+    return source.prepare_bsd_source_bundle(
+        repositories=repos, expected_materials=expected, version="0.1.0", channel="stable",
+        output_root=tmp_path, destination=tmp_path / "bundle",
+    )
+
+
+def test_archive_requires_regular_non_redirected_members(tmp_path):
+    archive = tmp_path / "unsafe.tar"
+    with tarfile.open(archive, "w") as bundle:
+        payload = tarfile.TarInfo("../bad")
+        payload.size = 1
+        bundle.addfile(payload, io.BytesIO(b"x"))
+    with pytest.raises(RuntimeError, match="unsafe member"):
+        source._extract(archive, tmp_path / "stage")
+
+
+def test_bundle_requires_clean_approved_revisions(material_repositories):
+    repos, expected = material_repositories
+    assert source._check_sources(repos, expected)["emulebbRust"]["commit"] == expected["emulebbRust"]
+    _write(repos["emulebbTooling"], "untracked.md", "unsigned material\n")
+    with pytest.raises(RuntimeError, match="worktree must be clean"):
+        source._check_sources(repos, expected)
+    with pytest.raises(RuntimeError, match="approved revision"):
+        source._check_sources(repos, {**expected, "emulebbRust": "a" * 40})
+
+
+def test_vendored_crate_requires_locked_checksum(tmp_path, material_repositories):
+    repo = material_repositories[0]["emulebbRust"]
+    vendor = tmp_path / "vendor"
+    _write(vendor, "synthetic-1.0.0/.cargo-checksum.json", json.dumps({"package": "e" * 64, "files": {}}))
+    with pytest.raises(RuntimeError, match="Vendored Cargo crate"):
+        source._vendor_lockfiles(repo, vendor)
+
+
+def test_frozen_source_emits_existing_native_receipt(tmp_path, source_bundle, monkeypatch):
+    archive = source_bundle / "source-bundle.tar.gz"
+    manifest = source_bundle / "source-bundle.json"
+    bundle = source._read(manifest)
+    assert bundle["bundle"]["sha256"] == source.release._sha256(archive)
+    assert len({item["commit"] for item in bundle["source"].values()}) == 5
+    toolchain = tmp_path / "toolchain.json"
+    target = "aarch64-unknown-netbsd"
+    tools = {name: tmp_path / name for name in source.TOOLS}
+    for name, path in tools.items():
+        path.write_bytes(name.encode("ascii"))
+    toolchain.write_text(json.dumps({
+        "schema": source.TOOLCHAIN_SCHEMA, "status": "passed", "platform": "netbsd-arm64", "target": target,
+        "rustVersion": "1.98.1", "files": {name: source.release._sha256(path) for name, path in tools.items()},
+        "materials": {"native-rust.tar.xz": {"sha512": "e" * 128}},
+    }), encoding="utf-8")
+    release_sha = bundle["source"]["emulebbRust"]["commit"]
+
+    def output(command, **_kwargs):
+        if Path(command[0]).name == "rustc":
+            return f"release: 1.98.1\nhost: {target}\ncommit-hash: {'a' * 40}\n"
+        if Path(command[0]).name == "cargo":
+            return "cargo 1.98.1 (1234abcd 2026-01-01)\n"
+        assert command[1:] == ["--version"]
+        return f"emulebb-rust 0.1.0 (stable; arm64; {release_sha})\n"
+
+    def build(command, *, env, cwd, **_kwargs):
+        assert command[1:6] == ["build", "--offline", "--locked", "--release", "--target"]
+        cargo_config = Path(env["CARGO_HOME"]) / "config.toml"
+        assert 'replace-with = "vendored-sources"' in cargo_config.read_text(encoding="utf-8")
+        assert env["EMULEBB_SOURCE_REVISION"] == release_sha
+        assert (Path(env["MINIUPNP_ROOT"]) / "miniupnpc/LICENSE").is_file()
+        assert (cwd / "Cargo.lock").is_file()
+        target_directory = Path(command[command.index("--target-dir") + 1])
+        _write(target_directory, f"{target}/release/emulebb-rust", "synthetic native ELF fixture")
+
+    monkeypatch.setattr(source, "_check_native_host", lambda slug: ("11.1", target, 183))
+    monkeypatch.setattr(source.subprocess, "check_output", output)
+    monkeypatch.setattr(source, "_run", build)
+    monkeypatch.setattr(source.bsd, "audit_elf", lambda *_args, **_kwargs: ["libc.so.1"])
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    result = source.build_bsd_payload(
+        archive=archive, expected_archive_sha256=source.release._sha256(archive),
+        manifest=manifest, expected_manifest_sha256=source.release._sha256(manifest),
+        toolchain_receipt=toolchain, expected_toolchain_sha256=source.release._sha256(toolchain),
+        tools=tools, slug="netbsd-arm64", output_root=tmp_path, scratch_root=scratch,
+        destination=tmp_path / "result", minimum_free_bytes=1,
+    )
+    receipt = result / "native-build.json"
+    revisions, inventory = bsd.read_build_receipt(
+        receipt, source.release._sha256(receipt), platform="netbsd-arm64", target=target, os_version="11.1",
+        version="0.1.0", channel="stable", expected_source=release_sha,
+    )
+    assert revisions == bundle["source"]
+    assert inventory["webui/index.html"] == bundle["files"]["webui/index.html"]
+    assert bsd.NOTICES | {bsd.TEMPLATE} <= inventory.keys()
+    assert (result / "SHA256SUMS").is_file()
+    assert not list(scratch.iterdir())
+
+
+def test_guest_rejects_wrong_bundle_digest_before_running_tools(tmp_path, source_bundle, monkeypatch):
+    archive = source_bundle / "source-bundle.tar.gz"
+    manifest = source_bundle / "source-bundle.json"
+    monkeypatch.setattr(source, "_check_native_host", lambda slug: ("11.1", "aarch64-unknown-netbsd", 183))
+    with pytest.raises(RuntimeError, match="source bundle differs"):
+        source.build_bsd_payload(
+            archive=archive, expected_archive_sha256="f" * 64,
+            manifest=manifest, expected_manifest_sha256=source.release._sha256(manifest),
+            toolchain_receipt=tmp_path / "missing.json", expected_toolchain_sha256="f" * 64,
+            tools={}, slug="netbsd-arm64", output_root=tmp_path, scratch_root=tmp_path / "scratch",
+            destination=tmp_path / "blocked", minimum_free_bytes=1,
+        )
+    assert not (tmp_path / "blocked").exists()

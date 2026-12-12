@@ -1,0 +1,521 @@
+"""Prepare frozen BSD build inputs and compile their native package payload."""
+
+from __future__ import annotations
+
+import argparse
+import gzip
+import hashlib
+import json
+import os
+from pathlib import Path, PurePosixPath
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+from tempfile import TemporaryDirectory
+import tomllib
+
+from . import bsd_native_payload as bsd, release
+from .dragonfly_native import DRAGONFLY_TARGET, DRAGONFLY_VERSION
+from .git import git_output
+from .netbsd_native import NETBSD_PORTS, NETBSD_VERSION
+from .openbsd_native import OPENBSD_PORTS, OPENBSD_VERSION, _base_libraries as openbsd_libraries
+from .release_candidate import HASH, SHA, _fields, _object, _read
+from .workstreams import _safe_path
+
+
+BUNDLE_SCHEMA = "emulebb.rust.bsd-source-bundle/1"
+TOOLCHAIN_SCHEMA = "emulebb.rust.bsd-native-toolchain/1"
+REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
+PORTS = {
+    **{f"openbsd-{cpu}": (OPENBSD_VERSION, target, machine, tuple(arches.split(",")))
+       for cpu, (target, arches, machine) in OPENBSD_PORTS.items()},
+    **{f"netbsd-{cpu}": (NETBSD_VERSION, target, machine, (arch,))
+       for cpu, (target, arch, machine) in NETBSD_PORTS.items()},
+    "dragonfly-x64": (DRAGONFLY_VERSION, DRAGONFLY_TARGET, 62, ("x86_64",)),
+}
+COMPANION_PINS = {
+    "emulebbTooling": "emulebb-tooling", "emulebbMiniupnp": "emulebb-miniupnp",
+    "emulebbLibpcpnatpmp": "emulebb-libpcpnatpmp",
+}
+TOOLS = ("rustc", "cargo", "cc", "ar")
+PRODUCER_PATH = "emule_workspace/bsd_native_source.py"
+MAX_INPUT_BYTES = 8 * 1024**3
+MAX_INPUT_MEMBERS = 150_000
+
+
+def _identity(path: Path) -> dict:
+    return {"sizeBytes": path.stat().st_size, "sha256": release._sha256(path)}
+
+
+def _write_json(path: Path, value: dict) -> None:
+    path.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
+
+
+def _safe_tar_name(name: str) -> PurePosixPath:
+    if (any(part in {"", ".", ".."} for part in name.split("/")) or ":" in name or "\\" in name
+            or any(ord(character) < 32 for character in name)):
+        raise RuntimeError("BSD source archive contains an unsafe member path")
+    return PurePosixPath(name)
+
+
+def _extract(archive: Path, root: Path, inventory: dict | None = None) -> None:
+    """Read only regular files under the owned destination and verify pinned bytes."""
+    seen = set()
+    total = 0
+    with tarfile.open(archive, "r|*") as bundle:
+        for member in bundle:
+            _safe_tar_name(member.name)
+            if member.name in seen or len(seen) >= MAX_INPUT_MEMBERS:
+                raise RuntimeError("BSD source archive has repeated or excessive members")
+            seen.add(member.name)
+            if member.isdir() and inventory is None:
+                continue
+            if not member.isfile():
+                raise RuntimeError("BSD source archive requires regular files")
+            total += member.size
+            if total > MAX_INPUT_BYTES:
+                raise RuntimeError("BSD source archive exceeds the staging limit")
+            expected = None if inventory is None else _object(inventory.get(member.name), "BSD source member")
+            if expected is not None:
+                _fields(expected, {"sizeBytes": member.size}, "BSD source member")
+            destination = root.joinpath(*PurePosixPath(member.name).parts)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            with bundle.extractfile(member) as source, destination.open("xb") as target:
+                shutil.copyfileobj(source, target)
+            if expected is not None:
+                bsd.checked_hash(destination, expected.get("sha256"), "BSD source member")
+            destination.chmod(0o755 if member.mode & 0o111 else 0o644)
+    if inventory is not None and seen != inventory.keys():
+        raise RuntimeError("BSD source archive omits members from its input manifest")
+
+
+def _files(root: Path) -> list[Path]:
+    files = []
+    for path in sorted(root.rglob("*")):
+        if path.is_symlink() or getattr(path, "is_junction", lambda: False)() or not (path.is_file() or path.is_dir()):
+            raise RuntimeError("BSD source bundle cannot contain links or special paths")
+        if path.is_file():
+            _safe_tar_name(path.relative_to(root).as_posix())
+            files.append(path)
+    if len(files) > MAX_INPUT_MEMBERS or sum(path.stat().st_size for path in files) > MAX_INPUT_BYTES:
+        raise RuntimeError("BSD source archive exceeds the staging limit")
+    return files
+
+
+def _inventory(root: Path) -> dict:
+    return {path.relative_to(root).as_posix(): _identity(path) for path in _files(root)}
+
+
+def _pack(root: Path, archive: Path) -> dict:
+    files = _files(root)
+    inventory = {}
+    with archive.open("xb") as output, gzip.GzipFile(fileobj=output, mode="wb", filename="", mtime=0) as packed:
+        with tarfile.open(fileobj=packed, mode="w|", format=tarfile.PAX_FORMAT) as bundle:
+            for path in files:
+                name = path.relative_to(root).as_posix()
+                inventory[name] = _identity(path)
+                info = tarfile.TarInfo(name)
+                info.size = inventory[name]["sizeBytes"]
+                info.mode = 0o644
+                with path.open("rb") as source:
+                    bundle.addfile(info, source)
+    return inventory
+
+
+def _check_sources(repositories: dict[str, Path], expected: dict[str, str]) -> dict:
+    if set(repositories) != set(bsd.SOURCES) or set(expected) != set(bsd.SOURCES):
+        raise ValueError("BSD source preparation requires exactly the five named material repositories")
+    sources = {}
+    for name in bsd.SOURCES:
+        repo = repositories[name].resolve(strict=True)
+        if SHA.fullmatch(expected[name]) is None or git_output(repo, "rev-parse", "HEAD").strip() != expected[name]:
+            raise RuntimeError(f"BSD material differs from its approved revision: {name}")
+        if git_output(repo, "status", "--porcelain", "--untracked-files=all").strip():
+            raise RuntimeError(f"BSD material worktree must be clean: {name}")
+        entries = git_output(repo, "ls-tree", "-r", expected[name])
+        if any(row.startswith(("120000 ", "160000 ")) for row in entries.splitlines()):
+            raise RuntimeError(f"BSD material requires a link-free, self-contained revision: {name}")
+        sources[name] = {"commit": expected[name]}
+    return sources
+
+
+def _producer_digest(builder: Path) -> str:
+    producer = builder / PRODUCER_PATH
+    sha = release._sha256(Path(__file__))
+    bsd.checked_hash(producer, sha, "BSD Builder producer")
+    return sha
+
+
+def _frozen_inputs(rust: Path) -> tuple[dict, dict]:
+    settings = _read(rust / "tools/ci-toolchain.json")
+    with (rust / "rust-toolchain.toml").open("rb") as stream:
+        toolchain = tomllib.load(stream).get("toolchain", {}).get("channel")
+    pins = {name: settings.get(name) for name in ("python", "node", "npm")}
+    if any(not isinstance(pin, str) or not re.fullmatch(r"\d+\.\d+\.\d+", pin)
+           for pin in (*pins.values(), toolchain)):
+        raise RuntimeError("BSD input preparation requires exact Python, Node, npm and Rust versions")
+    return {**pins, "rust": toolchain}, settings
+
+
+def _vendor_lockfiles(rust: Path, vendor: Path) -> str:
+    """Match Cargo's immutable package checksums to the vendored registry set."""
+    lockfile = rust / "Cargo.lock"
+    with lockfile.open("rb") as stream:
+        packages = tomllib.load(stream)["package"]
+    expected = {}
+    for package in packages:
+        if "source" not in package:
+            continue
+        checksum = package.get("checksum")
+        if (package["source"] != REGISTRY or not isinstance(checksum, str) or HASH.fullmatch(checksum) is None):
+            raise RuntimeError("BSD source bundling currently requires checksum-pinned crates.io dependencies")
+        expected[f"{package['name']}-{package['version']}"] = checksum
+    if not expected or set(expected) != {path.name for path in vendor.iterdir()}:
+        raise RuntimeError("The vendored Cargo set differs from Cargo.lock")
+    for name, checksum in expected.items():
+        record = _read(vendor / name / ".cargo-checksum.json")
+        _fields(record, {"package": checksum}, "Vendored Cargo crate")
+    return release._sha256(lockfile)
+
+
+def _run(command: list[str], *, cwd: Path, timeout: int, log: Path | None = None, env: dict | None = None) -> None:
+    """Keep raw command output private and identify a failed stage without dumping paths."""
+    try:
+        if log is None:
+            subprocess.run(command, cwd=cwd, env=env, check=True, timeout=timeout,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            with log.open("xb") as stream:
+                subprocess.run(command, cwd=cwd, env=env, check=True, timeout=timeout,
+                               stdout=stream, stderr=subprocess.STDOUT)
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+        raise RuntimeError(f"BSD source operation failed in {Path(command[0]).name}") from error
+
+
+def prepare_bsd_source_bundle(
+    *, repositories: dict[str, Path], expected_materials: dict[str, str], version: str, channel: str,
+    output_root: Path, destination: Path,
+) -> Path:
+    """Freeze exact clean material trees, built WebUI and locked Cargo dependencies."""
+    sources = _check_sources(repositories, expected_materials)
+    producer_digest = _producer_digest(repositories["emulebbBuild"])
+    bsd.package_version(version, channel, expected_materials["emulebbRust"])
+    destination = bsd.fresh_destination(output_root, destination)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=".bsd-bundle-", dir=destination.parent) as temporary:
+        scratch = Path(temporary)
+        content, archived_sources, result = scratch / "content", scratch / "content/sources", scratch / "result"
+        archived_sources.mkdir(parents=True)
+        result.mkdir()
+        for name in bsd.SOURCES:
+            _run(["git", "-c", "core.autocrlf=false", "-c", "core.eol=lf", "archive",
+                  "--format=tar", "--output", str(archived_sources / f"{name}.tar"),
+                  expected_materials[name]], cwd=repositories[name], timeout=180)
+        rust = scratch / "rust"
+        rust.mkdir()
+        _extract(archived_sources / "emulebbRust.tar", rust)
+        release._assert_emulebb_rust_version_matches(rust, version)
+        pins, ci = _frozen_inputs(rust)
+        for material, name in COMPANION_PINS.items():
+            if ci["inputs"].get(name) != expected_materials[material]:
+                raise RuntimeError(f"BSD material differs from its Rust source pin: {material}")
+        actual = {"python": platform.python_version()}
+        for tool in ("node", "npm"):
+            executable = shutil.which(tool)
+            if executable is None:
+                raise RuntimeError(f"BSD source preparation requires the pinned {tool}")
+            actual[tool] = subprocess.check_output([executable, "--version"], text=True, timeout=30).strip().removeprefix("v")
+        if any(actual[tool] != pins[tool] for tool in actual):
+            raise RuntimeError("BSD WebUI preparation requires the exact source-pinned Python, Node and npm")
+        frozen_cargo_lock = release._sha256(rust / "Cargo.lock")
+        frozen_webui_lock = release._sha256(rust / "webui/package-lock.json")
+        _run([sys.executable, "-B", str(rust / "tools/build_webui.py"), "--stage-dir", str(content / "webui"),
+              "--output-root", str(scratch)], cwd=rust, timeout=900, log=scratch / "webui.log")
+        webui = _inventory(content / "webui")
+        if "index.html" not in webui or not any(name.startswith("assets/") for name in webui):
+            raise RuntimeError("BSD source bundle requires a complete built WebUI")
+        vendor = content / "vendor"
+        _run(["cargo", f"+{pins['rust']}", "vendor", "--locked", "--versioned-dirs", str(vendor)],
+             cwd=rust, timeout=1800, log=scratch / "cargo-vendor.log")
+        cargo_lock = _vendor_lockfiles(rust, vendor)
+        if cargo_lock != frozen_cargo_lock or release._sha256(rust / "webui/package-lock.json") != frozen_webui_lock:
+            raise RuntimeError("The frozen Rust or WebUI lockfile changed during preparation")
+        archive = result / "source-bundle.tar.gz"
+        files = _pack(content, archive)
+        readback = scratch / "readback"
+        _extract(archive, readback, files)
+        _check_sources(repositories, expected_materials)
+        _write_json(result / "source-bundle.json", {
+            "schema": BUNDLE_SCHEMA, "status": "passed", "sourceDirty": False, "source": sources,
+            "version": version, "channel": channel, "toolchain": pins, "files": files, "producerSha256": producer_digest,
+            "cargoLockSha256": cargo_lock, "webuiLockSha256": frozen_webui_lock,
+            "bundle": {"asset": archive.name, **_identity(archive)},
+            **release._emulebb_rust_artifact_origin(),
+        })
+        if destination.exists():
+            raise RuntimeError("BSD bundle destination appeared during preparation")
+        result.rename(destination)
+    return destination
+
+
+def _check_native_host(slug: str) -> tuple[str, str, int]:
+    os_version, target, machine, names = PORTS[slug]
+    family = slug.rsplit("-", 1)[0]
+    if not sys.platform.startswith(family):
+        raise RuntimeError("BSD native payload must build inside its matching guest")
+    release_version = platform.release()
+    architecture = platform.machine()
+    if family == "dragonfly":
+        if (release_version != "6.4-RELEASE"
+                or re.search(r"\bv?6\.4\.2-RELEASE\b", platform.version()) is None):
+            raise RuntimeError("Native payload requires the pinned DragonFly release")
+    elif release_version != os_version:
+        raise RuntimeError("Native payload requires the pinned BSD release")
+    if family == "netbsd":
+        architecture = subprocess.check_output(["/sbin/sysctl", "-n", "hw.machine_arch"],
+                                               text=True, timeout=15).strip()
+    if architecture not in names:
+        raise RuntimeError("Native payload requires the selected BSD CPU")
+    return os_version, target, machine
+
+
+def _check_toolchain(authority: Path, digest: str, *, slug: str, target: str, rust_version: str,
+                     tools: dict[str, Path]) -> tuple[dict, dict]:
+    bsd.checked_hash(authority, digest, "BSD toolchain receipt")
+    receipt = _read(authority, expected_sha256=digest)
+    _fields(receipt, {"schema": TOOLCHAIN_SCHEMA, "status": "passed", "platform": slug,
+                      "rustVersion": rust_version, "target": target}, "BSD native toolchain")
+    binaries = _object(receipt.get("files"), "BSD toolchain executables")
+    if set(binaries) != set(TOOLS) or set(tools) != set(TOOLS):
+        raise RuntimeError("BSD native toolchain requires exactly Rust, Cargo, C compiler and archiver")
+    materials = _object(receipt.get("materials"), "BSD toolchain input inventory")
+    if not materials or any(
+            not re.fullmatch(r"[a-zA-Z0-9_.-]+", name) or not isinstance(checksums, dict)
+            or any(algorithm not in {"sha256", "sha512"} or not isinstance(value, str)
+                   or re.fullmatch(r"[0-9a-f]+", value) is None or len(value) != int(algorithm[3:]) // 4
+                   for algorithm, value in checksums.items())
+            or not checksums for name, checksums in materials.items()):
+        raise RuntimeError("BSD native toolchain requires embedded material digests")
+    paths = {name: path.resolve(strict=True) for name, path in tools.items()}
+    for name, path in paths.items():
+        bsd.checked_hash(path, binaries[name], f"BSD native {name}")
+    verbose = subprocess.check_output([str(paths["rustc"]), "--version", "--verbose"], text=True, timeout=30)
+    version_fields = dict(line.split(": ", 1) for line in verbose.splitlines() if ": " in line)
+    if (version_fields.get("release") != rust_version or version_fields.get("host") != target
+            or SHA.fullmatch(version_fields.get("commit-hash", "")) is None):
+        raise RuntimeError("Rust compiler differs from the exact native platform toolchain")
+    cargo = subprocess.check_output([str(paths["cargo"]), "--version"], text=True, timeout=30).strip()
+    if re.fullmatch(r"cargo " + re.escape(rust_version) + r" \([0-9a-f]+ [0-9-]+\)", cargo) is None:
+        raise RuntimeError("Cargo differs from the exact native compiler release")
+    return paths, {"receiptSha256": digest, "materials": materials, "files": binaries,
+                   "rustVersion": rust_version, "rustCommit": version_fields["commit-hash"], "cargo": cargo}
+
+
+def _build_environment(*, tools: dict[str, Path], sources: dict[str, Path], cargo_home: Path,
+                       version: str, channel: str, source: str, target: str) -> dict:
+    # Use a fresh Cargo home and explicit pinned tools. Retain the operator's
+    # inherited workspace variables and pass the owned target directory explicitly.
+    discarded = {
+        "RUSTFLAGS", "RUSTDOCFLAGS", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER",
+        "CARGO_ENCODED_RUSTFLAGS", "CFLAGS", "CXXFLAGS", "CPPFLAGS", "LDFLAGS",
+    }
+    environment = {key: value for key, value in os.environ.items()
+                   if key == "CARGO_TARGET_DIR" or (
+                       key not in discarded and not key.startswith(("CARGO_BUILD_", "CARGO_TARGET_", "CC_", "AR_"))
+                   )}
+    return {**environment, "CARGO_HOME": str(cargo_home), "CARGO_INCREMENTAL": "0",
+            "RUSTC": str(tools["rustc"]), "CC": str(tools["cc"]), "AR": str(tools["ar"]),
+            f"CARGO_TARGET_{target.upper().replace('-', '_')}_LINKER": str(tools["cc"]),
+            "MINIUPNP_ROOT": str(sources["emulebbMiniupnp"]), "PCPNATPMP_ROOT": str(sources["emulebbLibpcpnatpmp"]),
+            "EMULEBB_RELEASE_VERSION": version, "EMULEBB_RELEASE_CHANNEL": channel, "EMULEBB_SOURCE_REVISION": source}
+
+
+def _stage_payload(sources: dict[str, Path], webui: Path, executable: Path, payload: Path) -> dict:
+    rust = sources["emulebbRust"]
+    payload.mkdir(parents=True)
+    shutil.copy2(executable, payload / "emulebb-rust")
+    (payload / "emulebb-rust").chmod(0o755)
+    shutil.copytree(webui, payload / "webui")
+    release._stage_emulebb_rust_bootstrap(rust, payload)
+    material_files = {
+        "LICENSE": rust / "LICENSE",
+        "RELEASE-SCOPE.md": sources["emulebbTooling"] / "docs/products/emulebb-rust/RELEASE-SCOPE.md",
+        "licenses/MiniUPnPc-LICENSE": sources["emulebbMiniupnp"] / "miniupnpc/LICENSE",
+        "licenses/libpcpnatpmp-COPYING": sources["emulebbLibpcpnatpmp"] / "COPYING",
+    }
+    if material_files.keys() != bsd.NOTICES:
+        raise RuntimeError("BSD producer notice set differs from the native package contract")
+    for name, source in material_files.items():
+        path = payload / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, path)
+    return _inventory(payload)
+
+
+def build_bsd_payload(
+    *, archive: Path, expected_archive_sha256: str, manifest: Path, expected_manifest_sha256: str,
+    toolchain_receipt: Path, expected_toolchain_sha256: str, tools: dict[str, Path], slug: str,
+    output_root: Path, scratch_root: Path, destination: Path, minimum_free_bytes: int, jobs: int = 2,
+) -> Path:
+    """Produce a native daemon and the existing BSD package input receipt."""
+    if slug not in PORTS or not 1 <= jobs <= 8 or minimum_free_bytes <= 0:
+        raise ValueError("Select a supported BSD guest and a bounded build allocation")
+    os_version, target, machine = _check_native_host(slug)
+    bsd.checked_hash(archive, expected_archive_sha256, "BSD source bundle")
+    bsd.checked_hash(manifest, expected_manifest_sha256, "BSD source bundle manifest")
+    bundle = _read(manifest, expected_sha256=expected_manifest_sha256)
+    _fields(bundle, {"schema": BUNDLE_SCHEMA, "status": "passed", "sourceDirty": False,
+                    "bundle": {"asset": archive.name, **_identity(archive)}}, "BSD source bundle manifest")
+    materials = _object(bundle.get("source"), "BSD source bundle material revisions")
+    if set(materials) != set(bsd.SOURCES) or any(not isinstance(value, dict) or set(value) != {"commit"}
+            or not isinstance(value["commit"], str) or SHA.fullmatch(value["commit"]) is None
+            for value in materials.values()):
+        raise RuntimeError("BSD bundle does not declare the required source revisions")
+    source = materials["emulebbRust"]["commit"]
+    version, channel = bundle["version"], bundle["channel"]
+    bsd.package_version(version, channel, source)
+    files = _object(bundle.get("files"), "BSD source bundle inventory")
+    if (set(name for name in files if name.startswith("sources/")) != {f"sources/{name}.tar" for name in bsd.SOURCES}
+            or any(not name.startswith(("vendor/", "webui/", "sources/")) for name in files)):
+        raise RuntimeError("BSD source bundle archive layout differs from the admitted contract")
+    destination = bsd.fresh_destination(output_root, destination)
+    scratch_root = _safe_path(output_root.resolve(strict=True), scratch_root)
+    if (not scratch_root.is_dir() or destination.is_relative_to(scratch_root)
+            or shutil.disk_usage(scratch_root).free < minimum_free_bytes):
+        raise RuntimeError("BSD native build requires its provisioned scratch capacity and separate output")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=".bsd-native-source-", dir=scratch_root) as temporary:
+        stage = Path(temporary)
+        frozen = stage / "frozen"
+        _extract(archive, frozen, files)
+        sources = {}
+        for name in bsd.SOURCES:
+            directory = stage / "sources" / name
+            directory.mkdir(parents=True)
+            material = frozen / "sources" / f"{name}.tar"
+            # Git embeds the archived commit in the global pax header.
+            with tarfile.open(material, "r:") as git_archive:
+                if git_archive.pax_headers.get("comment") != materials[name]["commit"]:
+                    raise RuntimeError(f"BSD Git source bundle changes its declared commit: {name}")
+            _extract(material, directory)
+            sources[name] = directory
+        rust = sources["emulebbRust"]
+        release._assert_emulebb_rust_version_matches(rust, version)
+        pins, ci = _frozen_inputs(rust)
+        _fields(bundle, {"toolchain": pins, "producerSha256": _producer_digest(sources["emulebbBuild"])},
+                "BSD source bundle manifest")
+        for material, name in COMPANION_PINS.items():
+            if ci["inputs"].get(name) != materials[material]["commit"]:
+                raise RuntimeError(f"BSD material differs from its Rust source pin: {material}")
+        native_tools, toolchain = _check_toolchain(toolchain_receipt, expected_toolchain_sha256,
+                                                 slug=slug, target=target, rust_version=pins["rust"], tools=tools)
+        vendor, webui = frozen / "vendor", frozen / "webui"
+        cargo_lock = _vendor_lockfiles(rust, vendor)
+        _fields(bundle, {"cargoLockSha256": cargo_lock,
+                         "webuiLockSha256": release._sha256(rust / "webui/package-lock.json")}, "BSD source bundle manifest")
+        if not (webui / "index.html").is_file() or not (webui / "assets").is_dir():
+            raise RuntimeError("BSD bundle has no complete frozen WebUI")
+        cargo_home = stage / "cargo-home"
+        cargo_home.mkdir()
+        (cargo_home / "config.toml").write_text(
+            '[source.crates-io]\nreplace-with = "vendored-sources"\n[source.vendored-sources]\n'
+            f"directory = {json.dumps(str(vendor), ensure_ascii=False)}\n",
+            encoding="utf-8", newline="\n",
+        )
+        target_dir = stage / "target"
+        _run([str(native_tools["cargo"]), "build", "--offline", "--locked", "--release",
+              "--target", target, "--target-dir", str(target_dir), "--jobs", str(jobs),
+              "-p", "emulebb-daemon", "--bin", "emulebb-rust"],
+             cwd=rust, timeout=5400, log=stage / "cargo-build.log",
+             env=_build_environment(tools=native_tools, sources=sources, cargo_home=cargo_home,
+                                    version=version, channel=channel, source=source, target=target))
+        executable = target_dir / target / "release/emulebb-rust"
+        arch = slug.rsplit("-", 1)[1]
+        identity = subprocess.check_output([str(executable), "--version"], text=True, timeout=30).strip()
+        if identity != f"emulebb-rust {version} ({channel}; {arch}; {source})":
+            raise RuntimeError("Native BSD daemon does not identify the selected release and platform")
+        family = slug.rsplit("-", 1)[0]
+        if family == "openbsd":
+            libraries = openbsd_libraries(executable, machine)
+        else:
+            interpreter = "/libexec/ld.elf_so" if family == "netbsd" else "/libexec/ld-elf.so.2"
+            libraries = bsd.audit_elf(executable, machine=machine, interpreter=interpreter,
+                                      library_roots=(Path("/lib"), Path("/usr/lib")))
+        if release._sha256(rust / "Cargo.lock") != cargo_lock:
+            raise RuntimeError("Cargo.lock changed during the native build")
+        with TemporaryDirectory(prefix=".bsd-native-output-", dir=destination.parent) as publication:
+            result = Path(publication) / "result"
+            inventory = _stage_payload(sources, webui, executable, result / "payload")
+            expected_webui = {name: digest for name, digest in files.items() if name.startswith("webui/")}
+            if ({name: digest for name, digest in inventory.items() if name.startswith("webui/")} != expected_webui
+                    or inventory["emulebb-rust"] != _identity(executable)):
+                raise RuntimeError("The staged BSD runtime differs from the verified daemon or frozen WebUI")
+            receipt = result / "native-build.json"
+            _write_json(receipt, {
+                "schema": f"emulebb.rust.{family}-native-build/1", "status": "passed", "sourceDirty": False,
+                "qualificationScope": "native-build", "buildExecution": "native", "source": materials,
+                "version": version, "channel": channel, "osVersion": os_version, "platform": slug, "target": target,
+                "sourceBundleSha256": expected_archive_sha256, "sourceBundleManifestSha256": expected_manifest_sha256,
+                "producerSha256": bundle["producerSha256"],
+                "toolchain": toolchain, "cargoLockSha256": cargo_lock, "webuiLockSha256": bundle["webuiLockSha256"],
+                "daemonLibraries": libraries, "buildJobs": jobs, "files": inventory,
+                **release._emulebb_rust_artifact_origin(),
+            })
+            release._write_sha256sums(result / "SHA256SUMS", (receipt,))
+            if destination.exists():
+                raise RuntimeError("BSD native output appeared during production")
+            result.rename(destination)
+    return destination
+
+
+def _mapping(values: list[str], names: tuple[str, ...], convert) -> dict:
+    fields = {}
+    for value in values:
+        name, delimiter, datum = value.partition("=")
+        if not delimiter or name not in names or name in fields or not datum:
+            raise ValueError(f"Select exactly one named value for {', '.join(names)}")
+        fields[name] = convert(datum)
+    if fields.keys() != set(names):
+        raise ValueError(f"Select exactly one named value for {', '.join(names)}")
+    return fields
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    prepare = commands.add_parser("prepare", help="Prepare exact-source offline guest inputs on the host.")
+    prepare.add_argument("--repository", action="append", required=True, metavar="MATERIAL=PATH")
+    prepare.add_argument("--material-sha", action="append", required=True, metavar="MATERIAL=SHA")
+    prepare.add_argument("--version", required=True)
+    prepare.add_argument("--channel", choices=("development", "nightly", "stable"), required=True)
+    build = commands.add_parser("build", help="Compile and audit the selected BSD payload inside the native guest.")
+    for option in ("archive", "manifest", "toolchain-receipt", "scratch-root"):
+        build.add_argument(f"--{option}", type=Path, required=True)
+    for option in ("expected-archive-sha256", "expected-manifest-sha256", "expected-toolchain-sha256"):
+        build.add_argument(f"--{option}", required=True)
+    build.add_argument("--tool", action="append", required=True, metavar="TOOL=PATH")
+    build.add_argument("--slug", required=True, choices=PORTS)
+    build.add_argument("--minimum-free-bytes", type=int, required=True)
+    build.add_argument("--jobs", type=int, default=2)
+    for command in (prepare, build):
+        command.add_argument("--output-root", type=Path, required=True)
+        command.add_argument("--destination", type=Path, required=True)
+    arguments = vars(parser.parse_args())
+    try:
+        if arguments.pop("command") == "prepare":
+            arguments["repositories"] = _mapping(arguments.pop("repository"), bsd.SOURCES, Path)
+            arguments["expected_materials"] = _mapping(arguments.pop("material_sha"), bsd.SOURCES, str)
+            result = prepare_bsd_source_bundle(**arguments)
+        else:
+            arguments["tools"] = _mapping(arguments.pop("tool"), TOOLS, Path)
+            result = build_bsd_payload(**arguments)
+    except (OSError, RuntimeError, ValueError) as error:
+        parser.exit(1, f"{error}\n")
+    print(result)
+
+
+if __name__ == "__main__":
+    main()
