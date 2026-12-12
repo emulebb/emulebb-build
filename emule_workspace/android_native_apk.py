@@ -34,6 +34,18 @@ BUILDER = Path(__file__).resolve().parents[1]
 MAX_DIAGNOSTIC_BYTES = 4 * 1024**2
 
 
+def source_apk_channel(source: Path, version: str, source_sha: str) -> str:
+    """Resolve the channel for an exact numbered release or source-bound Nightly."""
+    channel = "stable" if release.STABLE_VERSION_PATTERN.fullmatch(version) else "nightly"
+    identity(version, channel, source_sha)
+    base = release._emulebb_rust_workspace_version(source)
+    if channel == "stable" and version == base:
+        return channel
+    if channel == "nightly" and release.matches_rust_nightly(version, base=base):
+        return channel
+    raise ValueError("APK version differs from its Cargo source version")
+
+
 def _source(root: Path, expected_sha: str) -> str:
     if re.fullmatch(r"[0-9a-f]{40}", expected_sha) is None:
         raise ValueError("Native APK source pins must be full Git commits")
@@ -81,7 +93,6 @@ def build_native_apk(
     """Assemble a source-bound Android 9+ APK for local reproducibility verification."""
     if platform.system() != "Linux" or platform.machine() != "x86_64" or os.getuid() == 0:
         raise RuntimeError("Native APK production requires an unprivileged Linux x86_64 buildserver")
-    identity(release_version, "nightly", rust[1])
     if not 1 <= version_code <= 2_100_000_000:
         raise ValueError("APK versionCode must be between 1 and 2100000000")
     sources = {name: (root.resolve(strict=True), sha) for name, (root, sha) in (
@@ -103,8 +114,7 @@ def build_native_apk(
     if output.exists() or any(output.is_relative_to(path) or path.is_relative_to(output) for path in protected):
         raise ValueError("Native APK output must be fresh and outside the source and tool directories")
     pins = {name: _source(root, sha) for name, (root, sha) in sources.items()}
-    if not release.matches_rust_nightly(release_version, base=release._emulebb_rust_workspace_version(source)):
-        raise ValueError("APK version differs from its Cargo source version")
+    channel = source_apk_channel(source, release_version, rust[1])
     if not (source / "android/gradle/verification-metadata.xml").is_file():
         raise RuntimeError("Native APK requires the reviewed Gradle dependency verification metadata")
 
@@ -126,7 +136,7 @@ def build_native_apk(
         "ANDROID_SDK_ROOT": str(tools / "sdk"), "ANDROID_NDK_HOME": str(ndk),
         "MINIUPNP_ROOT": str(mini), "PCPNATPMP_ROOT": str(pcp),
         "EMULEBB_SOURCE_REVISION": rust[1], "EMULEBB_RELEASE_VERSION": release_version,
-        "EMULEBB_RELEASE_CHANNEL": "nightly",
+        "EMULEBB_RELEASE_CHANNEL": channel,
     })
     report = {"schema": "emulebb.android.native-source-build/1", "status": "failed",
               "publicationEligible": False, "sourceCommits": pins, "version": release_version,

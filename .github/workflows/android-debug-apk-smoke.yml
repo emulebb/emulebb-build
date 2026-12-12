@@ -133,7 +133,7 @@ jobs:
           import subprocess
           import tomllib
 
-          from emule_workspace.rust_release_version import matches_rust_nightly
+          from emule_workspace.rust_release_version import STABLE_VERSION_PATTERN, matches_rust_nightly
 
           def git(*args):
               return subprocess.check_output(["git", *args], text=True).strip()
@@ -147,8 +147,10 @@ jobs:
           versions = {name: ci[name] for name in ("node", "npm")}
           versions["rust"] = tomllib.loads(Path("rust-toolchain.toml").read_text())["toolchain"]["channel"]
           base = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
+          version = os.environ["RELEASE_VERSION"]
           if (any(re.fullmatch(r"\d+\.\d+\.\d+", value) is None for value in versions.values())
-                  or not matches_rust_nightly(os.environ["RELEASE_VERSION"], base=base, source=sha)):
+                  or not ((version == base and STABLE_VERSION_PATTERN.fullmatch(version))
+                          or matches_rust_nightly(version, base=base, source=sha))):
               raise SystemExit("Stock F-Droid requires exact numeric pinned tools and a source release version")
           with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as outputs:
               for name, value in versions.items():

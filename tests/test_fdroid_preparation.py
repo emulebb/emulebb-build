@@ -58,6 +58,13 @@ def test_android_diagnostics_agree_on_source_bound_nightly_version(tmp_path, mon
     assert f"version={version}" in output.read_text(encoding="utf-8").splitlines()
     exec(stock, {})
 
+    monkeypatch.setenv("RELEASE_VERSION", "0.1.0")
+    if base == "0.1.0":
+        exec(stock, {})
+    else:
+        with pytest.raises(SystemExit, match="source release version"):
+            exec(stock, {})
+
     monkeypatch.setenv("RELEASE_VERSION", version.replace("abcdef10", "aaaaaaaa"))
     with pytest.raises(SystemExit, match="source release version"):
         exec(stock, {})
@@ -185,15 +192,20 @@ def recipe(tmp_path, monkeypatch):
     return arguments, pins, {**tools, "rust": "1.98.1"}
 
 
-def test_fdroid_source_recipe_stays_disabled_and_binds_all_inputs(tmp_path, recipe):
+@pytest.mark.parametrize("version", [VERSION, "0.1.0"])
+def test_fdroid_source_recipe_stays_disabled_and_binds_all_inputs(tmp_path, recipe, version):
     args, pins, tools = recipe
     metadata_args = {name: args[name] for name in ("source", "version", "version_code", "rust_sha", "builder_sha")}
+    if version == "0.1.0":
+        (args["source"] / "Cargo.toml").write_text('[workspace.package]\nversion = "0.1.0"\n', encoding="utf-8")
+    metadata_args["version"] = version
     folder = prepare_fdroid_source_recipe(tmp_path, **metadata_args)
     metadata_path = folder / "metadata" / f"{APPLICATION_ID}.yml"
     metadata = yaml.safe_load(metadata_path.read_text(encoding="utf-8"))
     build, = metadata["Builds"]
     assert "AllowedAPKSigningKeys" not in metadata and "binary" not in build
     assert build["disable"] and build["output"] == android_fdroid.RECIPE_APK
+    assert build["versionName"] == version
     assert build["commit"] == pins["emulebbRust"]
     assert build["prebuild"] == ["rm -f ../local.properties local.properties"]
     assert build["sudo"] == ["apt-get update", "apt-get install -y --no-install-recommends build-essential"]

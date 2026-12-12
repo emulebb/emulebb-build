@@ -42,9 +42,12 @@ def inputs(tmp_path, monkeypatch):
                   "release_version": VERSION, "version_code": 17, "output": tmp_path / "output"}
 
 
-@pytest.mark.parametrize("fail", [False, True])
-def test_native_unsigned_build_shares_android_and_webui_steps(inputs, monkeypatch, fail):
+@pytest.mark.parametrize(("channel", "fail"), [("nightly", False), ("nightly", True), ("stable", False)])
+def test_native_unsigned_build_shares_android_and_webui_steps(inputs, monkeypatch, channel, fail):
     dirs, options = inputs
+    if channel == "stable":
+        options["release_version"] = "0.1.0"
+        monkeypatch.setattr(native.release, "_emulebb_rust_workspace_version", lambda _path: "0.1.0")
     output = options["output"]
     release_apk = output / "gradle-build/app/outputs/apk/release/app-release-unsigned.apk"
     checks = []
@@ -58,6 +61,7 @@ def test_native_unsigned_build_shares_android_and_webui_steps(inputs, monkeypatc
     def command(args, **kwargs):
         assert kwargs["cwd"] == dirs["rust"]
         env = kwargs["env"]
+        assert env["EMULEBB_RELEASE_CHANNEL"] == channel
         assert set(native.SIGNING_ENV).isdisjoint(env)
         assert env["CARGO_HOME"] == str(output / "cargo-home")
         assert env["ANDROID_USER_HOME"] == str(output / "home/android")
