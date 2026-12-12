@@ -336,6 +336,9 @@ def public_names(context: CandidateContext) -> set[str]:
     if context.apk_sources is not None:
         from .android_apk import public_names as apk_names
         names.update(apk_names(context.version).values())
+    if context.channel == "stable":
+        from .native_nas_candidate import native_nas_names
+        names.update(native_nas_names(context.version))
     return names
 
 
@@ -1635,6 +1638,9 @@ def candidate_manifest(*, release_dir: Path, archives_dir: Path, context: Candid
             "packageSmoke": smoke, "images": images, "artifacts": _records(release_dir, names)}
     if context.channel in {"nightly", "stable"}:
         result["androidNativePackages"] = _android_packages(release_dir, context)
+    if context.channel == "stable":
+        from .native_nas_candidate import verify_native_nas
+        result["nativeNasPackages"] = verify_native_nas(release_dir, context)
     if optional:
         result["optionalDistributions"] = optional
     result.update(_authority_record(context))
@@ -1701,6 +1707,9 @@ def verify_public_candidate(*, release_dir: Path, context: CandidateContext,
     original = _original_context(saved, context)
     optional, optional_names = _included_distributions(release_dir, original)
     _same(saved.get("optionalDistributions", {}), optional, "Public optional distributions")
+    if original.channel == "stable":
+        from .native_nas_candidate import verify_native_nas
+        _same(saved.get("nativeNasPackages"), verify_native_nas(release_dir, original), "Native NAS packages")
     names = public_names(original) | optional_names
     _inventory(release_dir, names | {path.name})
     _same(saved.get("artifacts"), _records(release_dir, names), "Public candidate artifact bytes")

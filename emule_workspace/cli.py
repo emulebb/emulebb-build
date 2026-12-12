@@ -3061,35 +3061,69 @@ def package_rust_freebsd_port_ci(*, architecture: str, release_version: str, exp
     click.echo(path)
 
 
-@main.command("package-rust-freebsd-native")
-@click.option("--architecture", type=click.Choice(tuple(FREEBSD_PORTS)), required=True)
-@click.option("--release-version", required=True)
-@click.option("--channel", type=click.Choice(("development", "nightly", "stable")), required=True)
-@click.option("--expected-source-sha", required=True)
-@click.option("--archive", type=click.Path(path_type=Path, dir_okay=False, exists=True), required=True)
-@click.option("--archive-manifest-sha256", required=True)
-@click.option("--pkg-tool", type=click.Path(path_type=Path, dir_okay=False, exists=True), required=True)
-@click.option("--pkg-tool-sha256", required=True)
-@click.option("--artifact-dir", type=click.Path(path_type=Path, file_okay=False), required=True)
-def package_rust_freebsd_native(*, architecture: str, release_version: str, channel: str,
-                                expected_source_sha: str, archive: Path, archive_manifest_sha256: str,
-                                pkg_tool: Path, pkg_tool_sha256: str, artifact_dir: Path) -> None:
-    """Convert an exact portable archive into a native FreeBSD package on the matching guest."""
-    from .freebsd_native import build_freebsd_native
+def _freebsd_native_input_options(function: F) -> F:
+    options = [
+        click.option("--architecture", type=click.Choice(tuple(FREEBSD_PORTS)), required=True),
+        click.option("--release-version", "version", required=True),
+        click.option("--channel", type=click.Choice(("development", "nightly", "stable")), required=True),
+        click.option("--expected-source-sha", required=True),
+        click.option("--archive", type=click.Path(path_type=Path, dir_okay=False, exists=True), required=True),
+        click.option("--archive-manifest-sha256", "expected_manifest_sha256", required=True),
+    ]
+    for option in reversed(options):
+        function = option(function)
+    return function
 
+
+def _run_freebsd_native_operation(name: str, operation: Callable[..., Path], **arguments: Any) -> None:
     try:
         root, output = resolve_required_workspace_roots()
         options = WorkspaceOptions(workspace_root=root, output_root=output, workspace_name="ci")
         layout = replace(build_ci_layout(output_root=output), emule_workspace_root=root)
-        path = _locked("package Rust FreeBSD native", lambda **_: build_freebsd_native(
-            archive=archive, expected_manifest_sha256=archive_manifest_sha256,
-            expected_source_sha=expected_source_sha, version=release_version, channel=channel,
-            architecture=architecture, pkg=pkg_tool, pkg_sha256=pkg_tool_sha256,
-            output_root=output, destination=artifact_dir,
-        ))(workspace_options=options, layout=layout)
+        path = _locked(name, lambda **_: operation(output_root=output, **arguments))(
+            workspace_options=options, layout=layout,
+        )
     except (OSError, ValueError, RuntimeError) as error:
         raise click.ClickException(str(error)) from error
     click.echo(path)
+
+
+@main.command("package-rust-freebsd-native")
+@_freebsd_native_input_options
+@click.option("--pkg-tool", type=click.Path(path_type=Path, dir_okay=False, exists=True), required=True)
+@click.option("--pkg-tool-sha256", required=True)
+@click.option("--artifact-dir", "destination", type=click.Path(path_type=Path, file_okay=False), required=True)
+def package_rust_freebsd_native(*, pkg_tool: Path, pkg_tool_sha256: str, **arguments: Any) -> None:
+    """Convert an exact portable archive into a native FreeBSD package on the matching guest."""
+    from .freebsd_native import build_freebsd_native
+
+    _run_freebsd_native_operation("package Rust FreeBSD native", build_freebsd_native,
+                                  pkg=pkg_tool, pkg_sha256=pkg_tool_sha256, **arguments)
+
+
+@main.command("stage-rust-freebsd-native")
+@_freebsd_native_input_options
+@click.option("--stage-dir", "destination", type=click.Path(path_type=Path, file_okay=False), required=True)
+def stage_rust_freebsd_native(**arguments: Any) -> None:
+    """Stage verified package files and metadata for pkg create on FreeBSD."""
+    from .freebsd_native import stage_freebsd_native
+
+    _run_freebsd_native_operation("stage Rust FreeBSD native", stage_freebsd_native, **arguments)
+
+
+@main.command("admit-rust-freebsd-native")
+@click.option("--stage-manifest", type=click.Path(path_type=Path, dir_okay=False, exists=True), required=True)
+@click.option("--stage-sha256", "expected_stage_sha256", required=True)
+@click.option("--package", type=click.Path(path_type=Path, dir_okay=False, exists=True), required=True)
+@click.option("--guest-receipt", type=click.Path(path_type=Path, dir_okay=False, exists=True), required=True)
+@click.option("--guest-receipt-sha256", "expected_receipt_sha256", required=True)
+@click.option("--pkg-tool-sha256", "expected_pkg_tool_sha256", required=True)
+@click.option("--artifact-dir", "destination", type=click.Path(path_type=Path, file_okay=False), required=True)
+def admit_rust_freebsd_native(**arguments: Any) -> None:
+    """Verify the guest-built pkg bytes and bind them to the original host stage."""
+    from .freebsd_native import admit_freebsd_native
+
+    _run_freebsd_native_operation("admit Rust FreeBSD native", admit_freebsd_native, **arguments)
 
 
 @main.command("package-emulebb-rust-linux")
@@ -3482,6 +3516,34 @@ def package_emulebb_rust_prepared_ci(image, release_version, platform):
         print(f"Prepared native package evidence: {package(image=image, release_version=release_version, target_platform=platform)}")
     except Exception as error:
         raise click.ClickException(str(error)) from error
+
+
+@main.command("package-rust-native-nas-ci")
+@click.option("--architecture", type=click.Choice(("x64", "arm64")), required=True)
+@click.option("--release-version", required=True)
+@click.option("--package-revision", type=click.IntRange(1), required=True)
+@click.option("--expected-source-sha", required=True)
+@click.option("--archive", type=click.Path(path_type=Path, dir_okay=False, exists=True), required=True)
+@click.option("--archive-manifest-sha256", required=True)
+@click.option("--rust-repo", type=click.Path(path_type=Path, file_okay=False, exists=True), required=True)
+@click.option("--qdk-repo", type=click.Path(path_type=Path, file_okay=False, exists=True), required=True)
+@click.option("--artifact-dir", type=click.Path(path_type=Path, file_okay=False), required=True)
+def package_rust_native_nas_ci(*, architecture: str, release_version: str, package_revision: int,
+                              expected_source_sha: str, archive: Path, archive_manifest_sha256: str,
+                              rust_repo: Path, qdk_repo: Path, artifact_dir: Path) -> None:
+    """Produce both native NAS packages and static receipts for one exact archive."""
+    from .native_nas_candidate import package_native_nas_assets
+
+    try:
+        _, output = resolve_required_workspace_roots()
+        path = package_native_nas_assets(
+            archive=archive, manifest_sha256=archive_manifest_sha256, version=release_version,
+            architecture=architecture, source_sha=expected_source_sha, rust_repo=rust_repo,
+            qdk_repo=qdk_repo, package_revision=package_revision, output_root=output, destination=artifact_dir,
+        )
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+        raise click.ClickException(str(error)) from error
+    click.echo(path)
 
 
 @main.command("assemble-emulebb-rust-release-ci")
