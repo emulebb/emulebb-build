@@ -46,6 +46,9 @@ on:
         type: choice
         options: [arm64, x64]
         default: arm64
+      openbsd_harness_sha:
+        description: Exact Harness revision for the offline OpenBSD amd64 installation and first boot
+        type: string
       loongarch_iso_sha256:
         description: Run only the LoongArch Debian installer for this independently selected ISO SHA-256
         type: string
@@ -95,8 +98,16 @@ permissions:
   actions: read
   contents: read
 jobs:
+  openbsd-amd64-install:
+    if: inputs.openbsd_harness_sha != '' && inputs.gnu_port_preflight == 'none' &&
+      inputs.freebsd_arm64_source_sha == '' && inputs.freebsd_arm64_harness_sha == '' &&
+      !inputs.freebsd_arm64_prepare_only && inputs.freebsd_diagnostic_architecture == 'arm64'
+    uses: ./.github/workflows/rust-openbsd-amd64-install.yml
+    with:
+      harness_sha: ${{ inputs.openbsd_harness_sha }}
+
   freebsd-arm64-diagnostic:
-    if: inputs.freebsd_arm64_source_sha != '' || inputs.freebsd_arm64_harness_sha != '' || inputs.freebsd_arm64_prepare_only || inputs.freebsd_diagnostic_architecture == 'x64'
+    if: inputs.openbsd_harness_sha == '' && (inputs.freebsd_arm64_source_sha != '' || inputs.freebsd_arm64_harness_sha != '' || inputs.freebsd_arm64_prepare_only || inputs.freebsd_diagnostic_architecture == 'x64')
     uses: ./.github/workflows/rust-freebsd-arm64-diagnostic.yml
     with:
       architecture: ${{ inputs.freebsd_diagnostic_architecture }}
@@ -112,7 +123,7 @@ jobs:
         !inputs.openwrt_arm64_replay && !inputs.phase1_only && !inputs.retained_linux_smoke && !inputs.servercore_x64_baseline }}
 
   ibm-z-readiness:
-    if: inputs.gnu_port_preflight == 'ibm-z' && inputs.freebsd_arm64_source_sha == '' &&
+    if: inputs.gnu_port_preflight == 'ibm-z' && inputs.openbsd_harness_sha == '' && inputs.freebsd_arm64_source_sha == '' &&
       inputs.freebsd_arm64_harness_sha == '' && !inputs.freebsd_arm64_prepare_only && inputs.freebsd_diagnostic_architecture == 'arm64'
     uses: ./.github/workflows/rust-ibm-z-diagnostic.yml
     with:
@@ -122,7 +133,7 @@ jobs:
       preflight_only: true
 
   loongarch-readiness:
-    if: inputs.gnu_port_preflight == 'loongarch64' && inputs.freebsd_arm64_source_sha == '' &&
+    if: inputs.gnu_port_preflight == 'loongarch64' && inputs.openbsd_harness_sha == '' && inputs.freebsd_arm64_source_sha == '' &&
       inputs.freebsd_arm64_harness_sha == '' && !inputs.freebsd_arm64_prepare_only && inputs.freebsd_diagnostic_architecture == 'arm64'
     uses: ./.github/workflows/rust-loongarch-install.yml
     with:
@@ -138,7 +149,7 @@ jobs:
       preflight_only: true
 
   loongarch-install:
-    if: inputs.gnu_port_preflight == 'none' &&
+    if: inputs.openbsd_harness_sha == '' && inputs.gnu_port_preflight == 'none' &&
       inputs.freebsd_arm64_source_sha == '' && inputs.freebsd_arm64_harness_sha == '' && !inputs.freebsd_arm64_prepare_only && inputs.freebsd_diagnostic_architecture == 'arm64' &&
       (inputs.loongarch_iso_sha256 != '' || inputs.loongarch_checksums_sha256 != '' ||
        inputs.loongarch_harness_sha != '' || inputs.loongarch_source_sha != '')
@@ -154,7 +165,7 @@ jobs:
         !inputs.openwrt_arm64_replay && !inputs.phase1_only && !inputs.retained_linux_smoke && !inputs.servercore_x64_baseline }}
 
   ibm-z-diagnostic:
-    if: inputs.gnu_port_preflight == 'none' && inputs.ibm_z_source_sha != '' && inputs.loongarch_iso_sha256 == '' &&
+    if: inputs.openbsd_harness_sha == '' && inputs.gnu_port_preflight == 'none' && inputs.ibm_z_source_sha != '' && inputs.loongarch_iso_sha256 == '' &&
       inputs.freebsd_arm64_source_sha == '' && inputs.freebsd_arm64_harness_sha == '' && !inputs.freebsd_arm64_prepare_only && inputs.freebsd_diagnostic_architecture == 'arm64' &&
       inputs.loongarch_checksums_sha256 == '' && inputs.loongarch_harness_sha == '' && inputs.loongarch_source_sha == ''
     uses: ./.github/workflows/rust-ibm-z-diagnostic.yml
@@ -167,7 +178,7 @@ jobs:
 
   arch-arm-musl:
     name: Produce the exact diagnostic ARM64 musl input
-    if: inputs.gnu_port_preflight == 'none' && inputs.ibm_z_source_sha == '' && inputs.arch_arm_source_sha != '' &&
+    if: inputs.openbsd_harness_sha == '' && inputs.gnu_port_preflight == 'none' && inputs.ibm_z_source_sha == '' && inputs.arch_arm_source_sha != '' &&
       inputs.freebsd_arm64_source_sha == '' && inputs.freebsd_arm64_harness_sha == '' && !inputs.freebsd_arm64_prepare_only && inputs.freebsd_diagnostic_architecture == 'arm64' &&
       inputs.loongarch_iso_sha256 == '' && inputs.loongarch_checksums_sha256 == '' &&
       inputs.loongarch_harness_sha == '' && inputs.loongarch_source_sha == ''
@@ -303,7 +314,7 @@ jobs:
 
   qualify:
     needs: arch-arm-musl
-    if: ${{ !cancelled() && inputs.gnu_port_preflight == 'none' &&
+    if: ${{ !cancelled() && inputs.openbsd_harness_sha == '' && inputs.gnu_port_preflight == 'none' &&
       inputs.freebsd_arm64_source_sha == '' && inputs.freebsd_arm64_harness_sha == '' && !inputs.freebsd_arm64_prepare_only && inputs.freebsd_diagnostic_architecture == 'arm64' &&
       inputs.ibm_z_source_sha == '' && inputs.loongarch_iso_sha256 == '' &&
       inputs.loongarch_checksums_sha256 == '' && inputs.loongarch_harness_sha == '' && inputs.loongarch_source_sha == '' &&

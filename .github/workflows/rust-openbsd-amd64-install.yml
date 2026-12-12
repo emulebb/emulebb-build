@@ -1,0 +1,83 @@
+name: OpenBSD amd64 guest provisioning
+on:
+  workflow_call:
+    inputs:
+      harness_sha:
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  install:
+    name: Install OpenBSD 8.0 amd64 and boot the installed disk
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      HARNESS_SHA: ${{ inputs.harness_sha }}
+      EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
+    steps:
+      - name: Admit the unpublished topic branch and immutable Harness revision
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = emulebb/emulebb-build
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          test "$GITHUB_REF_TYPE" = branch
+          test "$GITHUB_REF_NAME" != main
+          [[ "$HARNESS_SHA" =~ ^[0-9a-f]{40}$ ]]
+          printf 'EMULEBB_WORKSPACE_OUTPUT_ROOT=%s\n' "$RUNNER_TEMP/openbsd-amd64-install" >> "$GITHUB_ENV"
+          printf 'EMULEBB_MECHANICAL_VOLUME_ROOT=%s\n' "$RUNNER_TEMP/openbsd-amd64-install/guest-volume" >> "$GITHUB_ENV"
+      - name: Checkout the exact Harness
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: emulebb/emulebb-build-tests
+          ref: ${{ inputs.harness_sha }}
+          path: harness
+          persist-credentials: false
+      - name: Verify the Harness revision belongs to the topic branch
+        working-directory: harness
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$HARNESS_SHA"
+          git fetch --no-tags --unshallow origin "refs/heads/$GITHUB_REF_NAME"
+          git merge-base --is-ancestor "$HARNESS_SHA" FETCH_HEAD
+          test -z "$(git status --porcelain)"
+      - name: Set up pinned Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.15.2'
+      - name: Install QEMU from the signed Ubuntu package repositories
+        run: |
+          set -euo pipefail
+          test -c /dev/kvm
+          sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+          sudo apt-get -o APT::Update::Error-Mode=any update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils
+          mkdir -p "$EMULEBB_MECHANICAL_VOLUME_ROOT"
+      - name: Verify the ISO, install without networking and boot an isolated overlay
+        working-directory: harness
+        run: |
+          set -euo pipefail
+          root="$EMULEBB_WORKSPACE_OUTPUT_ROOT"
+          hash() { sha256sum "$1" | cut -d ' ' -f 1; }
+          qemu="$(command -v qemu-system-x86_64)"
+          img="$(command -v qemu-img)"
+          python -B scripts/stage-bsd-install-media.py openbsd-x64 --report "$root/media-admission.json"
+          python -B -m emule_test_harness.openbsd_installer --accelerator kvm \
+            --qemu "$qemu" "$(hash "$qemu")" --qemu-img "$img" "$(hash "$img")" \
+            --media "$root/media-admission.json" "$(hash "$root/media-admission.json")" \
+            --install-disk openbsd-80-amd64.qcow2 --report-dir "$root/install" --deadline-seconds 900
+          python -B -m emule_test_harness.openbsd_installer --accelerator kvm \
+            --qemu "$qemu" "$(hash "$qemu")" --qemu-img "$img" "$(hash "$img")" \
+            --installed "$root/install/validation.json" "$(hash "$root/install/validation.json")" \
+            --report-dir "$root/first-boot" --deadline-seconds 180
+      - name: Retain the cold native disk and first-boot receipts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: openbsd-amd64-installed-guest-${{ github.run_attempt }}
+          path: |
+            ${{ env.EMULEBB_MECHANICAL_VOLUME_ROOT }}/bsd-installed/openbsd-80-amd64.qcow2
+            ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/media-admission.json
+            ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/install/validation.json
+            ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/first-boot/validation.json
+          if-no-files-found: error
+          retention-days: 7
