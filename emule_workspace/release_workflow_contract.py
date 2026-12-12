@@ -136,6 +136,9 @@ STABLE_PRODUCTION_API28 = (
     "${{ (inputs.channel == 'nightly' || inputs.stable_rehearsal || "
     "(github.ref_type == 'tag' && !contains(github.ref_name, '-beta.'))) && 'true' || 'false' }}"
 )
+MAIN_STABLE_PRODUCTION_API28 = (
+    "${{ (inputs.channel == 'nightly' || inputs.stable_rehearsal || inputs.publish_stable) && 'true' || 'false' }}"
+)
 STABLE_SHELL_REF = (
     "${{ needs.prepare.outputs.channel == 'stable' && needs.prepare.outputs.apk_build_ref "
     "|| env.EMULEBB_BUILD_REF }}"
@@ -307,6 +310,8 @@ def check_workflow(workflow: dict, *, require_apk_admission: bool = False,
     events = workflow.get("on", workflow.get(True, {}))
     authorities = workflow.get("env", {})
     call_inputs = ((events.get("workflow_call") or {}).get("inputs") or {})
+    dispatch_inputs = ((events.get("workflow_dispatch") or {}).get("inputs") or {})
+    stable_on_main = "publish_stable" in dispatch_inputs
     prepare = jobs.get("prepare", {})
     stable_ports = "port_mode" in prepare.get("outputs", {})
     if stable_ports:
@@ -314,10 +319,25 @@ def check_workflow(workflow: dict, *, require_apk_admission: bool = False,
             key: "${{ steps.ports.outputs." + key.removeprefix("loongarch_") + " }}" for key in _GNU_PORT_MEDIA
         }}
         steps = [step for step in prepare.get("steps", ()) if step.get("id") == "ports"]
+        source_checks = (
+            '"$GITHUB_REF" != refs/heads/main || "$GITHUB_EVENT_NAME" != workflow_dispatch',
+            '"$APPROVED_SOURCE" != "$SOURCE_SHA"',
+            'fetch --no-tags origin "refs/tags/$STABLE_TAG"',
+            'rev-parse \'FETCH_HEAD^{commit}\')" != "$SOURCE_SHA"',
+        ) if stable_on_main else ('git -C .ci/candidate merge-base --is-ancestor "$SOURCE_SHA" FETCH_HEAD',)
         if (any(prepare["outputs"].get(key) != value for key, value in expected.items())
                 or len(steps) != 1 or steps[0].get("if") or steps[0].get("continue-on-error")
-                or 'git -C .ci/candidate merge-base --is-ancestor "$SOURCE_SHA" FETCH_HEAD' not in steps[0].get("run", "")):
-            errors.append("prepare: extended ports require validated inputs and exact Stable source ancestry")
+                or any(check not in steps[0].get("run", "") for check in source_checks)):
+            errors.append("prepare: extended ports require validated inputs and the approved Stable source")
+    if stable_on_main:
+        identity = next((step for step in prepare.get("steps", ()) if step.get("id") == "identity"), {})
+        if (not stable_ports or dispatch_inputs["publish_stable"].get("type") != "string"
+                or identity.get("env", {}).get("STABLE_TAG") != "${{ inputs.publish_stable }}"
+                or '--stable-tag "$STABLE_TAG"' not in identity.get("run", "")
+                or len(steps) != 1 or any(steps[0].get("env", {}).get(name) != expected for name, expected in {
+                    "STABLE_TAG": "${{ inputs.publish_stable }}", "APPROVED_SOURCE": "${{ inputs.ref }}",
+                }.items())):
+            errors.append("prepare: main Stable publication requires the explicit tag and source inputs")
     if WINDOWS_X86_GUEST_JOB in jobs or "require_phase3_ports" in call_inputs:
         guest = jobs.get(WINDOWS_X86_GUEST_JOB, {})
         checkouts = {**checkouts, WINDOWS_X86_GUEST_JOB: WINDOWS_X86_GUEST_CHECKOUTS}
@@ -346,9 +366,10 @@ def check_workflow(workflow: dict, *, require_apk_admission: bool = False,
             errors.append(f"{WINDOWS_X86_CANDIDATE_JOB}: require the pinned distribution producer and isolated Windows x86 candidate")
     sealed = "seal-distributions" in jobs
     stable_mode = has_stable_rehearsal(workflow)
-    production_api28 = authorities.get("EMULEBB_APK_UNIVERSAL_API28") == (
-        STABLE_PRODUCTION_API28 if stable_mode else PRODUCTION_API28
-    )
+    expected_api28 = STABLE_PRODUCTION_API28 if stable_mode else PRODUCTION_API28
+    if stable_on_main:
+        expected_api28 = MAIN_STABLE_PRODUCTION_API28
+    production_api28 = authorities.get("EMULEBB_APK_UNIVERSAL_API28") == expected_api28
     if stable_mode:
         if authorities.get(APK_BUILDER[1]) != authorities.get(VALIDATOR[1]):
             errors.append("Stable Android shell packages require the same pinned APK Builder and release validator")
@@ -518,8 +539,9 @@ def check_workflow(workflow: dict, *, require_apk_admission: bool = False,
     for name, condition in publication_conditions.items():
         if _condition(jobs.get(name, {})) != condition:
             errors.append(f"{name}: publication condition differs from the reviewed release condition")
-    if events.get("push") != {"tags": ["rust-v*"]}:
-        errors.append("release push trigger must be limited to rust-v tags")
+    push_tag = "rust-v*-beta.*" if stable_on_main else "rust-v*"
+    if events.get("push") != {"tags": [push_tag]}:
+        errors.append(f"release push trigger must be limited to {push_tag} tags")
     if errors:
         raise RuntimeError("Release workflow contract failed:\n" + "\n".join(errors))
 
