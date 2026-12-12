@@ -586,12 +586,13 @@ def build_bsd_payload(
         )
         target_dir = stage / "target"
         cargo_log = stage / "cargo-build.log"
+        compile_timeout = 9900 if slug == "openbsd-arm64" else 5400
         progress("cargo")
         try:
             _run([str(native_tools["cargo"]), "build", "--offline", "--locked", "--release",
                   "--target", target, "--target-dir", str(target_dir), "--jobs", str(jobs),
                   "-p", "emulebb-daemon", "--bin", "emulebb-rust", "--message-format=json"],
-                 cwd=rust, timeout=5400, log=cargo_log,
+                 cwd=rust, timeout=compile_timeout, log=cargo_log,
                  env=_build_environment(tools=native_tools, sources=sources, cargo_home=cargo_home,
                                         version=version, channel=channel, source=source, target=target))
         except RuntimeError as error:
