@@ -31,12 +31,12 @@ jobs:
     uses: ./.github/workflows/rust-openbsd-install.yml
     with:
       harness_sha: ${{ inputs.harness_sha }}
-      source_sha: 8b68a64a12081275da62e1523c76183294131264
-      release_version: 0.1.0-beta.2.nightly.20261212.g8b68a64a
+      source_sha: 36e780648b645d210121e4465c133bbfff778efc
+      release_version: 0.1.0-beta.2.nightly.20261212.g36e78064
       architecture: x64
       schema147_baseline: true
-      baseline_source_sha: 8b68a64a12081275da62e1523c76183294131264
-      baseline_version: 0.1.0-beta.2.nightly.20261212.g8b68a64a
+      baseline_source_sha: 36e780648b645d210121e4465c133bbfff778efc
+      baseline_version: 0.1.0-beta.2.nightly.20261212.g36e78064
   openbsd-x64:
     if: ${{ !inputs.baseline_only }}
     needs: openbsd-x64-baseline
@@ -47,19 +47,19 @@ jobs:
       release_version: ${{ inputs.release_version }}
       architecture: x64
       baseline_artifact_id: ${{ needs.openbsd-x64-baseline.outputs.package_artifact_id }}
-      baseline_source_sha: 8b68a64a12081275da62e1523c76183294131264
-      baseline_version: 0.1.0-beta.2.nightly.20261212.g8b68a64a
+      baseline_source_sha: 36e780648b645d210121e4465c133bbfff778efc
+      baseline_version: 0.1.0-beta.2.nightly.20261212.g36e78064
   netbsd-x64-baseline:
     if: inputs.family == 'netbsd'
     uses: ./.github/workflows/rust-netbsd-toolchain.yml
     with:
       harness_sha: ${{ inputs.harness_sha }}
-      source_sha: 8b68a64a12081275da62e1523c76183294131264
-      release_version: 0.1.0-beta.2.nightly.20261212.g8b68a64a
+      source_sha: 36e780648b645d210121e4465c133bbfff778efc
+      release_version: 0.1.0-beta.2.nightly.20261212.g36e78064
       architecture: x64
       schema147_baseline: true
-      baseline_source_sha: 8b68a64a12081275da62e1523c76183294131264
-      baseline_version: 0.1.0-beta.2.nightly.20261212.g8b68a64a
+      baseline_source_sha: 36e780648b645d210121e4465c133bbfff778efc
+      baseline_version: 0.1.0-beta.2.nightly.20261212.g36e78064
   netbsd-x64:
     if: ${{ !inputs.baseline_only }}
     needs: netbsd-x64-baseline
@@ -70,8 +70,8 @@ jobs:
       release_version: ${{ inputs.release_version }}
       architecture: x64
       baseline_artifact_id: ${{ needs.netbsd-x64-baseline.outputs.package_artifact_id }}
-      baseline_source_sha: 8b68a64a12081275da62e1523c76183294131264
-      baseline_version: 0.1.0-beta.2.nightly.20261212.g8b68a64a
+      baseline_source_sha: 36e780648b645d210121e4465c133bbfff778efc
+      baseline_version: 0.1.0-beta.2.nightly.20261212.g36e78064
   dragonfly-x64-baseline:
     if: inputs.family == 'dragonfly'
     uses: ./.github/workflows/rust-dragonfly-toolchain.yml
