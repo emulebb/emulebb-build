@@ -220,30 +220,53 @@ def _run(command: list[str], *, cwd: Path, timeout: int, log: Path | None = None
 
 
 def _cargo_failure_identity(log: Path) -> str:
-    """Report one compiler code and location without exposing raw diagnostics."""
-    if log.is_file():
-        with log.open("rb") as stream:
-            for line in stream:
-                if not line.startswith(b'{"reason":"compiler-message",'):
-                    continue
+    """Report bounded compiler, build-script or Cargo error evidence."""
+    if not log.is_file():
+        return "cargo"
+    classes = {
+        b"no space left on device": "diskfull", b"permission denied": "permissions",
+        b"failed to parse manifest": "manifest", b"failed to load source": "source",
+        b"no matching package named": "dependency", b"attempting to make an http request": "offline",
+        b"could not execute process": "execute", b"failed to run `rustc`": "rustprobe",
+        b"sigkill": "killed", b"exec format error": "execformat",
+    }
+    category = script = compiler = None
+    with log.open("rb") as stream:
+        for line in stream:
+            if line.startswith(b"{"):
                 try:
                     record = json.loads(line)
-                    message = record["message"]
-                    target = record["target"]["name"]
+                    if record.get("reason") != "compiler-message":
+                        continue
+                    message, target = record["message"], record["target"]["name"]
                 except (ValueError, KeyError, TypeError):
                     continue
-                if message.get("level") != "error":
+                if message.get("level") != "error" or re.fullmatch(r"[a-zA-Z0-9_-]{1,72}", target) is None:
                     continue
                 code = (message.get("code") or {}).get("code", "")
                 for span in message.get("spans", ()):
                     name = PurePosixPath(span.get("file_name", "")).name
                     number = span.get("line_start")
                     if (span.get("is_primary") and re.fullmatch(r"E[0-9]{4}", code)
-                            and re.fullmatch(r"[a-zA-Z0-9_-]{1,72}", target)
                             and re.fullmatch(r"[a-zA-Z0-9_-]{1,72}\.rs", name)
                             and type(number) is int and 1 <= number <= 999999):
                         return f"rust {code} {target} {name} {number}"
-    return "cargo"
+                if message.get("message", "").startswith("linking with "):
+                    category = "linker"
+                continue
+            match = re.search(rb"failed to run custom build command for `([a-zA-Z0-9_-]{1,72}) v[0-9]", line)
+            if match:
+                script = match[1].decode("ascii")
+            match = re.search(rb"(?:^|[/ \\])([a-zA-Z0-9_-]{1,72}\.[ch]):([0-9]{1,6}):[0-9]{1,6}: (?:fatal )?error:", line)
+            if match and compiler is None:
+                compiler = (match[1].decode("ascii"), match[2].decode("ascii"))
+            if category is None:
+                category = next((name for phrase, name in classes.items() if phrase in line.lower()), None)
+    if script and compiler:
+        return f"native {script} {' '.join(compiler)}"
+    if script:
+        return f"buildscript {script}"
+    return f"cargo {category}" if category else "cargo"
 
 
 def prepare_bsd_source_bundle(

@@ -276,3 +276,12 @@ def test_native_cargo_failure_reports_only_bounded_rust_identity(tmp_path):
     log.write_text('{"reason":"compiler-message",\n' + json.dumps(record, separators=(",", ":")) + "\n")
     assert source._cargo_failure_identity(log) == "rust E0308 emulebb_daemon network.rs 23"
     assert source._cargo_failure_identity(tmp_path / "absent") == "cargo"
+
+
+def test_native_cargo_failure_reports_build_script_and_c_location(tmp_path):
+    log = tmp_path / "cargo.log"
+    log.write_text("error: failed to run custom build command for `emulebb-miniupnpc-sys v0.1.0 (/private/tree)`\n"
+                   "cargo:warning=/private/source/minissdpc.c:132:15: error: use of undeclared identifier 'value'\n")
+    assert source._cargo_failure_identity(log) == "native emulebb-miniupnpc-sys minissdpc.c 132"
+    log.write_text("error: could not execute process `/private/path`\n")
+    assert source._cargo_failure_identity(log) == "cargo execute"
