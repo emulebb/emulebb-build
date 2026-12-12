@@ -119,10 +119,12 @@ jobs:
 
   dragonfly-toolchain:
     if: inputs.freebsd_diagnostic_architecture == 'dragonfly-x64' && inputs.openbsd_harness_sha == '' &&
-      inputs.gnu_port_preflight == 'none' && inputs.freebsd_arm64_source_sha == '' && !inputs.freebsd_arm64_prepare_only
+      inputs.gnu_port_preflight == 'none' && !inputs.freebsd_arm64_prepare_only
     uses: ./.github/workflows/rust-dragonfly-toolchain.yml
     with:
       harness_sha: ${{ inputs.freebsd_arm64_harness_sha }}
+      source_sha: ${{ inputs.freebsd_arm64_source_sha }}
+      release_version: ${{ inputs.release_version }}
 
   freebsd-upgrade-baseline:
     if: inputs.openbsd_harness_sha == '' && inputs.freebsd_diagnostic_architecture == 'x64-upgrade-rebuild'

@@ -116,7 +116,8 @@ def test_manual_freebsd_dispatch_is_exclusive_and_admits_the_returned_package():
     for name, other in wrapper["jobs"].items():
         if name in {"freebsd-arm64-diagnostic", "freebsd-upgrade-baseline", "openbsd-install"}:
             continue
-        assert "inputs.freebsd_arm64_source_sha == ''" in other["if"]
+        if name != "dragonfly-toolchain":
+            assert "inputs.freebsd_arm64_source_sha == ''" in other["if"]
         assert "!inputs.freebsd_arm64_prepare_only" in other["if"]
         if name not in {"netbsd-toolchain", "dragonfly-toolchain"}:
             assert "inputs.freebsd_arm64_harness_sha == ''" in other["if"]

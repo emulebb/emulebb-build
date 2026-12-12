@@ -6,14 +6,22 @@ on:
         description: Exact Build Tests revision on the selected topic branch
         required: true
         type: string
+      source_sha:
+        type: string
+        default: ''
+      release_version:
+        type: string
+        default: ''
 permissions:
   contents: read
 jobs:
   native:
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: ${{ inputs.source_sha != '' && 135 || 35 }}
     env:
       HARNESS_SHA: ${{ inputs.harness_sha }}
+      SOURCE_SHA: ${{ inputs.source_sha }}
+      RELEASE_VERSION: ${{ inputs.release_version }}
       EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
     steps:
       - name: Admit the unpublished topic branch and native x86-64 runner
@@ -25,6 +33,11 @@ jobs:
           test "$GITHUB_REF_NAME" != main
           test "$(uname -m)" = x86_64
           [[ "$HARNESS_SHA" =~ ^[0-9a-f]{40}$ ]]
+          if [[ -n "$SOURCE_SHA" ]]; then
+            [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+            [[ "$RELEASE_VERSION" =~ ^0\.1\.0-beta\.2\.nightly\.[0-9]{8}\.g[0-9a-f]{8}$ ]]
+            [[ "$RELEASE_VERSION" == *".g${SOURCE_SHA:0:8}" ]]
+          fi
           root="$RUNNER_TEMP/dragonfly-toolchain"
           mkdir -p "$root/guest-volume" "$root/dports/All"
           printf 'EMULEBB_WORKSPACE_OUTPUT_ROOT=%s\n' "$root" >> "$GITHUB_ENV"
@@ -76,6 +89,76 @@ jobs:
             test "$(stat -c %s "$file")" = "$size"
             printf '%s  %s\n' "$digest" "$file" | sha256sum -c -
           done < "$root/dports/files.tsv"
+      - name: Checkout the exact Rust application
+        if: inputs.source_sha != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: emulebb/emulebb-rust
+          ref: ${{ inputs.source_sha }}
+          fetch-depth: 0
+          path: rust
+          persist-credentials: false
+      - name: Admit the exact application and its source dependencies
+        if: inputs.source_sha != ''
+        id: pins
+        run: |
+          set -euo pipefail
+          test "$(git -C rust rev-parse HEAD)" = "$SOURCE_SHA"
+          git -C rust fetch --no-tags origin "$GITHUB_REF"
+          git -C rust merge-base --is-ancestor "$SOURCE_SHA" FETCH_HEAD
+          for repo in emulebb-tooling emulebb-miniupnp emulebb-libpcpnatpmp; do
+            pin="$(jq -er --arg repo "$repo" '.inputs[$repo]' rust/tools/ci-toolchain.json)"
+            [[ "$pin" =~ ^[0-9a-f]{40}$ ]]
+            printf '%s=%s\n' "$repo" "$pin" >> "$GITHUB_OUTPUT"
+          done
+      - if: inputs.source_sha != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: emulebb/emulebb-tooling
+          ref: ${{ steps.pins.outputs.emulebb-tooling }}
+          path: tooling
+          persist-credentials: false
+      - if: inputs.source_sha != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: emulebb/emulebb-miniupnp
+          ref: ${{ steps.pins.outputs.emulebb-miniupnp }}
+          path: miniupnp
+          persist-credentials: false
+      - if: inputs.source_sha != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: emulebb/emulebb-libpcpnatpmp
+          ref: ${{ steps.pins.outputs.emulebb-libpcpnatpmp }}
+          path: pcpnatpmp
+          persist-credentials: false
+      - if: inputs.source_sha != ''
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '26.13.0'
+          package-manager-cache: false
+      - name: Freeze the exact sources, WebUI and Cargo dependencies
+        if: inputs.source_sha != ''
+        working-directory: builder
+        env:
+          TOOLING_SHA: ${{ steps.pins.outputs.emulebb-tooling }}
+          MINIUPNP_SHA: ${{ steps.pins.outputs.emulebb-miniupnp }}
+          PCP_SHA: ${{ steps.pins.outputs.emulebb-libpcpnatpmp }}
+        run: |
+          set -euo pipefail
+          root="$EMULEBB_WORKSPACE_OUTPUT_ROOT"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python -m pip install click==8.4.1 pydantic==2.14.3
+          npm install --global npm@11.20.0
+          rustup toolchain install 1.98.1 --profile minimal
+          python -B -m emule_workspace.bsd_native_source prepare --version "$RELEASE_VERSION" --channel nightly \
+            --repository emulebbRust=../rust --material-sha "emulebbRust=$SOURCE_SHA" \
+            --repository emulebbBuild=. --material-sha "emulebbBuild=$GITHUB_SHA" \
+            --repository emulebbTooling=../tooling --material-sha "emulebbTooling=$TOOLING_SHA" \
+            --repository emulebbMiniupnp=../miniupnp --material-sha "emulebbMiniupnp=$MINIUPNP_SHA" \
+            --repository emulebbLibpcpnatpmp=../pcpnatpmp --material-sha "emulebbLibpcpnatpmp=$PCP_SHA" \
+            --output-root "$root" --destination "$root/source"
+          git archive --format=tar --output="$root/builder.tar" "$GITHUB_SHA"
       - name: Install and run the native compiler in the isolated guest
         working-directory: harness
         run: |
@@ -88,11 +171,19 @@ jobs:
           if test -c /dev/kvm && sudo setfacl -m "u:$(id -un):rw" /dev/kvm && test -r /dev/kvm && test -w /dev/kvm; then
             accelerator=kvm
           fi
+          source_inputs=()
+          deadline=840
+          if [[ -n "$SOURCE_SHA" ]]; then
+            source_inputs+=(--builder "$root/builder.tar" "$(hash "$root/builder.tar")")
+            source_inputs+=(--source-bundle "$root/source/source-bundle.tar.gz" "$(hash "$root/source/source-bundle.tar.gz")")
+            source_inputs+=(--source-manifest "$root/source/source-bundle.json" "$(hash "$root/source/source-bundle.json")")
+            deadline=6000
+          fi
           python -B -m emule_test_harness.dragonfly_guest_boot --accelerator "$accelerator" \
             --qemu "$qemu" "$(hash "$qemu")" --scratch-qemu-img "$image" "$(hash "$image")" \
             --media "$root/media.json" "$(hash "$root/media.json")" \
             --toolchain "$root/dports/toolchain.json" "$(hash "$root/dports/toolchain.json")" \
-            --report-dir "$root/native" --deadline-seconds 840
+            --report-dir "$root/native" --deadline-seconds "$deadline" "${source_inputs[@]}"
       - name: Retain bounded native evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
@@ -102,4 +193,16 @@ jobs:
             ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/native/validation.json
             ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/native/failure.json
           if-no-files-found: ignore
+          retention-days: 7
+      - name: Retain the authenticated native DragonFly package
+        if: inputs.source_sha != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: dragonfly-x64-native-package-${{ github.run_attempt }}
+          path: |
+            ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/native/emulebb-rust-v*-dragonfly-x64.pkg
+            ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/native/emulebb-rust-v*-dragonfly-x64.pkg.manifest.json
+            ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/native/native-build.json
+            ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/native/validation.json
+          if-no-files-found: error
           retention-days: 7
