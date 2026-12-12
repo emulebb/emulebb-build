@@ -140,11 +140,11 @@ jobs:
     with:
       builder_sha: ${{ inputs.builder_sha }}
       harness_sha: ${{ inputs.harness_sha }}
-      source_sha: 8b68a64a12081275da62e1523c76183294131264
-      release_version: 0.1.0-beta.2.nightly.20261212.g8b68a64a
+      source_sha: 8c1a303b23349d5baf17d8d2c7c25b3815d83b69
+      release_version: 0.1.0-beta.2.nightly.20261212.g8c1a303b
       schema147_baseline: true
-      baseline_source_sha: 8b68a64a12081275da62e1523c76183294131264
-      baseline_version: 0.1.0-beta.2.nightly.20261212.g8b68a64a
+      baseline_source_sha: 8c1a303b23349d5baf17d8d2c7c25b3815d83b69
+      baseline_version: 0.1.0-beta.2.nightly.20261212.g8c1a303b
   dragonfly-x64:
     needs: dragonfly-x64-baseline
     uses: ./.github/workflows/rust-dragonfly-toolchain.yml
@@ -155,5 +155,5 @@ jobs:
       release_version: ${{ inputs.release_version }}
       release_channel: stable
       baseline_artifact_id: ${{ needs.dragonfly-x64-baseline.outputs.package_artifact_id }}
-      baseline_source_sha: 8b68a64a12081275da62e1523c76183294131264
-      baseline_version: 0.1.0-beta.2.nightly.20261212.g8b68a64a
+      baseline_source_sha: 8c1a303b23349d5baf17d8d2c7c25b3815d83b69
+      baseline_version: 0.1.0-beta.2.nightly.20261212.g8c1a303b

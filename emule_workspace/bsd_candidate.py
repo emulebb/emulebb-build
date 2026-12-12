@@ -29,9 +29,12 @@ _BOOT_SCHEMAS = {
     "netbsd": ("emulebb.netbsd.bootable-image/1", "imageSha256"),
     "dragonfly": ("emulebb.dragonfly.installer-boot/1", "installerSha256"),
 }
-_UPGRADE_LANES = {"openbsd-x64", "netbsd-x64", "dragonfly-x64"}
-_SCHEMA147_SOURCE = "8b68a64a12081275da62e1523c76183294131264"
-_SCHEMA147_VERSION = "0.1.0-beta.2.nightly.20261212.g8b68a64a"
+_SHARED_SCHEMA147_BASELINE = ("8b68a64a12081275da62e1523c76183294131264", "0.1.0-beta.2.nightly.20261212.g8b68a64a")
+_UPGRADE_BASELINES = {
+    "openbsd-x64": _SHARED_SCHEMA147_BASELINE,
+    "netbsd-x64": _SHARED_SCHEMA147_BASELINE,
+    "dragonfly-x64": ("8c1a303b23349d5baf17d8d2c7c25b3815d83b69", "0.1.0-beta.2.nightly.20261212.g8c1a303b"),
+}
 
 
 def _digest(value: object, label: str) -> str:
@@ -115,7 +118,7 @@ def _source_built_guest(root: Path, family: str, lane: str, context: CandidateCo
     evidence = {"osVersion": version, "bootMediaSha256": _digest(proof.get(boot_key), "guest boot media"),
                 "serialSha256": _digest(proof.get("serialSha256"), "guest serial"),
                 "guestProofSha256": _sha256(proof_path), "runtimeSha256": runtime_digest}
-    if lane in _UPGRADE_LANES and context.channel == "stable":
+    if lane in _UPGRADE_BASELINES and context.channel == "stable":
         upgrade_digest = _digest(returned.get("nativeUpgradeSha256"), "native upgrade")
         upgrade = _read(_regular_artifact(root, "native-upgrade.json"), expected_sha256=upgrade_digest)
         _fields(upgrade, {"schema": "emulebb.rust.bsd-native-profile-upgrade/1", "platform": lane,
@@ -123,8 +126,9 @@ def _source_built_guest(root: Path, family: str, lane: str, context: CandidateCo
                           "candidatePackageSha256": manifest["sha256"]}, lane)
         witness = _object(upgrade.get("upgrade"), lane)
         earlier = _object(witness.get("baseline"), lane)
-        verify_profile_upgrade(witness, lane, baseline_source=_SCHEMA147_SOURCE,
-                               baseline_version=_SCHEMA147_VERSION,
+        baseline_source, baseline_version = _UPGRADE_BASELINES[lane]
+        verify_profile_upgrade(witness, lane, baseline_source=baseline_source,
+                               baseline_version=baseline_version,
                                baseline_digest=_digest(earlier.get("assetSha256"), "earlier native BSD package"))
         evidence["upgradeSha256"] = upgrade_digest
     return evidence
@@ -215,7 +219,7 @@ def verify_native_bsd(root: Path, context: CandidateContext, *, required: bool =
         if family != "freebsd":
             for key in ("bootMediaSha256", "runtimeSha256"):
                 _digest(row.get(key), f"{lane} {key}")
-        if lane in _UPGRADE_LANES:
+        if lane in _UPGRADE_BASELINES:
             _digest(row.get("upgradeSha256"), f"{lane} upgrade")
         package_name = f"{context.stem}-{lane}.{suffix}"
         manifest_name = package_name + ".manifest.json"
@@ -233,8 +237,8 @@ def verify_native_bsd(root: Path, context: CandidateContext, *, required: bool =
 def stage_upgrade_baseline(download: Path, destination: Path, *, lane: str, version: str,
                            source_sha: str, builder_sha: str, harness_sha: str) -> Path:
     """Seal a same-run exact earlier native package and its schema-147 source into guest inputs."""
-    if ((source_sha, version) != (_SCHEMA147_SOURCE, _SCHEMA147_VERSION)
-            or lane not in _UPGRADE_LANES or download.is_symlink() or not download.is_dir()):
+    if ((source_sha, version) != _UPGRADE_BASELINES.get(lane)
+            or download.is_symlink() or not download.is_dir()):
         raise RuntimeError("Select a real x64 native BSD baseline artifact directory")
     if destination.exists() or destination.is_symlink():
         raise RuntimeError("Select a fresh BSD baseline staging directory")
@@ -288,7 +292,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--download", type=Path, required=True)
     parser.add_argument("--destination", type=Path, required=True)
-    parser.add_argument("--lane", choices=sorted(_UPGRADE_LANES), required=True)
+    parser.add_argument("--lane", choices=sorted(_UPGRADE_BASELINES), required=True)
     for name in ("version", "source-sha", "builder-sha", "harness-sha"):
         parser.add_argument(f"--{name}", required=True)
     args = parser.parse_args()
