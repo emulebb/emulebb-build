@@ -155,7 +155,8 @@ def build_freebsd_port(layout: WorkspaceLayout, *, architecture: str, version: s
         subprocess.run(["rustup", "toolchain", "install", toolchain, "--profile", "minimal", "--target", target],
                        check=True, timeout=600)
         cargo = ["cargo", f"+{toolchain}"]
-        subprocess.run([*cargo, "fetch", "--locked", "--target", target],
+        # Cross-compilation also builds host-side scripts and proc macros.
+        subprocess.run([*cargo, "fetch", "--locked"],
                        cwd=rust, env=environment, check=True, timeout=900)
         build_target = scratch / "cargo-target"
         subprocess.run([*cargo, "build", "--offline", "--locked", "--release", "--jobs", "2",

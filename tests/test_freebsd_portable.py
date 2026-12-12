@@ -63,7 +63,7 @@ def test_freebsd_cross_build_stages_audited_archive(tmp_path, monkeypatch, archi
             assert command == ["rustup", "toolchain", "install", "1.98.1", "--profile", "minimal", "--target", target]
             calls.append("toolchain")
         elif command[:3] == ["cargo", "+1.98.1", "fetch"]:
-            assert "--locked" in command
+            assert command == ["cargo", "+1.98.1", "fetch", "--locked"]
             calls.append("fetch")
         elif command[:3] == ["cargo", "+1.98.1", "build"]:
             assert {"--locked", "--offline", target} <= set(command)
