@@ -42,9 +42,9 @@ on:
         type: boolean
         default: false
       freebsd_diagnostic_architecture:
-        description: FreeBSD diagnostic CPU, with exact Rust and Build Tests inputs
+        description: FreeBSD diagnostic CPU and optional x64 profile upgrade, with exact Rust and Build Tests inputs
         type: choice
-        options: [arm64, x64]
+        options: [arm64, x64, x64-upgrade]
         default: arm64
       openbsd_harness_sha:
         description: OpenBSD guest Harness revision. Use a full SHA for x64 or arm64:<full SHA> for ARM64
@@ -108,10 +108,11 @@ jobs:
       architecture: ${{ startsWith(inputs.openbsd_harness_sha, 'arm64:') && 'arm64' || 'x64' }}
 
   freebsd-arm64-diagnostic:
-    if: inputs.openbsd_harness_sha == '' && (inputs.freebsd_arm64_source_sha != '' || inputs.freebsd_arm64_harness_sha != '' || inputs.freebsd_arm64_prepare_only || inputs.freebsd_diagnostic_architecture == 'x64')
+    if: inputs.openbsd_harness_sha == '' && (inputs.freebsd_arm64_source_sha != '' || inputs.freebsd_arm64_harness_sha != '' || inputs.freebsd_arm64_prepare_only || startsWith(inputs.freebsd_diagnostic_architecture, 'x64'))
     uses: ./.github/workflows/rust-freebsd-arm64-diagnostic.yml
     with:
-      architecture: ${{ inputs.freebsd_diagnostic_architecture }}
+      architecture: ${{ startsWith(inputs.freebsd_diagnostic_architecture, 'x64') && 'x64' || 'arm64' }}
+      upgrade: ${{ inputs.freebsd_diagnostic_architecture == 'x64-upgrade' }}
       source_sha: ${{ inputs.freebsd_arm64_source_sha }}
       harness_sha: ${{ inputs.freebsd_arm64_harness_sha }}
       release_version: ${{ inputs.release_version }}
