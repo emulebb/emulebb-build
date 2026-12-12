@@ -1088,7 +1088,8 @@ def probe_emulator_guest(layout, *, image: str, wsl_distro: str = "Ubuntu", tls_
                 # this deliberately ineligible receipt as publication proof.
                 validate_runtime(guest.get("apk"), api=api, identity=metadata["buildIdentity"],
                     apk_sha256=metadata["apk"]["sha256"], expected_cert_sha256=apk_payload["context"].apk_signer_sha256,
-                    version_code=metadata["versionCode"], contract=apk_contract(apk_payload["context"]))
+                    version_code=metadata["versionCode"], contract=apk_contract(apk_payload["context"]),
+                    universal_api28=universal_api28)
             else:
                 validate_guest(value, context=apk_payload["context"], identity=metadata["buildIdentity"],
                     apk_sha256=metadata["apk"]["sha256"], manifest_sha256=apk_payload["manifestSha256"], api=api,

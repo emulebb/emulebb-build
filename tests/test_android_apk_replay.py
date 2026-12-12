@@ -44,10 +44,10 @@ def test_artifact_envelope_digest_and_flat_inventory_are_verified_before_use(tmp
         assert {path.name for path in directory.iterdir()} == {"one", "two", "three"}
 
 
-@pytest.mark.parametrize("legacy_metadata", [False, True])
+@pytest.mark.parametrize(("legacy_metadata", "universal"), [(False, False), (True, False), (False, True)])
 @pytest.mark.parametrize("fault", [None, "original-run", "producer-job", "manifest", "support-pin", "unknown-schema"])
 def test_replay_admits_original_authority_then_calls_existing_guest_with_distinct_executor(
-        apk_evidence, tmp_path, monkeypatch, fault, legacy_metadata):
+        apk_evidence, tmp_path, monkeypatch, fault, legacy_metadata, universal):
     root, original, metadata, _proof, _save = apk_evidence
     repository = "emulebb/emulebb-rust"
     original = replace(original, workflow={**original.workflow, "repository": repository,
@@ -55,6 +55,8 @@ def test_replay_admits_original_authority_then_calls_existing_guest_with_distinc
     metadata["workflow"] = dict(original.workflow)
     if legacy_metadata:
         metadata.update(schema="emulebb.android.apk-package/1", experimental=True)
+    if universal:
+        metadata.update(minSdk=replay.MIN_API, abis=list(replay.UNIVERSAL_API28_ABIS))
     if fault == "unknown-schema":
         metadata["schema"] = "unknown"
     names = public_names(original.version)
@@ -107,19 +109,26 @@ def test_replay_admits_original_authority_then_calls_existing_guest_with_distinc
         return path
     monkeypatch.setattr(replay, "prepare_peer", peer)
     executor = SimpleNamespace(workflow=current_workflow)
-    monkeypatch.setattr(replay, "qualification_context", lambda *args, **kwargs: executor)
+    def context(*args, **kwargs):
+        assert kwargs["universal_api28"] is universal
+        return executor
+    monkeypatch.setattr(replay, "qualification_context", context)
     from emule_workspace import android_toolchain
     def probe(_layout, **kwargs):
         payload = kwargs["apk_payload"]
         assert payload["context"] is executor and payload["producerContext"].workflow == original.workflow
         assert payload["diagnosticReplay"]["publicationEligible"] is False
         assert payload["legacyPackageMetadata"] is legacy_metadata
+        assert payload["producerContext"].apk_universal_api28 is universal
+        assert payload["diagnosticReplay"]["apk34RollbackPreflight"] is universal
+        assert kwargs["image"] == ("apk34" if universal else "apk36")
         assert payload["diagnosticReplay"]["producerWorkflow"] != payload["diagnosticReplay"]["executorWorkflow"]
         assert payload["metadata"]["apk"]["sha256"] == metadata["apk"]["sha256"]
         return tmp_path / "diagnostic.json"
     monkeypatch.setattr(android_toolchain, "probe_emulator_guest", probe)
     arguments = dict(producer_run_id=original.workflow["runId"], producer_source_sha=source_sha,
-        manifest_sha256="0" * 64 if fault == "manifest" else checksum, image="apk36",
+        manifest_sha256="0" * 64 if fault == "manifest" else checksum,
+        image="apk34-rollback-preflight" if universal else "apk36",
         signer_sha256=original.apk_signer_sha256, build_ref="a" * 40, harness_ref="b" * 40)
     if fault is not None:
         with pytest.raises(RuntimeError): replay.diagnose(layout, **arguments)

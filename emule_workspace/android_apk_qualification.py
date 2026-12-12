@@ -288,6 +288,10 @@ def diagnose(layout, *, producer_run_id: str, producer_source_sha: str, manifest
         raise RuntimeError("Diagnostic original APK and peer producer jobs must have succeeded")
     # Display names can change without changing the immutable package schema.
     legacy_metadata = metadata.get("schema") == "emulebb.android.apk-package/1"
+    # This independently hashed receipt selects a supported producer contract.
+    universal_api28 = not legacy_metadata and metadata.get("minSdk") == MIN_API
+    if rollback_preflight and not universal_api28:
+        raise RuntimeError("Rollback snapshot preflight requires the signed universal API 28 APK")
     # WHY: the caller selected this exact immutable receipt hash independently.
     # It binds the original version/code; source-owned pins and GitHub's run
     # authority below remain independent of every declaration inside that file.
@@ -303,7 +307,7 @@ def diagnose(layout, *, producer_run_id: str, producer_source_sha: str, manifest
     original = CandidateContext(version, "nightly", {**materials, "emulebbBuild": pins["emulebbBuild"],
         "emulebbBuildTests": pins["emulebbBuildTests"]}, original_workflow,
         apk_sources=ApkSourceContext(pins["apkBuild"], pins["emulebbBuildTests"]),
-        apk_signer_sha256=signer_sha256, apk_version_code=metadata.get("versionCode"),
+        apk_signer_sha256=signer_sha256, apk_version_code=metadata.get("versionCode"), apk_universal_api28=universal_api28,
         release_validator_build_sha=build_ref, apk_harness_root=layout.tests_repo_root.resolve()).checked()
     admitted_apk(payload, manifest_name=names["manifest"], manifest_sha256=manifest_sha256, context=original,
                  legacy_metadata=legacy_metadata)
@@ -316,7 +320,8 @@ def diagnose(layout, *, producer_run_id: str, producer_source_sha: str, manifest
         source_sha=producer_source_sha, peer_build_ref=pins["emulebbBuild"], producer_context=original,
         legacy_metadata=legacy_metadata)
     executor = qualification_context(layout, version=version, source_sha=producer_source_sha,
-        signer_sha256=signer_sha256, version_code=metadata["versionCode"], build_ref=build_ref, harness_ref=harness_ref)
+        signer_sha256=signer_sha256, version_code=metadata["versionCode"], build_ref=build_ref,
+        harness_ref=harness_ref, universal_api28=universal_api28)
     return probe_emulator_guest(layout, image=image, apk_payload={"context": executor, "producerContext": original,
         "legacyPackageMetadata": legacy_metadata,
         "diagnosticReplay": {"producerWorkflow": original_workflow, "producerSources": original.apk_materials,

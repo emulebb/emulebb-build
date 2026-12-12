@@ -115,11 +115,12 @@ def test_manual_freebsd_dispatch_is_exclusive_and_admits_the_returned_package():
     assert "package-rust-freebsd-port-ci" in steps["Build, audit and stage the exact portable package"]["run"]
     assert "stage-rust-freebsd-native" in steps["Build, audit and stage the exact portable package"]["run"]
     assert "--native" in steps["Seal and read back the native FreeBSD CIDATA"]["run"]
-    assert "query-kvm" in steps["Probe native ARM64 acceleration"]["run"]
+    assert "qemu-system-arm qemu-utils" in steps["Install tools for ARM64 software emulation"]["run"]
+    assert "--freebsd-accelerator tcg" in steps["Install, smoke and remove the package in the offline guest"]["run"]
     assert "portable_guest_replay freebsd-arm64-native" in steps["Install, smoke and remove the package in the offline guest"]["run"]
     admit = steps["Independently admit the cold package readback"]
     assert "admit-rust-freebsd-native" in admit["run"] and "--stage-sha256" in admit["run"]
     assert all("!inputs.prepare_only" in steps[name]["if"] for name in (
-        "Probe native ARM64 acceleration", "Install, smoke and remove the package in the offline guest",
+        "Install tools for ARM64 software emulation", "Install, smoke and remove the package in the offline guest",
         "Independently admit the cold package readback", "Retain verified native package and sanitized guest evidence",
     ))

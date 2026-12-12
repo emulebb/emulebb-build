@@ -184,20 +184,11 @@ jobs:
             ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/media.json
           if-no-files-found: error
           retention-days: 7
-      - name: Probe native ARM64 acceleration
+      - name: Install tools for ARM64 software emulation
         if: ${{ !inputs.prepare_only }}
         run: |
           set -euo pipefail
-          sudo apt-get install --yes --no-install-recommends qemu-system-arm qemu-utils acl
-          sudo setfacl -m "u:$(id -un):rw" /dev/kvm
-          test -r /dev/kvm && test -w /dev/kvm
-          timeout 15 qemu-system-aarch64 -machine virt,gic-version=host -accel kvm -cpu host \
-            -S -nodefaults -nic none -display none -qmp stdio > "$EMULEBB_WORKSPACE_OUTPUT_ROOT/kvm-probe.jsonl" <<'QMP'
-          {"execute":"qmp_capabilities"}
-          {"execute":"query-kvm"}
-          {"execute":"quit"}
-          QMP
-          jq -es 'any(.[]; .return.enabled? == true)' "$EMULEBB_WORKSPACE_OUTPUT_ROOT/kvm-probe.jsonl" >/dev/null
+          sudo apt-get install --yes --no-install-recommends qemu-system-arm qemu-utils
       - name: Install, smoke and remove the package in the offline guest
         if: ${{ !inputs.prepare_only }}
         working-directory: harness
@@ -209,6 +200,7 @@ jobs:
           qemu="$(command -v qemu-system-aarch64)"
           qemu_img="$(command -v qemu-img)"
           python -B -m emule_test_harness.portable_guest_replay freebsd-arm64-native \
+            --freebsd-accelerator tcg \
             --native-media-receipt "$root/media.json" "$(hash "$root/media.json")" \
             --iso "$root/cidata.iso" "$(hash "$root/cidata.iso")" --base "$boot/base.qcow2" "$(hash "$boot/base.qcow2")" \
             --firmware "$boot/AAVMF_CODE.fd" "$(hash "$boot/AAVMF_CODE.fd")" \
@@ -239,7 +231,6 @@ jobs:
             ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/replay/guest-packaging.json
             ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/replay/package-smoke.json
             ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/replay/runtime-exit.json
-            ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/kvm-probe.jsonl
           if-no-files-found: error
           retention-days: 7
       - name: Retain sanitized failed guest details
@@ -249,6 +240,5 @@ jobs:
           name: freebsd-arm64-failure-${{ github.run_attempt }}
           path: |
             ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/replay/runtime-exit.json
-            ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/kvm-probe.jsonl
           if-no-files-found: ignore
           retention-days: 7
