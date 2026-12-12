@@ -88,7 +88,8 @@ jobs:
           python -B -m emule_test_harness.bsd_install_media "netbsd-$NETBSD_ARCH-boot" --report "$root/media.json"
           download() {
             curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
-              --max-time 180 --max-filesize 419430400 --output "$root/rust/$2" "$1/$2"
+              --connect-timeout 20 --max-time 420 --retry 1 --retry-max-time 420 \
+              --max-filesize 419430400 --output "$root/rust/$2" "$1/$2"
           }
           if [[ "$NETBSD_ARCH" == arm64 ]]; then
             base=https://ftp.netbsd.org/pub/pkgsrc/distfiles/LOCAL_PORTS/rust
