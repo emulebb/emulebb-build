@@ -599,7 +599,8 @@ def _guest_failure_details(directory: Path, *, apk_case_names: frozenset[str] = 
         "guest", "adb-root", "baseline", "profile", "partial", "baseline-peer", "history-admission", "history-delivery",
         "partial-admission", "partial-verification", "partial-stop", "baseline-peer-shutdown",
         "baseline-profile-capture", "save", "install", "candidate-start", "candidate-identity", "candidate-profile",
-        "candidate-ownership", "backup", "load", "restore-profile", "restore-start", "restore-readback",
+        "candidate-owner-peer", "candidate-defaults", "candidate-ownership", "backup", "load", "restore-profile",
+        "restore-start", "restore-readback",
         "resume-install", "resume-start", "resume", "cleanup",
     ))
     properties = {"sdk", "codename", "abis64", "qemu", "machine", "pageSize"}
@@ -618,6 +619,8 @@ def _guest_failure_details(directory: Path, *, apk_case_names: frozenset[str] = 
         "Owned Android APK replacement did not report success": "upgrade-install-not-successful",
         "Owned Android snapshot requires one installed APK": "upgrade-installed-apk-path",
         "Owned Android installed APK differs from the signed fixture": "upgrade-installed-apk-hash",
+        "Android migrated profile does not use the target defaults": "upgrade-defaults-mismatch",
+        "Android settings writer did not prove exclusive live profile ownership": "upgrade-profile-not-exclusive",
         "Owned Android snapshot did not recover app-private data and its permissions": "rollback-private-data-not-restored",
         "Android TLS proof did not execute exactly one successful required test": "tls-case-incomplete",
         "Android guest TLS payload hash differs from its source-bound bytes": "guest-payload-hash-mismatch",
