@@ -312,6 +312,25 @@ def check_workflow(workflow: dict, *, require_apk_admission: bool = False,
     call_inputs = ((events.get("workflow_call") or {}).get("inputs") or {})
     dispatch_inputs = ((events.get("workflow_dispatch") or {}).get("inputs") or {})
     stable_on_main = "publish_stable" in dispatch_inputs
+    native_nas_job = "native-nas-package"
+    if native_nas_job in jobs or "native_nas_packages" in dispatch_inputs:
+        checkouts = {**checkouts, native_nas_job: {".ci/nas-builder": VALIDATOR}}
+        dependencies = {**dependencies, native_nas_job: {"prepare", "musl-package"},
+                        "assemble-candidate": dependencies["assemble-candidate"] | {native_nas_job}}
+        native_nas = jobs.get(native_nas_job, {})
+        qdk = [step for step in native_nas.get("steps", ())
+               if step.get("uses", "").startswith("actions/checkout@")
+               and step.get("with", {}).get("path") == ".ci/qdk"]
+        from .qnap_native import QDK_REVISION
+
+        if (len(qdk) != 1 or qdk[0].get("with") != {
+                "repository": "qnap-dev/QDK", "ref": QDK_REVISION, "path": ".ci/qdk", "persist-credentials": False,
+        } or qdk[0].get("if") or qdk[0].get("continue-on-error")):
+            errors.append("native-nas-package: requires the reviewed QDK checkout without persisted credentials")
+        if (native_nas.get("continue-on-error") or
+                "(needs.prepare.outputs.channel != 'stable' || needs.native-nas-package.result == 'success')"
+                not in _condition(jobs.get("assemble-candidate", {}))):
+            errors.append("assemble-candidate: Stable must require the native NAS packages")
     prepare = jobs.get("prepare", {})
     stable_ports = "port_mode" in prepare.get("outputs", {})
     if stable_ports:
@@ -466,6 +485,8 @@ def check_workflow(workflow: dict, *, require_apk_admission: bool = False,
             if "repository" not in options:
                 continue
             path = options.get("path")
+            if name == native_nas_job and path == ".ci/qdk":
+                continue
             if path not in expected or path in found:
                 errors.append(f"{name}: unexpected or duplicate support checkout path {path!r}")
                 continue
@@ -478,7 +499,7 @@ def check_workflow(workflow: dict, *, require_apk_admission: bool = False,
                 ref = STABLE_SHELL_REF
             if options["repository"] != f"emulebb/{repo}" or options.get("ref") != ref:
                 errors.append(f"{name}: {path} must check out emulebb/{repo} at {pin}")
-            if name in {"verify-source", WINDOWS_X86_GUEST_JOB} and (
+            if name in {"verify-source", WINDOWS_X86_GUEST_JOB, native_nas_job} and (
                     step.get("if") or step.get("continue-on-error") or options.get("persist-credentials") is not False):
                 errors.append(f"{name}: {path} must be a required checkout without persisted credentials")
             if name == "assemble-candidate" and path in ASSEMBLY_CONDITIONS:

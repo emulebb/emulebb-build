@@ -6,6 +6,7 @@ import pytest
 import yaml
 
 from emule_workspace.release_candidate import _DISTRIBUTION_HARNESS
+from emule_workspace.qnap_native import QDK_REVISION
 from emule_workspace.release_workflow_contract import (
     APK_PREFLIGHT_ARGUMENTS, APK_PREFLIGHT_CHECKOUTS, CHECKOUTS, RELEASE_PREFLIGHT_CHECKOUTS, RELEASE_PREFLIGHT_COMMAND,
     RELEASE_BASE_INPUTS, REQUIRED_DEPENDENCIES, _check_distribution_jobs, check_nightly,
@@ -57,6 +58,34 @@ def test_stable_workflow_rejects_independent_apk_and_validator_pins():
     workflow["env"] = {"EMULEBB_APK_BUILD_REF": "a" * 40, "EMULEBB_RELEASE_VALIDATOR_REF": "b" * 40}
     with pytest.raises(RuntimeError, match="Stable Android shell packages require the same pinned APK Builder"):
         check_workflow(workflow)
+
+
+def test_native_nas_requires_its_explicit_support_checkouts_and_stable_dependency():
+    workflow = draft_release()
+    jobs = workflow["jobs"]
+    jobs["native-nas-package"] = {
+        "needs": ["prepare", "musl-package"],
+        "steps": [
+            {"uses": "actions/checkout@fixture", "with": {
+                "repository": "emulebb/emulebb-build", "path": ".ci/nas-builder",
+                "ref": "${{ env.EMULEBB_RELEASE_VALIDATOR_REF }}", "persist-credentials": False,
+            }},
+            {"uses": "actions/checkout@fixture", "with": {
+                "repository": "qnap-dev/QDK", "path": ".ci/qdk", "ref": QDK_REVISION,
+                "persist-credentials": False,
+            }},
+        ],
+    }
+    assembly = jobs["assemble-candidate"]
+    assembly["needs"].append("native-nas-package")
+    assembly["if"] = "(needs.prepare.outputs.channel != 'stable' || needs.native-nas-package.result == 'success')"
+    check_workflow(workflow)
+    jobs["native-nas-package"]["steps"][1]["with"]["ref"] = "main"
+    assembly["if"] = "always()"
+    with pytest.raises(RuntimeError) as error:
+        check_workflow(workflow)
+    assert "reviewed QDK checkout" in str(error.value)
+    assert "Stable must require the native NAS packages" in str(error.value)
 
 
 def test_windows_x86_guest_requires_the_main_only_runner_and_pinned_checkouts():
