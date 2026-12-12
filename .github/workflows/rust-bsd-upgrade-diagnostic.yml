@@ -1,11 +1,10 @@
 name: BSD native profile upgrade diagnostic
 on:
-  workflow_dispatch:
+  workflow_call:
     inputs:
       family:
         description: Native x86-64 guest for the earlier-package replacement
-        type: choice
-        options: [openbsd, netbsd, dragonfly]
+        type: string
         required: true
       source_sha:
         description: Exact Rust candidate source on this topic branch

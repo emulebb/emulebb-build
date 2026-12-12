@@ -108,18 +108,20 @@ def test_manual_freebsd_dispatch_is_exclusive_and_admits_the_returned_package():
     assert job["uses"] == "./.github/workflows/rust-freebsd-arm64-diagnostic.yml"
     assert "inputs.openbsd_harness_sha == ''" in job["if"]
     assert "!startsWith(inputs.freebsd_diagnostic_architecture, 'netbsd-')" in job["if"]
+    assert "!startsWith(inputs.freebsd_diagnostic_architecture, 'bsd-')" in job["if"]
     assert "inputs.freebsd_diagnostic_architecture != 'dragonfly-x64'" in job["if"]
     assert "inputs.openbsd_harness_sha != ''" in wrapper["jobs"]["openbsd-install"]["if"]
     assert "inputs.freebsd_diagnostic_architecture == 'x64-upgrade-rebuild'" in wrapper["jobs"]["freebsd-upgrade-baseline"]["if"]
     assert "startsWith(inputs.freebsd_diagnostic_architecture, 'netbsd-')" in wrapper["jobs"]["netbsd-toolchain"]["if"]
     assert "inputs.freebsd_diagnostic_architecture == 'dragonfly-x64'" in wrapper["jobs"]["dragonfly-toolchain"]["if"]
+    assert "startsWith(inputs.freebsd_diagnostic_architecture, 'bsd-')" in wrapper["jobs"]["bsd-native-upgrade"]["if"]
     for name, other in wrapper["jobs"].items():
         if name in {"freebsd-arm64-diagnostic", "freebsd-upgrade-baseline", "openbsd-install"}:
             continue
-        if name not in {"netbsd-toolchain", "dragonfly-toolchain"}:
+        if name not in {"netbsd-toolchain", "dragonfly-toolchain", "bsd-native-upgrade"}:
             assert "inputs.freebsd_arm64_source_sha == ''" in other["if"]
         assert "!inputs.freebsd_arm64_prepare_only" in other["if"]
-        if name not in {"netbsd-toolchain", "dragonfly-toolchain"}:
+        if name not in {"netbsd-toolchain", "dragonfly-toolchain", "bsd-native-upgrade"}:
             assert "inputs.freebsd_arm64_harness_sha == ''" in other["if"]
             assert "inputs.freebsd_diagnostic_architecture == 'arm64'" in other["if"]
     for selected in ("architecture", "source_sha", "harness_sha", "release_version", "prepare_only", "exclusive"):
