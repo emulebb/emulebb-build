@@ -336,7 +336,11 @@ def _check_toolchain(authority: Path, digest: str, *, slug: str, target: str, ru
             or SHA.fullmatch(version_fields.get("commit-hash", "")) is None):
         raise RuntimeError("Rust compiler differs from the exact native platform toolchain")
     cargo = subprocess.check_output([str(paths["cargo"]), "--version"], text=True, timeout=30).strip()
-    if re.fullmatch(r"cargo " + re.escape(rust_version) + r" \([0-9a-f]+ [0-9-]+\)", cargo) is None:
+    cargo_identity = r" \([0-9a-f]+ [0-9-]+\)"
+    if slug.startswith("openbsd-"):
+        # The verified OpenBSD port may omit Cargo's Git metadata.
+        cargo_identity = f"(?:{cargo_identity})?"
+    if re.fullmatch(r"cargo " + re.escape(rust_version) + cargo_identity, cargo) is None:
         raise RuntimeError("Cargo differs from the exact native compiler release")
     return paths, {"receiptSha256": digest, "materials": materials, "files": binaries,
                    "rustVersion": rust_version, "rustCommit": version_fields["commit-hash"], "cargo": cargo}
