@@ -238,13 +238,11 @@ def diagnose(layout, *, producer_run_id: str, producer_source_sha: str, manifest
             or run.get("path") != ".github/workflows/nightly.yml" or run.get("status") != "completed"
             or type(run.get("run_attempt")) is not int or run["run_attempt"] <= 0):
         raise RuntimeError("Diagnostic producer must be a completed exact-source official Nightly run")
-    listing = _github_json(f"repos/{repository}/actions/runs/{producer_run_id}/artifacts?per_page=100")
-    if type(listing.get("total_count")) is not int or listing["total_count"] > 100:
-        raise RuntimeError("Diagnostic artifact inventory exceeds its bound")
     selected = {}
     for name in ("emulebb-rust-android-apk-payload", "emulebb-rust-android-developer-payload-x86_64"):
-        matches = [item for item in listing.get("artifacts", []) if item.get("name") == name]
-        if len(matches) != 1:
+        listing = _github_json(f"repos/{repository}/actions/runs/{producer_run_id}/artifacts?name={name}&per_page=100")
+        matches = listing.get("artifacts", [])
+        if listing.get("total_count") != 1 or len(matches) != 1 or matches[0].get("name") != name:
             raise RuntimeError("Diagnostic replay requires one exact original artifact per producer")
         selected[name] = matches[0]
     root = layout.output_root.resolve() / "packages/android-apk-diagnostic" / uuid4().hex
@@ -264,8 +262,20 @@ def diagnose(layout, *, producer_run_id: str, producer_source_sha: str, manifest
     if (not isinstance(attempt, str) or re.fullmatch(r"[1-9][0-9]{0,8}", attempt) is None
             or int(attempt) > run["run_attempt"]):
         raise RuntimeError("Diagnostic APK receipt has no valid producing attempt")
-    jobs = _github_json(f"repos/{repository}/actions/runs/{producer_run_id}/attempts/{attempt}/jobs?per_page=100")
-    successful_jobs = {job.get("name") for job in jobs.get("jobs", [])
+    jobs_endpoint = f"repos/{repository}/actions/runs/{producer_run_id}/attempts/{attempt}/jobs?per_page=100"
+    first_page = _github_json(jobs_endpoint)
+    job_count = first_page.get("total_count")
+    if type(job_count) is not int or not 1 <= job_count <= 500:
+        raise RuntimeError("Diagnostic job inventory exceeds its bound")
+    jobs = first_page.get("jobs", [])
+    for number in range(2, (job_count + 99) // 100 + 1):
+        page = _github_json(f"{jobs_endpoint}&page={number}")
+        if page.get("total_count") != job_count:
+            raise RuntimeError("Diagnostic job count changed during inventory readback")
+        jobs.extend(page.get("jobs", []))
+    if len(jobs) != job_count:
+        raise RuntimeError("Diagnostic job inventory is incomplete")
+    successful_jobs = {job.get("name") for job in jobs
         if job.get("status") == "completed" and job.get("conclusion") == "success"
         and job.get("run_attempt") == int(attempt) and str(job.get("run_id")) == producer_run_id
         and job.get("head_sha") == producer_source_sha}
@@ -273,8 +283,7 @@ def diagnose(layout, *, producer_run_id: str, producer_source_sha: str, manifest
         "Build and optionally publish nightly / Android native shell archive (x86_64)",
         "Build and optionally publish nightly / Experimental Android developer bundle (x86_64)",
     }
-    if (type(jobs.get("total_count")) is not int or jobs["total_count"] > 100
-            or "Build and optionally publish nightly / Signed universal Android application" not in successful_jobs
+    if ("Build and optionally publish nightly / Signed universal Android application" not in successful_jobs
             or len(peer_jobs) != 1):
         raise RuntimeError("Diagnostic original APK and peer producer jobs must have succeeded")
     # Display names can change without changing the immutable package schema.

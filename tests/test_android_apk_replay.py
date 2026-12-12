@@ -76,13 +76,16 @@ def test_replay_admits_original_authority_then_calls_existing_guest_with_distinc
     def github(endpoint):
         if "/jobs?" in endpoint:
             assert f"/attempts/{original.workflow['runAttempt']}/jobs?" in endpoint
-            return {"total_count": 2, "jobs": [{"name": name, "status": "completed",
+            if "&page=2" not in endpoint:
+                return {"total_count": 102, "jobs": [{"name": f"Earlier job {index}"} for index in range(100)]}
+            return {"total_count": 102, "jobs": [{"name": name, "status": "completed",
                 "conclusion": "failure" if fault == "producer-job" else "success",
                 "run_attempt": int(original.workflow["runAttempt"]),
                 "run_id": int(original.workflow["runId"]), "head_sha": source_sha}
                 for name in ("Build and optionally publish nightly / Signed universal Android application",
                              "Build and optionally publish nightly / Android native shell archive (x86_64)")]}
-        if "/artifacts?" in endpoint: return {"total_count": 2, "artifacts": artifacts}
+        if "/artifacts?" in endpoint:
+            return {"total_count": 1, "artifacts": [artifact for artifact in artifacts if f"name={artifact['name']}&" in endpoint]}
         return {"head_sha": "0" * 40 if fault == "original-run" else source_sha,
             "repository": {"full_name": repository}, "head_repository": {"full_name": repository},
             "path": ".github/workflows/nightly.yml", "status": "completed", "run_attempt": int(original.workflow["runAttempt"]) + 2}
