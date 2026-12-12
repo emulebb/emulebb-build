@@ -30,8 +30,8 @@ _BOOT_SCHEMAS = {
     "dragonfly": ("emulebb.dragonfly.installer-boot/1", "installerSha256"),
 }
 _UPGRADE_LANES = {"openbsd-x64", "netbsd-x64", "dragonfly-x64"}
-_SCHEMA147_SOURCE = "cdbee7b8369fdf6ad08ebc4c2c2c04c272cc639c"
-_SCHEMA147_VERSION = "0.1.0-beta.2.nightly.20261212.gcdbee7b8"
+_SCHEMA147_SOURCE = "301c968e566da3111f96528092fb3076c4f4e9bf"
+_SCHEMA147_VERSION = "0.1.0-beta.2.nightly.20261212.g301c968e"
 
 
 def _digest(value: object, label: str) -> str:

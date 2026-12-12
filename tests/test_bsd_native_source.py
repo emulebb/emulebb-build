@@ -285,6 +285,9 @@ def test_native_cargo_failure_reports_only_bounded_rust_identity(tmp_path):
                                      "line_start": 23}]}}
     log.write_text('{"reason":"compiler-message",\n' + json.dumps(record, separators=(",", ":")) + "\n")
     assert source._cargo_failure_identity(log) == "rust E0308 emulebb_daemon network.rs 23"
+    record["message"]["code"] = None
+    log.write_text(json.dumps(record) + "\n")
+    assert source._cargo_failure_identity(log) == "rust none emulebb_daemon network.rs 23"
     assert source._cargo_failure_identity(tmp_path / "absent") == "cargo"
 
 
@@ -295,3 +298,7 @@ def test_native_cargo_failure_reports_build_script_and_c_location(tmp_path):
     assert source._cargo_failure_identity(log) == "native emulebb-miniupnpc-sys minissdpc.c 132"
     log.write_text("error: could not execute process `/private/path`\n")
     assert source._cargo_failure_identity(log) == "cargo execute"
+    log.write_text("error: could not compile `emulebb-daemon` (bin `emulebb-rust`)\n")
+    assert source._cargo_failure_identity(log) == "cargo crate emulebb-daemon"
+    log.write_text("process didn't exit successfully: `/private/rustc ...` (signal: 11, SIGSEGV)\n")
+    assert source._cargo_failure_identity(log) == "cargo signal"

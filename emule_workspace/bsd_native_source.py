@@ -229,8 +229,10 @@ def _cargo_failure_identity(log: Path) -> str:
         b"no matching package named": "dependency", b"attempting to make an http request": "offline",
         b"could not execute process": "execute", b"failed to run `rustc`": "rustprobe",
         b"sigkill": "killed", b"exec format error": "execformat",
+        b"sigsegv": "signal", b"sigbus": "signal", b"sigabrt": "signal",
+        b"linker command failed": "linker",
     }
-    category = script = compiler = None
+    category = script = compiler = crate = None
     with log.open("rb") as stream:
         for line in stream:
             if line.startswith(b"{"):
@@ -244,10 +246,12 @@ def _cargo_failure_identity(log: Path) -> str:
                 if message.get("level") != "error" or re.fullmatch(r"[a-zA-Z0-9_-]{1,72}", target) is None:
                     continue
                 code = (message.get("code") or {}).get("code", "")
+                code = code if re.fullmatch(r"E[0-9]{4}", code) else "none"
+                crate = target
                 for span in message.get("spans", ()):
                     name = PurePosixPath(span.get("file_name", "")).name
                     number = span.get("line_start")
-                    if (span.get("is_primary") and re.fullmatch(r"E[0-9]{4}", code)
+                    if (span.get("is_primary")
                             and re.fullmatch(r"[a-zA-Z0-9_-]{1,72}\.rs", name)
                             and type(number) is int and 1 <= number <= 999999):
                         return f"rust {code} {target} {name} {number}"
@@ -257,6 +261,9 @@ def _cargo_failure_identity(log: Path) -> str:
             match = re.search(rb"failed to run custom build command for `([a-zA-Z0-9_-]{1,72}) v[0-9]", line)
             if match:
                 script = match[1].decode("ascii")
+            match = re.search(rb"^error: could not compile `([a-zA-Z0-9_-]{1,72})`", line)
+            if match and crate is None:
+                crate = match[1].decode("ascii")
             match = re.search(rb"(?:^|[/ \\])([a-zA-Z0-9_-]{1,72}\.[ch]):([0-9]{1,6}):[0-9]{1,6}: (?:fatal )?error:", line)
             if match and compiler is None:
                 compiler = (match[1].decode("ascii"), match[2].decode("ascii"))
@@ -266,7 +273,9 @@ def _cargo_failure_identity(log: Path) -> str:
         return f"native {script} {' '.join(compiler)}"
     if script:
         return f"buildscript {script}"
-    return f"cargo {category}" if category else "cargo"
+    if category:
+        return f"cargo {category}"
+    return f"cargo crate {crate}" if crate else "cargo"
 
 
 def prepare_bsd_source_bundle(
@@ -560,7 +569,8 @@ def build_bsd_payload(
                  env=_build_environment(tools=native_tools, sources=sources, cargo_home=cargo_home,
                                         version=version, channel=channel, source=source, target=target))
         except RuntimeError as error:
-            raise RuntimeError(f"EMULEBB_BSD_NATIVE_DIAGNOSTIC {_cargo_failure_identity(cargo_log)}") from error
+            diagnostic = "cargo timeout" if isinstance(error.__cause__, subprocess.TimeoutExpired) else _cargo_failure_identity(cargo_log)
+            raise RuntimeError(f"EMULEBB_BSD_NATIVE_DIAGNOSTIC {diagnostic}") from error
         executable = target_dir / target / "release/emulebb-rust"
         progress("identity")
         arch = slug.rsplit("-", 1)[1]
