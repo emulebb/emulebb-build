@@ -84,7 +84,8 @@ def _static_platform_identity(archive: Path, harness: Path, architecture: str, e
 
 def validate_image(layout, *, archive: Path, image: str, architectures: tuple[str, ...],
                    security_dir: Path | None = None, wsl_distro: str = "Ubuntu",
-                   control_rust_root: Path | None = None, static_pins: StaticScanPins | None = None) -> Path:
+                   control_rust_root: Path | None = None, static_pins: StaticScanPins | None = None,
+                   expected_channel: str | None = None) -> Path:
     """Run fresh image security gates or a local scan of one explicitly pinned child."""
     from .release import (_is_release_version, _sha256, _write_sha256sums,
                           _emulebb_rust_artifact_origin, _assert_emulebb_rust_hosted_artifact)
@@ -172,11 +173,13 @@ def validate_image(layout, *, archive: Path, image: str, architectures: tuple[st
             identities = {f"linux/{arch}": _static_platform_identity(archive, layout.tests_repo_root, arch,
                                                                      static_pins.child_digest)}
         else:
-            fresh_smoke = smoke_image(layout, archive=archive, image=image, architectures=architectures, wsl_distro=wsl_distro)
+            fresh_smoke = smoke_image(layout, archive=archive, image=image, architectures=architectures,
+                                      wsl_distro=wsl_distro, expected_channel=expected_channel)
             smoke_copy = root / f"{stem}-{suffix}-smoke.json"
             shutil.copy2(fresh_smoke, smoke_copy)
             smoke = json.loads(smoke_copy.read_text(encoding="utf-8"))
-            identities = verified_smoke_platforms(smoke, manifest=manifest, architectures=architectures)
+            identities = verified_smoke_platforms(smoke, manifest=manifest, architectures=architectures,
+                                                  expected_channel=expected_channel)
             report.update(smoke=smoke_copy.name, smokeSha256=_sha256(smoke_copy))
         scratch_root = output / "tmp/image-scans"
         if not scratch_root.resolve().is_relative_to(output):
@@ -265,7 +268,7 @@ def validate_image(layout, *, archive: Path, image: str, architectures: tuple[st
 
 
 def validate_image_ci(layout, *, archive: Path, image: str, architecture: str,
-                      security_dir: Path, control_rust_root: Path) -> Path:
+                      security_dir: Path, control_rust_root: Path, expected_channel: str | None = None) -> Path:
     """Require real native Linux CPU proof before running hosted image gates."""
     from .release import _emulebb_rust_artifact_origin
 
@@ -278,7 +281,7 @@ def validate_image_ci(layout, *, archive: Path, image: str, architecture: str,
     if host != native:
         raise RuntimeError("CI image validation requires Docker and the native runner CPU to match")
     return validate_image(layout, archive=archive, image=image, architectures=(architecture,),
-                          security_dir=security_dir, control_rust_root=control_rust_root)
+                          security_dir=security_dir, control_rust_root=control_rust_root, expected_channel=expected_channel)
 
 
 def _material_commits(source: dict) -> dict[str, str]:

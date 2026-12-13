@@ -44,7 +44,7 @@ def _write_json(path, value):
 
 def _base_inputs(core, context, digest):
     _, base = _base_distribution_context(
-        core, context.version, context.source["emulebbRust"], digest, context.workflow,
+        core, context.version, context.source["emulebbRust"], digest, context.workflow, channel=context.channel,
     )
     records = base.get("artifacts")
     if not isinstance(records, list) or any(not isinstance(row, dict) for row in records):
@@ -137,7 +137,7 @@ def verify_scoop_distribution(root, core, context, *, base_manifest_sha256=None)
             **_identity(context, base_manifest_sha256, arch),
             **_payload_proof(payload, core / payload["asset"], public),
             "appVersion": context.version, "appBuild": "release", "appPlatform": arch,
-            "appChannel": "nightly", "appSourceRevision": context.source["emulebbRust"],
+            "appChannel": context.channel, "appSourceRevision": context.source["emulebbRust"],
             "profile": "fresh-local-only", "unauthenticatedStatus": 401,
             "restStatus": True, "gracefulShutdown": True,
         }, f"Scoop/{arch} native proof")
@@ -277,7 +277,7 @@ def _native_smoke(args, core, output, context, payloads):
         smoke = harness["_smoke_basic_startup"](
             installed / "emulebb-rust.exe", installed / "webui", profile_root,
             {"version": context.version, "build": "release", "platform": arch,
-             "channel": "nightly", "sourceRevision": context.source["emulebbRust"]},
+             "channel": context.channel, "sourceRevision": context.source["emulebbRust"]},
         )
         profile = profile_root / "profile"
         before = {name: _sha256(_regular_artifact(profile, name)) for name in PROFILE_FILES}
@@ -322,6 +322,7 @@ def main():
     parser.add_argument("--base", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--version", required=True)
+    parser.add_argument("--channel", choices=("nightly", "stable"), default="nightly")
     parser.add_argument("--source", required=True)
     parser.add_argument("--digest", required=True)
     parser.add_argument("--harness-ref", required=True)
@@ -336,7 +337,8 @@ def main():
     origin = _emulebb_rust_artifact_origin()
     if origin["origin"] != "github-actions":
         raise RuntimeError("Scoop qualification requires a same-run GitHub Actions base")
-    context, _ = _base_distribution_context(args.base, args.version, args.source, args.digest, origin["workflow"])
+    context, _ = _base_distribution_context(args.base, args.version, args.source, args.digest, origin["workflow"],
+                                             channel=args.channel)
     _same(args.harness_ref, context.source["emulebbBuildTests"], "Scoop Harness pin")
     payloads = _base_inputs(args.base, context, args.digest)
     args.output.mkdir(parents=True)

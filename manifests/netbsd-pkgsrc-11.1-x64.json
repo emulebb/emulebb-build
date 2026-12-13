@@ -1,0 +1,215 @@
+{
+  "schema": "emulebb.netbsd.pkgsrc-build-inputs/1",
+  "status": "verified",
+  "packageArchitecture": "x86_64",
+  "guestOsVersion": "11.1",
+  "packageSeries": "11.0_2026Q3",
+  "catalogueOrigin": "https://cdn.netbsd.org/pub/pkgsrc/packages/NetBSD/x86_64/11.0_2026Q3/",
+  "summarySha256": "86d349dd52766ca6e354ba3ae9cf6b17e5f35a0a8d1bfdd1a3103ad9173df064",
+  "checksumListSha256": "657719acdfd384672b0f8fccc04bbeaa17dd7721d821166758c93f81f4fe3224",
+  "pythonVersion": "3.14.7",
+  "packagesInInstallOrder": [
+    {
+      "file": "expat-2.11.0.tgz",
+      "sizeBytes": 178016,
+      "sha512": "5a7932ccafd4c01a336666fbb73238877ec0f539333c46df2b5af645189047c293cf770369f5952d23e68ce7966f6686880653a520ebf8cd88ac46eeb1ec4886",
+      "sha256": "154d846947ec550f9becf7f0143bf4a52f56f6300f2003411bb772fa40f44960",
+      "dependencyPatterns": []
+    },
+    {
+      "file": "libffi-3.8.1.tgz",
+      "sizeBytes": 41380,
+      "sha512": "93658eda1d320fefeb4f64bdb7d370ef8a0ee0b6ff9d15785596b1ee809970f6a71cb2820225bdd505ccd60267344e35f15c02eff2980489bdeab05997ef9f2f",
+      "sha256": "57ecbabf65a7eae69d3b47fb9ba93805ee193d5629ae5594078e1c18c1d89239",
+      "dependencyPatterns": []
+    },
+    {
+      "file": "libuuid-2.42.3.tgz",
+      "sizeBytes": 38420,
+      "sha512": "2fca4fdd07b8f63c9690f93fbc0d074626a9012c1731cc2e3323b2eb27ccf74db3bc27b991fc8185adcd7b7e0e0e9c0eaf5c1e9d33f06d635ec4a27baef8a976",
+      "sha256": "9ebdf19d9bcc8c73fdf19538f6a4db2bf38d0dcfae7fb5ed808599535d5a587e",
+      "dependencyPatterns": []
+    },
+    {
+      "file": "mpdecimal-4.0.1.tgz",
+      "sizeBytes": 117652,
+      "sha512": "f736e4858b9904d0c85a14a73b53adfeec0d74f02c35475f6eed733713db58b23a267d7fe1de1b14be0aed32ae16302046442e1bb4c1f6dc24e1e8b5a7644415",
+      "sha256": "e7cdd023e5cd0f128c49756fb8e88c9ae13c65c4578462e0ad6ace81b3fd7992",
+      "dependencyPatterns": []
+    },
+    {
+      "file": "readline-8.3nb1.tgz",
+      "sizeBytes": 360656,
+      "sha512": "85024a11e3fcfdf257ea213b5d7f15a2f04a5d59aa0feea3d0c7d4bf486f80640df832e1f49dd39da683ed7423a4cf38c7155d3e8a355c3f9b24e843fa6142a2",
+      "sha256": "870ad3c265d04e0f2db375d6b09aedd675f518cf4ad90f341727a507c7540033",
+      "dependencyPatterns": []
+    },
+    {
+      "file": "sqlite3-3.53.4.tgz",
+      "sizeBytes": 1309800,
+      "sha512": "7f7c58668fb93f366539637bb72d8cb75a63884fe6645730df1fb62cd09828aba15a4e76f73945fcde7cc0da5ca22939cbe01c4098c42bc021e0b05ded8b274f",
+      "sha256": "22632050438a9a7821da791a510959dcae5ad4238c4020f975352503a8098108",
+      "dependencyPatterns": []
+    },
+    {
+      "file": "lz4-1.10.0.tgz",
+      "sizeBytes": 138672,
+      "sha512": "b52c3f71068c54754acba185aee0485f74bee11d00e7fb2c54e1784b8f89c44a5df6e8d730441541e14ac1256b905339e4a6b5ccdd991fd3b25009279d73871e",
+      "sha256": "0381be64e7d046c4339d26449637ba874a1bb96bb6fec28f1598246fec17621a",
+      "dependencyPatterns": []
+    },
+    {
+      "file": "zstd-1.5.7.tgz",
+      "sizeBytes": 501328,
+      "sha512": "e9356e37ef3a42e146302fb388bfc8570a0c2fae93742c49839fc4e7eb9b93bddf094c74e79efa4b70259758467eb26302845cf7c21fd0567ebe304cb53e2d3b",
+      "sha256": "b606b7a7a7bf62bc18c2af3d82385638725b6dd60cde799d07440a9cc5bf701f",
+      "dependencyPatterns": [
+        "lz4>=1.7.3<100"
+      ]
+    },
+    {
+      "file": "python314-3.14.7.tgz",
+      "sizeBytes": 26299236,
+      "sha512": "728cb601ccd52fa7d7be0aaf375803c79a6cfe28eed8c009138003d71fbbbd7f12a2fb5f1ee3d094b0993c8397b0121a1de4882d52204a3519827fc43b5b4979",
+      "sha256": "4e17d8d6fc85c3f4e5250647b4c32cc094d8bcf38cde82b1ec1c13cd92356b3f",
+      "dependencyPatterns": [
+        "expat>=2.0.0nb1",
+        "libffi>=3.4.2nb3",
+        "libuuid>=2.18",
+        "mpdecimal>=4.0.0",
+        "readline>=6.0",
+        "sqlite3>=3.51.1nb1",
+        "zstd>=1.3.6"
+      ]
+    },
+    {
+      "file": "py314-attrs-26.1.0.tgz",
+      "sizeBytes": 111900,
+      "sha512": "fa6b096fa05307a62e77618fa72a8bf812283902e79d683bbe83bc37afbfabe53b0c42022a5bc87975a2d13f6c4408ada20489e0cb6aa5a9a4106605f5a84725",
+      "sha256": "df2e9df4506a0e30478b3cd586da04fd4c89a59af7589cfd7e8efba3a7054b5b",
+      "dependencyPatterns": [
+        "python314>=3.14.0"
+      ]
+    },
+    {
+      "file": "py314-rpds-py-2026.6.3.tgz",
+      "sizeBytes": 296672,
+      "sha512": "05c396bba0b2b92505690f5ed463253baaf867f36845b7482de48fee74b3f46ff74f60147c95ee8bbe347dea68f9ab227e2e057ac343b9b958765ebaf6439dd6",
+      "sha256": "abacaf4a659fc1ead60f208ed20d51affac4b84173b1f95f9a48c37422068360",
+      "dependencyPatterns": [
+        "python314>=3.14.0"
+      ]
+    },
+    {
+      "file": "py314-referencing-0.37.0.tgz",
+      "sizeBytes": 65964,
+      "sha512": "bdefbd57c6c5db23c9b1497b75f1a2fb12de13a783e5bd1f22c6fde17b983159115f60382235461f922f8c584f09dd664116df35ea371db4834e6055339f61ba",
+      "sha256": "c83085e39a7ecb13bfbdb726d9eb8078b5e91b3b06072de9f6540cfc483d048c",
+      "dependencyPatterns": [
+        "py314-attrs>=22.2.0",
+        "py314-rpds-py>=0.7.0",
+        "python314>=3.14.0"
+      ]
+    },
+    {
+      "file": "py314-jsonschema-specifications-2025.9.1.tgz",
+      "sizeBytes": 12448,
+      "sha512": "5c645a1813f8c3d79e4ce96c211188104791bc76f34ff5ecf3533beee63d46399fc53179facaa035a7e7f34e3d6c2ec61e06c1e38ba1b58f5fec37f866d417a7",
+      "sha256": "4b76534256ec7992c97b780040f6d044ad1287fa531a339a7f9b5cb9a4b1ceaa",
+      "dependencyPatterns": [
+        "py314-referencing>=0.31.0",
+        "python314>=3.14.0"
+      ]
+    },
+    {
+      "file": "py314-jsonschema-4.26.0.tgz",
+      "sizeBytes": 188332,
+      "sha512": "2bee7dc70f907df98fae557c74616ca9bcb3945a7ffff431d80f1e60fc6746999f456fbb3505324e4ede945c736da4c1a436acbebf48e29fef91fdb76eae53b4",
+      "sha256": "6994e4084f599a3c273af89ec108b23109a9e32c5c34743b2d198cab89977918",
+      "dependencyPatterns": [
+        "py314-attrs>=22.2.0",
+        "py314-jsonschema-specifications>=2023.03.6",
+        "py314-referencing>=0.28.4",
+        "py314-rpds-py>=0.25.0",
+        "python314>=3.14.0"
+      ]
+    },
+    {
+      "file": "py314-psutil-7.2.2nb3.tgz",
+      "sizeBytes": 206332,
+      "sha512": "69f0439dac4d397fb15bdb151d85da5d97fff849124cb402b0c6106a12bb5a555c9fc1e4620d00d56435ea2e8feb35a5004bf75a372434c5560ff3cd1f3d5627",
+      "sha256": "2e98a31db1cb4e7fd2c360944aec081e82094521883ef7aa053c83b8f3ea2c53",
+      "dependencyPatterns": [
+        "python314>=3.14.0"
+      ]
+    },
+    {
+      "file": "libyaml-0.2.5.tgz",
+      "sizeBytes": 66784,
+      "sha512": "d7ff1da9f77c30c324ea9a23a9ffee304d55dd269ecf5c1c8fde7f044632cc7b672b7654c6374e780a4050d04382da21e39dedc5d4a9a0e7583d3f43d9274421",
+      "sha256": "a5ec7002f0fb2d777fe3fded9431826d5c068eb1cfb3ceca9cd8e7a654870faf",
+      "dependencyPatterns": []
+    },
+    {
+      "file": "py314-yaml-6.0.3.tgz",
+      "sizeBytes": 103112,
+      "sha512": "719e294dc6a90e979c12339d69bbc735c736fc928792adb01136736eff44050efd2d1532f19f24522fac3f961f6e12770e9a7da45e118d2466a67cb177ffab5d",
+      "sha256": "fc40a70dff5ce334c4440b14c47af22dd67134b15b986696a921a75f5ccbf52b",
+      "dependencyPatterns": [
+        "libyaml>=0.1.4",
+        "python314>=3.14.0"
+      ]
+    },
+    {
+      "file": "py314-annotated-types-0.8.0.tgz",
+      "sizeBytes": 21600,
+      "sha512": "e8d9fbf23c9127fd4b242c842c7d169a088ee5b1802d7834a7ae2fd745561fbb510e60e3653130b8b49c5fe5e80a305c9b11e13aad72b3128b97fccdd9b6d784",
+      "sha256": "eb574c8ed6cf3121f79b015636d8aacb2e500cf5cc4c387f3862c466c72789a0",
+      "dependencyPatterns": [
+        "python314>=3.14.0"
+      ]
+    },
+    {
+      "file": "py314-typing-extensions-4.16.0.tgz",
+      "sizeBytes": 90136,
+      "sha512": "1f148b68cc754b012de5cce887263992d967e0cb286242449783a81ba706261e90d9eaefdbe145e9e6eaadd46909ca6b91cc639db16e2c4946fe259aa741ae76",
+      "sha256": "16f546457fb5daf1871efe0d3b9b025592047f7eb6688331ffb1bac51b811d92",
+      "dependencyPatterns": [
+        "python314>=3.14.0"
+      ]
+    },
+    {
+      "file": "py314-pydantic-core-2.46.5.tgz",
+      "sizeBytes": 1561652,
+      "sha512": "780b533c65fd6a649d208e3dd0be03901c12a582333336a2a6ee0938d00182c438f8774f29793a374a74d3a66fb95e031e4f9e5688e120fac6d915eb0e803d10",
+      "sha256": "729fd136ab8f7f3203e9ad86dfd1b8069356fe3122b8a70651cdf8a56778f444",
+      "dependencyPatterns": [
+        "py314-typing-extensions>=4.13.0",
+        "python314>=3.14.0"
+      ]
+    },
+    {
+      "file": "py314-typing-inspection-0.4.4.tgz",
+      "sizeBytes": 23324,
+      "sha512": "ac807e88c6aadbb31fadc69e8197e0bb67c78a33a3ddda5c136d8b3fc2ea5e58e5cf5bc0df2446ce55acd3064ae53bba290a9b65a235b4132fe1737e5e1a2911",
+      "sha256": "676e3a1e680490a025e5c15e6818e950bc68d2c367678118629b4e917e348cc4",
+      "dependencyPatterns": [
+        "py314-typing-extensions>=4.12.0",
+        "python314>=3.14.0"
+      ]
+    },
+    {
+      "file": "py314-pydantic-2.13.5.tgz",
+      "sizeBytes": 857512,
+      "sha512": "05d0c8f5881b1d0bf76f184ada4b723314d9d3293502e1f5d990bc7a85865c48ee057561b7c3d4771f16846953adadf6f63511808b91904129f8822f77df0325",
+      "sha256": "757aa55526b48922824ddbaae055c68f14555e7487a3a8416116466a91801849",
+      "dependencyPatterns": [
+        "py314-annotated-types>=0.6.0",
+        "py314-pydantic-core>=2.46.5<2.46.6",
+        "py314-typing-extensions>=4.14.1",
+        "py314-typing-inspection>=0.4.2",
+        "python314>=3.14.0"
+      ]
+    }
+  ]
+}

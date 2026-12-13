@@ -9,8 +9,9 @@ from types import SimpleNamespace
 import tarfile
 
 import pytest
+from click.testing import CliRunner
 
-from emule_workspace import image_security
+from emule_workspace import cli, image_security
 from emule_workspace.rust_images import image_prefix, image_recipe, image_package_name
 
 
@@ -279,6 +280,32 @@ def test_hosted_native_cpu_gate_records_current_validator_and_earlier_producer_a
     assert data["workflow"] == case.context and data["producerWorkflow"]["runAttempt"] == "2"
     assert len(data["platforms"]) == 1 and data["platforms"][0]["runtimeExecution"] == "native"
     assert data["platforms"][0]["platform"] == "linux/" + architecture
+
+
+@pytest.mark.parametrize("channel", [None, "stable", "invalid"])
+def test_ci_cli_forwards_the_selected_runtime_channel_and_rejects_unknown_values(tmp_path, monkeypatch, channel):
+    archive = tmp_path / "image.oci.tar"
+    archive.touch()
+    for name in ("EMULEBB_WORKSPACE_OUTPUT_ROOT", "EMULEBB_RUST_REPO", "EMULEBB_BUILD_TESTS_REPO"):
+        monkeypatch.setenv(name, str(tmp_path))
+    calls = []
+
+    def validate(layout, **kwargs):
+        calls.append(kwargs)
+        return tmp_path / "evidence.json"
+
+    monkeypatch.setattr(image_security, "validate_image_ci", validate)
+    arguments = ["validate-emulebb-rust-image-ci", "--archive", str(archive), "--image", "local/test:1.0.0",
+                 "--architecture", "amd64", "--security-dir", str(tmp_path / "security"), "--control-rust-repo", str(tmp_path)]
+    if channel is not None:
+        arguments.extend(("--expected-channel", channel))
+    result = CliRunner().invoke(cli.main, arguments)
+    if channel == "invalid":
+        assert result.exit_code == 2 and "Invalid value for '--expected-channel'" in result.output
+        assert not calls
+    else:
+        assert result.exit_code == 0, result.output
+        assert calls[0]["expected_channel"] == channel
 
 
 def test_static_scan_cannot_run_as_hosted_image_security(native_scanner):

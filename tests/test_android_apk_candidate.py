@@ -21,17 +21,23 @@ WORKFLOW = {"repository": "example/project", "runId": "101", "runAttempt": "1", 
 
 
 @pytest.fixture
-def evidence(tmp_path, monkeypatch):
+def evidence(tmp_path, monkeypatch, request):
     root = tmp_path / "release"
     root.mkdir()
-    context = candidate.CandidateContext(VERSION, "nightly", SOURCE, WORKFLOW,
+    channel = getattr(request, "param", "nightly")
+    stable = channel == "stable"
+    version = "1.0.0" if stable else VERSION
+    abis = apk.UNIVERSAL_API28_ABIS if stable else tuple(apk.TARGETS)
+    context = candidate.CandidateContext(version, channel, SOURCE, WORKFLOW,
         apk_sources=candidate.ApkSourceContext("8" * 40, "9" * 40), apk_signer_sha256="c" * 64,
-        release_validator_build_sha="a" * 40, apk_harness_root=tmp_path / "harness", apk_version_code=2)
+        release_validator_build_sha="a" * 40, apk_harness_root=tmp_path / "harness", apk_version_code=2,
+        apk_universal_api28=stable)
     contract = {"MIN_SCREEN_OFF_DWELL_SECONDS": 60, "MIN_SCREEN_OFF_SAMPLES": 3,
-        "required_apk_cases": lambda api: {"start-stop", "delivery-collision", "browser", "doze"} | ({"lan-denial"} if api == 37 else set()),
+        "required_apk_cases": lambda api, universal_api28=False: {"start-stop"} if api in apk.OLDER_APIS else (
+            {"start-stop", "delivery-collision", "browser", "doze"} | ({"lan-denial"} if api == 37 else set())),
         "APK_FILE_LINK_CASES": frozenset({"resolve", "pending", "confirm"}),
         "FILE_LINK_BROWSER_REQUIRED_CHECKS": frozenset({"signInPreserved", "cancelWithoutEnqueue", "explicitConfirmation", "repeatedNavigationWithoutEnqueue"})}
-    names = public_names(VERSION)
+    names = public_names(version)
     license_bytes = b"Synthetic source/runtime license text"
     license_hash = hashlib.sha256(license_bytes).hexdigest()
     monkeypatch.setattr(apk, "APACHE_SHA", license_hash)
@@ -41,7 +47,7 @@ def evidence(tmp_path, monkeypatch):
         archive.writestr("AndroidManifest.xml", b"synthetic binary manifest")
         for name in notices:
             archive.writestr("assets/licenses/" + name, license_bytes)
-        for abi in apk.TARGETS:
+        for abi in abis:
             library = native_elf(tmp_path / abi / "libemulebb_android.so", abi, shared=True)
             native[abi] = {"sha256": release._sha256(library), "elfAudit": apk.audit_android_elf(library, abi, shared_library=True),
                            "runtimeDependencies": {"bundled": [], "needed": ["libc.so"],
@@ -53,12 +59,13 @@ def evidence(tmp_path, monkeypatch):
                 padding += 16384
             entry.extra = struct.pack("<HH", 0xffff, padding - 4) + bytes(padding - 4)
             archive.writestr(entry, library.read_bytes())
-    def audit(path, *, scratch, elf_auditor, runtime_libraries):
+    def audit(path, *, scratch, elf_auditor, runtime_libraries, universal_api28=False):
         assert elf_auditor is apk.audit_android_elf
-        assert runtime_libraries == {abi: {} for abi in apk.TARGETS}
+        assert universal_api28 is stable
+        assert runtime_libraries == {abi: {} for abi in abis}
         records = {}
         with zipfile.ZipFile(path) as archive:
-            for abi in apk.TARGETS:
+            for abi in abis:
                 library = scratch / (abi + ".so")
                 library.write_bytes(archive.read(f"lib/{abi}/libemulebb_android.so"))
                 records[abi] = {"sha256": release._sha256(library), "elf": elf_auditor(library, abi, shared_library=True)}
@@ -71,19 +78,19 @@ def evidence(tmp_path, monkeypatch):
     runtime = {"schema": "emulebb.android.runtime-notices/1", "configuration": "releaseRuntimeClasspath", "components": [
         {"group": "org.jetbrains", "name": "annotations", "version": "13.0", "license": "Apache-2.0",
          "artifacts": [{"path": "annotations.jar", "sha256": "b" * 64, "sizeBytes": 100}]}]}
-    identity = {"sourceRevision": SOURCE["emulebbRust"], "version": VERSION, "channel": "nightly"}
+    identity = {"sourceRevision": SOURCE["emulebbRust"], "version": version, "channel": channel}
     metadata = {"schema": "emulebb.android.apk-package/2", "status": "passed", "debug": False,
-        "applicationId": apk.APPLICATION_ID, "minSdk": 31, "targetSdk": 37, "versionCode": 2,
+        "applicationId": apk.APPLICATION_ID, "minSdk": 28 if stable else 31, "targetSdk": 37, "versionCode": 2,
         "sourceDirty": False, "source": {key: {"commit": value} for key, value in context.apk_materials.items()},
         "origin": "github-actions", "workflow": WORKFLOW, "signerSha256": context.apk_signer_sha256,
-        "buildIdentity": identity, "runtimeExecution": "not-run", "toolInputs": apk.tool_inputs(), "abis": list(apk.TARGETS),
+        "buildIdentity": identity, "runtimeExecution": "not-run", "toolInputs": apk.tool_inputs(), "abis": list(abis),
         "apk": {"path": names["apk"], "sha256": release._sha256(root / names["apk"]), "sizeBytes": (root / names["apk"]).stat().st_size},
         "native": native, "notices": notices, "runtimeClasspath": runtime, "sbom": names["sbom"]}
     source_names = {"emulebb-rust source": "emulebbRust", "eMule build orchestration": "emulebbBuild", "eMule tooling docs": "emulebbTooling",
                     "eMuleBB MiniUPnP fork": "emulebbMiniupnp", "eMuleBB libpcpnatpmp fork": "emulebbLibpcpnatpmp"}
     sbom = {"spdxVersion": "SPDX-2.3", "packages": [
         {"name": name, "versionInfo": context.apk_materials[source], "licenseDeclared": "BSD-2-Clause" if "libpcpnatpmp" in name else "NOASSERTION"}
-        for name, source in source_names.items()] + spdx_components(runtime) + [{"name": "emulebb-rust-android-universal", "versionInfo": VERSION}],
+        for name, source in source_names.items()] + spdx_components(runtime) + [{"name": "emulebb-rust-android-universal", "versionInfo": version}],
         "files": [{"checksums": [{"algorithm": "SHA256", "checksumValue": metadata["apk"]["sha256"]}]}]}
     def save(name, data):
         (root / name).write_text(json.dumps(data), encoding="utf-8")
@@ -93,7 +100,9 @@ def evidence(tmp_path, monkeypatch):
     source = {"build": {"commit": context.apk_sources.build_sha}, "harness": {"commit": context.apk_sources.harness_sha}}
     proofs = []
     passed = lambda names: [{"name": name, "status": "passed"} for name in sorted(names)]
-    for api in sorted(apk.APIS):
+    for api in sorted(apk.qualification_apis(stable)):
+        older = api in apk.OLDER_APIS
+        scope = "apk-basic" if older else "apk-lifecycle"
         execution = {"schema": "emulebb.android.apk-lifecycle/1", "status": "passed", "apkSha256": metadata["apk"]["sha256"],
             "sourceRevision": identity["sourceRevision"], "signerSha256": context.apk_signer_sha256, "androidApiLevel": api, "versionCode": 2,
             "runtimeExecution": "executed", "deviceQualification": "emulator-only", "physicalDevice": "not-run",
@@ -107,11 +116,14 @@ def evidence(tmp_path, monkeypatch):
                                      **{key: True for key in contract["FILE_LINK_BROWSER_REQUIRED_CHECKS"]}}, "cleanup": {"status": "passed"}}},
             "endurance": {"activityClosed": True, "requestedSeconds": 0, "observedSeconds": 60.5, "samples": 3, "minimumDwellSeconds": 60, "minimumSamples": 3, "over24Hours": False}}
         proofs.append({"schema": "emulebb.android.guest-validation/1", "status": "passed", "origin": "github-actions", "workflow": WORKFLOW,
-            "scope": "apk-lifecycle", "applicationQualification": "apk-lifecycle", "selectedGuest": "apk" + str(api),
+            "scope": scope, "applicationQualification": scope, "selectedGuest": "apk" + str(api),
             "apkSha256": metadata["apk"]["sha256"], "apkManifestSha256": release._sha256(root / names["manifest"]),
             "signerSha256": context.apk_signer_sha256, "versionCode": 2, "buildIdentity": identity, "source": source, "kvm": True,
             "inputs": {"api": api}, "imageId": "sha256:" + "f" * 64, "guest": {"sdk": api, "codename": "REL", "machine": "x86_64",
             "pageSize": 16384 if api == 37 else 4096, "emulator": True}, "apk": execution})
+        if stable:
+            execution.update(qualificationMode="older-api-basic" if older else "modern-full",
+                             installedAbi="x86_64", runtimeAbi="x86_64")
     qualification = {"schema": "emulebb.android.apk-qualification/1", "status": "passed", "origin": "github-actions", "workflow": WORKFLOW,
         "apkSha256": metadata["apk"]["sha256"], "apkManifestSha256": release._sha256(root / names["manifest"]),
         "signerSha256": context.apk_signer_sha256, "versionCode": 2, "buildIdentity": identity, "source": source,
@@ -254,16 +266,32 @@ def test_foreign_apk_harness_revision_is_rejected_before_contract_code_execution
         apk.apk_contract(context)
 
 
+@pytest.mark.parametrize("evidence", ["nightly", "stable"], indirect=True)
 def test_ci_outputs_bind_actual_verified_apk_and_never_echo_signing_credentials(evidence, monkeypatch):
     root, context, metadata, _proof, _save = evidence
     monkeypatch.setattr(release, "_emulebb_rust_artifact_origin", lambda: {"origin": "github-actions", "workflow": WORKFLOW})
     destination = root.parent / "github-output"
-    write_github_outputs(root / public_names(VERSION)["apk"], destination, version=VERSION,
-                         source_sha=SOURCE["emulebbRust"], signer_sha256=context.apk_signer_sha256, version_code=2)
+    names = public_names(context.version)
+    arguments = dict(version=context.version, source_sha=SOURCE["emulebbRust"], version_code=2,
+                     universal_api28=context.apk_universal_api28, channel=context.channel)
+    write_github_outputs(root / names["apk"], destination, signer_sha256=context.apk_signer_sha256, **arguments)
     outputs = dict(line.split("=", 1) for line in destination.read_text().splitlines())
     assert outputs["apk_sha256"] == metadata["apk"]["sha256"]
-    assert outputs["manifest_sha256"] == release._sha256(root / public_names(VERSION)["manifest"])
+    assert outputs["manifest_sha256"] == release._sha256(root / names["manifest"])
     assert outputs["apk_version_code"] == "2"
     with pytest.raises(RuntimeError):
-        write_github_outputs(root / public_names(VERSION)["apk"], destination, version=VERSION,
-                             source_sha=SOURCE["emulebbRust"], signer_sha256="b" * 64, version_code=2)
+        write_github_outputs(root / names["apk"], destination, signer_sha256="b" * 64, **arguments)
+
+
+@pytest.mark.parametrize("evidence", ["stable"], indirect=True)
+@pytest.mark.parametrize("wrong_guest_field", [None, "version", "channel", "sourceRevision"])
+def test_stable_candidate_requires_the_exact_universal_build_on_all_ten_apis(evidence, wrong_guest_field):
+    root, context, _metadata, proof, save = evidence
+    if wrong_guest_field is None:
+        assert apk.verify_apk(root, context)["androidApis"] == list(range(28, 38))
+    else:
+        guest = proof["proofs"][0]
+        guest["buildIdentity"] = {**guest["buildIdentity"], wrong_guest_field: "wrong"}
+        save(public_names(context.version)["proof"], proof)
+        with pytest.raises(RuntimeError, match="APK guest receipt"):
+            apk.verify_apk(root, context)

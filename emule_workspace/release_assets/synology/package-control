@@ -1,0 +1,142 @@
+#!/bin/sh
+set -eu
+umask 077
+
+package=emulebb-rust
+state="${SYNOPKG_PKGVAR:-/var/packages/$package/var}/private"
+package_dir=$(CDPATH= cd -P "$(dirname "$0")" && pwd -P)
+binary="$package_dir/emulebb-rust"
+selection="$state/data-path"
+pid_file="$state/daemon.pid"
+
+fail() {
+    printf '%s\n' "$1" >&2
+    if [ -n "${SYNOPKG_TEMP_LOGFILE:-}" ]; then
+        printf '%s\n' "$1" > "$SYNOPKG_TEMP_LOGFILE"
+    fi
+    exit 1
+}
+
+private_path() {
+    selected_path=$1
+    case "$selected_path" in
+        *[![:print:]]*|*/.|*/..|*/./*|*/../*|*/@*) return 1 ;;
+    esac
+    printf '%s\n' "$selected_path" | LC_ALL=C grep -Eq '^/volume[1-9][0-9]*/[^/]+(/[^/]+)*$' || return 1
+    parent=${selected_path%/*}
+    physical_parent=$(CDPATH= cd -P "$parent" && pwd -P) || return 1
+    [ "$physical_parent" = "$parent" ] && [ ! -L "$selected_path" ]
+}
+
+private_directory() {
+    [ -d "$1" ] && [ ! -L "$1" ] && [ -w "$1" ] &&
+        [ "$(stat -c '%u:%a' "$1")" = "$(id -u):700" ]
+}
+
+create_private_state() {
+    [ -e "$state" ] || mkdir -m 700 "$state"
+    private_directory "$state" || fail "The DSM package state directory must be private."
+}
+
+configure_storage() {
+    [ "$#" -eq 1 ] || fail "Supply one private data directory below a DSM data volume."
+    profile=$1
+    private_path "$profile" || fail "Choose a data directory with an existing canonical parent on a DSM data volume."
+    create_private_state
+    if [ -e "$selection" ] || [ -L "$selection" ]; then
+        [ ! -L "$selection" ] && [ "$(cat "$selection")" = "$profile" ] ||
+            fail "A different data directory is already recorded. Stop the package and follow the relocation guide."
+    else
+        [ -e "$profile" ] || mkdir -m 700 "$profile"
+        private_directory "$profile" || fail "The selected data directory must be owned by emulebb-rust with mode 0700."
+        (set -C; printf '%s\n' "$profile" > "$selection") || fail "The data directory selection changed concurrently."
+    fi
+    private_directory "$profile" || fail "The recorded data directory is unavailable or its permissions changed."
+}
+
+start_ticks() {
+    case "$1" in ''|*[!0-9]*|0|1) return 1 ;; esac
+    [ "$(readlink "/proc/$1/exe" 2>/dev/null)" = "$binary" ] || return 1
+    process_stat=$(cat "/proc/$1/stat" 2>/dev/null) || return 1
+    # WHY: a reused PID may belong to a different daemon or an unrelated process.
+    # The fields after the closing process name start at stat field 3.
+    set -f
+    set -- ${process_stat##*) }
+    set +f
+    [ "$#" -ge 20 ] && [ "$1" != Z ] && printf '%s\n' "${20}"
+}
+
+pid_is_owned() {
+    [ -f "$pid_file" ] && [ ! -L "$pid_file" ] || return 1
+    read -r pid recorded_ticks extra < "$pid_file" || return 1
+    [ -z "$extra" ] && [ -n "$recorded_ticks" ] && [ "$(start_ticks "$pid")" = "$recorded_ticks" ]
+}
+
+configure_bootstrap() {
+    bootstrap="$profile/emulebb-rust-settings.toml"
+    if [ -e "$bootstrap" ] || [ -L "$bootstrap" ]; then
+        [ -f "$bootstrap" ] && [ ! -L "$bootstrap" ] &&
+            [ "$(stat -c '%u:%a' "$bootstrap")" = "$(id -u):600" ] ||
+            fail "The bootstrap TOML must be a private regular file owned by emulebb-rust."
+        return
+    fi
+    [ ! -e "$profile/emulebb-rust-metadata.db" ] ||
+        fail "Restore the bootstrap TOML for this existing profile before starting."
+    api_key=$(od -An -N32 -tx1 /dev/urandom | tr -d '[:space:]')
+    [ "${#api_key}" -eq 64 ] || fail "Could not generate a private API key."
+    pending=$(mktemp "$profile/.bootstrap.XXXXXX")
+    trap 'rm -f "$pending"' EXIT
+    printf '[rest]\nbind_addr = "127.0.0.1:20017"\napi_key = "%s"\n' "$api_key" > "$pending"
+    ln "$pending" "$bootstrap" || fail "The bootstrap TOML changed concurrently."
+    rm -f "$pending"
+    trap - EXIT
+}
+
+start_daemon() {
+    # DSM also invokes start on install, upgrade and boot. Run only when a user
+    # explicitly selects Start from Package Center.
+    [ "${SYNOPKG_PKG_STATUS:-}" = START ] && [ -n "${SYNOPKG_USERNAME:-}" ] || return 0
+    create_private_state
+    if pid_is_owned; then return 0; fi
+    [ -f "$selection" ] && [ ! -L "$selection" ] || fail "Select a private data directory before using Start."
+    profile=$(cat "$selection")
+    private_path "$profile" && private_directory "$profile" ||
+        fail "The recorded data directory is unavailable or its permissions changed."
+    configure_bootstrap
+    nohup "$binary" --profile "$profile" </dev/null >/dev/null 2>&1 &
+    child=$!
+    for attempt in 1 2 3 4 5 6 7 8 9 10; do
+        if ticks=$(start_ticks "$child"); then
+            printf '%s %s\n' "$child" "$ticks" > "$pid_file"
+            return 0
+        fi
+        kill -0 "$child" 2>/dev/null || break
+        sleep 1
+    done
+    fail "The eMuleBB Rust daemon did not start. Check the private profile logs."
+}
+
+stop_daemon() {
+    private_directory "$state" && pid_is_owned || return 0
+    kill -TERM "$pid" || return 1
+    for attempt in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30; do
+        if ! pid_is_owned; then
+            rm -f "$pid_file"
+            return 0
+        fi
+        sleep 1
+    done
+    fail "Graceful shutdown is still pending. Keep the profile and retry Stop before changing the package."
+}
+
+[ "$(id -un)" = "$package" ] || fail "Use the DSM emulebb-rust package account."
+case "${1:-}" in
+    configure-storage) shift; configure_storage "$@" ;;
+    start) start_daemon ;;
+    stop) stop_daemon ;;
+    status)
+        if private_directory "$state" && pid_is_owned; then exit 0; fi
+        exit 3
+        ;;
+    *) fail "Unknown eMuleBB DSM package action." ;;
+esac

@@ -9,6 +9,7 @@ import json
 import os
 import platform
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import time
@@ -1405,8 +1406,12 @@ def invoke_rust_release_package(
         (report / "sources.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
 
 
+_LIBTEST_SUMMARY = re.compile(r"^test result: (?:ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored;")
+
+
 def invoke_rust_unit_tests(
-    layout: WorkspaceLayout, *, package: str | None = None, refresh_workspace_lock: bool = False,
+    layout: WorkspaceLayout, *, packages: tuple[str, ...] = (), library_only: bool = False,
+    refresh_workspace_lock: bool = False,
     features: tuple[str, ...] = (), test_filter: str | None = None, nocapture: bool = False,
     affected_since: str | None = None,
 ) -> None:
@@ -1415,7 +1420,7 @@ def invoke_rust_unit_tests(
     from .storage import remove_storage_tree
     from .workstreams import _safe_path
 
-    if affected_since is not None and (package is not None or refresh_workspace_lock):
+    if affected_since is not None and (packages or refresh_workspace_lock):
         raise ValueError("--affected-since cannot be combined with --package or --refresh-workspace-lock.")
     extra_args = []
     if features:
@@ -1427,6 +1432,13 @@ def invoke_rust_unit_tests(
         if test_filter is not None:
             # Keep the filter literal and outside Cargo/libtest option parsing.
             extra_args.extend(["--", test_filter])
+    matched_filter = False
+
+    def observe_test_summary(line: str) -> None:
+        nonlocal matched_filter
+        if summary := _LIBTEST_SUMMARY.match(line):
+            matched_filter |= any(int(count) for count in summary.groups())
+
     marker = None
     try:
         environment = dict(_workspace_env(layout))
@@ -1441,11 +1453,13 @@ def invoke_rust_unit_tests(
         environment.update(
             EMULEBB_RUST_TEST_SCRATCH=str(scratch), TEMP=str(scratch), TMP=str(scratch), TMPDIR=str(scratch),
         )
-        packages = (package,) if package else None
+        selected_packages = packages or None
         if affected_since is not None:
-            packages = affected_rust_packages(
+            selected_packages = affected_rust_packages(
                 layout.emulebb_rust_repo_root, affected_since, environment, features=features,
             )
+            if selected_packages == () and test_filter is not None:
+                raise RuntimeError(f"No affected Rust packages to run for test filter {test_filter!r}.")
         if refresh_workspace_lock:
             # WHY: explicit authoring may add workspace crates or registry
             # dependencies. Workspace-only resolution retains unrelated pins;
@@ -1456,16 +1470,23 @@ def invoke_rust_unit_tests(
                 cwd=layout.emulebb_rust_repo_root,
                 env=environment,
             )
-        if packages != ():
+        if selected_packages != ():
             args = ["cargo", "test", "--locked"]
-            args.extend([argument for name in packages for argument in ("-p", name)] if packages else ["--workspace"])
+            if library_only:
+                args.append("--lib")
+                print("Running library unit tests for developer feedback.", flush=True)
+            args.extend([argument for name in selected_packages for argument in ("-p", name)]
+                        if selected_packages else ["--workspace"])
             ensure_rust_source_cache(layout, prefetch=True)
             run_native(
                 [*args, *extra_args],
                 label="eMuleBB Rust tests",
                 cwd=layout.emulebb_rust_repo_root,
                 env=environment,
+                stdout_line=observe_test_summary if test_filter is not None else None,
             )
+            if test_filter is not None and not matched_filter:
+                raise RuntimeError(f"Rust test filter {test_filter!r} matched no tests.")
     except BaseException:
         if marker is not None:
             try:

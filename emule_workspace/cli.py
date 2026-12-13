@@ -699,7 +699,7 @@ def validate_rust_android_ci(*, abis: tuple[str, ...]) -> None:
 @main.command("package-rust-android-ci")
 @click.option("--abi", required=True, type=click.Choice(["arm64-v8a", "x86_64"]))
 @click.option("--release-version", required=True)
-@click.option("--channel", required=True, type=click.Choice(["nightly"]))
+@click.option("--channel", required=True, type=click.Choice(["nightly", "stable"]))
 @click.option("--expected-source-sha", required=True)
 def package_rust_android_ci(*, abi: str, release_version: str, channel: str, expected_source_sha: str) -> None:
     """Build source-bound native Android shell archives."""
@@ -718,7 +718,7 @@ def package_rust_android_ci(*, abi: str, release_version: str, channel: str, exp
 @main.command("package-rust-android")
 @click.option("--abi", required=True, type=click.Choice(["arm64-v8a", "x86_64"]))
 @click.option("--release-version", required=True)
-@click.option("--channel", required=True, type=click.Choice(["nightly"]))
+@click.option("--channel", required=True, type=click.Choice(["nightly", "stable"]))
 @click.option("--expected-source-sha", required=True)
 @_common_options
 def package_rust_android(*, abi: str, release_version: str, channel: str, expected_source_sha: str,
@@ -733,7 +733,7 @@ def package_rust_android(*, abi: str, release_version: str, channel: str, expect
 
 @main.command("package-rust-android-apk-ci")
 @click.option("--release-version", required=True)
-@click.option("--channel", required=True, type=click.Choice(["nightly"]))
+@click.option("--channel", required=True, type=click.Choice(["nightly", "stable"]))
 @click.option("--expected-source-sha", required=True)
 @click.option("--expected-cert-sha256", required=True)
 @click.option("--version-code", required=True, type=click.IntRange(1, 2_100_000_000))
@@ -752,7 +752,7 @@ def package_rust_android_apk_ci(*, release_version: str, channel: str,
         if github_output is not None:
             write_github_outputs(artifact, github_output, version=release_version, source_sha=expected_source_sha,
                                  signer_sha256=expected_cert_sha256, version_code=version_code,
-                                 universal_api28=universal_api28)
+                                 universal_api28=universal_api28, channel=channel)
         print(artifact)
     _locked("package-rust-android-apk-ci", package)(workspace_options=options, layout=layout)
 
@@ -766,7 +766,7 @@ def package_rust_android_debug_apk_ci(*, source_sha: str, github_output: Path, t
     from datetime import datetime, timezone
     from .android_apk import package_apk
     from .python_runtime import sha256
-    from .release import _emulebb_rust_workspace_version
+    from .release import _emulebb_rust_workspace_version, rust_nightly_version
 
     options, layout = _android_ci_layout()
 
@@ -774,7 +774,7 @@ def package_rust_android_debug_apk_ci(*, source_sha: str, github_output: Path, t
         selected = kwargs["layout"]
         day = datetime.now(timezone.utc).strftime("%Y%m%d")
         version = _emulebb_rust_workspace_version(selected.emulebb_rust_repo_root)
-        apk = package_apk(selected, release_version=f"{version}.nightly.{day}.g{source_sha[:8]}",
+        apk = package_apk(selected, release_version=rust_nightly_version(version, day, source_sha[:8]),
                           channel="nightly", expected_source_sha=source_sha,
                           version_code=int(day), debug=True, debug_abi=None if tv_development else "x86_64",
                           tv_development=tv_development)
@@ -828,6 +828,7 @@ def _apk_evidence_options(function):
     ):
         function = click.option(name, required=True, **options)(function)
     function = click.option("--universal-api28", is_flag=True)(function)
+    function = click.option("--channel", type=click.Choice(["nightly", "stable"]), default="nightly", show_default=True)(function)
     return click.option("--github-output", type=click.Path(path_type=Path, dir_okay=False))(function)
 
 
@@ -836,7 +837,7 @@ def _apk_evidence_arguments(values):
         "manifest_sha256": values["apk_manifest_sha256"], "source_sha": values["apk_source_sha"],
         "signer_sha256": values["expected_cert_sha256"], "version_code": values["apk_version_code"],
         "version": values["release_version"], "build_ref": values["apk_build_ref"], "harness_ref": values["apk_harness_ref"],
-        "universal_api28": values["universal_api28"]}
+        "universal_api28": values["universal_api28"], "channel": values["channel"]}
 
 
 def _apk_evidence_layout():
@@ -862,6 +863,7 @@ def _apk_evidence_output(path, destination, name):
 @click.option("--peer-artifacts", type=click.Path(path_type=Path, exists=True, file_okay=False))
 @click.option("--peer-build-ref")
 @click.option("--soak-seconds", default=0, show_default=True, type=click.IntRange(0, 7 * 86400))
+@click.option("--profile-upgrade", is_flag=True, help="Exercise a signed upgrade from the published schema-147 APK.")
 @_apk_evidence_options
 def qualify_rust_android_apk_ci(**values) -> None:
     """Qualify one exact signed APK on one pinned API through the existing guest owner."""
@@ -869,7 +871,8 @@ def qualify_rust_android_apk_ci(**values) -> None:
     options, layout = _apk_evidence_layout()
     def probe(**kwargs):
         report = qualify(kwargs["layout"], **_apk_evidence_arguments(values), image=values["image"],
-            peer_artifacts=values["peer_artifacts"], peer_build_ref=values["peer_build_ref"], soak_seconds=values["soak_seconds"])
+            peer_artifacts=values["peer_artifacts"], peer_build_ref=values["peer_build_ref"],
+            soak_seconds=values["soak_seconds"], profile_upgrade=values["profile_upgrade"])
         _apk_evidence_output(report, values["github_output"], "qualification_path")
     _locked("qualify-rust-android-apk-ci", probe)(workspace_options=options, layout=layout)
 
@@ -902,7 +905,7 @@ def qualify_rust_android_apk_local(*, workspace_options: WorkspaceOptions, layou
 @click.option("--producer-run-id", required=True)
 @click.option("--producer-source-sha", required=True)
 @click.option("--apk-manifest-sha256", required=True)
-@click.option("--image", required=True, type=click.Choice((*APK_IMAGES, "apk36-recovery")))
+@click.option("--image", required=True, type=click.Choice((*APK_IMAGES, "apk36-recovery", "apk34-rollback-preflight")))
 @click.option("--expected-cert-sha256", required=True)
 @click.option("--diagnostic-build-ref", required=True)
 @click.option("--diagnostic-harness-ref", required=True)
@@ -925,7 +928,7 @@ def diagnose_rust_android_apk_ci(**values) -> None:
 @click.option("--release-dir", required=True, type=click.Path(path_type=Path, file_okay=False))
 @_apk_evidence_options
 def assemble_rust_android_apk_evidence_ci(**values) -> None:
-    """Bind all four API receipts into the single canonical public APK proof."""
+    """Bind the selected API receipts into the single canonical public APK proof."""
     from .android_apk_qualification import assemble
     options, layout = _apk_evidence_layout()
     def combine(**kwargs):
@@ -941,15 +944,16 @@ def assemble_rust_android_apk_evidence_ci(**values) -> None:
 @click.option("--release-version", required=True)
 @click.option("--expected-source-sha", required=True)
 @click.option("--peer-build-ref", required=True)
+@click.option("--channel", type=click.Choice(["nightly", "stable"]), default="nightly", show_default=True)
 @_common_options
 def prepare_rust_android_apk_peer(*, abi: str, peer_artifacts: Path, release_version: str,
-        expected_source_sha: str, peer_build_ref: str, workspace_options, layout) -> None:
+        expected_source_sha: str, peer_build_ref: str, channel: str, workspace_options, layout) -> None:
     """Inspect and flatten a canonical same-source native archive without compiling."""
     from .android_apk_qualification import prepare_peer
     from .release import _sha256
     def prepare(**kwargs):
         directory = prepare_peer(kwargs["layout"], artifacts=peer_artifacts, abi=abi, version=release_version,
-            source_sha=expected_source_sha, peer_build_ref=peer_build_ref)
+            source_sha=expected_source_sha, peer_build_ref=peer_build_ref, channel=channel)
         print(json.dumps({"peer_payload": str(directory), "peer_manifest_sha256": _sha256(directory / "manifest.json")}))
     _locked("prepare-rust-android-apk-peer", prepare)(workspace_options=workspace_options, layout=layout)
 
@@ -1155,6 +1159,7 @@ def provision_rust_android_signing(*, workspace_options, layout) -> None:
 
 @main.command("package-rust-android-apk")
 @click.option("--release-version", required=True)
+@click.option("--channel", type=click.Choice(["nightly", "stable"]), default="nightly", show_default=True)
 @click.option("--expected-source-sha", required=True)
 @click.option("--expected-cert-sha256", help="Trusted public release certificate SHA-256; required for production.")
 @click.option("--version-code", required=True, type=click.IntRange(1, 2_100_000_000))
@@ -1170,7 +1175,7 @@ def provision_rust_android_signing(*, workspace_options, layout) -> None:
 @click.option("--lint-only", is_flag=True, help="Compile and lint the staged app; no native build, APK or runtime proof.")
 @click.option("--reproducibility-input", is_flag=True, help="Retain an unsigned release APK for independent comparison.")
 @_common_options
-def package_rust_android_apk(*, release_version: str, expected_source_sha: str,
+def package_rust_android_apk(*, release_version: str, expected_source_sha: str, channel: str,
                             expected_cert_sha256: str | None, version_code: int, debug: bool, retained_signing: bool,
                             author_gradle_verification: bool, kotlin_only: bool, lint_only: bool,
                             debug_abi: str | None, tv_development: bool, universal_api28: bool,
@@ -1179,7 +1184,7 @@ def package_rust_android_apk(*, release_version: str, expected_source_sha: str,
     """Build the universal APK through the selected registered source set."""
     from .android_apk import package_apk
     def package(**kwargs):
-        print(package_apk(kwargs["layout"], release_version=release_version, channel="nightly",
+        print(package_apk(kwargs["layout"], release_version=release_version, channel=channel,
               expected_source_sha=expected_source_sha, version_code=version_code, debug=debug,
               retained_signing=retained_signing, author_gradle_verification=author_gradle_verification,
               kotlin_only=kotlin_only, lint_only=lint_only, expected_cert_sha256=expected_cert_sha256,
@@ -1222,9 +1227,11 @@ def smoke_rust_android_debug_apk(*, workspace_options, layout, min_sdk: int, uni
 @click.option("--avd", help="Select a provisioned AVD from the isolated emulator home.")
 @click.option("--image", type=click.Choice(["min", "apk37", "x86-28"]), default="apk37")
 @click.option("--universal-tv", is_flag=True)
+@click.option("--schema-149-upgrade", is_flag=True, help="Exercise an upgrade on the owned Android 9 debug guest.")
 @_common_options
 def test_rust_android_debug_apk(*, workspace_options, layout, manifest: Path, sdk_root: Path | None,
-                               user_home: Path | None, avd: str | None, image: str, universal_tv: bool) -> None:
+                               user_home: Path | None, avd: str | None, image: str, universal_tv: bool,
+                               schema_149_upgrade: bool) -> None:
     """Boot a local Windows emulator and test a retained debug APK."""
     from uuid import uuid4
     from .android_debug_smoke import boot_and_smoke
@@ -1237,7 +1244,8 @@ def test_rust_android_debug_apk(*, workspace_options, layout, manifest: Path, sd
         report = output / "reports/android-debug-apk-smoke" / uuid4().hex / "smoke.json"
         print(boot_and_smoke(selected.tests_repo_root, output=output, sdk=sdk, user_home=emulator_home,
                              avd_home=emulator_home / "avd", manifest=manifest.absolute(), report=report,
-                             image=image, universal_tv=universal_tv, avd=avd))
+                             image=image, universal_tv=universal_tv, avd=avd,
+                             schema_149_upgrade=schema_149_upgrade))
 
     _locked("test-rust-android-debug-apk", smoke)(workspace_options=workspace_options, layout=layout)
 
@@ -2410,7 +2418,7 @@ def test_rust_windows_vpn(*, inputs: Path, transition_timeout: float, workspace_
 @click.option("--linux-install", type=click.Choice(["deb", "rpm"]), default=None)
 @click.option("--verify-profile-ownership", is_flag=True)
 @click.option("--render-webui", is_flag=True)
-@click.option("--expected-channel", type=click.Choice(["development", "candidate", "beta", "nightly"]), default=None)
+@click.option("--expected-channel", type=click.Choice(["development", "candidate", "beta", "nightly", "stable"]), default=None)
 @click.option("--capture-public-webui", is_flag=True, help="Capture neutral Search/About from this fresh strict package proof.")
 def test_rust_release_package(*, release_dir, release_version, target_os, linux_libc, linux_install,
                               verify_profile_ownership, render_webui, expected_channel, capture_public_webui,
@@ -2427,26 +2435,28 @@ def test_rust_release_package(*, release_dir, release_version, target_os, linux_
 
 @test.command("rust-unit")
 @_common_options
-@click.option("--package", default=None, help="Limit to one Rust workspace package.")
+@click.option("--package", "packages", multiple=True,
+              help="Limit to selected Rust workspace packages. Repeat to test them together.")
+@click.option("--lib", "library_only", is_flag=True, help="Run only library unit tests for fast developer feedback.")
 @click.option("--affected-since", metavar="REF",
               help="Partial developer feedback for Rust packages affected since this Git ref.")
 @click.option("--features", multiple=True, help="Enable Cargo features in this test run. Repeat as needed.")
 @click.option("--filter", "test_filter", default=None,
-              help="Substring filter for diagnostic runs; omit for full validation.")
+              help="Substring filter for diagnostic runs. Fails if no test matches.")
 @click.option("--nocapture", is_flag=True, help="Show Rust test output during diagnostics.")
 @click.option("--refresh-workspace-lock", is_flag=True,
               help="Authoring only: resolve workspace lock changes, including new dependencies, before locked tests.")
-def test_rust_unit(*, package: str | None, affected_since: str | None, refresh_workspace_lock: bool,
+def test_rust_unit(*, packages: tuple[str, ...], library_only: bool, affected_since: str | None, refresh_workspace_lock: bool,
                    features: tuple[str, ...], test_filter: str | None, nocapture: bool,
                    workspace_options: WorkspaceOptions, layout) -> None:
     """Run Rust tests through workspace orchestration."""
 
-    if affected_since is not None and (package is not None or refresh_workspace_lock):
+    if affected_since is not None and (packages or refresh_workspace_lock):
         raise click.UsageError("--affected-since cannot be combined with --package or --refresh-workspace-lock.")
     _locked(
         "test rust-unit",
         lambda **kwargs: invoke_rust_unit_tests(
-            kwargs["layout"], package=package, refresh_workspace_lock=refresh_workspace_lock,
+            kwargs["layout"], packages=packages, library_only=library_only, refresh_workspace_lock=refresh_workspace_lock,
             features=features, test_filter=test_filter, nocapture=nocapture, affected_since=affected_since,
         ),
     )(workspace_options=workspace_options, layout=layout)
@@ -2923,14 +2933,17 @@ def smoke_emulebb_rust_linux(*, archive: Path, libc: str, architecture: str, exp
 @main.command("preflight-rust-linux-port")
 @_common_options
 @click.option("--target", type=click.Choice(tuple(GNU_LINUX_PORTS)), required=True)
+@click.option("--check-dependencies", is_flag=True, help="Verify the locked host and target Cargo inputs offline.")
 @click.option("--build-dependencies", is_flag=True, help="Also compile and link SQLite, TLS and NAT dependencies.")
-def preflight_rust_linux_port(*, target: str, build_dependencies: bool, workspace_options: WorkspaceOptions, layout) -> None:
+def preflight_rust_linux_port(*, target: str, check_dependencies: bool, build_dependencies: bool,
+                             workspace_options: WorkspaceOptions, layout) -> None:
     """Probe the exact Rust target and Debian cross-linker without producing a release package."""
     from .linux_port_preflight import preflight_linux_port
 
     try:
         path = _locked("preflight Rust Linux port", lambda **kwargs: preflight_linux_port(
-            kwargs["layout"], target=target, build_dependencies=build_dependencies,
+            kwargs["layout"], target=target, check_dependencies=check_dependencies,
+            build_dependencies=build_dependencies,
         ))(workspace_options=workspace_options, layout=layout)
         click.echo(path)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
@@ -2957,15 +2970,23 @@ def package_rust_linux_port(*, target: str, release_version: str, expected_sourc
 
 
 def _portable_port_ci_layout(version: str, source: str) -> tuple[WorkspaceOptions, WorkspaceLayout]:
-    """Resolve the explicit checkouts used by an isolated Nightly producer."""
-    from .release import _emulebb_rust_artifact_origin
+    """Resolve the explicit checkouts used by an isolated release producer."""
+    from .release import STABLE_VERSION_PATTERN, _emulebb_rust_artifact_origin, matches_rust_nightly
 
     origin = _emulebb_rust_artifact_origin()
-    if origin["origin"] != "github-actions" or os.environ.get("RELEASE_CHANNEL") != "nightly":
-        raise RuntimeError("Portable port CI packaging requires a GitHub Actions Nightly")
-    match = re.fullmatch(r".+\.nightly\.\d{8}\.g([0-9a-f]{7,40})", version)
-    if match is None or re.fullmatch(r"[0-9a-f]{40}", source) is None or not source.startswith(match[1]):
-        raise RuntimeError("Portable port CI packaging requires a Nightly version bound to the exact Rust source")
+    channel = os.environ.get("RELEASE_CHANNEL")
+    stable = channel == "stable"
+    if origin["origin"] != "github-actions" or (channel != "nightly" and not stable):
+        raise RuntimeError("Portable port CI packaging requires a GitHub Actions Nightly or supported Stable run")
+    if re.fullmatch(r"[0-9a-f]{40}", source) is None:
+        raise RuntimeError("Portable port CI packaging requires the exact Rust source revision")
+    if stable:
+        workflow = origin["workflow"]
+        if (STABLE_VERSION_PATTERN.fullmatch(version) is None or workflow["repository"] != "emulebb/emulebb-rust"
+                or workflow["workflowSha"] != source):
+            raise RuntimeError("Portable Stable packaging requires a numbered version and the exact Rust release workflow")
+    elif not matches_rust_nightly(version, source=source):
+        raise RuntimeError("Portable Nightly packaging requires a version bound to the exact Rust source")
     workspace, output = resolve_required_workspace_roots()
     keys = ("EMULEBB_RUST_REPO", "EMULEBB_TOOLING_REPO", "MINIUPNP_ROOT", "PCPNATPMP_ROOT")
     missing = [key for key in keys if not os.environ.get(key)]
@@ -3040,6 +3061,71 @@ def package_rust_freebsd_port_ci(*, architecture: str, release_version: str, exp
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         raise click.ClickException(str(error)) from error
     click.echo(path)
+
+
+def _freebsd_native_input_options(function: F) -> F:
+    options = [
+        click.option("--architecture", type=click.Choice(tuple(FREEBSD_PORTS)), required=True),
+        click.option("--release-version", "version", required=True),
+        click.option("--channel", type=click.Choice(("development", "nightly", "stable")), required=True),
+        click.option("--expected-source-sha", required=True),
+        click.option("--archive", type=click.Path(path_type=Path, dir_okay=False, exists=True), required=True),
+        click.option("--archive-manifest-sha256", "expected_manifest_sha256", required=True),
+    ]
+    for option in reversed(options):
+        function = option(function)
+    return function
+
+
+def _run_freebsd_native_operation(name: str, operation: Callable[..., Path], **arguments: Any) -> None:
+    try:
+        root, output = resolve_required_workspace_roots()
+        options = WorkspaceOptions(workspace_root=root, output_root=output, workspace_name="ci")
+        layout = replace(build_ci_layout(output_root=output), emule_workspace_root=root)
+        path = _locked(name, lambda **_: operation(output_root=output, **arguments))(
+            workspace_options=options, layout=layout,
+        )
+    except (OSError, ValueError, RuntimeError) as error:
+        raise click.ClickException(str(error)) from error
+    click.echo(path)
+
+
+@main.command("package-rust-freebsd-native")
+@_freebsd_native_input_options
+@click.option("--pkg-tool", type=click.Path(path_type=Path, dir_okay=False, exists=True), required=True)
+@click.option("--pkg-tool-sha256", required=True)
+@click.option("--artifact-dir", "destination", type=click.Path(path_type=Path, file_okay=False), required=True)
+def package_rust_freebsd_native(*, pkg_tool: Path, pkg_tool_sha256: str, **arguments: Any) -> None:
+    """Convert an exact portable archive into a native FreeBSD package on the matching guest."""
+    from .freebsd_native import build_freebsd_native
+
+    _run_freebsd_native_operation("package Rust FreeBSD native", build_freebsd_native,
+                                  pkg=pkg_tool, pkg_sha256=pkg_tool_sha256, **arguments)
+
+
+@main.command("stage-rust-freebsd-native")
+@_freebsd_native_input_options
+@click.option("--stage-dir", "destination", type=click.Path(path_type=Path, file_okay=False), required=True)
+def stage_rust_freebsd_native(**arguments: Any) -> None:
+    """Stage verified package files and metadata for pkg create on FreeBSD."""
+    from .freebsd_native import stage_freebsd_native
+
+    _run_freebsd_native_operation("stage Rust FreeBSD native", stage_freebsd_native, **arguments)
+
+
+@main.command("admit-rust-freebsd-native")
+@click.option("--stage-manifest", type=click.Path(path_type=Path, dir_okay=False, exists=True), required=True)
+@click.option("--stage-sha256", "expected_stage_sha256", required=True)
+@click.option("--package", type=click.Path(path_type=Path, dir_okay=False, exists=True), required=True)
+@click.option("--guest-receipt", type=click.Path(path_type=Path, dir_okay=False, exists=True), required=True)
+@click.option("--guest-receipt-sha256", "expected_receipt_sha256", required=True)
+@click.option("--pkg-tool-sha256", "expected_pkg_tool_sha256", required=True)
+@click.option("--artifact-dir", "destination", type=click.Path(path_type=Path, file_okay=False), required=True)
+def admit_rust_freebsd_native(**arguments: Any) -> None:
+    """Verify the guest-built pkg bytes and bind them to the original host stage."""
+    from .freebsd_native import admit_freebsd_native
+
+    _run_freebsd_native_operation("admit Rust FreeBSD native", admit_freebsd_native, **arguments)
 
 
 @main.command("package-emulebb-rust-linux")
@@ -3434,12 +3520,41 @@ def package_emulebb_rust_prepared_ci(image, release_version, platform):
         raise click.ClickException(str(error)) from error
 
 
+@main.command("package-rust-native-nas-ci")
+@click.option("--architecture", type=click.Choice(("x64", "arm64")), required=True)
+@click.option("--release-version", required=True)
+@click.option("--package-revision", type=click.IntRange(1), required=True)
+@click.option("--expected-source-sha", required=True)
+@click.option("--archive", type=click.Path(path_type=Path, dir_okay=False, exists=True), required=True)
+@click.option("--archive-manifest-sha256", required=True)
+@click.option("--rust-repo", type=click.Path(path_type=Path, file_okay=False, exists=True), required=True)
+@click.option("--qdk-repo", type=click.Path(path_type=Path, file_okay=False, exists=True), required=True)
+@click.option("--artifact-dir", type=click.Path(path_type=Path, file_okay=False), required=True)
+def package_rust_native_nas_ci(*, architecture: str, release_version: str, package_revision: int,
+                              expected_source_sha: str, archive: Path, archive_manifest_sha256: str,
+                              rust_repo: Path, qdk_repo: Path, artifact_dir: Path) -> None:
+    """Produce both native NAS packages and static receipts for one exact archive."""
+    from .native_nas_candidate import package_native_nas_assets
+
+    try:
+        _, output = resolve_required_workspace_roots()
+        path = package_native_nas_assets(
+            archive=archive, manifest_sha256=archive_manifest_sha256, version=release_version,
+            architecture=architecture, source_sha=expected_source_sha, rust_repo=rust_repo,
+            qdk_repo=qdk_repo, package_revision=package_revision, output_root=output, destination=artifact_dir,
+        )
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+        raise click.ClickException(str(error)) from error
+    click.echo(path)
+
+
 @main.command("assemble-emulebb-rust-release-ci")
 @click.option("--release-version", required=True)
 @click.option("--assets-dir", type=click.Path(path_type=Path), required=True)
 @click.option("--platform-profile", type=click.Choice(["full", "windows-linux"]), default="full", show_default=True)
+@click.option("--channel", type=click.Choice(["beta", "candidate", "nightly", "stable"]))
 def assemble_emulebb_rust_release_ci(*, release_version: str, assets_dir: Path,
-                                    platform_profile: str) -> None:
+                                    platform_profile: str, channel: str | None) -> None:
     """Verify native/musl packages and checksum all assembled public evidence."""
 
     output_root_value = os.environ.get(WORKSPACE_OUTPUT_ROOT_ENV, "").strip()
@@ -3451,7 +3566,7 @@ def assemble_emulebb_rust_release_ci(*, release_version: str, assets_dir: Path,
         raise click.ClickException("Rust release assets must be under the inherited output root.")
     try:
         sums = assemble_emulebb_rust_release_assets(assets_dir, release_version,
-                                                   platform_profile=platform_profile)
+                                                   platform_profile=platform_profile, channel=channel)
     except Exception as exc:
         raise click.ClickException(str(exc)) from exc
     print(f"Rust release checksums: {sums}")
@@ -3635,6 +3750,7 @@ def verify_rust_windows_x86_package(*, release_dir: Path, smoke_report: Path, re
 
 
 @main.command("stage-rust-windows-x86-distribution-ci")
+@click.option("--channel", type=click.Choice(["nightly", "stable"]), default="nightly")
 @click.option("--base-release-dir", required=True, type=click.Path(path_type=Path, exists=True, file_okay=False))
 @click.option("--base-manifest-sha256", required=True)
 @click.option("--package-dir", required=True, type=click.Path(path_type=Path, exists=True, file_okay=False))
@@ -3645,7 +3761,8 @@ def verify_rust_windows_x86_package(*, release_dir: Path, smoke_report: Path, re
 @click.option("--validator-build-sha", required=True)
 def stage_rust_windows_x86_distribution_ci(*, base_release_dir: Path, base_manifest_sha256: str,
                                            package_dir: Path, smoke_report: Path, qualified_dir: Path,
-                                           release_version: str, source_sha: str, validator_build_sha: str) -> None:
+                                           release_version: str, source_sha: str, validator_build_sha: str,
+                                           channel: str) -> None:
     """Qualify the current Actions run's Windows x86 package with a native guest receipt."""
     from .release import _emulebb_rust_artifact_origin
     from .release_candidate import DISTRIBUTION_ARTIFACT_PREFIX, write_qualified_windows_x86
@@ -3653,11 +3770,12 @@ def stage_rust_windows_x86_distribution_ci(*, base_release_dir: Path, base_manif
     try:
         origin = _emulebb_rust_artifact_origin()
         if origin["origin"] != "github-actions":
-            raise RuntimeError("Windows x86 Nightly staging requires the current GitHub Actions run")
+            raise RuntimeError("Windows x86 release staging requires the current GitHub Actions run")
         path = write_qualified_windows_x86(
             qualified_dir / (DISTRIBUTION_ARTIFACT_PREFIX + "windows-x86"),
             base_release_dir, package_dir, smoke_report, version=release_version, source=source_sha,
             digest=base_manifest_sha256, workflow=origin["workflow"], validator_build_sha=validator_build_sha,
+            channel=channel,
         )
     except (OSError, ValueError, RuntimeError) as error:
         raise click.ClickException(str(error)) from error
@@ -3665,6 +3783,7 @@ def stage_rust_windows_x86_distribution_ci(*, base_release_dir: Path, base_manif
 
 
 @main.command("stage-rust-gnu-port-distribution-ci")
+@click.option("--channel", type=click.Choice(["nightly", "stable"]), default="nightly")
 @click.option("--lane", required=True, type=click.Choice(["gnu-s390x", "gnu-loong64"]))
 @click.option("--base-release-dir", required=True, type=click.Path(path_type=Path, exists=True, file_okay=False))
 @click.option("--base-manifest-sha256", required=True)
@@ -3678,8 +3797,8 @@ def stage_rust_windows_x86_distribution_ci(*, base_release_dir: Path, base_manif
 def stage_rust_gnu_port_distribution_ci(*, lane: str, base_release_dir: Path, base_manifest_sha256: str,
                                         package_dir: Path, guest_verification: Path, guest_verification_sha256: str,
                                         qualified_dir: Path, release_version: str, source_sha: str,
-                                        validator_build_sha: str) -> None:
-    """Stage a GNU Nightly port from a same-run independent guest verifier."""
+                                        validator_build_sha: str, channel: str) -> None:
+    """Stage a GNU release port from a same-run independent guest verifier."""
     from .release import _emulebb_rust_artifact_origin
     from .release_candidate import DISTRIBUTION_ARTIFACT_PREFIX, write_qualified_gnu_port
 
@@ -3691,7 +3810,7 @@ def stage_rust_gnu_port_distribution_ci(*, lane: str, base_release_dir: Path, ba
             qualified_dir / (DISTRIBUTION_ARTIFACT_PREFIX + lane),
             base_release_dir, package_dir, guest_verification, lane=lane, proof_sha256=guest_verification_sha256,
             version=release_version, source=source_sha, digest=base_manifest_sha256, workflow=origin["workflow"],
-            validator_build_sha=validator_build_sha,
+            validator_build_sha=validator_build_sha, channel=channel,
         )
     except (OSError, ValueError, RuntimeError) as error:
         raise click.ClickException(str(error)) from error
@@ -3784,8 +3903,9 @@ def package_emulebb_rust_image_ci(
 @click.option("--architecture", type=click.Choice(["amd64", "arm64"]), required=True)
 @click.option("--security-dir", type=click.Path(path_type=Path), required=True)
 @click.option("--control-rust-repo", type=click.Path(path_type=Path, exists=True, file_okay=False), required=True)
+@click.option("--expected-channel", type=click.Choice(["development", "candidate", "beta", "nightly", "stable"]))
 def validate_emulebb_rust_image_ci(*, archive: Path, image: str, architecture: str,
-                                  security_dir: Path, control_rust_repo: Path) -> None:
+                                  security_dir: Path, control_rust_repo: Path, expected_channel: str | None) -> None:
     """Run fresh image proof on the requested native GitHub Linux runner."""
     from .image_security import validate_image_ci
 
@@ -3798,7 +3918,8 @@ def validate_emulebb_rust_image_ci(*, archive: Path, image: str, architecture: s
                      tests_repo_root=Path(os.environ["EMULEBB_BUILD_TESTS_REPO"]).resolve())
     try:
         evidence = validate_image_ci(layout, archive=archive, image=image, architecture=architecture,
-                                     security_dir=security_dir, control_rust_root=control_rust_repo.resolve())
+                                     security_dir=security_dir, control_rust_root=control_rust_repo.resolve(),
+                                     expected_channel=expected_channel)
     except Exception as error:
         raise click.ClickException(str(error)) from error
     print(f"Native GitHub image validation passed: {evidence}")

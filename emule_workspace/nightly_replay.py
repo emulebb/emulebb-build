@@ -274,6 +274,8 @@ def _linux_image_output(directory: Path, stem: str) -> None:
 
 def _replay(run: dict, workspace: Path, scratch: Path, source_root: Path, rust: Path,
             release_workflow: dict, variants: tuple[str, ...], apk_images: tuple[str, ...], report: dict) -> dict:
+    from .release import RUST_NIGHTLY_VERSION_PATTERN
+
     release = scratch / "release"
     archives = scratch / "archives"
     source_sha = run["head_sha"]
@@ -287,7 +289,8 @@ def _replay(run: dict, workspace: Path, scratch: Path, source_root: Path, rust: 
     if len(notes) != 1:
         raise RuntimeError("Replay requires one preflighted release notes document")
     version = notes[0].name.removeprefix("RELEASE-").removesuffix("-NOTES.md")
-    if not re.fullmatch(rf"[0-9]+\.[0-9]+\.[0-9]+[0-9a-z.-]*\.nightly\.[0-9]{{8}}\.g{source_sha[:8]}", version):
+    nightly = RUST_NIGHTLY_VERSION_PATTERN.fullmatch(version)
+    if nightly is None or nightly["source"] != source_sha[:8]:
         raise RuntimeError("Retained release version does not bind the exact nightly commit")
     stem = f"emulebb-rust-v{version}"
     apk = release / f"{stem}-android-universal.apk.manifest.json"

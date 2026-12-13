@@ -2,8 +2,13 @@ name: Rust distribution candidates
 on:
   workflow_dispatch:
     inputs:
+      gnu_port_preflight:
+        description: Verify one port's media and host tools without packaging or booting a guest
+        type: choice
+        options: [none, ibm-z, loongarch64]
+        default: none
       release_version:
-        description: Exact release version for package diagnostics and qualification, unused by the LoongArch install
+        description: Exact release version for package diagnostics and qualification, unused by readiness and the LoongArch install
         required: true
         type: string
       nas_image:
@@ -26,6 +31,25 @@ on:
         description: Exact Rust Phase 3 revision for an unpublished IBM Z diagnostic build and guest replay
         required: false
         type: string
+      freebsd_arm64_source_sha:
+        description: Exact Rust revision for a native BSD application build
+        type: string
+      freebsd_arm64_harness_sha:
+        description: Exact Build Tests revision for the native FreeBSD or NetBSD diagnostic
+        type: string
+      freebsd_arm64_prepare_only:
+        description: Verify the exact FreeBSD package stage and guest media before booting a guest
+        type: boolean
+        default: false
+      freebsd_diagnostic_architecture:
+        description: Native BSD package, compiler and upgrade diagnostics
+        type: choice
+        options: [arm64, x64, x64-upgrade, x64-upgrade-rebuild, netbsd-x64, netbsd-arm64, dragonfly-x64,
+          bsd-openbsd-upgrade, bsd-netbsd-upgrade, bsd-dragonfly-upgrade, bsd-dragonfly-baseline]
+        default: arm64
+      openbsd_harness_sha:
+        description: OpenBSD Harness SHA, arm64:<SHA>, or arm64-probe:<SHA> / arm64-probe-4:<SHA> for a 30-minute Cargo diagnostic
+        type: string
       loongarch_iso_sha256:
         description: Run only the LoongArch Debian installer for this independently selected ISO SHA-256
         type: string
@@ -37,6 +61,15 @@ on:
         type: string
       loongarch_source_sha:
         description: Also replay the exact GNU package from this Rust commit after the LoongArch install
+        type: string
+      loongarch_media_run_id:
+        description: Optional Builder LoongArch media intake run ID for readiness
+        type: string
+      loongarch_media_artifact_id:
+        description: Optional Builder LoongArch media intake artifact ID for readiness
+        type: string
+      loongarch_media_artifact_digest:
+        description: Optional retained LoongArch intake artifact ZIP SHA-256 for readiness
         type: string
       chocolatey_only:
         description: Qualify one Chocolatey candidate on native Windows x64 and ARM64
@@ -66,9 +99,138 @@ permissions:
   actions: read
   contents: read
 jobs:
+  # WHY: these diagnostics execute selected checkouts. Exclude the default
+  # branch cache scope at job admission, before any runner or checkout starts.
+  openbsd-install:
+    if: github.ref_type == 'branch' && github.ref != 'refs/heads/main' &&
+      github.ref_name != github.event.repository.default_branch &&
+      inputs.openbsd_harness_sha != '' && inputs.gnu_port_preflight == 'none' &&
+      inputs.freebsd_arm64_harness_sha == '' &&
+      !inputs.freebsd_arm64_prepare_only && inputs.freebsd_diagnostic_architecture == 'arm64'
+    uses: ./.github/workflows/rust-openbsd-install.yml
+    with:
+      harness_sha: ${{ inputs.openbsd_harness_sha }}
+      compile_probe: ${{ startsWith(inputs.openbsd_harness_sha, 'arm64-probe:') || startsWith(inputs.openbsd_harness_sha, 'arm64-probe-4:') }}
+      architecture: ${{ (startsWith(inputs.openbsd_harness_sha, 'arm64:') || startsWith(inputs.openbsd_harness_sha, 'arm64-probe:') || startsWith(inputs.openbsd_harness_sha, 'arm64-probe-4:')) && 'arm64' || 'x64' }}
+      source_sha: ${{ inputs.freebsd_arm64_source_sha }}
+      release_version: ${{ inputs.release_version }}
+
+  netbsd-toolchain:
+    if: github.ref_type == 'branch' && github.ref != 'refs/heads/main' &&
+      github.ref_name != github.event.repository.default_branch &&
+      startsWith(inputs.freebsd_diagnostic_architecture, 'netbsd-') && inputs.openbsd_harness_sha == '' &&
+      inputs.gnu_port_preflight == 'none' && !inputs.freebsd_arm64_prepare_only
+    uses: ./.github/workflows/rust-netbsd-toolchain.yml
+    with:
+      harness_sha: ${{ inputs.freebsd_arm64_harness_sha }}
+      architecture: ${{ inputs.freebsd_diagnostic_architecture == 'netbsd-arm64' && 'arm64' || 'x64' }}
+      source_sha: ${{ inputs.freebsd_arm64_source_sha }}
+      release_version: ${{ inputs.release_version }}
+
+  dragonfly-toolchain:
+    if: github.ref_type == 'branch' && github.ref != 'refs/heads/main' &&
+      github.ref_name != github.event.repository.default_branch &&
+      inputs.freebsd_diagnostic_architecture == 'dragonfly-x64' && inputs.openbsd_harness_sha == '' &&
+      inputs.gnu_port_preflight == 'none' && !inputs.freebsd_arm64_prepare_only
+    uses: ./.github/workflows/rust-dragonfly-toolchain.yml
+    with:
+      harness_sha: ${{ inputs.freebsd_arm64_harness_sha }}
+      source_sha: ${{ inputs.freebsd_arm64_source_sha }}
+      release_version: ${{ inputs.release_version }}
+
+  bsd-native-upgrade:
+    if: github.ref_type == 'branch' && github.ref != 'refs/heads/main' &&
+      github.ref_name != github.event.repository.default_branch &&
+      startsWith(inputs.freebsd_diagnostic_architecture, 'bsd-') && inputs.openbsd_harness_sha == '' &&
+      inputs.gnu_port_preflight == 'none' && !inputs.freebsd_arm64_prepare_only &&
+      inputs.freebsd_arm64_source_sha != '' && inputs.freebsd_arm64_harness_sha != ''
+    uses: ./.github/workflows/rust-bsd-upgrade-diagnostic.yml
+    with:
+      family: ${{ startsWith(inputs.freebsd_diagnostic_architecture, 'bsd-openbsd-') && 'openbsd' ||
+        startsWith(inputs.freebsd_diagnostic_architecture, 'bsd-netbsd-') && 'netbsd' || 'dragonfly' }}
+      source_sha: ${{ inputs.freebsd_arm64_source_sha }}
+      harness_sha: ${{ inputs.freebsd_arm64_harness_sha }}
+      release_version: ${{ inputs.release_version }}
+      baseline_only: ${{ inputs.freebsd_diagnostic_architecture == 'bsd-dragonfly-baseline' }}
+
+  freebsd-upgrade-baseline:
+    if: github.ref_type == 'branch' && github.ref != 'refs/heads/main' &&
+      github.ref_name != github.event.repository.default_branch &&
+      inputs.openbsd_harness_sha == '' && inputs.freebsd_diagnostic_architecture == 'x64-upgrade-rebuild'
+    uses: ./.github/workflows/rust-freebsd-arm64-diagnostic.yml
+    with:
+      architecture: x64
+      source_sha: 808e0c0191e73ca32bcb9abedbdd37c747152968
+      harness_sha: ${{ inputs.freebsd_arm64_harness_sha }}
+      release_version: 0.1.0-beta.2.nightly.20261210.g808e0c01
+      baseline_build: true
+      prepare_only: false
+      exclusive: ${{ !inputs.freebsd_arm64_prepare_only && inputs.freebsd_arm64_source_sha != '' && inputs.gnu_port_preflight == 'none' &&
+        inputs.ibm_z_source_sha == '' && inputs.arch_arm_source_sha == '' && !inputs.arch_arm_only &&
+        inputs.nas_image == '' && !inputs.nas_only && inputs.loongarch_iso_sha256 == '' &&
+        inputs.loongarch_checksums_sha256 == '' && inputs.loongarch_harness_sha == '' && inputs.loongarch_source_sha == '' &&
+        inputs.loongarch_media_run_id == '' && inputs.loongarch_media_artifact_id == '' && inputs.loongarch_media_artifact_digest == '' &&
+        !inputs.chocolatey_only && !inputs.chocolatey_update_rollback && !inputs.openwrt_arm64_replay &&
+        !inputs.phase1_only && !inputs.retained_linux_smoke && !inputs.servercore_x64_baseline }}
+
+  freebsd-arm64-diagnostic:
+    needs: freebsd-upgrade-baseline
+    if: ${{ !cancelled() && github.ref_type == 'branch' && github.ref != 'refs/heads/main' &&
+      github.ref_name != github.event.repository.default_branch &&
+      inputs.openbsd_harness_sha == '' && !startsWith(inputs.freebsd_diagnostic_architecture, 'netbsd-') &&
+      !startsWith(inputs.freebsd_diagnostic_architecture, 'bsd-') &&
+      inputs.freebsd_diagnostic_architecture != 'dragonfly-x64' &&
+      (inputs.freebsd_diagnostic_architecture == 'x64-upgrade-rebuild' && needs.freebsd-upgrade-baseline.result == 'success' ||
+       inputs.freebsd_diagnostic_architecture != 'x64-upgrade-rebuild' && needs.freebsd-upgrade-baseline.result == 'skipped') &&
+      (inputs.freebsd_arm64_source_sha != '' || inputs.freebsd_arm64_harness_sha != '' ||
+       inputs.freebsd_arm64_prepare_only || startsWith(inputs.freebsd_diagnostic_architecture, 'x64')) }}
+    uses: ./.github/workflows/rust-freebsd-arm64-diagnostic.yml
+    with:
+      architecture: ${{ startsWith(inputs.freebsd_diagnostic_architecture, 'x64') && 'x64' || 'arm64' }}
+      upgrade: ${{ startsWith(inputs.freebsd_diagnostic_architecture, 'x64-upgrade') }}
+      baseline_artifact_id: ${{ needs.freebsd-upgrade-baseline.outputs.package_artifact_id }}
+      source_sha: ${{ inputs.freebsd_arm64_source_sha }}
+      harness_sha: ${{ inputs.freebsd_arm64_harness_sha }}
+      release_version: ${{ inputs.release_version }}
+      prepare_only: ${{ inputs.freebsd_arm64_prepare_only }}
+      exclusive: ${{ inputs.gnu_port_preflight == 'none' && inputs.ibm_z_source_sha == '' &&
+        inputs.arch_arm_source_sha == '' && !inputs.arch_arm_only && inputs.nas_image == '' && !inputs.nas_only &&
+        inputs.loongarch_iso_sha256 == '' && inputs.loongarch_checksums_sha256 == '' && inputs.loongarch_harness_sha == '' &&
+        inputs.loongarch_source_sha == '' && inputs.loongarch_media_run_id == '' && inputs.loongarch_media_artifact_id == '' &&
+        inputs.loongarch_media_artifact_digest == '' && !inputs.chocolatey_only && !inputs.chocolatey_update_rollback &&
+        !inputs.openwrt_arm64_replay && !inputs.phase1_only && !inputs.retained_linux_smoke && !inputs.servercore_x64_baseline }}
+
+  ibm-z-readiness:
+    if: inputs.gnu_port_preflight == 'ibm-z' && inputs.openbsd_harness_sha == '' && inputs.freebsd_arm64_source_sha == '' &&
+      inputs.freebsd_arm64_harness_sha == '' && !inputs.freebsd_arm64_prepare_only && inputs.freebsd_diagnostic_architecture == 'arm64'
+    uses: ./.github/workflows/rust-ibm-z-diagnostic.yml
+    with:
+      source_sha: ''
+      release_version: ''
+      exclusive: true
+      preflight_only: true
+
+  loongarch-readiness:
+    if: inputs.gnu_port_preflight == 'loongarch64' && inputs.openbsd_harness_sha == '' && inputs.freebsd_arm64_source_sha == '' &&
+      inputs.freebsd_arm64_harness_sha == '' && !inputs.freebsd_arm64_prepare_only && inputs.freebsd_diagnostic_architecture == 'arm64'
+    uses: ./.github/workflows/rust-loongarch-install.yml
+    with:
+      source_sha: ${{ inputs.loongarch_source_sha }}
+      release_version: ''
+      harness_sha: ${{ inputs.loongarch_harness_sha }}
+      iso_sha256: ${{ inputs.loongarch_iso_sha256 }}
+      checksums_sha256: ${{ inputs.loongarch_checksums_sha256 }}
+      media_run_id: ${{ inputs.loongarch_media_run_id }}
+      media_artifact_id: ${{ inputs.loongarch_media_artifact_id }}
+      media_artifact_digest: ${{ inputs.loongarch_media_artifact_digest }}
+      exclusive: true
+      preflight_only: true
+
   loongarch-install:
-    if: inputs.loongarch_iso_sha256 != '' || inputs.loongarch_checksums_sha256 != '' ||
-      inputs.loongarch_harness_sha != '' || inputs.loongarch_source_sha != ''
+    if: inputs.openbsd_harness_sha == '' && inputs.gnu_port_preflight == 'none' &&
+      inputs.freebsd_arm64_source_sha == '' && inputs.freebsd_arm64_harness_sha == '' && !inputs.freebsd_arm64_prepare_only && inputs.freebsd_diagnostic_architecture == 'arm64' &&
+      (inputs.loongarch_iso_sha256 != '' || inputs.loongarch_checksums_sha256 != '' ||
+       inputs.loongarch_harness_sha != '' || inputs.loongarch_source_sha != '')
     uses: ./.github/workflows/rust-loongarch-install.yml
     with:
       harness_sha: ${{ inputs.loongarch_harness_sha }}
@@ -81,7 +243,8 @@ jobs:
         !inputs.openwrt_arm64_replay && !inputs.phase1_only && !inputs.retained_linux_smoke && !inputs.servercore_x64_baseline }}
 
   ibm-z-diagnostic:
-    if: inputs.ibm_z_source_sha != '' && inputs.loongarch_iso_sha256 == '' &&
+    if: inputs.openbsd_harness_sha == '' && inputs.gnu_port_preflight == 'none' && inputs.ibm_z_source_sha != '' && inputs.loongarch_iso_sha256 == '' &&
+      inputs.freebsd_arm64_source_sha == '' && inputs.freebsd_arm64_harness_sha == '' && !inputs.freebsd_arm64_prepare_only && inputs.freebsd_diagnostic_architecture == 'arm64' &&
       inputs.loongarch_checksums_sha256 == '' && inputs.loongarch_harness_sha == '' && inputs.loongarch_source_sha == ''
     uses: ./.github/workflows/rust-ibm-z-diagnostic.yml
     with:
@@ -93,7 +256,8 @@ jobs:
 
   arch-arm-musl:
     name: Produce the exact diagnostic ARM64 musl input
-    if: inputs.ibm_z_source_sha == '' && inputs.arch_arm_source_sha != '' &&
+    if: inputs.openbsd_harness_sha == '' && inputs.gnu_port_preflight == 'none' && inputs.ibm_z_source_sha == '' && inputs.arch_arm_source_sha != '' &&
+      inputs.freebsd_arm64_source_sha == '' && inputs.freebsd_arm64_harness_sha == '' && !inputs.freebsd_arm64_prepare_only && inputs.freebsd_diagnostic_architecture == 'arm64' &&
       inputs.loongarch_iso_sha256 == '' && inputs.loongarch_checksums_sha256 == '' &&
       inputs.loongarch_harness_sha == '' && inputs.loongarch_source_sha == ''
     runs-on: ubuntu-24.04-arm
@@ -228,7 +392,9 @@ jobs:
 
   qualify:
     needs: arch-arm-musl
-    if: ${{ !cancelled() && inputs.ibm_z_source_sha == '' && inputs.loongarch_iso_sha256 == '' &&
+    if: ${{ !cancelled() && inputs.openbsd_harness_sha == '' && inputs.gnu_port_preflight == 'none' &&
+      inputs.freebsd_arm64_source_sha == '' && inputs.freebsd_arm64_harness_sha == '' && !inputs.freebsd_arm64_prepare_only && inputs.freebsd_diagnostic_architecture == 'arm64' &&
+      inputs.ibm_z_source_sha == '' && inputs.loongarch_iso_sha256 == '' &&
       inputs.loongarch_checksums_sha256 == '' && inputs.loongarch_harness_sha == '' && inputs.loongarch_source_sha == '' &&
       (needs.arch-arm-musl.result == 'success' || (inputs.arch_arm_source_sha == '' && needs.arch-arm-musl.result == 'skipped')) }}
     uses: ./.github/workflows/rust-distribution-qualification.yml

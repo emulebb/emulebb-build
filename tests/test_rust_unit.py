@@ -57,6 +57,10 @@ def test_rust_unit_prunes_runnable_cargo_artifacts_even_after_failure(
         scratch_paths.append(scratch)
         if fail:
             raise RuntimeError("test failure")
+        observe = _kwargs["stdout_line"]
+        assert (observe is not None) == diagnostic
+        if observe:
+            observe("test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out\n")
 
     monkeypatch.setattr(test_runs, "run_native", fake_run_native)
     guarded = []
@@ -64,15 +68,17 @@ def test_rust_unit_prunes_runnable_cargo_artifacts_even_after_failure(
     monkeypatch.setattr(test_runs, "_workspace_env", lambda _layout: protected)
 
     options = {"features": ("packet-diagnostics", "persistence-qualification"),
-               "test_filter": "tests::download_endgame", "nocapture": True} if diagnostic else {}
+               "test_filter": "tests::download_endgame", "nocapture": True,
+               "library_only": True} if diagnostic else {}
     if fail:
         with pytest.raises(RuntimeError, match="test failure"):
-            test_runs.invoke_rust_unit_tests(layout, package="emulebb-core", **options)
+            test_runs.invoke_rust_unit_tests(layout, packages=("emulebb-core",), **options)
     else:
-        test_runs.invoke_rust_unit_tests(layout, package="emulebb-core", **options)
+        test_runs.invoke_rust_unit_tests(layout, packages=("emulebb-core",), **options)
 
     expected = ["cargo", "test", "--locked", "-p", "emulebb-core"]
     if diagnostic:
+        expected.insert(3, "--lib")
         expected.extend(["--features=packet-diagnostics,persistence-qualification",
                          "--", "--nocapture", "--", "tests::download_endgame"])
     assert calls == [expected]
@@ -88,6 +94,70 @@ def test_rust_unit_prunes_runnable_cargo_artifacts_even_after_failure(
         assert not scratch.exists()
     assert set(os.environ) == set(parent_environment)
     assert all(os.environ[key] == value for key, value in parent_environment.items())
+
+
+@pytest.mark.parametrize(("packages", "selection"), [
+    ((), ["--workspace"]),
+    (("emulebb-core", "emulebb-rest"), ["-p", "emulebb-core", "-p", "emulebb-rest"]),
+])
+@pytest.mark.parametrize(("target_counts", "matched"), [
+    ([(0, 0), (0, 0)], False),
+    ([(0, 0), (2, 0), (0, 0)], True),
+    ([(0, 1), (0, 0)], True),
+    ([], False),
+])
+def test_rust_unit_requires_explicit_filter_to_match_across_targets(
+    tmp_path, monkeypatch, packages, selection, target_counts, matched,
+):
+    layout = _layout(tmp_path)
+    monkeypatch.setattr(test_runs, "_workspace_env", lambda layout: {})
+    cache_calls = []
+    monkeypatch.setattr(test_runs, "ensure_rust_source_cache",
+                        lambda selected, **kwargs: cache_calls.append((selected, kwargs)))
+    calls = []
+
+    def run(args, *, stdout_line, env, **_kwargs):
+        calls.append(args)
+        scratch = Path(env["EMULEBB_RUST_TEST_SCRATCH"])
+        assert list(scratch.parent.iterdir()) == [scratch]
+        stdout_line("diagnostic containing test result: ok. 9 passed; 0 failed; 0 ignored;\n")
+        for passed, ignored in target_counts:
+            stdout_line(f"test result: ok. {passed} passed; 0 failed; {ignored} ignored; 0 measured;\n")
+
+    monkeypatch.setattr(test_runs, "run_native", run)
+    if matched:
+        test_runs.invoke_rust_unit_tests(layout, packages=packages, test_filter="route_fixture")
+    else:
+        with pytest.raises(RuntimeError, match="Rust test filter 'route_fixture' matched no tests"):
+            test_runs.invoke_rust_unit_tests(layout, packages=packages, test_filter="route_fixture")
+    assert calls == [["cargo", "test", "--locked", *selection, "--", "--", "route_fixture"]]
+    assert cache_calls == [(layout, {"prefetch": True})]
+    markers = list((layout.output_root / "tmp/rust-unit").glob("*/.run.json"))
+    if matched:
+        assert not markers
+    else:
+        marker, = markers
+        assert json.loads(marker.read_text(encoding="utf-8"))["status"] == "failed"
+
+
+def test_filtered_rust_unit_refuses_empty_affected_selection(tmp_path, monkeypatch):
+    layout = _layout(tmp_path)
+    monkeypatch.setattr(test_runs, "_workspace_env", lambda layout: {})
+    monkeypatch.setattr(test_runs, "affected_rust_packages", lambda *_args, **_kwargs: ())
+    monkeypatch.setattr(test_runs, "run_native", lambda *_args, **_kwargs: pytest.fail("Cargo ran"))
+    with pytest.raises(RuntimeError, match="No affected Rust packages.*'route_fixture'"):
+        test_runs.invoke_rust_unit_tests(layout, affected_since="HEAD", test_filter="route_fixture")
+
+
+@pytest.mark.parametrize("options", [
+    {"packages": ("emulebb-core", "emulebb-rest")},
+    {"refresh_workspace_lock": True},
+])
+def test_rust_unit_affected_selection_excludes_explicit_packages_and_lock_refresh(tmp_path, options):
+    layout = _layout(tmp_path)
+    with pytest.raises(ValueError, match="--affected-since cannot be combined"):
+        test_runs.invoke_rust_unit_tests(layout, affected_since="HEAD", **options)
+    assert not (layout.output_root / "tmp").exists()
 
 
 @pytest.mark.parametrize("refresh_fails", [False, True])
@@ -135,7 +205,7 @@ def test_rust_unit_runs_have_distinct_owned_scratch_without_changing_parent_temp
         observed.append(scratch)
     monkeypatch.setattr(test_runs, "run_native", observe_scratch)
     for _ in range(2):
-        test_runs.invoke_rust_unit_tests(layout, package="emulebb-metadata")
+        test_runs.invoke_rust_unit_tests(layout, packages=("emulebb-metadata",))
     assert len(set(observed)) == 2
     assert all(not path.exists() and path.is_relative_to(layout.output_root / "tmp/rust-unit") for path in observed)
     assert set(os.environ) == set(parent_environment)

@@ -9,6 +9,9 @@ on:
       release_version:
         required: true
         type: string
+      release_channel:
+        type: string
+        default: nightly
       exclusive:
         required: true
         type: boolean
@@ -18,6 +21,9 @@ on:
       harness_sha:
         type: string
         default: ''
+      preflight_only:
+        type: boolean
+        default: false
     outputs:
       package_artifact_id:
         value: ${{ jobs.package.outputs.artifact_id }}
@@ -47,25 +53,80 @@ permissions:
 env:
   SOURCE_SHA: ${{ inputs.source_sha }}
   RELEASE_VERSION: ${{ inputs.release_version }}
-  RELEASE_CHANNEL: nightly
+  RELEASE_CHANNEL: ${{ inputs.release_channel }}
   HARNESS_SHA: ${{ inputs.harness_sha || '36ee684133e49ef9060dff77bb34ec4dac34c079' }}
-  PORT_MODE: ${{ github.repository == 'emulebb/emulebb-rust' && 'nightly' || 'diagnostic' }}
+  PORT_MODE: ${{ github.repository == 'emulebb/emulebb-rust' && inputs.release_channel || 'diagnostic' }}
   OPENAPI_PATH: docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml
 
 jobs:
   package:
+    if: ${{ !inputs.preflight_only }}
     uses: ./.github/workflows/rust-gnu-port-diagnostic-package.yml
     with:
       source_sha: ${{ inputs.source_sha }}
       release_version: ${{ inputs.release_version }}
+      release_channel: ${{ inputs.release_channel }}
       target: s390x-unknown-linux-gnu
       exclusive: ${{ inputs.exclusive }}
       builder_sha: ${{ inputs.builder_sha }}
       harness_sha: ${{ inputs.harness_sha }}
 
+  media:
+    name: Prepare and verify IBM Z guest inputs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: emulebb/emulebb-build
+          ref: ${{ github.repository == 'emulebb/emulebb-build' && github.sha || 'refs/heads/main' }}
+          path: builder
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Select the trusted Builder workflow revision
+        working-directory: builder
+        env:
+          BUILDER_WORKFLOW_SHA: ${{ fromJSON(toJSON(job)).workflow_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$BUILDER_WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]]
+          git merge-base --is-ancestor "$BUILDER_WORKFLOW_SHA" HEAD
+          git checkout --detach --quiet "$BUILDER_WORKFLOW_SHA"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: emulebb/emulebb-build-tests
+          ref: ${{ env.HARNESS_SHA }}
+          path: harness
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.15.2'
+      - name: Install the IBM Z host emulator and image tool
+        run: |
+          set -euo pipefail
+          sudo apt-get -o APT::Update::Error-Mode=any update
+          sudo apt-get install --yes --no-install-recommends qemu-system-s390x qemu-utils
+      - name: Probe QEMU and fetch hash-pinned IBM Z media
+        working-directory: builder
+        run: |
+          python -B -m emule_workspace.ibm_z_media \
+            --manifest "$GITHUB_WORKSPACE/harness/manifests/portable-s390x-tools.json" \
+            --output "$RUNNER_TEMP/ibm-z-media"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        id: upload
+        if: ${{ !inputs.preflight_only }}
+        with:
+          name: ibm-z-${{ env.PORT_MODE }}-media-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ibm-z-media/
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
+
   guest:
     name: Replay the same IBM Z package in full-system QEMU
-    needs: package
+    needs: [media, package]
     runs-on: ubuntu-24.04
     timeout-minutes: 95
     outputs:
@@ -97,7 +158,9 @@ jobs:
           set -euo pipefail
           [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
           if ! git merge-base --is-ancestor "$SOURCE_SHA" HEAD; then
-            git fetch --no-tags origin refs/heads/feature/distribution-phase-3
+            [[ "$GITHUB_REF" == refs/heads/* ]]
+            git check-ref-format "$GITHUB_REF"
+            git fetch --no-tags origin "$GITHUB_REF"
             git merge-base --is-ancestor "$SOURCE_SHA" FETCH_HEAD
           fi
           git checkout --detach --quiet "$SOURCE_SHA"
@@ -151,37 +214,14 @@ jobs:
           cd package
           printf '%s  %s\n%s  %s.manifest.json\n' "$PACKAGE_SHA" "$asset" "$MANIFEST_SHA" "$asset" | sha256sum -c -
           sha256sum -c --strict SHA256SUMS
-      - name: Verify the pinned Ubuntu image and the offline guest tools
-        working-directory: harness
-        run: |
-          set -euo pipefail
-          pins=manifests/portable-s390x-tools.json
-          root="$RUNNER_TEMP/ibm-z-replay"
-          mkdir "$root/debs"
-          base="$(jq -er .baseImage "$pins")"
-          base_sha="$(jq -er .baseSha256 "$pins")"
-          snapshot="$(jq -er .snapshot "$pins")"
-          fetch() {
-            local preferred="${4:-}"
-            printf 'Fetching pinned IBM Z input %s\n' "${2##*/}"
-            # Ubuntu Ports serves current packages directly. Snapshot retains superseded bytes.
-            if [[ -z "$preferred" ]] || ! curl --fail --silent --show-error --location \
-              --retry 2 --retry-max-time 45 --connect-timeout 20 --max-time 120 \
-              --output "$2" "$preferred"; then
-              if [[ -n "$preferred" ]]; then
-                printf 'Using the pinned Ubuntu snapshot for %s\n' "${2##*/}"
-              fi
-              curl --fail --silent --show-error --location --retry 6 --retry-max-time 180 \
-                --connect-timeout 25 --max-time 600 --output "$2" "$1"
-            fi
-            printf '%s  %s\n' "$3" "$2" | sha256sum -c -
-          }
-          fetch "$base" "$root/base.qcow2" "$base_sha"
-          jq -er '.debs | to_entries[] | [.key, .value.path, .value.sha256] | @tsv' "$pins" |
-            while IFS=$'\t' read -r name path sha; do
-              fetch "$snapshot$path" "$root/debs/$name" "$sha" "https://ports.ubuntu.com/ubuntu-ports/$path"
-            done
-          cp "$pins" "$root/evidence/ubuntu-inputs.json"
+      - name: Restore verified IBM Z media
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.media.outputs.artifact_id }}
+          digest-mismatch: error
+          path: ${{ runner.temp }}/ibm-z-replay
+      - name: Retain the exact Ubuntu media manifest
+        run: cp harness/manifests/portable-s390x-tools.json "$RUNNER_TEMP/ibm-z-replay/evidence/ubuntu-inputs.json"
       - name: Seal and replay the exact same-attempt archive
         working-directory: harness
         env:
@@ -204,7 +244,7 @@ jobs:
           contract="$GITHUB_WORKSPACE/tooling/$OPENAPI_PATH"
           package="$root/package/emulebb-rust-v$RELEASE_VERSION-linux-s390x-gnu.tar.zst"
           package_sha="$(digest "$package")"
-          python -B -m emule_test_harness.portable_cidata_media s390x --hosted-run \
+          python -B -m emule_test_harness.portable_cidata_media s390x --hosted-run --channel "$RELEASE_CHANNEL" \
             --native-debs "$root/debs" --contract "$contract" "$OPENAPI_SHA" \
             --package "$package" "$package_sha" --manifest-sha256 "$MANIFEST_SHA" \
             --rust-git "$root/rust-git.tar.gz" "$(digest "$root/rust-git.tar.gz")" \
@@ -316,7 +356,7 @@ jobs:
               "emulebbRust": "SOURCE_SHA", "emulebbBuild": "BUILDER_SHA", "emulebbBuildTests": "HARNESS_SHA",
               "emulebbTooling": "TOOLING_SHA", "emulebbMiniupnp": "MINIUPNP_SHA", "emulebbLibpcpnatpmp": "PCP_SHA",
           }.items()}
-          context = CandidateContext(env["RELEASE_VERSION"], "nightly", source, workflow).checked()
+          context = CandidateContext(env["RELEASE_VERSION"], env["RELEASE_CHANNEL"], source, workflow).checked()
           root = Path(env["RUNNER_TEMP"]) / "ibm-z-readback"
           package = root / "package"
           package.mkdir(parents=True)

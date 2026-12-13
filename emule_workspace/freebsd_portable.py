@@ -118,7 +118,9 @@ def build_freebsd_port(layout: WorkspaceLayout, *, architecture: str, version: s
     provenance = release._emulebb_rust_package_provenance(layout, rust)
     if provenance["source"]["emulebbRust"]["commit"] != expected_source_sha:
         raise RuntimeError("FreeBSD cross-build source differs from the selected revision")
-    channel = "nightly" if provenance["origin"] == "github-actions" else "development"
+    channel = "development"
+    if provenance["origin"] == "github-actions":
+        channel = "stable" if os.environ.get("RELEASE_CHANNEL") == "stable" else "nightly"
     toolchain = tomllib.loads((rust / "rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"]
     if re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", toolchain) is None:
         raise RuntimeError("The FreeBSD cross-build requires a pinned stable Rust toolchain")
@@ -153,14 +155,16 @@ def build_freebsd_port(layout: WorkspaceLayout, *, architecture: str, version: s
         subprocess.run(["rustup", "toolchain", "install", toolchain, "--profile", "minimal", "--target", target],
                        check=True, timeout=600)
         cargo = ["cargo", f"+{toolchain}"]
-        subprocess.run([*cargo, "fetch", "--locked", "--target", target],
+        # Cross-compilation also builds host-side scripts and proc macros.
+        subprocess.run([*cargo, "fetch", "--locked"],
                        cwd=rust, env=environment, check=True, timeout=900)
         build_target = scratch / "cargo-target"
         subprocess.run([*cargo, "build", "--offline", "--locked", "--release", "--jobs", "2",
                         "--target", target, "--target-dir", str(build_target), "-p", "emulebb-daemon",
                         "--bin", "emulebb-rust"], cwd=rust, env=environment, check=True, timeout=5400)
         webui = scratch / "webui"
-        subprocess.run([sys.executable, "-B", str(rust / "tools/build_webui.py"), "--stage-dir", str(webui)],
+        subprocess.run([sys.executable, "-B", str(rust / "tools/build_webui.py"), "--stage-dir", str(webui),
+                        "--output-root", str(scratch)],
                        cwd=rust, check=True, timeout=900)
         archive = _write_package(
             layout, scratch=scratch, rust=rust, daemon=build_target / target / "release/emulebb-rust",

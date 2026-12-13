@@ -15,8 +15,8 @@ import sys
 import tarfile
 import tempfile
 import time
-import tomllib
 import uuid
+import xml.etree.ElementTree as ET
 import zipfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -45,6 +45,21 @@ from .git import git_output, repo_branch, repo_head, repo_status_lines
 from .layout import AppVariant, WorkspaceLayout
 from .msbuild import env_override, invoke_msbuild_project
 from .python_runtime import download_verified
+from .release_support import (
+    _assert_emulebb_rust_version_matches as _assert_emulebb_rust_version_matches,
+    _emulebb_rust_artifact_origin as _emulebb_rust_artifact_origin,
+    _emulebb_rust_workspace_version as _emulebb_rust_workspace_version,
+    _sha256 as _sha256,
+    _sha256sums_text as _sha256sums_text,
+    _stage_emulebb_rust_bootstrap as _stage_emulebb_rust_bootstrap,
+    _write_sha256sums as _write_sha256sums,
+)
+from .rust_release_version import (
+    RUST_NIGHTLY_VERSION_PATTERN,
+    STABLE_VERSION_PATTERN,
+    matches_rust_nightly as matches_rust_nightly,
+    rust_nightly_version as rust_nightly_version,
+)
 
 PE_MACHINES = {"x64": 0x8664, "ARM64": 0xAA64, "x86": 0x014C}
 APPIMAGE_RUNTIME_CONFIG = Path(__file__).parent / "release_assets/appimage/type2-runtime.json"
@@ -82,12 +97,9 @@ RELEASE_THIRD_PARTY_COMPONENTS = (
     ("Mbed TLS / TF-PSA-Crypto", "Apache-2.0 OR GPL-2.0-or-later"),
     ("nlohmann/json", "MIT"),
 )
-RELEASE_VERSION_PATTERN = re.compile(
-    r"\d+\.\d+\.\d+(?:-(?:(?:rc|beta)\.\d+|nightly\.\d{8}\.[0-9a-f]{7,40}"
-    r"|beta\.\d+\.nightly\.\d{8}\.g[0-9a-f]{7,40}))?"
-)
+RELEASE_VERSION_PATTERN = re.compile(r"\d+\.\d+\.\d+(?:-(?:(?:rc|beta)\.\d+|nightly\.\d{8}\.[0-9a-f]{7,40}))?")
 RELEASE_VERSION_FORMAT = (
-    "MAJOR.MINOR.PATCH[-rc.N|-beta.N|-nightly.YYYYMMDD.SHA"
+    "MAJOR.MINOR.PATCH[-rc.N|-beta.N|-nightly.YYYYMMDD.gSHA"
     "|-beta.N.nightly.YYYYMMDD.gSHA]"
 )
 SIGNING_CERT_SHA1_ENV = "EMULEBB_RELEASE_SIGN_CERT_SHA1"
@@ -228,9 +240,10 @@ def create_emulebb_rust_package(
 
     if not package_options.skip_build:
         release_environment = None
-        if package_options.target_os == "windows" and ".nightly." in package_options.release_version:
+        nightly = RUST_NIGHTLY_VERSION_PATTERN.fullmatch(package_options.release_version)
+        if package_options.target_os == "windows" and nightly is not None:
             source = provenance["source"]["emulebbRust"]["commit"]
-            if not source.startswith(package_options.release_version.rsplit(".g", 1)[-1]):
+            if not source.startswith(nightly["source"]):
                 raise RuntimeError("Windows Nightly version does not identify the current Rust source")
             release_environment = {
                 "EMULEBB_RELEASE_VERSION": package_options.release_version,
@@ -594,7 +607,7 @@ def _create_emulebb_rust_macos_package(
     shutil.copy2(rust_root / "LICENSE", resources / "LICENSE")
     shutil.copy2(layout.tooling_repo_root / "docs" / "products" / "emulebb-rust" / "RELEASE-SCOPE.md", resources)
     (resources / "README.md").write_text(
-        f"# eMuleBB Rust {version}\n\nUnsigned macOS {arch} beta. Open the app to start the daemon and browser WebUI. "
+        f"# eMuleBB Rust {version}\n\nUnsigned macOS {arch} package. Open the app to start the daemon and browser WebUI. "
         "The app is not notarized; approve its first launch in macOS Privacy & Security. "
         "Open http://127.0.0.1:20017/ and enter change_me_123change_me_123change_me_123. "
         "The app launcher explicitly passes --profile ~/Library/Application Support/emulebb-rust/; direct daemon execution defaults to the executable directory. "
@@ -684,14 +697,6 @@ def _write_emulebb_rust_dmg(app_root: Path, dmg: Path, *, image_size: str | None
                 raise
             print(f"hdiutil create reported Resource busy; retrying in {delay}s", file=sys.stderr, flush=True)
             time.sleep(delay)
-
-
-def _stage_emulebb_rust_bootstrap(rust_root: Path, destination: Path) -> Path:
-    """@brief Copy the daemon's canonical ready bootstrap into an owned package stage."""
-    target = destination / "emulebb-rust-settings.toml"
-    shutil.copy2(rust_root / "emulebb-rust-settings.example.toml", target)
-    target.chmod(0o600)
-    return target
 
 
 def _write_emulebb_rust_portable_archive(stage: Path, archive: Path) -> None:
@@ -786,9 +791,9 @@ def _stage_emulebb_rust_linux_tree(
     shutil.copy2(rust_root / "LICENSE", doc_root)
     shutil.copy2(tooling_root / "docs" / "products" / "emulebb-rust" / "RELEASE-SCOPE.md", doc_root)
     (doc_root / "README.md").write_text(
-        f"# eMuleBB Rust {version}\n\nUnsigned Linux {arch} beta package.\n"
+        f"# eMuleBB Rust {version}\n\nUnsigned Linux {arch} package.\n"
         "The command-line daemon defaults to its executable directory; installed CLI users must pass a writable `--profile <profile-dir>`. "
-        "the daemon serves the packaged WebUI beside its binary. "
+        "The daemon serves the packaged WebUI beside its binary. "
         "Open http://127.0.0.1:20017/ and enter change_me_123change_me_123change_me_123. "
         "The desktop launcher explicitly selects $XDG_CONFIG_HOME/emulebb-rust (or ~/.config/emulebb-rust), unless --profile is supplied. "
         "Replace the shared starter key before exposing the API outside this computer.\n",
@@ -807,7 +812,8 @@ def _stage_emulebb_rust_linux_tree(
     )
     desktop_assets = Path(__file__).parent / "release_assets" / "rust_linux"
     shutil.copy2(desktop_assets / "io.github.emulebb.emulebb-rust.desktop", applications_root)
-    shutil.copy2(desktop_assets / "io.github.emulebb.emulebb-rust.metainfo.xml", metainfo_root)
+    metainfo = desktop_assets / "io.github.emulebb.emulebb-rust.metainfo.xml"
+    _write_emulebb_rust_metainfo(metainfo, metainfo_root / metainfo.name, rust_root, version)
     # WHY: install the same approved raster set for desktop lookup and AppImage
     # extraction; a desktop Icon name alone leaves Debian launchers unbranded.
     for size in (16, 24, 32, 48, 64, 128, 256, 512):
@@ -838,6 +844,28 @@ def _stage_emulebb_rust_linux_tree(
         encoding="utf-8",
         newline="\n",
     )
+
+
+def _write_emulebb_rust_metainfo(template: Path, destination: Path, rust_root: Path, version: str) -> None:
+    """Include the packaged version in AppStream alongside existing release history."""
+    document = ET.parse(template)
+    history = document.find("releases")
+    if history is None:
+        raise RuntimeError("Linux metadata template is missing AppStream release history")
+    if any(entry.get("version") == version for entry in history):
+        shutil.copy2(template, destination)
+        return
+    source_time = int(git_output(rust_root, "show", "-s", "--format=%ct", "HEAD"))
+    source_date = datetime.fromtimestamp(source_time, timezone.utc).date().isoformat()
+    release_type = "stable" if STABLE_VERSION_PATTERN.fullmatch(version) else "development"
+    entry = ET.Element("release", {"type": release_type, "version": version, "date": source_date})
+    ET.SubElement(entry, "url", {"type": "details"}).text = (
+        f"https://github.com/emulebb/emulebb-rust/releases/tag/rust-v{version}"
+    )
+    history.insert(0, entry)
+    history[:] = sorted(history, key=lambda item: item.get("date", ""), reverse=True)
+    ET.indent(document, space="  ")
+    document.write(destination, encoding="UTF-8", xml_declaration=True)
 
 
 def _normalize_emulebb_rust_linux_modes(root: Path, *, is_appdir: bool) -> None:
@@ -880,7 +908,7 @@ def _write_emulebb_rust_linux_sbom(
         package_name=f"emulebb-rust-{version}-linux-{arch}",
         package_version=version,
         package_license="GPL-2.0-only",
-        package_comment=f"Unsigned Linux {arch} beta package for the headless Rust daemon and embedded WebUI.",
+        package_comment=f"Unsigned Linux {arch} package for the headless Rust daemon and embedded WebUI.",
         package_root=package_root,
         release_root=release_root,
         components=[*_emulebb_rust_sbom_components(layout, rust_root), *extra_components],
@@ -1051,13 +1079,19 @@ def _emulebb_rust_release_root(layout: WorkspaceLayout, release_version: str) ->
     return layout.output_release_root / f"rust-v{release_version}"
 
 
-def release_asset_manifest_schemas(version: str, platform_profile: str) -> dict[str, str]:
+def release_asset_manifest_schemas(version: str, platform_profile: str, *,
+                                   channel: str | None = None) -> dict[str, str]:
     """Select the required manifest schema by its canonical release asset name."""
     from .platform_profiles import package_layout
 
     schemas = {name: "emulebb.rust.package/2"
                for names in package_layout(version, platform_profile).values() for name in names}
-    if ".nightly." in version:
+    nightly = RUST_NIGHTLY_VERSION_PATTERN.fullmatch(version) is not None
+    if channel == "stable" and (STABLE_VERSION_PATTERN.fullmatch(version) is None or platform_profile != "full"):
+        raise RuntimeError("Stable release assembly requires a numbered version and the full platform profile")
+    if channel == "nightly" and not nightly:
+        raise RuntimeError("Nightly release assembly requires a source-bound Rust Nightly version")
+    if nightly or channel == "stable":
         from . import android_package
 
         if platform_profile != "full":
@@ -1068,7 +1102,7 @@ def release_asset_manifest_schemas(version: str, platform_profile: str) -> dict[
 
 
 def assemble_emulebb_rust_release_assets(assets_dir: Path, version: str, *,
-                                       platform_profile: str = "full") -> Path:
+                                       platform_profile: str = "full", channel: str | None = None) -> Path:
     """Verify packaged assets and checksum the final flat public evidence set."""
 
     if not _is_release_version(version):
@@ -1082,7 +1116,7 @@ def assemble_emulebb_rust_release_assets(assets_dir: Path, version: str, *,
     if any(path.name.endswith("-candidate-manifest.json") for path in entries):
         raise RuntimeError("Rust release assembly requires a fresh evidence directory without candidate manifests")
     hosted = _emulebb_rust_artifact_origin()["origin"] == "github-actions"
-    for name, schema in release_asset_manifest_schemas(version, platform_profile).items():
+    for name, schema in release_asset_manifest_schemas(version, platform_profile, channel=channel).items():
         payload = assets_dir / name
         manifest = assets_dir / f"{name}.manifest.json"
         if not payload.is_file() or not manifest.is_file():
@@ -1147,36 +1181,6 @@ def build_emulebb_rust_image_local(
         raise RuntimeError("WSL distribution must be non-empty")
     return build_image(rust_root=rust_root, output_root=output_root, assets_dir=assets_dir,
                        version=version, image=image, architectures=architectures, wsl_distro=wsl_distro, variant=variant)
-
-
-def _assert_emulebb_rust_version_matches(rust_root: Path, release_version: str) -> None:
-    """Requires a promoted Rust version or a nightly derived from that version."""
-
-    version = _emulebb_rust_workspace_version(rust_root)
-    nightly_pattern = re.compile(
-        rf"{re.escape(version)}\.nightly\.\d{{8}}\.g[0-9a-f]{{7,40}}"
-    )
-    if version == release_version or nightly_pattern.fullmatch(release_version):
-        return
-    raise RuntimeError(
-        f"package emulebb-rust version mismatch: --release-version is '{release_version}' "
-        f"but Cargo.toml workspace.package.version is '{version}'. Nightly packages must use "
-        f"'{version}.nightly.YYYYMMDD.gSHA'."
-    )
-
-
-def _emulebb_rust_workspace_version(rust_root: Path) -> str:
-    """Returns the promoted Cargo workspace version used by a Rust package."""
-
-    cargo_toml = rust_root / "Cargo.toml"
-    if not cargo_toml.is_file():
-        raise RuntimeError(f"Cannot package missing Rust workspace manifest: {cargo_toml}")
-    with cargo_toml.open("rb") as stream:
-        manifest = tomllib.load(stream)
-    version = str(manifest.get("workspace", {}).get("package", {}).get("version", ""))
-    if not version:
-        raise RuntimeError(f"Rust workspace package version is missing from {cargo_toml}")
-    return version
 
 
 def _emulebb_rust_native_source_roots(layout: WorkspaceLayout) -> tuple[Path, Path]:
@@ -1249,20 +1253,6 @@ def _assert_clean_emulebb_rust_package_inputs(layout: WorkspaceLayout, rust_root
         )
 
 
-def _emulebb_rust_artifact_origin() -> dict[str, object]:
-    """Identify local evidence separately from the exact hosted producer run."""
-    if os.environ.get("GITHUB_ACTIONS") != "true":
-        return {"origin": "local-development", "workflow": None}
-    names = {"repository": "GITHUB_REPOSITORY", "runId": "GITHUB_RUN_ID",
-             "runAttempt": "GITHUB_RUN_ATTEMPT", "workflowSha": "GITHUB_WORKFLOW_SHA"}
-    context = {key: os.environ.get(name, "") for key, name in names.items()}
-    if (re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", context["repository"]) is None
-            or any(re.fullmatch(r"[1-9][0-9]*", context[key]) is None for key in ("runId", "runAttempt"))
-            or re.fullmatch(r"[0-9a-f]{40}", context["workflowSha"]) is None):
-        raise RuntimeError("GitHub artifact production requires a repository, positive run ID/attempt, and full workflow SHA")
-    return {"origin": "github-actions", "workflow": context}
-
-
 def _assert_emulebb_rust_hosted_artifact(data: dict) -> None:
     """Accept earlier successful attempts only within this exact hosted run."""
     expected = _emulebb_rust_artifact_origin()
@@ -1311,7 +1301,7 @@ def _write_emulebb_rust_readme(package_root: Path, version: str, arch: str) -> N
     readme = (
         f"eMuleBB Rust {version}\n"
         "====================\n\n"
-        f"This is the unsigned Windows {arch} beta package for the headless emulebb-rust daemon.\n\n"
+        f"This is the unsigned Windows {arch} package for the headless emulebb-rust daemon.\n\n"
         "Run `emulebb-rust.exe`; its executable directory contains the default TOML and database, regardless of the shell working directory.\n"
         "Use `--profile <profile-dir>` for a different writable profile; relative paths use the shell working directory. Missing profiles are created.\n"
         "`--profile .` selects the shell working directory, and equals the default only when run from the executable directory.\n"
@@ -1349,7 +1339,7 @@ def _write_emulebb_rust_sbom(
         package_name=f"emulebb-rust-{version}-windows-{arch}",
         package_version=version,
         package_license="GPL-2.0-only",
-        package_comment=f"Unsigned Windows {arch} beta package for the headless Rust daemon and embedded WebUI.",
+        package_comment=f"Unsigned Windows {arch} package for the headless Rust daemon and embedded WebUI.",
         package_root=package_root,
         release_root=release_root,
         components=components,
@@ -1396,16 +1386,6 @@ def _build_emulebb_rust_manifest(
         "sbomSha256": sbom_hash,
         "perFileSha256": package_file_hashes,
     }
-
-
-def _sha256sums_text(root: Path, paths: tuple[Path, ...]) -> str:
-    """Render the canonical inventory shared by writers and strict verifiers."""
-    return "\n".join(f"{_sha256(path)}  {path.relative_to(root).as_posix()}" for path in paths) + "\n"
-
-
-def _write_sha256sums(sums_path: Path, paths: tuple[Path, ...]) -> None:
-    """Writes GNU-style SHA256SUMS for release assets."""
-    sums_path.write_text(_sha256sums_text(sums_path.parent, paths), encoding="ascii", newline="\n")
 
 
 def create_release_package(
@@ -2803,7 +2783,8 @@ def _assert_package_version_matches_app(app_root: Path, release_version: str) ->
 
 
 def _is_release_version(release_version: str) -> bool:
-    return RELEASE_VERSION_PATTERN.fullmatch(release_version) is not None
+    return any(pattern.fullmatch(release_version)
+               for pattern in (RELEASE_VERSION_PATTERN, RUST_NIGHTLY_VERSION_PATTERN))
 
 
 def _base_release_version(release_version: str) -> str:
@@ -2817,14 +2798,6 @@ def _assert_path_under_root(path: Path, root: Path, label: str) -> None:
         resolved_path.relative_to(resolved_root)
     except ValueError as exc:
         raise RuntimeError(f"{label} resolved outside expected root: {resolved_path}") from exc
-
-
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def _sha1(path: Path) -> str:

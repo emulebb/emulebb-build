@@ -6,6 +6,7 @@ import pytest
 import yaml
 
 from emule_workspace.release_candidate import _DISTRIBUTION_HARNESS
+from emule_workspace.qnap_native import QDK_REVISION
 from emule_workspace.release_workflow_contract import (
     APK_PREFLIGHT_ARGUMENTS, APK_PREFLIGHT_CHECKOUTS, CHECKOUTS, RELEASE_PREFLIGHT_CHECKOUTS, RELEASE_PREFLIGHT_COMMAND,
     RELEASE_BASE_INPUTS, REQUIRED_DEPENDENCIES, _check_distribution_jobs, check_nightly,
@@ -49,6 +50,42 @@ def test_workflow_cross_checks_effective_artifact_roles_and_gates():
     assert "missing dependencies android-apk-package" in str(error.value)
     assert "expected every Android API" in str(error.value)
     assert "publish-native: publication condition" in str(error.value)
+
+
+def test_stable_workflow_rejects_independent_apk_and_validator_pins():
+    workflow = draft_release()
+    workflow["on"]["workflow_dispatch"] = {"inputs": {"stable_rehearsal": {"type": "boolean"}}}
+    workflow["env"] = {"EMULEBB_APK_BUILD_REF": "a" * 40, "EMULEBB_RELEASE_VALIDATOR_REF": "b" * 40}
+    with pytest.raises(RuntimeError, match="Stable Android shell packages require the same pinned APK Builder"):
+        check_workflow(workflow)
+
+
+def test_native_nas_requires_its_explicit_support_checkouts_and_stable_dependency():
+    workflow = draft_release()
+    jobs = workflow["jobs"]
+    jobs["native-nas-package"] = {
+        "needs": ["prepare", "musl-package"],
+        "steps": [
+            {"uses": "actions/checkout@fixture", "with": {
+                "repository": "emulebb/emulebb-build", "path": ".ci/nas-builder",
+                "ref": "${{ env.EMULEBB_RELEASE_VALIDATOR_REF }}", "persist-credentials": False,
+            }},
+            {"uses": "actions/checkout@fixture", "with": {
+                "repository": "qnap-dev/QDK", "path": ".ci/qdk", "ref": QDK_REVISION,
+                "persist-credentials": False,
+            }},
+        ],
+    }
+    assembly = jobs["assemble-candidate"]
+    assembly["needs"].append("native-nas-package")
+    assembly["if"] = "(needs.prepare.outputs.channel != 'stable' || needs.native-nas-package.result == 'success')"
+    check_workflow(workflow)
+    jobs["native-nas-package"]["steps"][1]["with"]["ref"] = "main"
+    assembly["if"] = "always()"
+    with pytest.raises(RuntimeError) as error:
+        check_workflow(workflow)
+    assert "reviewed QDK checkout" in str(error.value)
+    assert "Stable must require the native NAS packages" in str(error.value)
 
 
 def test_windows_x86_guest_requires_the_main_only_runner_and_pinned_checkouts():
@@ -165,7 +202,8 @@ def test_nightly_forwards_verified_prepublication_mode(scheduled):
             check_nightly(workflow, prepublication_distributions=True)
 
 
-def test_catalog_workflows_require_same_run_base_and_read_only_permissions():
+@pytest.mark.parametrize("stable_mode", [False, True])
+def test_catalog_workflows_require_same_run_base_and_read_only_permissions(stable_mode):
     validator, harness, separate = "a" * 40, "b" * 40, "c" * 40
     jobs = {"seal-distributions": {
         "permissions": {"actions": "read", "contents": "read"},
@@ -187,17 +225,28 @@ def test_catalog_workflows_require_same_run_base_and_read_only_permissions():
         }
         if suffix != "distributions":
             job["with"]["harness_ref"] = harness
+        if stable_mode:
+            job["if"] = ("!cancelled() && needs.assemble-candidate.result == 'success' && "
+                         "needs.prepare.outputs.distributions == 'true'")
+            job["with"]["channel"] = "${{ needs.prepare.outputs.channel }}"
+            job["with"]["harness_ref"] = "${{ needs.prepare.outputs.harness_ref }}"
     for name, distribution in (("optional-compose", "compose"), ("gluetun-controlled", "gluetun")):
         jobs[name] = {
             **jobs["optional-nas"],
             "with": {**jobs["optional-nas"]["with"], "distribution": distribution},
         }
+    if stable_mode:
+        jobs["seal-distributions"]["if"] = (
+            "!cancelled() && needs.prepare.result == 'success' && "
+            "needs.assemble-candidate.result == 'success' && needs.gluetun-controlled.result == 'success' && "
+            "needs.prepare.outputs.distributions == 'true'"
+        )
     errors = []
-    _check_distribution_jobs(jobs, validator, harness, errors, split_oci=True)
+    _check_distribution_jobs(jobs, validator, harness, errors, split_oci=True, stable_mode=stable_mode)
     assert errors == []
     jobs["optional-nas"]["with"]["base_candidate_artifact_id"] = "1"
     jobs["optional-scoop"]["permissions"]["contents"] = "write"
-    _check_distribution_jobs(jobs, validator, harness, errors, split_oci=True)
+    _check_distribution_jobs(jobs, validator, harness, errors, split_oci=True, stable_mode=stable_mode)
     assert len(errors) == 2
     assert errors[0].startswith("optional-nas:")
     assert errors[1].startswith("optional-scoop:")
@@ -205,7 +254,7 @@ def test_catalog_workflows_require_same_run_base_and_read_only_permissions():
         "needs.gluetun-controlled.result == 'success' && ", "")
     errors = []
     jobs["gluetun-controlled"]["with"]["builder_ref"] = validator
-    _check_distribution_jobs(jobs, validator, harness, errors, split_oci=True)
+    _check_distribution_jobs(jobs, validator, harness, errors, split_oci=True, stable_mode=stable_mode)
     assert any(error.startswith("seal-distributions:") for error in errors)
     assert any(error.startswith("gluetun-controlled:") for error in errors)
 
@@ -329,7 +378,8 @@ def test_retained_distributions_are_manual_and_arch_replay_is_a_single_guest():
         "openwrt": "P2P_SMOKE_HARNESS_SHA",
         "openwrt-arm64": "P2P_SMOKE_HARNESS_SHA",
     }.items():
-        assert worker["env"][pin] == _DISTRIBUTION_HARNESS[lane], lane
+        expected = "${{ inputs.channel == 'stable' && inputs.harness_ref || '" + _DISTRIBUTION_HARNESS[lane] + "' }}"
+        assert worker["env"][pin] == expected, lane
     jobs = worker["jobs"]
     recipes = jobs["recipes"]
     lane_selector = recipes["strategy"]["matrix"]["include"]
@@ -373,8 +423,17 @@ def test_manual_loongarch_install_is_isolated_from_distribution_qualification():
             assert f"inputs.{name} == ''" in jobs[job]["if"]
     assert worker["permissions"] == {"actions": "read", "contents": "read"}
     assert worker["jobs"]["package"]["with"]["target"] == "loongarch64-unknown-linux-gnu"
+    assert "!inputs.preflight_only" in worker["jobs"]["package"]["if"]
+    media = worker["jobs"]["media"]
+    assert "needs" not in media
+    assert worker["jobs"]["install"]["needs"] == ["media", "package"]
+    assert "needs.media.result == 'success'" in worker["jobs"]["install"]["if"]
+    assert "!inputs.preflight_only" in worker["jobs"]["install"]["if"]
     steps = worker["jobs"]["install"]["steps"]
-    stage = next(step for step in steps if step.get("name") == "Fetch the selected signed Debian media and pinned firmware")
+    stage = next(step for step in media["steps"] if step.get("name") == "Fetch the selected signed Debian media and pinned firmware")
+    restore = next(step for step in steps if step.get("name") == "Restore verified LoongArch media and tools")
+    assert restore["with"]["artifact-ids"] == "${{ needs.media.outputs.artifact_id }}"
+    assert restore["with"]["digest-mismatch"] == "error"
     install = next(step for step in steps if step.get("name") == "Install Debian offline and boot the installed UEFI disk")
     assert "--iso \"$iso\" \"$ISO_SHA256\"" in stage["run"]
     assert "--media-receipt \"$receipt\" \"$receipt_sha\"" in install["run"]
@@ -422,7 +481,7 @@ def test_retained_loongarch_intake_is_main_only_and_keeps_media_signature_gates(
     assert upload["with"]["path"].splitlines() == ["${{ env.LOONGARCH_MEDIA_ROOT }}/" + name for name in (
         "debian-testing-loong64-netinst.iso", "SHA256SUMS", "SHA256SUMS.sign",
     )]
-    steps = worker["jobs"]["install"]["steps"]
+    steps = worker["jobs"]["media"]["steps"]
     retained = next(step for step in steps if step.get("name") == "Verify and retrieve the selected retained Builder media")
     signed = next(step for step in steps if step.get("name") == "Fetch the selected signed Debian media and pinned firmware")
     assert worker[True]["workflow_call"]["secrets"] == {"retained_media_read_token": {"required": False}}
@@ -434,6 +493,33 @@ def test_retained_loongarch_intake_is_main_only_and_keeps_media_signature_gates(
     assert readback["env"]["EMULEBB_WORKSPACE_ROOT"] == "${{ github.workspace }}"
     assert readback["env"]["EMULEBB_WORKSPACE_OUTPUT_ROOT"] == "${{ runner.temp }}/loongarch-readback"
     assert 'media_member = "retained-media.json"' in readback["run"] and "verify-loongarch-guest.py" in readback["run"]
+
+
+def test_gnu_readiness_dispatch_keeps_media_and_package_independent():
+    root = Path(__file__).resolve().parents[1] / ".github/workflows"
+    preflight = yaml.safe_load((root / "rust-distribution-candidates.yml").read_text(encoding="utf-8"))
+    assert preflight["permissions"] == {"actions": "read", "contents": "read"}
+    assert preflight[True]["workflow_dispatch"]["inputs"]["gnu_port_preflight"]["options"] == [
+        "none", "ibm-z", "loongarch64",
+    ]
+    for job in ("ibm-z-diagnostic", "loongarch-install", "arch-arm-musl", "qualify"):
+        assert "inputs.gnu_port_preflight == 'none'" in preflight["jobs"][job]["if"]
+    for port, workflow in (("ibm-z", "rust-ibm-z-diagnostic.yml"), ("loongarch64", "rust-loongarch-install.yml")):
+        job = "loongarch" if port == "loongarch64" else port
+        call = preflight["jobs"][job + "-readiness"]
+        assert call["if"].split(" && ")[0] == f"inputs.gnu_port_preflight == '{port}'"
+        assert call["uses"] == f"./.github/workflows/{workflow}"
+        assert call["with"]["preflight_only"] is True
+        jobs = yaml.safe_load((root / workflow).read_text(encoding="utf-8"))["jobs"]
+        assert "needs" not in jobs["media"] and "needs" not in jobs["package"]
+        assert "!inputs.preflight_only" in jobs["package"]["if"]
+    ibm_z = yaml.safe_load((root / "rust-ibm-z-diagnostic.yml").read_text(encoding="utf-8"))["jobs"]
+    assert ibm_z["guest"]["needs"] == ["media", "package"]
+    prepare = next(step for step in ibm_z["media"]["steps"] if step.get("name") == "Probe QEMU and fetch hash-pinned IBM Z media")
+    assert "emule_workspace.ibm_z_media" in prepare["run"]
+    restore = next(step for step in ibm_z["guest"]["steps"] if step.get("name") == "Restore verified IBM Z media")
+    assert restore["with"]["artifact-ids"] == "${{ needs.media.outputs.artifact_id }}"
+    assert restore["with"]["digest-mismatch"] == "error"
 
 
 def test_manual_chocolatey_qualification_reuses_one_catalog_on_both_native_runners():

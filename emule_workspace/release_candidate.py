@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-import hashlib
 import json
 from pathlib import Path
 import re
@@ -14,15 +13,21 @@ from zipfile import BadZipFile
 from .image_security import TRIVY_IMAGE, _material_commits, _verify_spdx_architecture
 from .linux_containers import validate_elf_audit
 from .platform_profiles import PLATFORM_PROFILES, package_layout as platform_package_layout
-from .release import _assert_emulebb_rust_package_contents, _is_release_version, _sha256, _sha256sums_text
+from .release import (
+    STABLE_VERSION_PATTERN,
+    _assert_emulebb_rust_package_contents,
+    _is_release_version,
+    _sha256,
+    _sha256sums_text,
+)
 from .rust_images import IMAGE_VARIANTS, image_package_name, image_prefix, verified_smoke_platforms
 from . import android_package
 from .android_inputs import tool_inputs
 from .android_validation import MIN_API, PAGE_SIZE, TARGETS, SYSTEM_LIBRARIES, needed_libraries
 
-SHA = re.compile(r"[0-9a-f]{40}")
+from .release_support import HASH as HASH, SHA as SHA, _fields as _fields, _object as _object, _read as _read
+
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
-HASH = re.compile(r"[0-9a-f]{64}")
 CANDIDATE_FORMAT_VERSION = 5
 SOURCE_NAMES = frozenset({
     "emulebbRust", "emulebbBuild", "emulebbBuildTests", "emulebbTooling",
@@ -94,12 +99,6 @@ _OPENWRT_FIRMWARE = {
 }
 
 
-def _object(value: object, label: str) -> dict:
-    if not isinstance(value, dict):
-        raise RuntimeError(f"{label} must be an object")
-    return value
-
-
 def _positive(value: object, label: str) -> int:
     if type(value) is not int or value <= 0:
         raise RuntimeError(f"{label} must be a positive integer")
@@ -112,12 +111,6 @@ def _counter(value: object, label: str) -> int:
     return int(value)
 
 
-def _fields(value: dict, expected: dict, label: str) -> None:
-    if any(type(value.get(key)) is not type(item) or value[key] != item
-           for key, item in expected.items()):
-        raise RuntimeError(f"{label} does not match the required release identity or proof")
-
-
 def _same(value: object, expected: object, label: str) -> None:
     # WHY: ordinary dictionary equality treats true, 1 and 1.0 as equal.
     # Comparing standard JSON encodings also preserves the evidence types.
@@ -125,18 +118,6 @@ def _same(value: object, expected: object, label: str) -> None:
         expected, sort_keys=True, separators=(",", ":")
     ):
         raise RuntimeError(f"{label} does not match the exact bound evidence")
-
-
-def _read(path: Path, *, expected_sha256: str | None = None) -> dict:
-    try:
-        if path.stat().st_size > 32 * 1024 * 1024:
-            raise RuntimeError(f"Release JSON exceeds the evidence limit: {path.name}")
-        raw = path.read_bytes()
-        if expected_sha256 is not None and hashlib.sha256(raw).hexdigest() != expected_sha256:
-            raise RuntimeError(f"Release evidence SHA-256 differs from its trusted pin: {path.name}")
-        return _object(json.loads(raw.decode("utf-8")), path.name)
-    except (OSError, UnicodeError, json.JSONDecodeError) as error:
-        raise RuntimeError(f"Cannot read release evidence: {path.name}") from error
 
 
 @dataclass(frozen=True)
@@ -173,11 +154,13 @@ class CandidateContext:
     apk_universal_api28: bool = False
     oci_builder_sha: str | None = None
 
-    def checked(self) -> CandidateContext:
+    def checked(self, *, require_stable_apk: bool = False) -> CandidateContext:
         if not isinstance(self.version, str) or not _is_release_version(self.version):
             raise RuntimeError("Candidate requires a valid release version")
-        if self.channel not in {"beta", "candidate", "nightly"}:
+        if self.channel not in {"beta", "candidate", "nightly", "stable"}:
             raise RuntimeError("Candidate requires a supported release channel")
+        if self.channel == "stable" and STABLE_VERSION_PATTERN.fullmatch(self.version) is None:
+            raise RuntimeError("Stable candidates require a numbered version")
         if self.platform_profile not in PLATFORM_PROFILES:
             raise RuntimeError("Candidate requires a supported platform profile")
         if self.platform_profile != "full" and self.channel != "candidate":
@@ -207,16 +190,20 @@ class CandidateContext:
             if (self.apk_signer_sha256 is not None or self.apk_harness_root is not None
                     or self.apk_version_code is not None or self.apk_universal_api28):
                 raise RuntimeError("APK signer and Harness require an explicit APK source context")
+            if require_stable_apk and self.channel == "stable":
+                raise RuntimeError("Stable assembly requires signed universal APK authority")
         else:
             if not isinstance(self.apk_sources, ApkSourceContext):
                 raise RuntimeError("APK source authority must be typed caller input")
             self.apk_sources.checked()
-            if (self.channel != "nightly" or self.platform_profile != "full"
+            if (self.channel not in {"nightly", "stable"} or self.platform_profile != "full"
+                    or (self.channel == "stable" and not self.apk_universal_api28)
                     or self.release_validator_build_sha is None
                     or not isinstance(self.apk_signer_sha256, str) or HASH.fullmatch(self.apk_signer_sha256) is None
                     or not isinstance(self.apk_harness_root, Path) or not self.apk_harness_root.is_absolute()
                     or type(self.apk_version_code) is not int or not 1 <= self.apk_version_code <= 2_100_000_000):
-                raise RuntimeError("APK selection requires nightly/full scope, trusted signer, reader and Harness checkout")
+                raise RuntimeError("APK selection requires a full Nightly or stable release with trusted signer, reader "
+                                   "and Harness checkout; stable requires the universal APK")
         return self
 
     def require_oci_builder_sha(self) -> str:
@@ -318,29 +305,41 @@ def public_names(context: CandidateContext) -> set[str]:
             names.update((asset, asset + ".manifest.json", package_sbom(asset)))
     for variant in IMAGE_VARIANTS:
         names.update(image_public_names(context, variant))
-    if context.channel == "nightly":
+    if context.channel in {"nightly", "stable"}:
         for abi in TARGETS:
             names.update(android_package.names(context.version, abi).values())
     if context.apk_sources is not None:
         from .android_apk import public_names as apk_names
         names.update(apk_names(context.version).values())
+    if context.channel == "stable":
+        from .native_nas_candidate import native_nas_names
+        from .portable_upgrade_candidate import UPGRADE_REPORTS
+        names.update(native_nas_names(context.version))
+        names.update(UPGRADE_REPORTS)
     return names
 
 
 def _android_packages(root: Path, context: CandidateContext) -> list[dict]:
     """Verify the Android shell archives and their compile and ELF evidence."""
-    if context.channel != "nightly":
+    if context.channel not in {"nightly", "stable"}:
         return []
-    producer_root = context.producer_build_root
-    if producer_root is None:
+    materials = context.materials
+    if context.channel == "stable":
+        if context.apk_sources is None or context.release_validator_build_sha != context.apk_sources.build_sha:
+            raise RuntimeError("Stable Android shell archives require the exact APK Builder as their validator")
+        producer = _checked_checkout(Path(__file__).resolve().parents[1], context.apk_sources.build_sha,
+                                     "Stable Android shell producer")
+        inputs = tool_inputs(producer / "emule_workspace/release_assets/android/toolchain.json")
+        materials = context.apk_materials
+    elif context.producer_build_root is None:
         if context.release_validator_build_sha not in (None, context.source["emulebbBuild"]):
             raise RuntimeError("Android shell archives require the independently pinned producer toolchain")
         inputs = tool_inputs()
     else:
-        producer = _checked_checkout(producer_root, context.source["emulebbBuild"], "Android native shell producer")
+        producer = _checked_checkout(context.producer_build_root, context.source["emulebbBuild"], "Android native shell producer")
         inputs = tool_inputs(producer / "emule_workspace/release_assets/android/toolchain.json")
-    return _verify_android_shells(dict.fromkeys(TARGETS, root), context.version, context.materials, inputs,
-                                  lambda value, label: _hosted(value, context, label))
+    return _verify_android_shells(dict.fromkeys(TARGETS, root), context.version, materials, inputs,
+                                  lambda value, label: _hosted(value, context, label), channel=context.channel)
 
 
 def verify_local_android_shells(directories: dict[str, Path], *, version: str, source: dict[str, str],
@@ -368,14 +367,14 @@ def verify_local_android_shells(directories: dict[str, Path], *, version: str, s
 
 
 def _verify_android_shells(directories: dict[str, Path], version: str, source: dict[str, str], inputs: dict,
-                           verify_origin: Callable[[dict, str], object]) -> list[dict]:
-    android_package.identity(version, "nightly", source["emulebbRust"])
+                           verify_origin: Callable[[dict, str], object], *, channel: str = "nightly") -> list[dict]:
+    android_package.identity(version, channel, source["emulebbRust"])
     result = []
     for abi, (target, _machine) in TARGETS.items():
         root = directories[abi]
         names = android_package.names(version, abi)
         metadata, proof = _read(root / names["manifest"]), _read(root / names["proof"])
-        common = {"version": version, "channel": "nightly", "abi": abi,
+        common = {"version": version, "channel": channel, "abi": abi,
                   "target": target, "minApi": MIN_API, "pageSize": PAGE_SIZE,
                   "distribution": "native-shell",
                   "runtimeExecution": "not-run", "testCompilation": "workspace",
@@ -558,26 +557,30 @@ def _alpine_key_name(arch: str) -> str:
 
 
 def _base_distribution_context(root: Path, version: str, source: str, digest: str,
-                               workflow: dict[str, str]) -> tuple[CandidateContext, dict]:
-    if not _is_release_version(version) or SHA.fullmatch(source) is None or HASH.fullmatch(digest) is None:
+                               workflow: dict[str, str], *, channel: str = "nightly") -> tuple[CandidateContext, dict]:
+    if (channel not in {"nightly", "stable"} or not _is_release_version(version)
+            or SHA.fullmatch(source) is None or HASH.fullmatch(digest) is None):
         raise RuntimeError("Optional distribution requires exact base candidate inputs")
     manifest = _regular_artifact(root, f"emulebb-rust-v{version}-candidate-manifest.json")
     if _sha256(manifest) != digest:
         raise RuntimeError("Base candidate manifest differs from the trusted digest")
     data = _read(manifest)
     _fields(data, {"formatVersion": CANDIDATE_FORMAT_VERSION, "releaseVersion": version,
-                   "channel": "nightly", "platformProfile": "full"}, "Base candidate")
+                   "channel": channel, "platformProfile": "full"}, "Base candidate")
     materials = _object(data.get("source"), "Base candidate source")
     _fields(materials, {"emulebbRust": source}, "Base candidate source")
-    context = CandidateContext(version, "nightly", materials, workflow).checked()
+    context = CandidateContext(version, channel, materials, workflow).checked()
     _hosted({"origin": "github-actions", "workflow": data.get("workflow")}, context, "Base candidate")
     return context, data
 
 
 def stage_base_distribution_inputs(base: Path, output: Path, *, version: str, source: str,
-                                   digest: str, workflow: dict[str, str]) -> str:
+                                   digest: str, workflow: dict[str, str], channel: str = "nightly",
+                                   harness_sha: str | None = None) -> str:
     """Verify and split the exact same-run base into the input sets owned by this workflow."""
-    context, data = _base_distribution_context(base, version, source, digest, workflow)
+    context, data = _base_distribution_context(base, version, source, digest, workflow, channel=channel)
+    if channel == "stable" and harness_sha != context.source["emulebbBuildTests"]:
+        raise RuntimeError("Stable distribution requires the exact base candidate Harness revision")
     records = data.get("artifacts")
     if not isinstance(records, list):
         raise RuntimeError("Base candidate requires an exact artifact inventory")
@@ -604,14 +607,22 @@ def stage_base_distribution_inputs(base: Path, output: Path, *, version: str, so
     return expected["SHA256SUMS"]["sha256"]
 
 
+def _distribution_harness(context: CandidateContext, lane: str) -> str:
+    # WHY: Stable qualification uses its reviewed release Harness; retained
+    # Nightly evidence continues to bind the historical lane-specific producer.
+    return context.source["emulebbBuildTests"] if context.channel == "stable" else _DISTRIBUTION_HARNESS[lane]
+
+
 def write_qualified_distribution(destination: Path, core: Path, *, lane: str, version: str, source: str,
                                  digest: str, workflow: dict[str, str], harness_sha: str, package: Path,
                                  proofs: dict[str, Path], package_manifest: Path | None = None,
-                                 signing_key: Path | None = None) -> Path:
+                                 signing_key: Path | None = None, channel: str = "nightly") -> Path:
     """Write a flat publication artifact only after exact runtime reports validate."""
-    if lane not in _NEW_DISTRIBUTIONS or harness_sha != _DISTRIBUTION_HARNESS[lane]:
+    if lane not in _NEW_DISTRIBUTIONS:
         raise RuntimeError("Unknown prepublication distribution lane or Harness")
-    context, data = _base_distribution_context(core, version, source, digest, workflow)
+    context, data = _base_distribution_context(core, version, source, digest, workflow, channel=channel)
+    if harness_sha != _distribution_harness(context, lane):
+        raise RuntimeError("Unknown prepublication distribution lane or Harness")
     receipt, inputs, files = _distribution_files(context, lane)
     if set(proofs) != set(inputs):
         raise RuntimeError("The package lane requires a complete architecture-specific proof inventory")
@@ -662,7 +673,7 @@ def write_qualified_distribution(destination: Path, core: Path, *, lane: str, ve
 
 
 def stage_workflow_distribution(root: Path, lane: str, *, version: str, source: str,
-                                digest: str, harness_sha: str) -> Path:
+                                digest: str, harness_sha: str, channel: str = "nightly") -> Path:
     """Adapt known Actions staging directories to the exact publication envelope."""
     from .release import _emulebb_rust_artifact_origin
 
@@ -702,7 +713,7 @@ def stage_workflow_distribution(root: Path, lane: str, *, version: str, source: 
     return write_qualified_distribution(destination, core, lane=lane, version=version,
                                         source=source, digest=digest, workflow=origin["workflow"],
                                         harness_sha=harness_sha, package=package, proofs=proofs,
-                                        package_manifest=manifest, signing_key=signing_key)
+                                        package_manifest=manifest, signing_key=signing_key, channel=channel)
 
 
 def _distribution_smoke_name(context: CandidateContext, lane: str, arch: str) -> str:
@@ -828,8 +839,14 @@ def _verify_new_distribution(root: Path, core: Path, context: CandidateContext,
         _fields(_object(proof.get("firmware"), "OpenWrt firmware"), {"release": release}, proof_name)
         _same(_material_commits(proof.get("source")), context.materials, proof_name)
         for boot in ("boot1", "boot2"):
-            _fields(_object(proof.get(boot), boot), {"authenticatedRest": True, "unauthenticatedRestRejected": True,
+            runtime = _object(proof.get(boot), boot)
+            _fields(runtime, {"authenticatedRest": True, "unauthenticatedRestRejected": True,
                     "tcpEd2kHelloAnswer": True, "udpKadPong": True, "gracefulShutdown": True}, proof_name)
+            if context.channel == "stable":
+                _fields(runtime, {"appVersion": context.version, "appChannel": context.channel,
+                                  "appSourceRevision": source, "appBuild": "release",
+                                  "appPlatform": "arm64" if arch == "aarch64" else "x64"},
+                        f"{proof_name} {boot} runtime identity")
 
 
 def _distribution_evidence(root: Path, core: Path, context: CandidateContext, lane: str, *,
@@ -855,22 +872,22 @@ def _distribution_evidence(root: Path, core: Path, context: CandidateContext, la
         return {"receipt": receipt, "artifacts": records}, files | {receipt}
     catalog_base = data.get("baseCandidateManifestSha256")
     same_run_catalog = lane in {"compose", "gluetun"} or lane in _SAME_RUN_CATALOGS and (
-        base_manifest_sha256 is not None or "baseCandidateManifestSha256" in data
+        context.channel == "stable" or base_manifest_sha256 is not None or "baseCandidateManifestSha256" in data
     )
     required_checks = OPTIONAL_DISTRIBUTION_CHECKS[lane]
     harness_sha = data.get("harnessSha") if lane in _NEW_DISTRIBUTIONS else context.source["emulebbBuildTests"]
     if same_run_catalog:
-        if (context.channel != "nightly" or not isinstance(catalog_base, str) or HASH.fullmatch(catalog_base) is None
+        if (context.channel not in {"nightly", "stable"} or not isinstance(catalog_base, str) or HASH.fullmatch(catalog_base) is None
                 or base_manifest_sha256 is not None and catalog_base != base_manifest_sha256):
             raise RuntimeError(f"{lane} distribution does not match the exact base candidate")
         files.update(_distribution_smoke_name(context, lane, arch) for arch in inputs)
         if lane == "scoop":
             required_checks = _SCOOP_NATIVE_CHECKS
     if lane in _NEW_DISTRIBUTIONS:
-        if (context.channel != "nightly" or not isinstance(data.get("baseCandidateManifestSha256"), str)
+        if (context.channel not in {"nightly", "stable"} or not isinstance(data.get("baseCandidateManifestSha256"), str)
                 or HASH.fullmatch(data["baseCandidateManifestSha256"]) is None
                 or base_manifest_sha256 is not None and data["baseCandidateManifestSha256"] != base_manifest_sha256
-                or harness_sha != _DISTRIBUTION_HARNESS[lane]):
+                or harness_sha != _distribution_harness(context, lane)):
             raise RuntimeError(f"{lane} distribution has no matching base candidate or Harness identity")
     _fields(data, {
         "schema": OPTIONAL_DISTRIBUTION_SCHEMA, "lane": lane, "version": context.version,
@@ -930,6 +947,8 @@ def _verify_fedora_distribution(root: Path, core: Path, context: CandidateContex
     _validate_smoke_result(root, result, name, f"linux-{arch_name}", context.version,
                            context.source["emulebbRust"], manifest)
     _fields(result, {"packageManager": "dnf", "appChannel": context.channel}, name)
+    if context.channel == "stable":
+        _fields(result, {"appSourceRevision": context.source["emulebbRust"]}, f"{name} runtime source")
     _positive(result.get("uninstallPreservedProfiles"), f"{name} preserved profiles")
 
 
@@ -1174,6 +1193,9 @@ def _package_smoke(root: Path, context: CandidateContext, packages: dict[str, di
                 raise RuntimeError(f"{name} precedes its tested package")
             _validate_smoke_result(root, result, name, platform, context.version,
                                    context.source["emulebbRust"], metadata)
+            if context.channel == "stable":
+                _fields(result, {"appChannel": context.channel, "appSourceRevision": context.source["emulebbRust"]},
+                        f"{name} runtime channel and source revision")
         evidence.append({"platform": platform, "report": name, "sha256": _sha256(root / name),
                          "assets": sorted(assets), "workflow": report["workflow"]})
     return evidence
@@ -1235,7 +1257,8 @@ def verify_windows_x86_package(root: Path, smoke: Path, *, version: str, source:
     if (not isinstance(version, str) or not _is_release_version(version)
             or not isinstance(source, dict) or set(source) != SOURCE_NAMES
             or any(not isinstance(value, str) or SHA.fullmatch(value) is None for value in source.values())
-            or not isinstance(channel, str) or channel not in {"beta", "candidate", "nightly"}
+            or not isinstance(channel, str) or channel not in {"beta", "candidate", "nightly", "stable"}
+            or (channel == "stable" and STABLE_VERSION_PATTERN.fullmatch(version) is None)
             or any(not isinstance(value, str) or HASH.fullmatch(value) is None
                    for value in (package_sha256, manifest_sha256, smoke_sha256))):
         raise RuntimeError("Windows x86 verification requires exact version, channel, source and SHA-256 pins")
@@ -1286,8 +1309,8 @@ def verify_windows_x86_package(root: Path, smoke: Path, *, version: str, source:
 
 def _windows_x86_payload_proof(root: Path, context: CandidateContext) -> dict:
     producer = context.release_validator_build_sha
-    if context.channel != "nightly" or context.platform_profile != "full" or producer is None:
-        raise RuntimeError("Windows x86 distribution requires full Nightly scope and the exact validator Builder pin")
+    if context.channel not in {"nightly", "stable"} or context.platform_profile != "full" or producer is None:
+        raise RuntimeError("Windows x86 distribution requires a full Nightly or Stable release and the exact validator Builder pin")
     asset = f"{context.stem}-windows-x86.zip"
     smoke = _regular_artifact(root, _distribution_smoke_name(context, _WINDOWS_X86_LANE, "x86"))
     manifest = _regular_artifact(root, asset + ".manifest.json")
@@ -1326,9 +1349,9 @@ def _windows_x86_distribution_evidence(root: Path, context: CandidateContext, da
 
 def write_qualified_windows_x86(destination: Path, core: Path, package: Path, smoke: Path, *,
                                 version: str, source: str, digest: str, workflow: dict[str, str],
-                                validator_build_sha: str) -> Path:
+                                validator_build_sha: str, channel: str = "nightly") -> Path:
     """Stage same-run hosted Windows x86 bytes with the independently executed guest proof."""
-    base, _ = _base_distribution_context(core, version, source, digest, workflow)
+    base, _ = _base_distribution_context(core, version, source, digest, workflow, channel=channel)
     context = replace(base, release_validator_build_sha=validator_build_sha).checked()
     receipt, _, files = _distribution_files(context, _WINDOWS_X86_LANE)
     smoke_name = _distribution_smoke_name(context, _WINDOWS_X86_LANE, "x86")
@@ -1358,8 +1381,8 @@ def write_qualified_windows_x86(destination: Path, core: Path, package: Path, sm
 def _gnu_port_bundle(root: Path, context: CandidateContext, lane: str, files: set[str]) -> tuple[list[dict], dict]:
     cpu, target, proof_schema = _GNU_NIGHTLY_PORTS[lane]
     producer = context.release_validator_build_sha
-    if context.channel != "nightly" or context.platform_profile != "full" or producer is None:
-        raise RuntimeError("GNU ports require full Nightly scope and the exact validator Builder pin")
+    if context.channel not in {"nightly", "stable"} or context.platform_profile != "full" or producer is None:
+        raise RuntimeError("GNU ports require a full Nightly or Stable release and the exact validator Builder pin")
     platform = f"linux-{cpu}-gnu"
     asset = f"{context.stem}-{platform}.tar.zst"
     manifest = _regular_artifact(root, asset + ".manifest.json")
@@ -1368,7 +1391,7 @@ def _gnu_port_bundle(root: Path, context: CandidateContext, lane: str, files: se
     # An unrelated job rerun may advance assembly. The guest verifier must
     # still be from the package's own attempt of this exact workflow run.
     producer_workflow = metadata["workflow"]
-    _fields(metadata, {"channel": "nightly", "platform": platform, "target": target, "libc": "gnu"}, asset)
+    _fields(metadata, {"channel": context.channel, "platform": platform, "target": target, "libc": "gnu"}, asset)
     _validate_package(root, asset, platform, context.version, {**context.materials, "emulebbBuild": producer}, metadata)
     key = context.source
     proof_name = _distribution_smoke_name(context, lane, cpu)
@@ -1390,9 +1413,9 @@ def _gnu_port_bundle(root: Path, context: CandidateContext, lane: str, files: se
 
 def write_qualified_gnu_port(destination: Path, core: Path, package: Path, proof: Path, *, lane: str,
                              proof_sha256: str, version: str, source: str, digest: str,
-                             workflow: dict[str, str], validator_build_sha: str) -> Path:
+                             workflow: dict[str, str], validator_build_sha: str, channel: str = "nightly") -> Path:
     """Stage an exact same-run GNU archive and its independent guest readback."""
-    base, _ = _base_distribution_context(core, version, source, digest, workflow)
+    base, _ = _base_distribution_context(core, version, source, digest, workflow, channel=channel)
     context = replace(base, release_validator_build_sha=validator_build_sha).checked()
     receipt, _, files = _distribution_files(context, lane)
     cpu, _, _ = _GNU_NIGHTLY_PORTS[lane]
@@ -1425,7 +1448,7 @@ def verify_local_native_packages(root: Path, smoke: Path, *, platform: str, vers
     """Validate the full native artifact group and lifecycle for one release platform."""
     if (not _is_release_version(version) or set(source) != SOURCE_NAMES
             or any(not isinstance(value, str) or SHA.fullmatch(value) is None for value in source.values())
-            or channel not in {"beta", "candidate", "nightly"}):
+            or channel not in {"beta", "candidate", "nightly", "stable"}):
         raise RuntimeError("Local native verification requires its exact release version, channel and source pins")
     assets = platform_package_layout(version).get(platform)
     if assets is None:
@@ -1553,7 +1576,8 @@ def _images(root: Path, archives: Path, context: CandidateContext,
                 _fields(report if key == "smoke" else cpu,
                         {key: name, key + "Sha256": _sha256(root / name)}, report_path.name)
             smoke = verified_smoke_platforms(_read(root / files["smoke"]), manifest=metadata,
-                                             architectures=(arch,))[f"linux/{arch}"]
+                                             architectures=(arch,),
+                                             expected_channel="stable" if context.channel == "stable" else None)[f"linux/{arch}"]
             _fields(smoke, {"imageManifestDigest": identity["manifestDigest"],
                             "imageConfigDigest": identity["configDigest"]}, f"{variant}/{arch} smoke")
             _verify_spdx_architecture(root / files["sbom"], arch, variant)
@@ -1572,13 +1596,22 @@ def _images(root: Path, archives: Path, context: CandidateContext,
     return images
 
 
+def admit_native_bsd(release_dir: Path, downloads: Path, context: CandidateContext, base_sha256: str) -> None:
+    from .bsd_candidate import admit_native_bsd as admit
+
+    admit(release_dir, downloads, context, base_sha256)
+
+
 def candidate_manifest(*, release_dir: Path, archives_dir: Path, context: CandidateContext,
                        archive_identity: ArchiveIdentity, existing_manifest: bool = False) -> dict:
     """Validate all public evidence and actual OCI bytes against caller identities."""
-    context.checked()
+    from .bsd_candidate import verify_native_bsd
+
+    context.checked(require_stable_apk=True)
     _checked_reader(context)
     optional, optional_names = _included_distributions(release_dir, context)
-    names = public_names(context) | optional_names
+    native_bsd, bsd_names = verify_native_bsd(release_dir, context)
+    names = public_names(context) | optional_names | bsd_names
     manifest = candidate_path(release_dir, context)
     _inventory(release_dir, names | ({manifest.name} if existing_manifest else set()))
     packages = _packages(release_dir, context)
@@ -1589,10 +1622,17 @@ def candidate_manifest(*, release_dir: Path, archives_dir: Path, context: Candid
             "platformProfile": context.platform_profile,
             "source": context.source, "workflow": context.workflow,
             "packageSmoke": smoke, "images": images, "artifacts": _records(release_dir, names)}
-    if context.channel == "nightly":
+    if context.channel in {"nightly", "stable"}:
         result["androidNativePackages"] = _android_packages(release_dir, context)
+    if context.channel == "stable":
+        from .native_nas_candidate import verify_native_nas
+        from .portable_upgrade_candidate import verify_portable_upgrades
+        result["nativeNasPackages"] = verify_native_nas(release_dir, context)
+        result["portableProfileUpgrades"] = verify_portable_upgrades(release_dir, context)
     if optional:
         result["optionalDistributions"] = optional
+    if native_bsd:
+        result["nativeBsdPackages"] = native_bsd
     result.update(_authority_record(context))
     if context.apk_sources is not None:
         from .android_apk_candidate import verify_apk
@@ -1612,7 +1652,7 @@ def write_candidate(*, release_dir: Path, archives_dir: Path, context: Candidate
 
 
 def _original_context(saved: dict, context: CandidateContext) -> CandidateContext:
-    context.checked()
+    context.checked(require_stable_apk=True)
     _checked_reader(context)
     _fields(saved, {"formatVersion": CANDIDATE_FORMAT_VERSION, "releaseVersion": context.version,
                     "channel": context.channel, "platformProfile": context.platform_profile}, "Saved candidate")
@@ -1647,6 +1687,8 @@ def verify_public_candidate(*, release_dir: Path, context: CandidateContext,
     The expected candidate SHA must come from the image publisher's full
     verification, never from an adjacent downloaded file.
     """
+    from .bsd_candidate import verify_native_bsd
+
     if not isinstance(verified_candidate_sha256, str) or HASH.fullmatch(verified_candidate_sha256) is None:
         raise RuntimeError("Public verification requires the image publisher's candidate SHA-256")
     context.checked()
@@ -1657,7 +1699,15 @@ def verify_public_candidate(*, release_dir: Path, context: CandidateContext,
     original = _original_context(saved, context)
     optional, optional_names = _included_distributions(release_dir, original)
     _same(saved.get("optionalDistributions", {}), optional, "Public optional distributions")
-    names = public_names(original) | optional_names
+    if original.channel == "stable":
+        from .native_nas_candidate import verify_native_nas
+        from .portable_upgrade_candidate import verify_portable_upgrades
+        _same(saved.get("nativeNasPackages"), verify_native_nas(release_dir, original), "Native NAS packages")
+        _same(saved.get("portableProfileUpgrades"), verify_portable_upgrades(release_dir, original), "Portable upgrades")
+    native_bsd, bsd_names = verify_native_bsd(release_dir, original, required=original.channel == "stable")
+    if native_bsd:
+        _same(saved.get("nativeBsdPackages"), native_bsd, "Public native BSD packages")
+    names = public_names(original) | optional_names | bsd_names
     _inventory(release_dir, names | {path.name})
     _same(saved.get("artifacts"), _records(release_dir, names), "Public candidate artifact bytes")
     _sums(release_dir, "SHA256SUMS", names - {"SHA256SUMS"})

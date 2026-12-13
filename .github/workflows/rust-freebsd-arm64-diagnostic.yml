@@ -1,0 +1,401 @@
+name: Rust FreeBSD native package diagnostic
+
+on:
+  workflow_call:
+    inputs:
+      builder_sha:
+        description: Exact Builder revision for a same-run Rust release qualification
+        type: string
+        default: ''
+      release_channel:
+        type: string
+        default: nightly
+      source_sha:
+        required: true
+        type: string
+      architecture:
+        required: false
+        type: string
+        default: arm64
+      harness_sha:
+        required: true
+        type: string
+      release_version:
+        required: true
+        type: string
+      upgrade:
+        required: false
+        type: boolean
+        default: false
+      baseline_build:
+        required: false
+        type: boolean
+        default: false
+      baseline_artifact_id:
+        required: false
+        type: string
+        default: ''
+      prepare_only:
+        required: true
+        type: boolean
+      exclusive:
+        required: true
+        type: boolean
+    outputs:
+      package_artifact_id:
+        value: ${{ jobs.native-package.outputs.package_artifact_id }}
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  native-package:
+    name: Build and replay the exact FreeBSD ${{ inputs.architecture }} package
+    runs-on: ${{ inputs.architecture == 'x64' && 'ubuntu-24.04' || 'ubuntu-24.04-arm' }}
+    timeout-minutes: 100
+    outputs:
+      package_artifact_id: ${{ steps.native-artifact.outputs.artifact-id }}
+    env:
+      SOURCE_SHA: ${{ inputs.source_sha }}
+      FREEBSD_ARCHITECTURE: ${{ inputs.architecture }}
+      HARNESS_SHA: ${{ inputs.harness_sha }}
+      RELEASE_VERSION: ${{ inputs.release_version }}
+      RELEASE_CHANNEL: ${{ inputs.release_channel }}
+      BUILDER_SHA: ${{ inputs.builder_sha || github.workflow_sha }}
+      FREEBSD_UPGRADE: ${{ inputs.upgrade }}
+      EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
+      EMULEBB_RUST_REPO: ${{ github.workspace }}/rust
+      EMULEBB_TOOLING_REPO: ${{ github.workspace }}/tooling
+      MINIUPNP_ROOT: ${{ github.workspace }}/miniupnp
+      PCPNATPMP_ROOT: ${{ github.workspace }}/pcpnatpmp
+    steps:
+      - name: Admit the exact caller and its selected FreeBSD package
+        env:
+          EXCLUSIVE: ${{ inputs.exclusive }}
+          PREPARE_ONLY: ${{ inputs.prepare_only }}
+          BASELINE_BUILD: ${{ inputs.baseline_build }}
+          BASELINE_ARTIFACT_ID: ${{ inputs.baseline_artifact_id }}
+          REQUESTED_BUILDER: ${{ inputs.builder_sha }}
+          RESOLVED_BUILDER: ${{ fromJSON(toJSON(job)).workflow_sha }}
+        run: |
+          set -euo pipefail
+          test "$EXCLUSIVE" = true
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          test "$GITHUB_REF_TYPE" = branch
+          [[ "$BUILDER_SHA" =~ ^[0-9a-f]{40}$ && "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ && "$HARNESS_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$BUILDER_SHA" = "$RESOLVED_BUILDER"
+          if [[ -z "$REQUESTED_BUILDER" ]]; then
+            test "$GITHUB_WORKFLOW_REF" = "emulebb/emulebb-build/.github/workflows/rust-distribution-candidates.yml@$GITHUB_REF"
+            test "$GITHUB_REF" != refs/heads/main
+            test "$RELEASE_CHANNEL" = nightly
+          else
+            test "$GITHUB_WORKFLOW_REF" = "emulebb/emulebb-rust/.github/workflows/release.yml@$GITHUB_REF"
+            test "$GITHUB_REF" = refs/heads/main
+            test "$PREPARE_ONLY" = false
+            if [[ "$FREEBSD_UPGRADE" == true ]]; then
+              [[ "$BASELINE_ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]
+            fi
+            if [[ "$BASELINE_BUILD" == false ]]; then
+              test "$SOURCE_SHA" = "$GITHUB_SHA"
+              test "$RELEASE_CHANNEL" = stable
+              [[ "$RELEASE_VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+            else
+              test "$RELEASE_CHANNEL" = nightly
+            fi
+          fi
+          case "$FREEBSD_ARCHITECTURE:$(uname -m)" in
+            arm64:aarch64|x64:x86_64) ;;
+            *) exit 1 ;;
+          esac
+          if [[ "$FREEBSD_UPGRADE" == true ]]; then
+            test "$FREEBSD_ARCHITECTURE" = x64 && test "$PREPARE_ONLY" = false
+          fi
+          if [[ "$BASELINE_BUILD" == true ]]; then
+            test "$FREEBSD_UPGRADE:$FREEBSD_ARCHITECTURE:$PREPARE_ONLY" = false:x64:false
+            test "$SOURCE_SHA" = 808e0c0191e73ca32bcb9abedbdd37c747152968
+            test "$RELEASE_VERSION" = 0.1.0-beta.2.nightly.20261210.g808e0c01
+          fi
+          output="$RUNNER_TEMP/freebsd-$FREEBSD_ARCHITECTURE-diagnostic"
+          mkdir "$output"
+          printf 'EMULEBB_WORKSPACE_OUTPUT_ROOT=%s\n' "$output" >> "$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: emulebb/emulebb-build
+          ref: ${{ env.BUILDER_SHA }}
+          path: builder
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: emulebb/emulebb-rust
+          ref: ${{ inputs.source_sha }}
+          path: rust
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: emulebb/emulebb-build-tests
+          ref: ${{ inputs.harness_sha }}
+          path: harness
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify that Rust and Harness inputs belong to the selected topic branch
+        run: |
+          set -euo pipefail
+          for checkout in rust harness; do
+            case "$checkout" in rust) selected="$SOURCE_SHA" ;; harness) selected="$HARNESS_SHA" ;; esac
+            test "$(git -C "$checkout" rev-parse HEAD)" = "$selected"
+            git -C "$checkout" fetch --no-tags origin "$GITHUB_REF"
+            git -C "$checkout" merge-base --is-ancestor "$selected" FETCH_HEAD
+          done
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.15.2'
+      - name: Install pinned host Python dependencies
+        run: |
+          set -euo pipefail
+          python -m pip install PyYAML==6.0.4 click==8.4.1 pydantic==2.14.3
+          printf '%s\n' 'pycdlib==1.14.0 --hash=sha256:a905827335f0066af3fd416c5cf9b1f29dffaf4d0914b714555213d1809f38d4' > "$RUNNER_TEMP/freebsd-requirements.txt"
+          python -m pip install --require-hashes -r "$RUNNER_TEMP/freebsd-requirements.txt"
+      - name: Select the release dependencies from the exact Rust checkout
+        id: pins
+        shell: python
+        run: |
+          import os
+          from pathlib import Path
+          import re
+          import yaml
+
+          pins = yaml.safe_load(Path("rust/.github/workflows/release.yml").read_bytes())["env"]
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
+              for name, key in {"tooling": "EMULEBB_TOOLING_REF", "miniupnp": "MINIUPNP_REF", "pcp": "PCPNATPMP_REF"}.items():
+                  pin = pins[key]
+                  if not re.fullmatch(r"[0-9a-f]{40}", pin):
+                      raise SystemExit(f"Expected the exact Rust release pin {key}")
+                  print(f"{name}={pin}", file=output)
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: emulebb/emulebb-tooling
+          ref: ${{ steps.pins.outputs.tooling }}
+          path: tooling
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: emulebb/emulebb-miniupnp
+          ref: ${{ steps.pins.outputs.miniupnp }}
+          path: miniupnp
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: emulebb/emulebb-libpcpnatpmp
+          ref: ${{ steps.pins.outputs.pcp }}
+          path: pcpnatpmp
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '26.13.0'
+          package-manager-cache: false
+      - name: Install the cross-build tools
+        run: |
+          set -euo pipefail
+          npm install --global npm@11.20.0
+          sudo apt-get -o APT::Update::Error-Mode=any update
+          sudo apt-get install --yes --no-install-recommends clang lld llvm
+      - name: Verify and stage the schema-147 package and source
+        if: inputs.upgrade
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CURRENT_BASELINE_ID: ${{ inputs.baseline_artifact_id }}
+        run: |
+          set -euo pipefail
+          repo=repos/emulebb/emulebb-build
+          run=48975648723
+          revision=808e0c0191e73ca32bcb9abedbdd37c747152968
+          asset=emulebb-rust-v0.1.0-beta.2.nightly.20261210.g808e0c01-freebsd-x64.pkg
+          root="$EMULEBB_WORKSPACE_OUTPUT_ROOT/upgrade"
+          mkdir "$root"
+          if [[ -n "$CURRENT_BASELINE_ID" ]]; then
+            [[ "$CURRENT_BASELINE_ID" =~ ^[1-9][0-9]*$ ]]
+            repo="repos/$GITHUB_REPOSITORY"
+            run="$GITHUB_RUN_ID"
+            producer="$GITHUB_WORKFLOW_SHA"
+            gh api "$repo/actions/artifacts/$CURRENT_BASELINE_ID" > "$root/artifact.json"
+            name="$(jq -er .name "$root/artifact.json")"
+            [[ "$name" =~ ^freebsd-x64-native-baseline-([1-9][0-9]*)$ ]]
+            (( BASH_REMATCH[1] <= GITHUB_RUN_ATTEMPT ))
+          else
+            producer=b952cf4a3148d9a685621011ce65774e50a72b48
+            name=freebsd-x64-native-1
+            gh api "$repo/actions/runs/$run" | jq -e --arg producer "$producer" '
+              .conclusion == "success" and .event == "workflow_dispatch" and .head_sha == $producer and
+              .path == ".github/workflows/rust-distribution-candidates.yml"
+            ' >/dev/null
+            gh api "$repo/actions/runs/$run/artifacts" | jq -e --arg name "$name" '
+              [.artifacts[] | select(.name == $name)] |
+              if length == 1 then .[0] else error("expected one intact native baseline") end
+            ' > "$root/artifact.json"
+          fi
+          jq -e --arg name "$name" --argjson run "$run" '
+            .name == $name and .workflow_run.id == $run and .expired == false and
+            (.digest | test("^sha256:[0-9a-f]{64}$")) and .size_in_bytes <= 134217728
+          ' "$root/artifact.json" >/dev/null
+          id="$(jq -er .id "$root/artifact.json")"
+          [[ "$id" =~ ^[1-9][0-9]*$ ]]
+          producer_attempt="${name##*-}"
+          gh api "$repo/actions/artifacts/$id/zip" > "$root/artifact.zip"
+          digest="$(jq -er '.digest | sub("^sha256:"; "")' "$root/artifact.json")"
+          printf '%s  %s\n' "$digest" "$root/artifact.zip" | sha256sum -c --strict
+          for name in "$asset" "$asset.manifest.json" SHA256SUMS; do
+            unzip -p "$root/artifact.zip" "native/$name" > "$root/$name"
+          done
+          (cd "$root" && sha256sum -c --strict SHA256SUMS)
+          jq -e --arg run "$run" --arg revision "$revision" --arg producer "$producer" --arg attempt "$producer_attempt" '
+            .workflow.runId == $run and .workflow.workflowSha == $producer and .workflow.runAttempt == $attempt and
+            .source.emulebbRust.commit == $revision
+          ' "$root/$asset.manifest.json" >/dev/null
+          git -C rust archive --format=tar --output="$root/rust-source.tar" "$revision"
+          printf '%s\n' "$asset" > "$root/asset-name"
+      - name: Build, audit and stage the exact portable package
+        working-directory: builder
+        run: |
+          set -euo pipefail
+          root="$EMULEBB_WORKSPACE_OUTPUT_ROOT"
+          test "$(git rev-parse HEAD)" = "$BUILDER_SHA"
+          python -B -m emule_workspace package-rust-freebsd-port-ci --architecture "$FREEBSD_ARCHITECTURE" --release-version "$RELEASE_VERSION" \
+            --expected-source-sha "$SOURCE_SHA" --artifact-dir "$root/portable"
+          archive="$root/portable/emulebb-rust-v$RELEASE_VERSION-freebsd-$FREEBSD_ARCHITECTURE.tar.zst"
+          (cd "$root/portable" && sha256sum -c --strict SHA256SUMS)
+          python -B -m emule_workspace stage-rust-freebsd-native --architecture "$FREEBSD_ARCHITECTURE" --release-version "$RELEASE_VERSION" \
+            --channel "$RELEASE_CHANNEL" --expected-source-sha "$SOURCE_SHA" --archive "$archive" \
+            --archive-manifest-sha256 "$(sha256sum "$archive.manifest.json" | cut -d ' ' -f 1)" --stage-dir "$root/stage"
+      - name: Verify the signed package closure and exact boot inputs
+        working-directory: builder
+        env:
+          TOOLING_SHA: ${{ steps.pins.outputs.tooling }}
+        run: |
+          set -euo pipefail
+          root="$EMULEBB_WORKSPACE_OUTPUT_ROOT"
+          python -B -m emule_workspace.freebsd_arm64_diagnostic \
+            --architecture "$FREEBSD_ARCHITECTURE" \
+            --stage "$root/stage" --rust "$EMULEBB_RUST_REPO" --builder "$PWD" \
+            --harness "$GITHUB_WORKSPACE/harness" --tooling "$EMULEBB_TOOLING_REPO" \
+            --source-sha "$SOURCE_SHA" --builder-sha "$BUILDER_SHA" --harness-sha "$HARNESS_SHA" --tooling-sha "$TOOLING_SHA" \
+            --release-version "$RELEASE_VERSION" --channel "$RELEASE_CHANNEL" --output "$root/media"
+      - name: Seal and read back the native FreeBSD CIDATA
+        working-directory: harness
+        run: |
+          set -euo pipefail
+          root="$EMULEBB_WORKSPACE_OUTPUT_ROOT"
+          hash() { sha256sum "$1" | cut -d ' ' -f 1; }
+          upgrade=()
+          if [[ "$FREEBSD_UPGRADE" == true ]]; then
+            previous="$root/upgrade"
+            asset="$(cat "$previous/asset-name")"
+            for item in package manifest source; do
+              case "$item" in
+                package) selected="$previous/$asset" ;;
+                manifest) selected="$previous/$asset.manifest.json" ;;
+                source) selected="$previous/rust-source.tar" ;;
+              esac
+              upgrade+=("--upgrade-baseline-$item" "$selected" "$(hash "$selected")")
+            done
+          fi
+          python -B -m emule_test_harness.freebsd_arm64_replay_media --native --architecture "$FREEBSD_ARCHITECTURE" --directory "$root/media/input" \
+            --checksums "$root/media/SHA256SUMS" "$(hash "$root/media/SHA256SUMS")" \
+            --runtime-inputs-sha256 "$(hash "$root/media/input/inputs.json")" \
+            --output "$root/cidata.iso" --receipt "$root/media.json" "${upgrade[@]}"
+      - name: Retain unpublished stage and media evidence
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: freebsd-${{ inputs.architecture }}-stage${{ inputs.baseline_build && '-baseline' || '' }}-${{ github.run_attempt }}
+          path: |
+            ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/portable/
+            ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/stage/stage.json
+            ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/media/input/inputs.json
+            ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/media/input/closure.json
+            ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/media.json
+          if-no-files-found: error
+          retention-days: 7
+      - name: Install tools for FreeBSD guest emulation
+        if: ${{ !inputs.prepare_only }}
+        run: |
+          set -euo pipefail
+          case "$FREEBSD_ARCHITECTURE" in
+            arm64) qemu_package=qemu-system-arm ;;
+            x64) qemu_package=qemu-system-x86 ;;
+            *) exit 1 ;;
+          esac
+          sudo apt-get install --yes --no-install-recommends "$qemu_package" qemu-utils
+          if [[ "$FREEBSD_ARCHITECTURE" == x64 ]]; then
+            test -c /dev/kvm
+            sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+            test -r /dev/kvm && test -w /dev/kvm
+          fi
+      - name: Install, smoke and remove the package in the offline guest
+        if: ${{ !inputs.prepare_only }}
+        working-directory: harness
+        run: |
+          set -euo pipefail
+          root="$EMULEBB_WORKSPACE_OUTPUT_ROOT"
+          boot="$root/media/boot"
+          hash() { sha256sum "$1" | cut -d ' ' -f 1; }
+          qemu="$(command -v "qemu-system-$(uname -m)")"
+          qemu_img="$(command -v qemu-img)"
+          accelerator=tcg
+          if [[ "$FREEBSD_ARCHITECTURE" == x64 ]]; then accelerator=kvm; fi
+          python -B -m emule_test_harness.portable_guest_replay "freebsd-$FREEBSD_ARCHITECTURE-native" \
+            --freebsd-accelerator "$accelerator" \
+            --native-media-receipt "$root/media.json" "$(hash "$root/media.json")" \
+            --iso "$root/cidata.iso" "$(hash "$root/cidata.iso")" --base "$boot/base.qcow2" "$(hash "$boot/base.qcow2")" \
+            --firmware "$boot/firmware-code.fd" "$(hash "$boot/firmware-code.fd")" \
+            --firmware-vars "$boot/firmware-vars.fd" "$(hash "$boot/firmware-vars.fd")" \
+            --qemu "$qemu" "$(hash "$qemu")" --qemu-img "$qemu_img" "$(hash "$qemu_img")" \
+            --work-dir "$root/guest-work" --output-dir "$root/replay"
+      - name: Independently admit the cold package readback
+        if: ${{ !inputs.prepare_only }}
+        working-directory: builder
+        run: |
+          set -euo pipefail
+          root="$EMULEBB_WORKSPACE_OUTPUT_ROOT"
+          guest="$root/replay/guest-packaging.json"
+          media="$root/media.json"
+          hash() { sha256sum "$1" | cut -d ' ' -f 1; }
+          python -B -m emule_workspace admit-rust-freebsd-native --stage-manifest "$root/stage/stage.json" \
+            --stage-sha256 "$(jq -er .stageSha256 "$media")" \
+            --package "$root/replay/$(jq -er .file "$guest")" --guest-receipt "$guest" \
+            --guest-receipt-sha256 "$(hash "$guest")" --pkg-tool-sha256 "$(jq -er .pkgToolSha256 "$media")" \
+            --artifact-dir "$root/native"
+      - name: Bind the returned package proof to this hosted producer
+        if: ${{ inputs.source_sha != '' && success() && !inputs.prepare_only }}
+        run: |
+          set -euo pipefail
+          root="$EMULEBB_WORKSPACE_OUTPUT_ROOT"
+          jq -n --arg platform "freebsd-$FREEBSD_ARCHITECTURE" --arg source "$SOURCE_SHA" --arg builder "$BUILDER_SHA" \
+            --arg harness "$HARNESS_SHA" --arg version "$RELEASE_VERSION" --arg channel "$RELEASE_CHANNEL" \
+            --arg repository "$GITHUB_REPOSITORY" --arg runId "$GITHUB_RUN_ID" --arg runAttempt "$GITHUB_RUN_ATTEMPT" \
+            --arg workflowSha "$GITHUB_WORKFLOW_SHA" \
+            '{schema:"emulebb.rust.bsd-package-producer/1", $platform, sourceSha:$source, builderSha:$builder,
+              harnessSha:$harness, $version, $channel, origin:"github-actions",
+              workflow:{$repository,$runId,$runAttempt,$workflowSha}}' > "$root/native/bsd-run.json"
+      - name: Retain verified native package and sanitized guest evidence
+        id: native-artifact
+        if: ${{ !inputs.prepare_only && success() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: freebsd-${{ inputs.architecture }}-native${{ inputs.baseline_build && '-baseline' || '' }}-${{ github.run_attempt }}
+          path: |
+            ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/native/
+            ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/replay/guest-packaging.json
+            ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/replay/package-smoke.json
+            ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/replay/runtime-exit.json
+          if-no-files-found: error
+          retention-days: 7
+      - name: Retain sanitized failed guest details
+        if: ${{ !inputs.prepare_only && failure() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: freebsd-${{ inputs.architecture }}-failure${{ inputs.baseline_build && '-baseline' || '' }}-${{ github.run_attempt }}
+          path: |
+            ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/replay/runtime-exit.json
+          if-no-files-found: ignore
+          retention-days: 7

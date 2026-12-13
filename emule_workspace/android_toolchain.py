@@ -117,7 +117,13 @@ TRANSFER_FAILURE_PHASES = frozenset({
     "directed-connect", "connect-acknowledgement", "ready", "owned-server-disable-precondition", "owned-server-disable",
     "owned-disabled-row-verification", "preexisting-server-configuration-preservation")})
 ADB_OPERATIONS = frozenset({"shell-mkdir", "shell-chmod", "shell-sha256", "shell-cat", "shell-script", "shell-input", "shell-dumpsys", "binary-read", "push", "forward", "install", "device-command"})
-ADB_REASONS = frozenset({"unclassified-command-failure", "output-bound-exceeded", "command-timeout", "permission-denied", "operation-not-permitted", "missing-file", "already-exists", "no-space", "connection-reset", "unclassified-os-error", "unsupported-option", "device-offline", "device-not-found", "transport-closed"})
+ADB_REASONS = frozenset({
+    "unclassified-command-failure", "output-bound-exceeded", "command-timeout", "permission-denied",
+    "operation-not-permitted", "missing-file", "already-exists", "no-space", "connection-reset",
+    "unclassified-os-error", "unsupported-option", "device-offline", "device-not-found", "transport-closed",
+    "apk-update-incompatible", "apk-version-downgrade", "apk-insufficient-storage", "apk-invalid",
+    "apk-no-matching-abis", "apk-user-restricted", "apk-uid-changed", "apk-inconsistent-certificates",
+})
 REST_CODES = frozenset({"BAD_REQUEST", "INVALID_ARGUMENT", "NOT_FOUND", "EMULE_ERROR", "INTERNAL_SERVER_ERROR", "UNAUTHORIZED", "FORBIDDEN", "DOWNLOAD_CONFLICT", "unrecognized"})
 REST_CONTEXTS = frozenset({"ed2k-not-configured", "ed2k-disabled", "ed2k-no-server", "vpn-guard-blocked", "client-udp-version", "kad-listener-initialization", "ed2k-listener-bind", "nat-initial-reconcile", "nat-initial-timeout", "local-bind-interface-missing", "server-not-found", "unrecognized"})
 FIXTURE_CODES = frozenset({"inventory-invalid", "inventory-limit", "nonce-invalid", "payload-authority-invalid", "protected-root", "unsafe-directory-type", "directory-redirected", "unknown-contents", "unsafe-entry-type", "entry-changed-before-delete", "entry-delete-failed", "directory-remove-failed"})
@@ -586,6 +592,23 @@ def _guest_failure_details(directory: Path, *, apk_case_names: frozenset[str] = 
     if not isinstance(guest, dict) or guest.get("schema") != "emulebb.android.emulator-boot/1":
         return {"phase": "unknown"}
     phases = {"adb-start", "emulator-start", "guest-boot", "guest-properties", "guest-validation", "tls-execution", "apk-lifecycle", "complete"}
+    phases.update("apk-rollback-" + stage for stage in (
+        "guest", "adb-root", "install", "private-data", "save", "remove", "load", "readback", "cleanup",
+        "restore-adbd", "restore-adbd-after-timeout", "restore-adbd-reconnect", "restore-root", "restore-apk",
+    ))
+    phases.update("apk-upgrade-" + stage for stage in (
+        "guest", "adb-root", "baseline", "profile", "partial", "baseline-peer", "history-admission", "history-delivery",
+        "partial-admission", "partial-verification", "partial-stop", "baseline-peer-shutdown",
+        "baseline-profile-capture", "save", "install", "candidate-start", "candidate-identity", "candidate-profile",
+        "candidate-owner-peer", "candidate-defaults", "candidate-ownership", "backup", "backup-readback",
+        "backup-bootstrap", "load", "restore-adbd", "restore-adbd-after-timeout", "restore-adbd-reconnect",
+        "restore-root", "restore-apk",
+        "restore-forward", "restore-profile",
+        "restore-start", "restore-readback",
+        "resume-install", "resume-start", "resume", "resume-identity", "resume-retention", "resume-settings",
+        "resume-peer", "resume-share", "resume-action", "resume-delivery", "resume-peer-shutdown", "resume-shutdown",
+        "cleanup",
+    ))
     properties = {"sdk", "codename", "abis64", "qemu", "machine", "pageSize"}
     phase = guest.get("phase")
     value = {"phase": phase if isinstance(phase, str) and phase in phases else "unknown"}
@@ -596,6 +619,19 @@ def _guest_failure_details(directory: Path, *, apk_case_names: frozenset[str] = 
         "Owned Android emulator exited before boot; inspect the private emulator log": "emulator-exited-before-boot",
         "Owned Android emulator cleanup failed": "owned-emulator-cleanup-failed",
         "Owned Android ADB command failed": "owned-adb-command-failed",
+        "Rollback snapshot preflight requires a fresh debuggable API 34 emulator": "rollback-guest-not-debuggable",
+        "Owned Android adbd did not grant private app-data access": "rollback-adb-root-failed",
+        "Owned Android baseline APK could not be installed for snapshot restore": "rollback-install-failed",
+        "Owned Android APK replacement did not report success": "upgrade-install-not-successful",
+        "Owned Android snapshot requires one installed APK": "upgrade-installed-apk-path",
+        "Owned Android installed APK differs from the signed fixture": "upgrade-installed-apk-hash",
+        "Android update did not create a migration backup": "upgrade-backup-missing",
+        "Android migration backup or preserved profile identity differs": "upgrade-backup-profile",
+        "Android migration backup did not preserve the original bootstrap bytes": "upgrade-backup-bootstrap",
+        "Android candidate changed bootstrap settings outside its bundled WebUI path": "upgrade-candidate-bootstrap",
+        "Android migrated profile does not use the target defaults": "upgrade-defaults-mismatch",
+        "Android settings writer did not prove exclusive live profile ownership": "upgrade-profile-not-exclusive",
+        "Owned Android snapshot did not recover app-private data and its permissions": "rollback-private-data-not-restored",
         "Android TLS proof did not execute exactly one successful required test": "tls-case-incomplete",
         "Android guest TLS payload hash differs from its source-bound bytes": "guest-payload-hash-mismatch",
         "Android production daemon exited before fresh-profile REST readiness": "daemon-exited-before-rest",
@@ -616,6 +652,18 @@ def _guest_failure_details(directory: Path, *, apk_case_names: frozenset[str] = 
         "Android generated bootstrap must provide a valid private API key": "bootstrap-key-contract",
         "Android generated bootstrap is not valid TOML": "bootstrap-toml",
         "Android production daemon did not exit gracefully after SIGTERM": "daemon-ungraceful-exit",
+        "Android upgrade destination did not survive service restart": "upgrade-destination-restart",
+        "Android upgrade fixture requires its private guest IPv4 binding": "upgrade-guest-bind",
+        "Android upgrade fixture has a different admitted size": "upgrade-transfer-size",
+        "Android upgrade stop or resume did not change the captured job": "upgrade-transfer-intent",
+        "Android upgraded delivery does not match the seeded bytes": "upgrade-delivery-bytes",
+        "Android owned verified delivery timed out": "upgrade-delivery-timeout",
+        "The resumed Android peer does not own the same payload": "upgrade-resume-peer-payload",
+        "Android baseline did not leave the selected schema-147 profile": "upgrade-baseline-profile",
+        "Android upgrade changed the profile API authentication": "upgrade-api-authentication",
+        "Android update changed the stopped partial download or its bytes": "upgrade-partial-preservation",
+        "Android update changed completed transfer history": "upgrade-history-preservation",
+        "The old Android APK could not reopen the restored profile": "upgrade-restored-profile",
     }
     progress = guest.get("tlsProgress")
     message = progress.get("failureMessage") if isinstance(progress, dict) else None
@@ -683,7 +731,7 @@ def _guest_failure_details(directory: Path, *, apk_case_names: frozenset[str] = 
     code = guest.get("emulatorExitCode")
     if type(code) is int and -255 <= code <= 255:
         value["emulatorExitCode"] = code
-    if apk_case_names and phase == "apk-lifecycle":
+    if apk_case_names and (value["phase"] == "apk-lifecycle" or value["phase"].startswith("apk-upgrade-")):
         # WHY: exercise() retains its receipt even when it raises, before the
         # outer guest can assign its successful result. Publish only contract
         # case names and closed facts, never raw UI, REST or exception contents.
@@ -729,6 +777,10 @@ def _guest_failure_details(directory: Path, *, apk_case_names: frozenset[str] = 
                         ) if isinstance(routes.get(key), str)
                         and routes[key] in {"present", "absent", "unavailable"}
                     }
+                    uid_route_sources = routes.get("uidIpv4RouteSources")
+                    if (isinstance(uid_route_sources, str)
+                            and uid_route_sources in {"same", "different", "one-reported", "neither-reported"}):
+                        safe_routes["uidIpv4RouteSources"] = uid_route_sources
                     if safe_routes:
                         safe_failure["startupRoutes"] = safe_routes
                 browser = failure.get("fileLinkBrowser")
@@ -866,10 +918,12 @@ def probe_emulator_guest(layout, *, image: str, wsl_distro: str = "Ubuntu", tls_
     older_basic = universal_api28 and image in {f"apk{api}" for api in OLDER_APIS}
     apk_role = image in APK_IMAGES or older_basic
     has_apk = apk_payload is not None or local_apk_payload is not None
-    apk_scope = "apk-basic" if older_basic else "apk-lifecycle"
+    upgrade_baseline = apk_payload.get("upgradeBaseline") if apk_payload is not None else None
+    apk_scope = "apk-profile-upgrade" if upgrade_baseline is not None else "apk-basic" if older_basic else "apk-lifecycle"
     if (image not in {"min", "current", *APK_IMAGES} and not older_basic
             or tls_startup and (has_apk or apk_role) or has_apk and not apk_role
-            or apk_payload is not None and local_apk_payload is not None):
+            or apk_payload is not None and local_apk_payload is not None
+            or upgrade_baseline is not None and (image != "apk34" or not universal_api28 or "diagnosticReplay" in apk_payload)):
         raise ValueError("Select one native or APK guest qualification mode")
     inputs = emulator_subset(emulator_inputs(), (image,))
     workspace, output = resolve_required_workspace_roots()
@@ -999,6 +1053,9 @@ def probe_emulator_guest(layout, *, image: str, wsl_distro: str = "Ubuntu", tls_
         if apk_payload is not None and "diagnosticReplay" in apk_payload:
             value.update(scope="apk-diagnostic-replay", applicationQualification="not-run", publicationEligible=False,
                 diagnosticReplay=apk_payload["diagnosticReplay"])
+        if upgrade_baseline is not None:
+            value["baseline"] = {key: item for key, item in upgrade_baseline.items() if key != "payload"}
+    rollback_preflight = value.get("diagnosticReplay", {}).get("apk34RollbackPreflight") is True
     try:
         if _guest_sources(layout) != source:
             raise RuntimeError("Android guest boot sources changed during tool preparation")
@@ -1021,6 +1078,8 @@ def probe_emulator_guest(layout, *, image: str, wsl_distro: str = "Ubuntu", tls_
                   if tls_startup else []),
                 *(["--mount", f"type=bind,source={docker.path(apk_inputs['payload'])},target=/apk-payload,readonly"]
                   if has_apk else []),
+                *(["--mount", f"type=bind,source={docker.path(upgrade_baseline['payload'])},target=/apk-baseline,readonly"]
+                  if upgrade_baseline is not None else []),
                 *(["--mount", f"type=bind,source={docker.path(apk_inputs['peer'])},target=/apk-peer-payload,readonly",
                    "--mount", f"type=bind,source={docker.path(rust_root)},target=/rust-source,readonly",
                    "--env", "EMULEBB_RUST_REPO=/rust-source",
@@ -1038,6 +1097,10 @@ def probe_emulator_guest(layout, *, image: str, wsl_distro: str = "Ubuntu", tls_
                 *(["--universal-api28"] if universal_api28 else []),
                 *(["--exercise-apk36-recovery"] if apk_payload is not None
                   and apk_payload.get("diagnosticReplay", {}).get("exerciseApk36Recovery") is True else []),
+                *(["--apk34-rollback-preflight"] if rollback_preflight else []),
+                *(["--upgrade-baseline-source-sha", upgrade_baseline["sourceSha"],
+                   "--upgrade-baseline-manifest-sha256", upgrade_baseline["manifestSha256"],
+                   "--upgrade-baseline-manifest-name", upgrade_baseline["manifestName"]] if upgrade_baseline is not None else []),
                 *(["--apk-peer-manifest-sha256", apk_inputs["peerManifestSha256"], "--apk-rust-source", "/rust-source",
                    "--apk-soak-seconds", str(apk_inputs["soakSeconds"])] if has_apk and not older_basic else [])],
                 directory / "container.log", timeout=(1800 + apk_inputs["soakSeconds"]) if has_apk else 900 if tls_startup else 480)
@@ -1054,6 +1117,13 @@ def probe_emulator_guest(layout, *, image: str, wsl_distro: str = "Ubuntu", tls_
             raise RuntimeError("Android boot harness did not prove the requested stable guest")
         if _guest_sources(layout) != source:
             raise RuntimeError("Android guest boot sources changed during qualification")
+        if rollback_preflight:
+            preflight = {"schema": "emulebb.android.apk-rollback-preflight/1", "status": "passed",
+                "apkSha256": metadata["apk"]["sha256"], "guestApi": 34, "privateDataAccess": True,
+                "snapshotRestoredAppData": True, "snapshotRestoredExactApk": True}
+            if guest.get("rollbackPreflight") != preflight:
+                raise RuntimeError("Android rollback preflight did not restore the exact signed APK and its private data")
+            value["rollbackPreflight"] = preflight
         if local_apk_payload is not None:
             from .android_apk_candidate import validate_guest_execution
 
@@ -1072,14 +1142,24 @@ def probe_emulator_guest(layout, *, image: str, wsl_distro: str = "Ubuntu", tls_
             from .android_apk_qualification import admitted_apk
             from .release import _assert_emulebb_rust_package_provenance
             value.update(status="passed", guest=expected, kvm=True, apk=guest.get("apk"))
-            if "diagnosticReplay" in apk_payload:
+            if upgrade_baseline is not None:
+                from .android_apk_qualification import profile_upgrade_baseline, validate_profile_upgrade
+
+                proof = (guest.get("apk") or {}).get("profileUpgrade")
+                validate_profile_upgrade(proof, metadata)
+                if profile_upgrade_baseline(output, signer_sha256, payload=upgrade_baseline["payload"]) != upgrade_baseline:
+                    raise RuntimeError("Android profile baseline changed during qualification")
+                value.pop("apk")
+                value["profileUpgrade"] = proof
+            elif "diagnosticReplay" in apk_payload:
                 # WHY: new executor diagnostics may replay old verified bytes,
                 # but their different run/provider authority cannot qualify a
                 # release. Run every unchanged runtime gate without relabeling
                 # this deliberately ineligible receipt as publication proof.
                 validate_runtime(guest.get("apk"), api=api, identity=metadata["buildIdentity"],
                     apk_sha256=metadata["apk"]["sha256"], expected_cert_sha256=apk_payload["context"].apk_signer_sha256,
-                    version_code=metadata["versionCode"], contract=apk_contract(apk_payload["context"]))
+                    version_code=metadata["versionCode"], contract=apk_contract(apk_payload["context"]),
+                    universal_api28=universal_api28)
             else:
                 validate_guest(value, context=apk_payload["context"], identity=metadata["buildIdentity"],
                     apk_sha256=metadata["apk"]["sha256"], manifest_sha256=apk_payload["manifestSha256"], api=api,
