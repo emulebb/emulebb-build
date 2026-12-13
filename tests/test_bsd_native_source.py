@@ -3,6 +3,7 @@ from __future__ import annotations
 import io
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -20,6 +21,32 @@ def test_native_guest_commands_import_without_site_packages():
         cwd=Path(source.__file__).resolve().parents[1],
         check=True,
     )
+
+
+def test_netbsd_arm64_linker_drops_only_pkgsrc_libatomic_search_arguments(tmp_path):
+    shell = shutil.which("sh")
+    if shell is None:
+        pytest.skip("requires a POSIX shell")
+    compiler = tmp_path / "test compiler"
+    compiler.write_text('#!/bin/sh\nprintf "<%s>\\n" "$@"\n', encoding="utf-8", newline="\n")
+    compiler.chmod(0o755)
+    inputs = {
+        "tools": {"cc": compiler, "rustc": tmp_path / "rustc", "ar": tmp_path / "ar"},
+        "sources": {"emulebbMiniupnp": tmp_path / "miniupnp", "emulebbLibpcpnatpmp": tmp_path / "pcp"},
+        "cargo_home": tmp_path,
+        "version": "0.1.0",
+        "channel": "stable",
+        "source": "a" * 40,
+    }
+    arm = source._build_environment(**inputs, target="aarch64-unknown-netbsd")
+    arguments = ["file name.o", "-Wl,-R/usr/pkg/lib/libatomic", "-Wl,-R/usr/lib",
+                 "-Wl,-L/usr/pkg/lib/libatomic", "-o", "target"]
+    output = subprocess.check_output(
+        [shell, arm["CARGO_TARGET_AARCH64_UNKNOWN_NETBSD_LINKER"], *arguments], text=True,
+    )
+    assert output.splitlines() == ["<file name.o>", "<-Wl,-R/usr/lib>", "<-o>", "<target>"]
+    x64 = source._build_environment(**inputs, target="x86_64-unknown-netbsd")
+    assert x64["CARGO_TARGET_X86_64_UNKNOWN_NETBSD_LINKER"] == str(compiler)
 
 
 def _git(directory, *arguments):

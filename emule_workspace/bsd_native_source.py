@@ -12,6 +12,7 @@ from pathlib import Path, PurePosixPath
 import platform
 import posixpath
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -535,9 +536,26 @@ def _build_environment(*, tools: dict[str, Path], sources: dict[str, Path], carg
                    if key == "CARGO_TARGET_DIR" or (
                        key not in discarded and not key.startswith(("CARGO_BUILD_", "CARGO_TARGET_", "CC_", "AR_"))
                    )}
+    linker = tools["cc"]
+    if target == "aarch64-unknown-netbsd":
+        # The pkgsrc bootstrap compiler injects both arguments for PowerPC's libatomic symlinks.
+        linker = cargo_home / "netbsd-arm64-linker"
+        linker.write_text(
+            '#!/bin/sh\n'
+            'for argument do\n'
+            '    shift\n'
+            '    case "$argument" in\n'
+            '        -Wl,-R/usr/pkg/lib/libatomic|-Wl,-L/usr/pkg/lib/libatomic) ;;\n'
+            '        *) set -- "$@" "$argument" ;;\n'
+            '    esac\n'
+            'done\n'
+            f'exec {shlex.quote(tools["cc"].as_posix())} "$@"\n',
+            encoding="utf-8", newline="\n",
+        )
+        linker.chmod(0o755)
     return {**environment, "CARGO_HOME": str(cargo_home), "CARGO_INCREMENTAL": "0",
             "RUSTC": str(tools["rustc"]), "CC": str(tools["cc"]), "AR": str(tools["ar"]),
-            f"CARGO_TARGET_{target.upper().replace('-', '_')}_LINKER": str(tools["cc"]),
+            f"CARGO_TARGET_{target.upper().replace('-', '_')}_LINKER": str(linker),
             "MINIUPNP_ROOT": str(sources["emulebbMiniupnp"]), "PCPNATPMP_ROOT": str(sources["emulebbLibpcpnatpmp"]),
             "EMULEBB_RELEASE_VERSION": version, "EMULEBB_RELEASE_CHANNEL": channel, "EMULEBB_SOURCE_REVISION": source}
 
