@@ -115,6 +115,10 @@ def test_manual_freebsd_dispatch_is_exclusive_and_admits_the_returned_package():
     assert "startsWith(inputs.freebsd_diagnostic_architecture, 'netbsd-')" in wrapper["jobs"]["netbsd-toolchain"]["if"]
     assert "inputs.freebsd_diagnostic_architecture == 'dragonfly-x64'" in wrapper["jobs"]["dragonfly-toolchain"]["if"]
     assert "startsWith(inputs.freebsd_diagnostic_architecture, 'bsd-')" in wrapper["jobs"]["bsd-native-upgrade"]["if"]
+    for name in ("openbsd-install", "netbsd-toolchain", "dragonfly-toolchain", "bsd-native-upgrade",
+                 "freebsd-upgrade-baseline", "freebsd-arm64-diagnostic"):
+        assert "github.ref_type == 'branch' && github.ref != 'refs/heads/main'" in wrapper["jobs"][name]["if"]
+        assert "github.ref_name != github.event.repository.default_branch" in wrapper["jobs"][name]["if"]
     for name, other in wrapper["jobs"].items():
         if name in {"freebsd-arm64-diagnostic", "freebsd-upgrade-baseline", "openbsd-install"}:
             continue
