@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable
+from contextlib import suppress
 import gzip
 import hashlib
 import json
@@ -14,6 +15,7 @@ import posixpath
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
@@ -207,7 +209,57 @@ def _vendor_lockfiles(rust: Path, vendor: Path) -> str:
     return release._sha256(lockfile)
 
 
-def _run(command: list[str], *, cwd: Path, timeout: int, log: Path | None = None, env: dict | None = None) -> None:
+def _openbsd_cargo_workers(group: int) -> list[str]:
+    """Summarize only compiler tools in Cargo's process group, without paths or raw arguments."""
+    try:
+        snapshot = subprocess.check_output(
+            ["/bin/ps", "-axww", "-o", "pgid=", "-o", "state=", "-o", "time=", "-o", "command="],
+            text=True, errors="replace", stderr=subprocess.DEVNULL, timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    workers = []
+    for line in snapshot.splitlines():
+        columns = line.split(None, 3)
+        if len(columns) != 4 or columns[0] != str(group):
+            continue
+        _, state, cpu, command = columns
+        state = state[:1]
+        if not re.fullmatch(r"[A-Z]", state) or not re.fullmatch(r"[0-9:.]{1,20}", cpu):
+            continue
+        tool = posixpath.basename(command.split(None, 1)[0])
+        crate = "unknown"
+        if tool == "rustc":
+            name = re.search(r"(?:^|\s)--crate-name\s+([A-Za-z0-9_]{1,72})(?=\s|$)", command)
+            if name:
+                crate = name[1]
+        elif tool not in {"as", "build-script-build", "cc", "c++", "clang", "clang++", "ld", "ld.lld", "rust-lld"}:
+            continue
+        workers.append(f"EMULEBB_BSD_CARGO_WORKER {tool} {crate} {state} {cpu}")
+        if len(workers) == 16:
+            break
+    return workers
+
+
+def _run_openbsd_cargo(command: list[str], *, cwd: Path, timeout: int, stream, env: dict | None) -> None:
+    with subprocess.Popen(command, cwd=cwd, env=env, stdout=stream, stderr=subprocess.STDOUT,
+                          start_new_session=True) as cargo:
+        try:
+            result = cargo.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                for worker in _openbsd_cargo_workers(cargo.pid):
+                    print(worker, flush=True)
+            finally:
+                with suppress(ProcessLookupError):
+                    os.killpg(cargo.pid, signal.SIGKILL)
+            raise
+        if result:
+            raise subprocess.CalledProcessError(result, command)
+
+
+def _run(command: list[str], *, cwd: Path, timeout: int, log: Path | None = None, env: dict | None = None,
+         openbsd_cargo: bool = False) -> None:
     """Keep raw command output private and identify a failed stage without dumping paths."""
     try:
         if log is None:
@@ -215,8 +267,11 @@ def _run(command: list[str], *, cwd: Path, timeout: int, log: Path | None = None
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         else:
             with log.open("xb") as stream:
-                subprocess.run(command, cwd=cwd, env=env, check=True, timeout=timeout,
-                               stdout=stream, stderr=subprocess.STDOUT)
+                if openbsd_cargo:
+                    _run_openbsd_cargo(command, cwd=cwd, timeout=timeout, stream=stream, env=env)
+                else:
+                    subprocess.run(command, cwd=cwd, env=env, check=True, timeout=timeout,
+                                   stdout=stream, stderr=subprocess.STDOUT)
     except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
         raise RuntimeError(f"BSD source operation failed in {Path(command[0]).name}") from error
 
@@ -670,7 +725,7 @@ def build_bsd_payload(
             _run([str(native_tools["cargo"]), "build", "--offline", "--locked", "--release",
                   "--target", target, "--target-dir", str(target_dir), "--jobs", str(jobs),
                   "-p", "emulebb-daemon", "--bin", "emulebb-rust", "--message-format=json"],
-                 cwd=rust, timeout=compile_timeout, log=cargo_log,
+                 cwd=rust, timeout=compile_timeout, log=cargo_log, openbsd_cargo=slug == "openbsd-arm64",
                  env=_build_environment(tools=native_tools, sources=sources, cargo_home=cargo_home,
                                         version=version, channel=channel, source=source, target=target))
         except RuntimeError as error:

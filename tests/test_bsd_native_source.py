@@ -314,6 +314,57 @@ def test_cargo_timeout_reports_bounded_progress_without_paths(tmp_path, monkeypa
     assert source._cargo_timeout_progress(log) == "EMULEBB_BSD_CARGO_PROGRESS 1 43 second"
 
 
+def test_openbsd_cargo_snapshot_reports_only_compiler_workers_in_the_selected_group(monkeypatch):
+    snapshot = (
+        "91 R+ 1:14.05 /usr/local/bin/rustc --crate-name emulebb_rest /private/rest.rs\n"
+        "91 S 0:03.40 /usr/bin/ld.lld /private/payload\n"
+        "90 R 5:00.00 /usr/local/bin/rustc --crate-name unrelated\n"
+        "91 R 0:00.00 /usr/bin/doas /private/other\n"
+        "91 S 0:01.00 /usr/local/bin/rustc --crate-name /private/malformed\n"
+    )
+    monkeypatch.setattr(source.subprocess, "check_output", lambda *args, **kwargs: snapshot)
+    assert source._openbsd_cargo_workers(91) == [
+        "EMULEBB_BSD_CARGO_WORKER rustc emulebb_rest R 1:14.05",
+        "EMULEBB_BSD_CARGO_WORKER ld.lld unknown S 0:03.40",
+        "EMULEBB_BSD_CARGO_WORKER rustc unknown S 0:01.00",
+    ]
+
+
+def test_openbsd_cargo_timeout_observes_workers_before_group_cleanup(tmp_path, monkeypatch, capsys):
+    actions = []
+
+    class Cargo:
+        pid = 91
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            actions.append("reaped")
+
+        def wait(self, *, timeout):
+            raise source.subprocess.TimeoutExpired(["cargo"], timeout)
+
+    def launch(*args, **kwargs):
+        assert kwargs["start_new_session"] is True
+        return Cargo()
+
+    def snapshot(pid):
+        actions.append(("snapshot", pid))
+        return ["EMULEBB_BSD_CARGO_WORKER rustc emulebb_rest R 1:14.05"]
+
+    monkeypatch.setattr(source.subprocess, "Popen", launch)
+    monkeypatch.setattr(source, "_openbsd_cargo_workers", snapshot)
+    monkeypatch.setattr(source.signal, "SIGKILL", 9, raising=False)
+    monkeypatch.setattr(source.os, "killpg", lambda pid, sig: actions.append(("kill", pid, sig)), raising=False)
+    with pytest.raises(RuntimeError) as failure:
+        source._run(["cargo"], cwd=tmp_path, log=tmp_path / "cargo.log", timeout=1, openbsd_cargo=True)
+
+    assert isinstance(failure.value.__cause__, source.subprocess.TimeoutExpired)
+    assert actions == [("snapshot", 91), ("kill", 91, 9), "reaped"]
+    assert capsys.readouterr().out == "EMULEBB_BSD_CARGO_WORKER rustc emulebb_rest R 1:14.05\n"
+
+
 def test_native_cargo_failure_reports_only_bounded_rust_identity(tmp_path):
     log = tmp_path / "cargo.log"
     record = {"reason": "compiler-message", "target": {"name": "emulebb_daemon"},
