@@ -2,6 +2,7 @@ import json
 
 import pytest
 
+from emule_workspace import bsd_candidate
 from emule_workspace.bsd_candidate import (
     _LANES, _UPGRADE_BASELINES, admit_native_bsd, stage_upgrade_baseline, verify_native_bsd,
 )
@@ -71,8 +72,11 @@ def test_stable_bsd_requires_all_same_run_downloads(sealed_bsd):
 
 
 @pytest.mark.parametrize(("lane", "other_lane"), [("dragonfly-x64", "openbsd-x64"), ("netbsd-x64", "dragonfly-x64")])
-def test_native_upgrade_rejects_another_platform_baseline(tmp_path, lane, other_lane):
+def test_native_upgrade_rejects_another_platform_baseline(tmp_path, monkeypatch, lane, other_lane):
     source, version = _UPGRADE_BASELINES[other_lane]
-    with pytest.raises(RuntimeError, match="Select a real x64 native BSD baseline"):
+    monkeypatch.setattr(bsd_candidate, "_emulebb_rust_artifact_origin", lambda: {"origin": "github-actions"})
+    other_suffix = _LANES[other_lane][3]
+    (tmp_path / f"emulebb-rust-v{version}-{other_lane}.{other_suffix}.manifest.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(RuntimeError, match=f"regular file named .*{lane}"):
         stage_upgrade_baseline(tmp_path, tmp_path / "staged", lane=lane, version=version,
                                source_sha=source, builder_sha="b" * 40, harness_sha="c" * 40)

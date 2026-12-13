@@ -29,11 +29,11 @@ _BOOT_SCHEMAS = {
     "netbsd": ("emulebb.netbsd.bootable-image/1", "imageSha256"),
     "dragonfly": ("emulebb.dragonfly.installer-boot/1", "installerSha256"),
 }
-_SHARED_SCHEMA147_BASELINE = ("36e780648b645d210121e4465c133bbfff778efc", "0.1.0-beta.2.nightly.20261212.g36e78064")
+_SHARED_SCHEMA147_BASELINE = ("1279550349faca5fbad70d7273a91a7de556f700", "0.1.0-beta.2.nightly.20261213.g12795503")
 _UPGRADE_BASELINES = {
     "openbsd-x64": _SHARED_SCHEMA147_BASELINE,
     "netbsd-x64": _SHARED_SCHEMA147_BASELINE,
-    "dragonfly-x64": ("8c1a303b23349d5baf17d8d2c7c25b3815d83b69", "0.1.0-beta.2.nightly.20261212.g8c1a303b"),
+    "dragonfly-x64": _SHARED_SCHEMA147_BASELINE,
 }
 
 
