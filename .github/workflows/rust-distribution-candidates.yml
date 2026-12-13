@@ -48,7 +48,7 @@ on:
           bsd-openbsd-upgrade, bsd-netbsd-upgrade, bsd-dragonfly-upgrade, bsd-dragonfly-baseline]
         default: arm64
       openbsd_harness_sha:
-        description: OpenBSD Harness SHA, arm64:<SHA>, or arm64-probe:<SHA> for a 30-minute Cargo diagnostic
+        description: OpenBSD Harness SHA, arm64:<SHA>, or arm64-probe:<SHA> / arm64-probe-4:<SHA> for a 30-minute Cargo diagnostic
         type: string
       loongarch_iso_sha256:
         description: Run only the LoongArch Debian installer for this independently selected ISO SHA-256
@@ -106,8 +106,8 @@ jobs:
     uses: ./.github/workflows/rust-openbsd-install.yml
     with:
       harness_sha: ${{ inputs.openbsd_harness_sha }}
-      compile_probe: ${{ startsWith(inputs.openbsd_harness_sha, 'arm64-probe:') }}
-      architecture: ${{ (startsWith(inputs.openbsd_harness_sha, 'arm64:') || startsWith(inputs.openbsd_harness_sha, 'arm64-probe:')) && 'arm64' || 'x64' }}
+      compile_probe: ${{ startsWith(inputs.openbsd_harness_sha, 'arm64-probe:') || startsWith(inputs.openbsd_harness_sha, 'arm64-probe-4:') }}
+      architecture: ${{ (startsWith(inputs.openbsd_harness_sha, 'arm64:') || startsWith(inputs.openbsd_harness_sha, 'arm64-probe:') || startsWith(inputs.openbsd_harness_sha, 'arm64-probe-4:')) && 'arm64' || 'x64' }}
       source_sha: ${{ inputs.freebsd_arm64_source_sha }}
       release_version: ${{ inputs.release_version }}
 

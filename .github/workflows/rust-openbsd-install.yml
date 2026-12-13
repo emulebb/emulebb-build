@@ -97,7 +97,10 @@ jobs:
           esac
           harness_sha="${HARNESS_SELECTION#"$OPENBSD_ARCH:"}"
           if [[ "$COMPILE_PROBE" == true ]]; then
-            harness_sha="${HARNESS_SELECTION#arm64-probe:}"
+            case "$HARNESS_SELECTION" in
+              arm64-probe:*|arm64-probe-4:*) harness_sha="${HARNESS_SELECTION#*:}" ;;
+              *) exit 1 ;;
+            esac
           fi
           [[ "$harness_sha" =~ ^[0-9a-f]{40}$ ]]
           if [[ "$BASELINE_BUILD" == true || -n "$BASELINE_ID" ]]; then
@@ -231,7 +234,15 @@ jobs:
           compile_probe=()
           if [[ "$COMPILE_PROBE" == true ]]; then
             [[ "$OPENBSD_ARCH" == arm64 && -n "$SOURCE_SHA" && "$RELEASE_CHANNEL" == nightly ]]
-            compile_probe=(--compile-probe)
+            probe_jobs=3
+            if [[ "$HARNESS_SELECTION" == arm64-probe-4:* ]]; then probe_jobs=4; fi
+            host_cpus="$(nproc)"
+            printf 'OpenBSD probe host vCPUs: %s\n' "$host_cpus"
+            if (( probe_jobs > host_cpus )); then
+              echo 'The OpenBSD probe requires at least as many host vCPUs as Cargo jobs.'
+              exit 1
+            fi
+            compile_probe=(--compile-probe "$probe_jobs")
             deadline=3600
           fi
           python -B -m emule_test_harness.openbsd_toolchain_media --inputs "$inputs" "$(hash "$inputs")" \
