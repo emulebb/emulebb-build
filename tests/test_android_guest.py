@@ -450,6 +450,11 @@ def test_upgrade_failure_keeps_only_the_current_owned_stage_and_reason(tmp_path)
                                   "error": "Android baseline did not leave the selected schema-147 profile"}))
     assert subject._guest_failure_details(tmp_path) == {"phase": "apk-upgrade-baseline-profile-capture",
                                                       "reason": "upgrade-baseline-profile"}
+    report.write_text(json.dumps({"schema": "emulebb.android.emulator-boot/1",
+                                  "phase": "apk-upgrade-resume-delivery",
+                                  "error": "Android owned verified delivery timed out"}))
+    assert subject._guest_failure_details(tmp_path) == {"phase": "apk-upgrade-resume-delivery",
+                                                      "reason": "upgrade-delivery-timeout"}
 
 
 @pytest.mark.parametrize("fault", [None, "private-case", "duplicate", "private-enums", "oversize", "malformed", "schema"])

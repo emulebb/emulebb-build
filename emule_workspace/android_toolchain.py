@@ -602,7 +602,9 @@ def _guest_failure_details(directory: Path, *, apk_case_names: frozenset[str] = 
         "candidate-owner-peer", "candidate-defaults", "candidate-ownership", "backup", "backup-readback",
         "backup-bootstrap", "load", "restore-profile",
         "restore-start", "restore-readback",
-        "resume-install", "resume-start", "resume", "cleanup",
+        "resume-install", "resume-start", "resume", "resume-identity", "resume-retention", "resume-settings",
+        "resume-peer", "resume-share", "resume-action", "resume-delivery", "resume-peer-shutdown", "resume-shutdown",
+        "cleanup",
     ))
     properties = {"sdk", "codename", "abis64", "qemu", "machine", "pageSize"}
     phase = guest.get("phase")
@@ -652,6 +654,8 @@ def _guest_failure_details(directory: Path, *, apk_case_names: frozenset[str] = 
         "Android upgrade fixture has a different admitted size": "upgrade-transfer-size",
         "Android upgrade stop or resume did not change the captured job": "upgrade-transfer-intent",
         "Android upgraded delivery does not match the seeded bytes": "upgrade-delivery-bytes",
+        "Android owned verified delivery timed out": "upgrade-delivery-timeout",
+        "The resumed Android peer does not own the same payload": "upgrade-resume-peer-payload",
         "Android baseline did not leave the selected schema-147 profile": "upgrade-baseline-profile",
         "Android upgrade changed the profile API authentication": "upgrade-api-authentication",
         "Android update changed the stopped partial download or its bytes": "upgrade-partial-preservation",
