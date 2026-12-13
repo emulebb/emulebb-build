@@ -317,6 +317,20 @@ def test_native_cargo_failure_ignores_optional_c_compiler_probes(tmp_path):
     assert source._cargo_failure_identity(log) == "native aws-lc-sys refcount.c 42"
 
 
+@pytest.mark.parametrize(("output", "expected"), [
+    ("  process didn't exit successfully: `/private/build/script` (exit status: 1)\n",
+     "buildscript aws-lc-sys exit 1"),
+    ("  process didn't exit successfully: `/private/build/script` (signal: 9 (SIGKILL))\n",
+     "buildscript aws-lc-sys signal sigkill"),
+    ("cargo:warning=/private/source/crypto/aarch64.S:30: Error: unsupported instruction\n",
+     "native aws-lc-sys aarch64.S 30"),
+])
+def test_native_build_script_reports_an_assembler_location_or_exit(tmp_path, output, expected):
+    log = tmp_path / "cargo.log"
+    log.write_text("error: failed to run custom build command for `aws-lc-sys v0.45.0 (/private/tree)`\n" + output)
+    assert source._cargo_failure_identity(log) == expected
+
+
 def test_buildscript_panic_reports_the_source_location_without_the_path_or_message(tmp_path):
     log = tmp_path / "cargo.log"
     log.write_text(

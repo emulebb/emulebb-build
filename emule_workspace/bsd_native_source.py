@@ -252,7 +252,7 @@ def _cargo_failure_identity(log: Path) -> str:
         b"sigkill": "killed", b"exec format error": "execformat",
         b"linker command failed": "linker",
     }
-    category = script = compiler = crate = signal = panic = None
+    category = script = compiler = crate = signal = panic = script_exit = None
     with log.open("rb") as stream:
         for line in stream:
             if line.startswith(b"{"):
@@ -284,7 +284,10 @@ def _cargo_failure_identity(log: Path) -> str:
             match = re.search(rb"^error: could not compile `([a-zA-Z0-9_-]{1,72})`", line)
             if match and crate is None:
                 crate = match[1].decode("ascii")
-            match = re.search(rb"(?:^|[/ \\])([a-zA-Z0-9_-]{1,72}\.[ch]):([0-9]{1,6}):[0-9]{1,6}: (?:fatal )?error:", line)
+            match = re.search(
+                rb"(?:^|[/ \\])([a-zA-Z0-9_-]{1,72}\.[chSs]):([0-9]{1,6})(?::[0-9]{1,6})?: (?:fatal )?[Ee]rror:",
+                line,
+            )
             # AWS-LC intentionally falls back when a compiler feature probe fails.
             if match and compiler is None and b"/compiler_features_tests/" not in line.replace(b"\\", b"/"):
                 compiler = (match[1].decode("ascii"), match[2].decode("ascii"))
@@ -295,6 +298,15 @@ def _cargo_failure_identity(log: Path) -> str:
                 )
                 if match:
                     panic = (match[1].decode("ascii"), match[2].decode("ascii"))
+            if script and script_exit is None and b"process didn't exit successfully:" in line:
+                match = re.search(
+                    rb"\((?:exit status: ([1-9][0-9]{0,2})|signal: [1-9][0-9]{0,2}"
+                    rb"(?:, | \()(SIGSEGV|SIGBUS|SIGABRT|SIGKILL)\)?)\)\s*$",
+                    line,
+                )
+                if match:
+                    kind, value = ("exit", match[1]) if match[1] else ("signal", match[2].lower())
+                    script_exit = f"{kind} {value.decode('ascii')}"
             if signal is None:
                 match = re.search(rb"\b(SIGSEGV|SIGBUS|SIGABRT)\b", line)
                 if match:
@@ -306,7 +318,7 @@ def _cargo_failure_identity(log: Path) -> str:
     if script and panic:
         return f"rust none {script} {' '.join(panic)}"
     if script:
-        return f"buildscript {script}"
+        return " ".join(part for part in ("buildscript", script, script_exit) if part)
     if signal:
         return " ".join(part for part in ("cargo", "signal", signal, crate) if part)
     if category:
