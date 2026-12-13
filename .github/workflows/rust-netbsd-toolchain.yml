@@ -45,7 +45,7 @@ permissions:
 jobs:
   native:
     runs-on: ${{ inputs.architecture == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
-    timeout-minutes: ${{ inputs.source_sha != '' && 135 || 40 }}
+    timeout-minutes: ${{ inputs.source_sha != '' && (inputs.architecture == 'arm64' && 240 || 135) || 40 }}
     outputs:
       package_artifact_id: ${{ steps.native-artifact.outputs.artifact-id }}
     env:
@@ -244,6 +244,7 @@ jobs:
               source_inputs+=(--upgrade-inputs "$root/upgrade/upgrade-baseline.json" "$(hash "$root/upgrade/upgrade-baseline.json")")
             fi
             deadline=6000
+            if [[ "$NETBSD_ARCH" == arm64 ]]; then deadline=12600; fi
           fi
           run_native() {
             python -B -m emule_test_harness.netbsd_guest_boot --architecture "$NETBSD_ARCH" --accelerator "$1" \
