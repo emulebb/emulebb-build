@@ -45,7 +45,7 @@ permissions:
 jobs:
   native:
     runs-on: ${{ inputs.architecture == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
-    timeout-minutes: ${{ inputs.source_sha != '' && (inputs.architecture == 'arm64' && 240 || 135) || 40 }}
+    timeout-minutes: ${{ inputs.source_sha != '' && (inputs.architecture == 'arm64' && 355 || 135) || 40 }}
     outputs:
       package_artifact_id: ${{ steps.native-artifact.outputs.artifact-id }}
     env:
@@ -231,9 +231,17 @@ jobs:
             code=/usr/share/AAVMF/AAVMF_CODE.fd
             vars=/usr/share/AAVMF/AAVMF_VARS.fd
             firmware=(--firmware-code "$code" "$(hash "$code")" --firmware-vars "$vars" "$(hash "$vars")")
-          elif test -c /dev/kvm && sudo setfacl -m "u:$(id -un):rw" /dev/kvm && test -r /dev/kvm && test -w /dev/kvm; then
-            accelerator=kvm
           fi
+          if test -c /dev/kvm && sudo setfacl -m "u:$(id -un):rw" /dev/kvm && test -r /dev/kvm && test -w /dev/kvm; then
+            if [[ "$NETBSD_ARCH" != arm64 ]]; then
+              accelerator=kvm
+            elif kvm_probe="$(printf 'info kvm\nquit\n' | timeout 10 "$qemu" -machine virt,gic-version=3 \
+                -accel kvm -cpu host -nodefaults -display none -serial none -monitor stdio -S 2>&1)" &&
+                [[ "$kvm_probe" == *'kvm support: enabled'* || "$kvm_probe" == *'KVM support: enabled'* ]]; then
+              accelerator=kvm
+            fi
+          fi
+          printf 'NetBSD guest accelerator: %s\n' "$accelerator"
           source_inputs=()
           deadline=850
           if [[ -n "$SOURCE_SHA" ]]; then
@@ -244,7 +252,7 @@ jobs:
               source_inputs+=(--upgrade-inputs "$root/upgrade/upgrade-baseline.json" "$(hash "$root/upgrade/upgrade-baseline.json")")
             fi
             deadline=6000
-            if [[ "$NETBSD_ARCH" == arm64 ]]; then deadline=12600; fi
+            if [[ "$NETBSD_ARCH" == arm64 ]]; then deadline=20100; fi
           fi
           run_native() {
             python -B -m emule_test_harness.netbsd_guest_boot --architecture "$NETBSD_ARCH" --accelerator "$1" \

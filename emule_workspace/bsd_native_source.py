@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tarfile
 from tempfile import TemporaryDirectory
+import time
 import tomllib
 
 from . import bsd_native_payload as bsd, release_support as release
@@ -217,6 +218,21 @@ def _run(command: list[str], *, cwd: Path, timeout: int, log: Path | None = None
                                stdout=stream, stderr=subprocess.STDOUT)
     except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
         raise RuntimeError(f"BSD source operation failed in {Path(command[0]).name}") from error
+
+
+def _cargo_timeout_progress(log: Path) -> str:
+    """Report completed Cargo events and recent progress without retaining raw output."""
+    completed, last_started, idle = 0, "unknown", 0
+    if log.is_file():
+        idle = min(99999, max(0, int(time.time() - log.stat().st_mtime)))
+        with log.open("rb") as stream:
+            for line in stream:
+                if line.startswith(b'{"reason":"compiler-artifact",'):
+                    completed += 1
+                match = re.match(rb"^\s+Compiling ([A-Za-z0-9_-]{1,72}) v[0-9]", line)
+                if match:
+                    last_started = match[1].decode("ascii")
+    return f"EMULEBB_BSD_CARGO_PROGRESS {min(completed, 99999)} {idle} {last_started}"
 
 
 def _linker_failure_identity(message: dict, target: str) -> str:
@@ -625,7 +641,7 @@ def build_bsd_payload(
         target_dir = stage / "target"
         cargo_log = stage / "cargo-build.log"
         # The larger software-emulated ARM64 windows also reserve time for guest setup and package checks.
-        compile_timeout = {"openbsd-arm64": 18_600, "netbsd-arm64": 10_800}.get(slug, 5_400)
+        compile_timeout = 18_600 if slug in {"openbsd-arm64", "netbsd-arm64"} else 5_400
         progress("cargo")
         try:
             _run([str(native_tools["cargo"]), "build", "--offline", "--locked", "--release",
@@ -635,7 +651,10 @@ def build_bsd_payload(
                  env=_build_environment(tools=native_tools, sources=sources, cargo_home=cargo_home,
                                         version=version, channel=channel, source=source, target=target))
         except RuntimeError as error:
-            diagnostic = "cargo timeout" if isinstance(error.__cause__, subprocess.TimeoutExpired) else _cargo_failure_identity(cargo_log)
+            if isinstance(error.__cause__, subprocess.TimeoutExpired):
+                diagnostic = f"cargo timeout\n{_cargo_timeout_progress(cargo_log)}"
+            else:
+                diagnostic = _cargo_failure_identity(cargo_log)
             raise RuntimeError(f"EMULEBB_BSD_NATIVE_DIAGNOSTIC {diagnostic}") from error
         executable = target_dir / target / "release/emulebb-rust"
         progress("identity")

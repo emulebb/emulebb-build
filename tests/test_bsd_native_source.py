@@ -277,6 +277,16 @@ def test_guest_rejects_wrong_bundle_digest_before_running_tools(tmp_path, source
     assert not (tmp_path / "blocked").exists()
 
 
+def test_cargo_timeout_reports_bounded_progress_without_paths(tmp_path, monkeypatch):
+    log = tmp_path / "cargo-build.log"
+    log.write_bytes(
+        b'   Compiling first v1.0.0\n{"reason":"compiler-artifact","path":"/private/target"}\n'
+        b'   Compiling second v2.0.0 (/private/source)\n   Compiling bad/path v1.0.0\n'
+    )
+    monkeypatch.setattr(source.time, "time", lambda: log.stat().st_mtime + 43)
+    assert source._cargo_timeout_progress(log) == "EMULEBB_BSD_CARGO_PROGRESS 1 43 second"
+
+
 def test_native_cargo_failure_reports_only_bounded_rust_identity(tmp_path):
     log = tmp_path / "cargo.log"
     record = {"reason": "compiler-message", "target": {"name": "emulebb_daemon"},
