@@ -11,7 +11,7 @@ _BASELINE_VERSION = "0.1.0-beta.2.nightly.20261210.g808e0c01"
 _ROUTES = {
     "windows": ("windows-x64-partial-upgrade.json", "windows-x64.zip", "windows-x64", "native-package-smoke",
                 "6f18e29887bf850e260698fdddba3da4c7c01977f119ed95e37490b0ae234b8c"),
-    "linux": ("linux-amd64-partial-upgrade.json", "linux-amd64-musl.tar.zst", "linux-x64-musl", "musl-package",
+    "linux": ("linux-amd64-partial-upgrade.json", "linux-amd64-musl.tar.zst", "linux-x64-musl", "linux-profile-upgrade",
               "aa06c3d81d91d29f7eeee7812cdc8006016b9cfe4c2db4b68063b3fc8cf6f2c6"),
 }
 UPGRADE_REPORTS = frozenset(route[0] for route in _ROUTES.values())

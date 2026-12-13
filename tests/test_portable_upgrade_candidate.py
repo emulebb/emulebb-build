@@ -9,14 +9,15 @@ from emule_workspace.release import _sha256
 from emule_workspace.release_candidate import CandidateContext, public_names
 
 
-@pytest.mark.parametrize("fault", [None, "missing", "package", "harness", "before", "restore"])
+@pytest.mark.parametrize("fault", [None, "missing", "package", "harness", "before", "restore", "producer-job"])
 def test_stable_requires_both_exact_upgrade_receipts(tmp_path, fault):
     context = CandidateContext("0.1.0", "stable", {"emulebbRust": "a" * 40, "emulebbBuildTests": "b" * 40},
                                {"repository": "emulebb/emulebb-rust", "runId": "123", "runAttempt": "1",
                                 "workflowSha": "a" * 40})
-    for system, (name, suffix, platform, job, baseline_digest) in _ROUTES.items():
+    for system, (name, suffix, platform, _, baseline_digest) in _ROUTES.items():
         asset = tmp_path / f"{context.stem}-{suffix}"
         asset.write_bytes(b"portable package")
+        job = {"windows": "native-package-smoke", "linux": "linux-profile-upgrade"}[system]
         report = {
             "schema": f"emulebb.rust.{system}-profile-upgrade/1", "status": "passed",
             "sourceSha": context.source["emulebbRust"], "harnessSha": context.source["emulebbBuildTests"],
@@ -54,6 +55,8 @@ def test_stable_requires_both_exact_upgrade_receipts(tmp_path, fault):
                 result["upgrade"]["partialDownload"]["after"]["verifiedBytes"] = 201
             if fault == "restore":
                 result["upgrade"]["manualRestore"] = False
+            if fault == "producer-job":
+                report["job"] = "musl-package"
         report["results"] = [result]
         (tmp_path / name).write_text(json.dumps(report), encoding="utf-8")
         assert name in public_names(context)
