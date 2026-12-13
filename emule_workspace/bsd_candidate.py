@@ -98,6 +98,9 @@ def _source_built_guest(root: Path, family: str, lane: str, context: CandidateCo
     build_key = proof.get("nativeBuild") if family == "openbsd" else returned
     build = _object(build_key, lane)
     _fields(build, {"nativeBuildReceiptSha256": _digest(manifest.get("buildReceiptSha256"), "native build receipt")}, lane)
+    if lane == "openbsd-arm64" and (build.get("kernel") != "GENERIC.MP" or type(build.get("onlineCpus")) is not int
+                                  or build["onlineCpus"] not in {3, 4}):
+        raise RuntimeError("OpenBSD ARM64 requires its admitted multiprocessor package build")
     receipt = _read(_regular_artifact(root, "native-build.json"), expected_sha256=build["nativeBuildReceiptSha256"])
     _fields(receipt, {"schema": f"emulebb.rust.{family}-native-build/1", "status": "passed", "sourceDirty": False,
                       "buildExecution": "native", "osVersion": version, "platform": lane, "target": target,
@@ -118,6 +121,8 @@ def _source_built_guest(root: Path, family: str, lane: str, context: CandidateCo
     evidence = {"osVersion": version, "bootMediaSha256": _digest(proof.get(boot_key), "guest boot media"),
                 "serialSha256": _digest(proof.get("serialSha256"), "guest serial"),
                 "guestProofSha256": _sha256(proof_path), "runtimeSha256": runtime_digest}
+    if lane == "openbsd-arm64":
+        evidence.update(kernel=build["kernel"], onlineCpus=build["onlineCpus"])
     if lane in _UPGRADE_BASELINES and context.channel == "stable":
         upgrade_digest = _digest(returned.get("nativeUpgradeSha256"), "native upgrade")
         upgrade = _read(_regular_artifact(root, "native-upgrade.json"), expected_sha256=upgrade_digest)
@@ -219,6 +224,9 @@ def verify_native_bsd(root: Path, context: CandidateContext, *, required: bool =
         if family != "freebsd":
             for key in ("bootMediaSha256", "runtimeSha256"):
                 _digest(row.get(key), f"{lane} {key}")
+        if lane == "openbsd-arm64" and (row.get("kernel") != "GENERIC.MP" or type(row.get("onlineCpus")) is not int
+                                      or row["onlineCpus"] not in {3, 4}):
+            raise RuntimeError("Stable OpenBSD ARM64 seal lacks the admitted multiprocessor build")
         if lane in _UPGRADE_BASELINES:
             _digest(row.get("upgradeSha256"), f"{lane} upgrade")
         package_name = f"{context.stem}-{lane}.{suffix}"

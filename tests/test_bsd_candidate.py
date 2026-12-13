@@ -32,6 +32,8 @@ def sealed_bsd(tmp_path):
                               "producerSha256", "serialSha256", "guestProofSha256", "guestExitSha256",
                               "bootMediaSha256", "runtimeSha256", "upgradeSha256",
                           )}}
+        if lane == "openbsd-arm64":
+            packages[lane].update(kernel="GENERIC.MP", onlineCpus=3)
     receipt = tmp_path / f"{context.stem}-native-bsd.json"
     data = {"schema": "emulebb.rust.native-bsd-seal/1", "version": context.version, "source": context.source.copy(),
             "origin": "github-actions", "workflow": context.workflow, "baseCandidateManifestSha256": "c" * 64,
@@ -46,7 +48,7 @@ def test_stable_bsd_seal_must_match_all_seven_packages(sealed_bsd):
     assert found == data and len(names) == 15
 
 
-@pytest.mark.parametrize("fault", ["missing-lane", "source", "package", "upgrade"])
+@pytest.mark.parametrize("fault", ["missing-lane", "source", "package", "upgrade", "openbsd-single-cpu"])
 def test_stable_bsd_seal_rejects_incomplete_or_mismatched_evidence(sealed_bsd, fault):
     context, receipt, data = sealed_bsd
     if fault == "missing-lane":
@@ -55,6 +57,8 @@ def test_stable_bsd_seal_rejects_incomplete_or_mismatched_evidence(sealed_bsd, f
         data["source"]["emulebbRust"] = "d" * 40
     elif fault == "package":
         (receipt.parent / data["packages"]["dragonfly-x64"]["asset"]["name"]).write_bytes(b"wrong package")
+    elif fault == "openbsd-single-cpu":
+        data["packages"]["openbsd-arm64"]["onlineCpus"] = 1
     else:
         del data["packages"]["netbsd-x64"]["upgradeSha256"]
     receipt.write_text(json.dumps(data), encoding="utf-8")
