@@ -568,7 +568,7 @@ def build_bsd_payload(
     *, archive: Path, expected_archive_sha256: str, manifest: Path, expected_manifest_sha256: str,
     toolchain_receipt: Path, expected_toolchain_sha256: str, tools: dict[str, Path], slug: str,
     output_root: Path, scratch_root: Path, destination: Path, minimum_free_bytes: int, jobs: int = 2,
-    progress: Callable[[str], None] = lambda _stage: None,
+    progress: Callable[[str], None] = lambda _stage: None, compile_probe: bool = False,
 ) -> Path:
     """Produce a native daemon and the existing BSD package input receipt."""
     if slug not in PORTS or not 1 <= jobs <= 8 or minimum_free_bytes <= 0:
@@ -617,6 +617,8 @@ def build_bsd_payload(
         rust = sources["emulebbRust"]
         progress("pins")
         release._assert_emulebb_rust_version_matches(rust, version)
+        if compile_probe and (slug != "openbsd-arm64" or channel != "nightly"):
+            raise ValueError("The compile probe requires the unpublished OpenBSD ARM64 diagnostic")
         pins, ci = _frozen_inputs(rust)
         _fields(bundle, {"toolchain": pins, "producerSha256": _producer_digest(sources["emulebbBuild"])},
                 "BSD source bundle manifest")
@@ -641,7 +643,10 @@ def build_bsd_payload(
         target_dir = stage / "target"
         cargo_log = stage / "cargo-build.log"
         # The larger software-emulated ARM64 windows also reserve time for guest setup and package checks.
-        compile_timeout = 18_600 if slug in {"openbsd-arm64", "netbsd-arm64"} else 5_400
+        if compile_probe:
+            compile_timeout = 1_800
+        else:
+            compile_timeout = 18_600 if slug in {"openbsd-arm64", "netbsd-arm64"} else 5_400
         progress("cargo")
         try:
             _run([str(native_tools["cargo"]), "build", "--offline", "--locked", "--release",
@@ -732,6 +737,7 @@ def main() -> None:
     build.add_argument("--minimum-free-bytes", type=int, required=True)
     build.add_argument("--jobs", type=int, default=2)
     build.add_argument("--diagnostics", action="store_true", help="Report bounded native build stages.")
+    build.add_argument("--compile-probe", action="store_true", help="Limit the OpenBSD ARM64 diagnostic Cargo run to 30 minutes.")
     for command in (prepare, toolchain, build):
         command.add_argument("--output-root", type=Path, required=True)
         command.add_argument("--destination", type=Path, required=True)
