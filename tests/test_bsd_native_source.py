@@ -307,6 +307,16 @@ def test_native_cargo_failure_reports_build_script_and_c_location(tmp_path):
     assert source._cargo_failure_identity(log) == "cargo signal sigbus emulebb-daemon"
 
 
+def test_native_cargo_failure_ignores_optional_c_compiler_probes(tmp_path):
+    log = tmp_path / "cargo.log"
+    log.write_text(
+        "error: failed to run custom build command for `aws-lc-sys v0.45.0 (/private/tree)`\n"
+        "cargo:warning=/private/source/compiler_features_tests/c11.c:24:1: error: feature probe failed\n"
+        "cargo:warning=/private/source/crypto/refcount.c:42:5: error: compilation failed\n"
+    )
+    assert source._cargo_failure_identity(log) == "native aws-lc-sys refcount.c 42"
+
+
 @pytest.mark.parametrize(("note", "identity"), [
     ("ld: cannot find -lutil: No such file", "missing-library emulebb-rust util"),
     ("ld: undefined reference to 'getifaddrs'", "undefined-symbol emulebb-rust getifaddrs"),

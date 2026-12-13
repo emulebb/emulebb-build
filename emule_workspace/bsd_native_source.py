@@ -285,7 +285,8 @@ def _cargo_failure_identity(log: Path) -> str:
             if match and crate is None:
                 crate = match[1].decode("ascii")
             match = re.search(rb"(?:^|[/ \\])([a-zA-Z0-9_-]{1,72}\.[ch]):([0-9]{1,6}):[0-9]{1,6}: (?:fatal )?error:", line)
-            if match and compiler is None:
+            # AWS-LC intentionally falls back when a compiler feature probe fails.
+            if match and compiler is None and b"/compiler_features_tests/" not in line.replace(b"\\", b"/"):
                 compiler = (match[1].decode("ascii"), match[2].decode("ascii"))
             if signal is None:
                 match = re.search(rb"\b(SIGSEGV|SIGBUS|SIGABRT)\b", line)
