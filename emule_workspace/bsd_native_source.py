@@ -252,6 +252,18 @@ def _cargo_failure_identity(log: Path) -> str:
         b"sigkill": "killed", b"exec format error": "execformat",
         b"linker command failed": "linker",
     }
+    compiler_reasons = {
+        b"no such file or directory": "missing-include", b"file not found": "missing-include",
+        b"unknown pseudo-op": "directive", b"unknown directive": "directive",
+        b"unknown mnemonic": "instruction", b"unknown instruction": "instruction",
+        b"selected processor does not support": "instruction", b"not supported on this processor": "instruction",
+        b"unrecognized option": "option", b"unknown option": "option",
+        b"permission denied": "permissions", b"no space left on device": "diskfull",
+        b"out of memory": "memory", b"cannot allocate memory": "memory",
+        b"unterminated": "syntax", b"bad expression": "syntax", b"missing expression": "syntax",
+        b"junk at end": "syntax", b"operand": "operand", b"register": "register",
+        b"too many memory references": "operand",
+    }
     category = script = compiler = crate = signal = panic = script_exit = None
     with log.open("rb") as stream:
         for line in stream:
@@ -285,12 +297,16 @@ def _cargo_failure_identity(log: Path) -> str:
             if match and crate is None:
                 crate = match[1].decode("ascii")
             match = re.search(
-                rb"(?:^|[/ \\])([a-zA-Z0-9_-]{1,72}\.[chSs]):([0-9]{1,6})(?::[0-9]{1,6})?: (?:fatal )?[Ee]rror:",
+                rb"(?:^|[/ \\])([a-zA-Z0-9_-]{1,72}\.[chSs]):([0-9]{1,6})(?::[0-9]{1,6})?: (?:fatal )?[Ee]rror:([^\r\n]{0,512})",
                 line,
             )
             # AWS-LC intentionally falls back when a compiler feature probe fails.
             if match and compiler is None and b"/compiler_features_tests/" not in line.replace(b"\\", b"/"):
                 compiler = (match[1].decode("ascii"), match[2].decode("ascii"))
+                description = match[3].lower()
+                reason = next((category for phrase, category in compiler_reasons.items() if phrase in description), None)
+                if reason is not None:
+                    compiler += (reason,)
             if script and panic is None:
                 match = re.search(
                     rb"\bpanicked at (?:[^\r\n]*[/\\])?([a-zA-Z0-9_-]{1,72}\.rs):([0-9]{1,6}):[0-9]{1,6}:?\s*$",

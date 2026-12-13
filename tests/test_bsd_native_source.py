@@ -324,6 +324,10 @@ def test_native_cargo_failure_ignores_optional_c_compiler_probes(tmp_path):
      "buildscript aws-lc-sys signal sigkill"),
     ("cargo:warning=/private/source/crypto/aarch64.S:30: Error: unsupported instruction\n",
      "native aws-lc-sys aarch64.S 30"),
+    ("cargo:warning=/private/source/crypto/aarch64.S:21: fatal error: /private/path/header.h: No such file or directory\n",
+     "native aws-lc-sys aarch64.S 21 missing-include"),
+    ("cargo:warning=/private/source/crypto/aarch64.S:24: Error: unknown pseudo-op: `.private_directive`\n",
+     "native aws-lc-sys aarch64.S 24 directive"),
 ])
 def test_native_build_script_reports_an_assembler_location_or_exit(tmp_path, output, expected):
     log = tmp_path / "cargo.log"
