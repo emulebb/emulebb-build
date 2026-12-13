@@ -1364,7 +1364,7 @@ jobs:
       - name: Restore the exact Arch Linux ARM rootfs
         if: matrix.lane == 'arch-arm'
         id: arm-rootfs-cache
-        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           key: arch-arm-rootfs-${{ env.ARCH_ARM_ROOTFS_SHA256 }}
           path: |
