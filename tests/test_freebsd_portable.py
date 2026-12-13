@@ -63,7 +63,7 @@ def test_freebsd_cross_build_stages_audited_archive(tmp_path, monkeypatch, archi
             assert command == ["rustup", "toolchain", "install", "1.98.1", "--profile", "minimal", "--target", target]
             calls.append("toolchain")
         elif command[:3] == ["cargo", "+1.98.1", "fetch"]:
-            assert "--locked" in command
+            assert command == ["cargo", "+1.98.1", "fetch", "--locked"]
             calls.append("fetch")
         elif command[:3] == ["cargo", "+1.98.1", "build"]:
             assert {"--locked", "--offline", target} <= set(command)
@@ -80,7 +80,8 @@ def test_freebsd_cross_build_stages_audited_archive(tmp_path, monkeypatch, archi
             calls.append("build")
         else:
             assert command[2] == str(rust / "tools/build_webui.py")
-            assets = Path(command[-1])
+            assets = Path(command[command.index("--stage-dir") + 1])
+            assert assets.parent == Path(command[command.index("--output-root") + 1])
             assets.mkdir()
             (assets / "index.html").write_text("<html></html>", encoding="utf-8")
             calls.append("webui")
@@ -161,15 +162,24 @@ def test_hosted_port_commands_require_exact_source_and_use_selected_layout(
     monkeypatch.setattr(cli, "_locked", lambda name, operation: operation)
     monkeypatch.setattr(module, producer, produce)
     arguments = [command, option, target, "--expected-source-sha", source, "--artifact-dir", str(archive.parent)]
-    version = "0.1.0.nightly.20261208.gaaaaaaa"
+    version = "0.1.0-nightly.20261208.gaaaaaaa"
     runner = CliRunner()
     local = runner.invoke(cli.main, [*arguments, "--release-version", version])
     assert local.exit_code == 1 and "requires a GitHub Actions Nightly" in local.output
     origin["origin"] = "github-actions"
-    mismatched = runner.invoke(cli.main, [*arguments, "--release-version", "0.1.0.nightly.20261208.gbbbbbbb"])
+    mismatched = runner.invoke(cli.main, [*arguments, "--release-version", "0.1.0-nightly.20261208.gbbbbbbb"])
     assert mismatched.exit_code == 1 and "bound to the exact Rust source" in mismatched.output
     assert calls == []
 
     accepted = runner.invoke(cli.main, [*arguments, "--release-version", version])
     assert accepted.exit_code == 0, accepted.output
     assert calls == ["produced"] and str(archive) in accepted.output
+
+    monkeypatch.setenv("RELEASE_CHANNEL", "stable")
+    origin["workflow"] = {"repository": "emulebb/emulebb-rust", "workflowSha": "b" * 40}
+    stable_arguments = [*arguments, "--release-version", "0.1.0"]
+    assert runner.invoke(cli.main, stable_arguments).exit_code == 1
+    origin["workflow"]["workflowSha"] = source
+    stable = runner.invoke(cli.main, stable_arguments)
+    assert stable.exit_code == 0, stable.output
+    assert calls == ["produced", "produced"]

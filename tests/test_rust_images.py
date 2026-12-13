@@ -224,17 +224,21 @@ def test_failed_image_build_invalidates_old_sidecars_and_removes_only_its_worker
         assert json.loads(report_path.read_text())["unpackBase"] == selected
 
 
-@pytest.mark.parametrize("fault", [None, "timeout", "invalid-schema", "wrong-version", "root-daemon",
+@pytest.mark.parametrize(("expected_channel", "fault"), [
+    *[(None, fault) for fault in (None, "timeout", "invalid-schema", "wrong-version", "root-daemon",
                                  "missing-temp-owner", "wrong-network-fixture", "missing-trust",
-                                 "wrong-elf", "newer-glibc"])
+                                 "wrong-elf", "newer-glibc")],
+    ("stable", None), ("stable", "missing-channel"), ("stable", "wrong-channel"), ("stable", "wrong-source"),
+])
 def test_fresh_wsl_smoke_requires_current_release_proof_and_removes_only_labeled_workloads(
-        tmp_path, monkeypatch, fault, image_runtime_fields):
+        tmp_path, monkeypatch, fault, image_runtime_fields, expected_channel):
     output = tmp_path / "output"
     output.mkdir()
     archive = output / "image.oci.tar"
     archive.write_bytes(b"archive")
-    image = "local/test:beta"
-    manifest = {"schema": "emulebb.rust.image/2", "image": image, "variant": "debian", "sourceSha": "a" * 40, "version": "0.1.0-beta.2",
+    version = "1.0.0" if expected_channel else "0.1.0-beta.2"
+    image = f"local/test:{version}"
+    manifest = {"schema": "emulebb.rust.image/2", "image": image, "variant": "debian", "sourceSha": "a" * 40, "version": version,
                 "architectures": ["amd64"], "archiveSha256": hashlib.sha256(b"archive").hexdigest()}
     archive.with_name(archive.name + ".manifest.json").write_text(json.dumps(manifest))
     layout = SimpleNamespace(output_root=output, emulebb_rust_repo_root=tmp_path / "rust", tests_repo_root=tmp_path / "harness")
@@ -255,6 +259,13 @@ def test_fresh_wsl_smoke_requires_current_release_proof_and_removes_only_labeled
                                    "b" * 12 + "\n" if arguments[:2] == ("network", "ls") else "")
     def run(command, **kwargs):
         calls.append(command)
+        identity_flags = ("--release-version", "--expected-channel", "--expected-source-sha")
+        if expected_channel:
+            assert tuple(command[command.index(flag) + 1] for flag in identity_flags) == (
+                manifest["version"], expected_channel, manifest["sourceSha"],
+            )
+        else:
+            assert not any(flag in command for flag in identity_flags)
         kwargs["stdout"].write("retained runtime diagnostics\n")
         if fault == "timeout":
             raise subprocess.TimeoutExpired(command, 1)
@@ -268,6 +279,15 @@ def test_fresh_wsl_smoke_requires_current_release_proof_and_removes_only_labeled
                                  "restAuthentication": True, "networkIsolation": "internal-bridge", "dns": "loopback-only",
                                  "imageManifestDigest": "sha256:" + "b" * 64, "imageConfigDigest": "sha256:" + "c" * 64,
                                  "daemonUid": 1234, "daemonGid": 1235, "gracefulShutdown": True}]}
+        if expected_channel:
+            runtime, = result["platforms"]
+            runtime.update(appChannel=expected_channel, appSourceRevision=manifest["sourceSha"])
+            if fault == "missing-channel":
+                runtime.pop("appChannel")
+            elif fault == "wrong-channel":
+                runtime["appChannel"] = "nightly"
+            elif fault == "wrong-source":
+                runtime["appSourceRevision"] = "b" * 40
         if fault == "invalid-schema":
             result["schema"] = "invalid"
         elif fault == "wrong-version":
@@ -289,10 +309,12 @@ def test_fresh_wsl_smoke_requires_current_release_proof_and_removes_only_labeled
     monkeypatch.setattr(rust_images, "LinuxDocker", Docker)
     monkeypatch.setattr(rust_images.subprocess, "run", run)
     if fault is None:
-        rust_images.smoke_image(layout, archive=archive, image=image, architectures=("amd64",))
+        rust_images.smoke_image(layout, archive=archive, image=image, architectures=("amd64",),
+                                expected_channel=expected_channel)
     else:
         with pytest.raises(RuntimeError, match="Image smoke failed"):
-            rust_images.smoke_image(layout, archive=archive, image=image, architectures=("amd64",))
+            rust_images.smoke_image(layout, archive=archive, image=image, architectures=("amd64",),
+                                    expected_channel=expected_channel)
     owner = calls[0][calls[0].index("--run-id") + 1]
     assert f"label=io.emulebb.ci.image-smoke-owner={owner}" in calls[1]
     assert ["rm", "--force", "a" * 12] in calls

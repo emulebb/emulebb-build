@@ -20,8 +20,9 @@ def save(path, value):
 
 
 @pytest.fixture
-def nas_inputs(tmp_path, monkeypatch):
-    version = "0.1.0-beta.3.nightly.20261204.g1111111"
+def nas_inputs(tmp_path, monkeypatch, request):
+    channel = getattr(request, "param", "nightly")
+    version = "1.0.0" if channel == "stable" else "0.1.0-beta.3.nightly.20261204.g1111111"
     source = dict.fromkeys(SOURCE_NAMES, "1" * 40)
     workflow = {"repository": "emulebb/emulebb-rust", "runId": "100", "runAttempt": "2", "workflowSha": "2" * 40}
     for name, value in {
@@ -30,7 +31,7 @@ def nas_inputs(tmp_path, monkeypatch):
     }.items():
         monkeypatch.setenv(name, value)
     origin = {"origin": "github-actions", "workflow": workflow}
-    context = nas.CandidateContext(version, "nightly", source, workflow)
+    context = nas.CandidateContext(version, channel, source, workflow)
     core = tmp_path / "original"
     core.mkdir()
     digest_file, metadata_file, security_file = nas._oci_members(version)
@@ -47,12 +48,12 @@ def nas_inputs(tmp_path, monkeypatch):
     save(core / security_file, {"schema": "emulebb.rust.image-security-set/1", "status": "passed", **common, **origin,
                                "nativeEvidence": [{"platform": platform, **value} for platform, value in platforms.items()]})
     base = core / f"{context.stem}-candidate-manifest.json"
-    save(base, {"formatVersion": CANDIDATE_FORMAT_VERSION, "releaseVersion": version, "channel": "nightly",
+    save(base, {"formatVersion": CANDIDATE_FORMAT_VERSION, "releaseVersion": version, "channel": channel,
                 "platformProfile": "full", "source": source, "workflow": workflow,
                 "images": {"alpine": {key: common[key] for key in ("archive", "archiveSha256", "ociManifestDigest")}
                            | {"platforms": platforms}},
                 "artifacts": _records(core, {digest_file, metadata_file, security_file})})
-    args = Namespace(version=version, source=source["emulebbRust"], harness_sha=source["emulebbBuildTests"],
+    args = Namespace(version=version, channel=channel, source=source["emulebbRust"], harness_sha=source["emulebbBuildTests"],
                      base_digest=_sha256(base))
     inputs = tmp_path / "nas-inputs"
     nas.stage(core, inputs, args)
@@ -70,6 +71,8 @@ def nas_inputs(tmp_path, monkeypatch):
             "appBuild": "release", "appSourceRevision": args.source, "appPlatform": "x64" if arch == "amd64" else "arm64",
             "tcpEd2kHelloAnswer": True, "udpKadPong": True,
         }
+        if channel == "stable":
+            release["appChannel"] = channel
         save(directory / f"{context.stem}-distribution-nas-{arch}-smoke.json", {
             "schema": "emulebb.rust.nas-compose-smoke/1", "status": "passed", "releaseVersion": version, **origin,
             "sourceSha": args.source, "harnessSha": args.harness_sha, "baseCandidateManifestSha256": args.base_digest,
@@ -85,6 +88,7 @@ def nas_inputs(tmp_path, monkeypatch):
             "started": {**release, "containerId": "0" * 64, "startedAt": "started"},
             "restarted": {**release, "containerId": "0" * 64, "startedAt": "restarted"},
             "replaced": {**release, "containerId": "1" * 64, "startedAt": "replaced"},
+            "seeder": release,
         })
     return args, context, inputs, reports
 
@@ -142,6 +146,23 @@ def test_nas_native_rejects_substituted_archive_before_starting_registry(nas_inp
     monkeypatch.setattr(nas, "_registry", lambda: pytest.fail("Unchecked archive reached the registry"))
     with pytest.raises(RuntimeError, match="archive differs"):
         nas.native(inputs, archives, tmp_path, "arm64", tmp_path / "report.json", args)
+
+
+@pytest.mark.parametrize("nas_inputs", ["stable"], indirect=True)
+@pytest.mark.parametrize("wrong_phase", [None, "seeder", "restarted", "replaced"])
+def test_stable_nas_sealing_checks_every_runtime_phase(nas_inputs, tmp_path, wrong_phase):
+    args, context, inputs, reports = nas_inputs
+    output = tmp_path / nas.NAMESPACE
+    if wrong_phase is None:
+        nas.seal(inputs, reports, output, args)
+        nas.verify_nas_distribution(output, inputs / "core", context, base_manifest_sha256=args.base_digest)
+    else:
+        arm64 = reports / "emulebb-rust-nas-native-arm64" / f"{context.stem}-distribution-nas-arm64-smoke.json"
+        proof = json.loads(arm64.read_text())
+        proof[wrong_phase]["appChannel"] = "nightly"
+        save(arm64, proof)
+        with pytest.raises(RuntimeError, match="arm64-smoke"):
+            nas.seal(inputs, reports, output, args)
 
 
 @pytest.fixture
@@ -207,6 +228,12 @@ def gluetun_inputs(nas_inputs, tmp_path, monkeypatch):
             }
             for mode in nas.GLUETUN_GUARD_MODES
         }
+        if context.channel == "stable":
+            for mode in proof["guardModes"].values():
+                mode["appChannel"] = context.channel
+                runtime = {key: mode[key] for key in ("appVersion", "appChannel", "appSourceRevision", "appBuild",
+                                                      "appPlatform", "authenticatedStatus")}
+                mode.update(coldRestartApp=runtime, clearedRestartApp=runtime)
         save(directory / filename, proof)
         selected = json.loads((inputs / f"gluetun-provider-authority-{arch}.json").read_text(encoding="utf-8"))
         assert selected == {
@@ -305,6 +332,7 @@ def test_gluetun_publication_requires_controlled_and_sanitized_provider_proofs(g
     assert len(included) == 5
 
 
+@pytest.mark.parametrize("nas_inputs", ["nightly", "stable"], indirect=True)
 def test_gluetun_native_runs_both_guard_modes_and_binds_their_receipts(gluetun_inputs, tmp_path, monkeypatch):
     args, context, inputs, reports = gluetun_inputs
     name = f"{context.stem}-distribution-gluetun-amd64-smoke.json"
@@ -323,6 +351,10 @@ def test_gluetun_native_runs_both_guard_modes_and_binds_their_receipts(gluetun_i
 
     def run(command, *, check, timeout):
         assert check and timeout == 720
+        if context.channel == "stable":
+            assert command[command.index("--expected-channel") + 1] == "stable"
+        else:
+            assert "--expected-channel" not in command
         mode = command[command.index("--vpn-guard-mode") + 1]
         mode_report = Path(command[command.index("--report-path") + 1])
         assert mode not in observed and mode_report not in observed.values()

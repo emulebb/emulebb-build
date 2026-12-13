@@ -1,6 +1,7 @@
 """Native Android archives retain exact bytes and compile-only claims."""
 from dataclasses import replace
 import json
+from pathlib import Path
 import shutil
 
 import pytest
@@ -14,31 +15,53 @@ def context():
         {**SOURCE, "emulebbBuildTests": "3" * 40}, {**WORKFLOW, "runAttempt": "2"})
 
 
-def stage_pair(tmp_path, monkeypatch, *, cpp=False):
+def stage_pair(tmp_path, monkeypatch, *, cpp=False, version=VERSION, channel="nightly", build_sha=SOURCE["emulebbBuild"]):
     public = tmp_path / "public"
     public.mkdir()
     for abi in package.TARGETS:
-        directory, _report, _layout, _archive = synthetic_bundle(tmp_path / abi, monkeypatch, abi=abi, cpp=cpp)
-        for name in package.names(VERSION, abi).values():
+        directory, _report, _layout, _archive = synthetic_bundle(
+            tmp_path / abi, monkeypatch, abi=abi, cpp=cpp, version=version, channel=channel, build_sha=build_sha,
+        )
+        for name in package.names(version, abi).values():
             shutil.copy2(directory / name, public / name)
     return public
 
 
 @pytest.mark.parametrize("cpp", [False, True])
-def test_android_both_abis_are_bound_without_claiming_runtime(tmp_path, monkeypatch, cpp):
-    root = stage_pair(tmp_path, monkeypatch, cpp=cpp)
-    result = candidate._android_packages(root, context())
+@pytest.mark.parametrize(("version", "channel"), [
+    (VERSION, "nightly"), ("1.0.1-nightly.20261109.g11111111", "nightly"), ("1.0.0", "stable"),
+])
+def test_android_both_abis_are_bound_without_claiming_runtime(tmp_path, monkeypatch, cpp, version, channel):
+    selected = replace(context(), version=version, channel=channel)
+    build_sha = selected.source["emulebbBuild"]
+    if channel == "stable":
+        build_sha = "8" * 40
+        selected = replace(selected, apk_sources=candidate.ApkSourceContext(build_sha, "9" * 40),
+                           release_validator_build_sha=build_sha)
+        seen = []
+        def check(checkout, revision, label):
+            seen.append((checkout, revision, label))
+            return checkout
+        monkeypatch.setattr(candidate, "_checked_checkout", check)
+        with pytest.raises(RuntimeError, match="exact APK Builder"):
+            candidate._android_packages(tmp_path, replace(selected, release_validator_build_sha="2" * 40))
+    root = stage_pair(tmp_path, monkeypatch, cpp=cpp, version=version, channel=channel, build_sha=build_sha)
+    result = candidate._android_packages(root, selected)
+    if channel == "stable":
+        assert seen == [(Path(candidate.__file__).resolve().parents[1], build_sha, "Stable Android shell producer")]
     assert {item["abi"] for item in result} == set(package.TARGETS)
     assert all(item["runtimeExecution"] == "not-run" for item in result)
     assert all(item["asset"].endswith(".tar.zst") for item in result)
     for abi in package.TARGETS:
-        names = package.names(VERSION, abi)
+        names = package.names(version, abi)
         for key, schema in (("manifest", "emulebb.android.native-package/1"),
                             ("proof", "emulebb.android.compile-elf/2")):
             record = json.loads((root / names[key]).read_text(encoding="utf-8"))
             assert record["schema"] == schema
             assert record["distribution"] == "native-shell"
             assert record["runtimeExecution"] == "not-run"
+            assert record["channel"] == channel
+            assert record["source"]["emulebbBuild"]["commit"] == build_sha
             assert "experimental" not in record
 
 
@@ -142,7 +165,8 @@ def test_version_is_compiled_once_before_export(tmp_path, monkeypatch, abi):
     directory, report, layout, archive = synthetic_bundle(tmp_path/"fixture", monkeypatch, abi=abi)
     marker = tmp_path / "validation.json"
     marker.write_text(json.dumps(report))
-    monkeypatch.setattr(release, "_emulebb_rust_workspace_version", lambda root: "0.1.0-beta.2")
+    (layout.emulebb_rust_repo_root / "Cargo.toml").write_text(
+        '[workspace.package]\nversion = "0.1.0-beta.2"\n', encoding="utf-8")
     calls = []
     def validate(*args, **kwargs):
         calls.append(kwargs)

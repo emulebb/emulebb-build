@@ -102,10 +102,10 @@ def _base_inputs(core: Path, args: argparse.Namespace, variant: str = "alpine", 
     if workflow is None:
         origin = _emulebb_rust_artifact_origin()
         if origin["origin"] != "github-actions":
-            raise RuntimeError("NAS candidate staging requires its hosted Nightly run")
+            raise RuntimeError("NAS candidate staging requires its hosted release run")
         workflow = origin["workflow"]
     context, data = _base_distribution_context(
-        core, args.version, args.source, args.base_digest, workflow
+        core, args.version, args.source, args.base_digest, workflow, channel=getattr(args, "channel", "nightly"),
     )
     if context.workflow["repository"] != "emulebb/emulebb-rust":
         raise RuntimeError("NAS candidates require the trusted Rust release repository")
@@ -195,12 +195,15 @@ def _verify_native(root: Path, context: CandidateContext, arch: str, identity: d
     if (partial >= total or not isinstance(transfer.get("sha256"), str)
             or HASH.fullmatch(transfer["sha256"]) is None):
         raise RuntimeError(f"{name} requires an identified payload and a partial transfer checkpoint")
+    runtime_identity = {"appVersion": context.version, "appBuild": "release", "appSourceRevision": source,
+                        "appPlatform": "x64" if arch == "amd64" else "arm64", "authenticatedStatus": 200}
+    if context.channel == "stable":
+        runtime_identity["appChannel"] = context.channel
+        _fields(_object(receipt.get("seeder"), name), runtime_identity, f"{name} seeder runtime identity")
     phases = [_object(receipt.get(phase), name) for phase in ("started", "restarted", "replaced")]
     for phase in phases:
         _fields(phase, {
-            "authenticatedStatus": 200, "unauthenticatedStatus": 401, "webui": True,
-            "appVersion": context.version, "appBuild": "release", "appSourceRevision": source,
-            "appPlatform": "x64" if arch == "amd64" else "arm64",
+            **runtime_identity, "unauthenticatedStatus": 401, "webui": True,
             "tcpEd2kHelloAnswer": True, "udpKadPong": True,
         }, name)
         if (not isinstance(phase.get("containerId"), str) or HASH.fullmatch(phase["containerId"]) is None
@@ -233,6 +236,14 @@ def _verify_gluetun_guard_modes(receipt: dict, context: CandidateContext, arch: 
             "manualDisconnectPreserved": True, "kadColdRestoreFromSqlite": True,
             "kadClearedContactsPreserved": True,
         }, label)
+        if context.channel == "stable":
+            _fields(proof, {"appChannel": context.channel}, f"{label} runtime channel")
+            for phase in ("coldRestartApp", "clearedRestartApp"):
+                _fields(_object(proof.get(phase), phase), {
+                    "appVersion": context.version, "appChannel": context.channel,
+                    "appSourceRevision": context.source["emulebbRust"], "appBuild": "release",
+                    "appPlatform": "x64" if arch == "amd64" else "arm64", "authenticatedStatus": 200,
+                }, f"{label} {phase} runtime identity")
         resets = proof.get("tunnelResets")
         if not isinstance(resets, list) or len(resets) != 2:
             raise RuntimeError(f"{label} requires two controlled tunnel resets")
@@ -291,7 +302,7 @@ def verify_nas_distribution(root: Path, core: Path, context: CandidateContext, *
     """Verify public Compose bytes and their exact native lifecycle and mirror receipts."""
     envelope = _read(_regular_artifact(root, f"{context.stem}-distribution-{lane}.json"))
     base_digest = envelope.get("baseCandidateManifestSha256")
-    if (context.channel != "nightly" or not isinstance(base_digest, str) or HASH.fullmatch(base_digest) is None
+    if (context.channel not in {"nightly", "stable"} or not isinstance(base_digest, str) or HASH.fullmatch(base_digest) is None
             or base_manifest_sha256 is not None and base_digest != base_manifest_sha256):
         raise RuntimeError("Compose distribution has no matching base candidate digest")
     identity = _identity(core, context, "debian" if lane in DEBIAN_TEMPLATES else "alpine")
@@ -468,6 +479,8 @@ def native(inputs: Path, archives: Path, harness: Path, arch: str, report: Path,
                     "--nas-compose", str(root / TEMPLATES[0]), "--nas-share", str(root / TEMPLATES[1]),
                     "--nas-test-image", target, "--nas-expected-source-sha", args.source,
                 ]
+            if context.channel == "stable":
+                options.extend(["--expected-channel", context.channel])
             command = [
                 sys.executable, "-B", str(script), *options, "--image", public,
                 "--platform", platform, "--release-version", args.version,
@@ -559,6 +572,7 @@ def main() -> int:
     parser.add_argument("--harness", type=Path)
     parser.add_argument("--arch", choices=ARCHITECTURES)
     parser.add_argument("--version", default=os.environ.get("RELEASE_VERSION"), required="RELEASE_VERSION" not in os.environ)
+    parser.add_argument("--channel", choices=("nightly", "stable"), default=os.environ.get("RELEASE_CHANNEL", "nightly"))
     parser.add_argument("--source", default=os.environ.get("BASE_SOURCE"), required="BASE_SOURCE" not in os.environ)
     parser.add_argument("--base-digest", default=os.environ.get("BASE_MANIFEST_SHA"),
                         required="BASE_MANIFEST_SHA" not in os.environ)

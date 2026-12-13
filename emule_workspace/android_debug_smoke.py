@@ -38,7 +38,7 @@ class OwnedEmulator:
 def run_smoke(harness: Path, *, environment=None, **inputs) -> None:
     """Use the shared APK admission and installation proof."""
     command = [sys.executable, "-B", str(harness / "scripts/smoke-android-debug-apk.py")]
-    for flag in ("universal_tv", "tv_dpad"):
+    for flag in ("universal_tv", "tv_dpad", "schema_149_upgrade"):
         if inputs.pop(flag, False):
             command.append("--" + flag.replace("_", "-"))
     for name, value in inputs.items():
@@ -231,7 +231,8 @@ def boot_and_smoke(harness: Path, *, output: Path, sdk: Path, user_home: Path,
                    avd_home: Path, manifest: Path, report: Path,
                    source_sha: str | None = None, manifest_sha256: str | None = None,
                    certificate_sha256: str | None = None, image: str = "apk37",
-                   universal_tv: bool = False, avd: str | None = None) -> Path:
+                   universal_tv: bool = False, avd: str | None = None,
+                   schema_149_upgrade: bool = False) -> Path:
     """Verify a retained debug APK on one disposable, loopback-owned ADB session."""
     output = output.resolve()
     if (manifest.is_symlink() or not manifest.resolve().is_relative_to(output)
@@ -249,6 +250,8 @@ def boot_and_smoke(harness: Path, *, output: Path, sdk: Path, user_home: Path,
     source = metadata["buildIdentity"].get("sourceRevision")
     certificate = metadata.get("signerSha256")
     expected_api, expected_page_size = GUESTS[image]
+    if schema_149_upgrade and (image != "min" or universal_tv):
+        raise ValueError("Select the single-ABI Android 9 debug smoke for the schema upgrade fixture")
     tv_dpad = image == "tv36"
     x86_diagnostic = image == "x86-28"
     abi = "x86" if x86_diagnostic else "x86_64"
@@ -280,7 +283,8 @@ def boot_and_smoke(harness: Path, *, output: Path, sdk: Path, user_home: Path,
             sdk_selection["tv_dpad"] = True
         run_smoke(harness, environment=session.environment, adb=session.adb, serial=session.serial,
                   server_port=session.server_port, manifest=manifest, manifest_sha256=digest,
-                  source_sha=source, certificate_sha256=certificate, abi=abi, report=report, **sdk_selection)
+                  source_sha=source, certificate_sha256=certificate, abi=abi, report=report,
+                  schema_149_upgrade=schema_149_upgrade, **sdk_selection)
         with (report.parent / "emulator.json").open("x", encoding="utf-8") as stream:
             json.dump(session.guest_facts, stream, indent=2)
             stream.write("\n")

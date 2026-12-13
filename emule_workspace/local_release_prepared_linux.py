@@ -18,7 +18,7 @@ from . import prepared_native_ci as prepared
 from .config import resolve_required_workspace_roots
 from .linux_containers import LinuxDocker, _builder_user, run_owned_container
 from .platform_profiles import package_layout
-from .release import _sha256, _sha256sums_text
+from .release import _sha256, _sha256sums_text, matches_rust_nightly
 from .release_candidate import SHA, _fields, _positive, _read, _validate_package, package_sbom
 from .workstreams import _safe_path
 
@@ -61,8 +61,7 @@ def _checked_sources(workspace: Path, output: Path, sources: dict[str, Path], *,
         raise RuntimeError("Local GNU source or image differs from the proposed Rust release pins")
     cargo = tomllib.loads((rust / "Cargo.toml").read_text(encoding="utf-8"))
     base = cargo["workspace"]["package"]["version"]
-    version_match = re.fullmatch(re.escape(base) + r"\.nightly\.\d{8}\.g([0-9a-f]{7,40})", version)
-    if version_match is None or not rust_sha.startswith(version_match[1]):
+    if not matches_rust_nightly(version, base=base, source=rust_sha):
         raise ValueError("Local GNU package version must bind the proposed Rust commit and Cargo version")
     product_tools = _read(rust / "tools/ci-toolchain.json")
     builder_tools = _read(roots["build"] / "emule_workspace/release_assets/ci_linux/toolchain.json")

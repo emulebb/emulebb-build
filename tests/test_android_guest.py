@@ -439,6 +439,24 @@ def test_boot_failure_diagnostics_use_only_fixed_reason_codes(tmp_path, message,
     assert subject._guest_failure_details(tmp_path) == {"phase": "guest-boot", "reason": reason}
 
 
+def test_upgrade_failure_keeps_only_the_current_owned_stage_and_reason(tmp_path):
+    (tmp_path / "guest").mkdir()
+    report = tmp_path / "guest/report.json"
+    report.write_text(json.dumps({"schema": "emulebb.android.emulator-boot/1",
+                                  "phase": "apk-upgrade-partial-admission", "error": "private tool output"}))
+    assert subject._guest_failure_details(tmp_path) == {"phase": "apk-upgrade-partial-admission"}
+    report.write_text(json.dumps({"schema": "emulebb.android.emulator-boot/1",
+                                  "phase": "apk-upgrade-baseline-profile-capture",
+                                  "error": "Android baseline did not leave the selected schema-147 profile"}))
+    assert subject._guest_failure_details(tmp_path) == {"phase": "apk-upgrade-baseline-profile-capture",
+                                                      "reason": "upgrade-baseline-profile"}
+    report.write_text(json.dumps({"schema": "emulebb.android.emulator-boot/1",
+                                  "phase": "apk-upgrade-resume-delivery",
+                                  "error": "Android owned verified delivery timed out"}))
+    assert subject._guest_failure_details(tmp_path) == {"phase": "apk-upgrade-resume-delivery",
+                                                      "reason": "upgrade-delivery-timeout"}
+
+
 @pytest.mark.parametrize("fault", [None, "private-case", "duplicate", "private-enums", "oversize", "malformed", "schema"])
 def test_apk_failure_progress_projects_only_source_owned_completed_cases(tmp_path, fault):
     (tmp_path / "guest").mkdir()
@@ -460,6 +478,27 @@ def test_apk_failure_progress_projects_only_source_owned_completed_cases(tmp_pat
         if fault not in {"private-case", "duplicate"}: expected["completedCases"] = ["authenticated-rest"]
         assert result == {"phase": "apk-lifecycle", "apkProgress": expected}
     assert "synthetic-private" not in json.dumps(result)
+
+
+def test_upgrade_install_failure_projects_its_closed_adb_reason(tmp_path):
+    (tmp_path / "guest").mkdir()
+    (tmp_path / "guest/report.json").write_text(json.dumps({
+        "schema": "emulebb.android.emulator-boot/1", "phase": "apk-upgrade-resume-install",
+        "error": "Owned Android ADB command failed",
+    }))
+    (tmp_path / "guest/apk-lifecycle.json").write_text(json.dumps({
+        "schema": "emulebb.android.apk-lifecycle/1", "status": "failed",
+        "failure": {"stage": "signed-upgrade", "code": "adb-command-failed", "adb": {
+            "operation": "install", "reason": "apk-update-incompatible", "exitCategory": "nonzero",
+            "detail": "private APK path",
+        }},
+    }))
+    result = subject._guest_failure_details(tmp_path, apk_case_names=frozenset({"install"}),
+        apk_failure_stages=frozenset({"signed-upgrade"}), apk_failure_codes=frozenset({"adb-command-failed"}))
+    assert result["phase"] == "apk-upgrade-resume-install"
+    assert result["apkProgress"]["failure"]["adb"] == {
+        "operation": "install", "reason": "apk-update-incompatible", "exitCategory": "nonzero",
+    }
 
 
 @pytest.mark.parametrize("fault", [None, "stage", "code", "phase", "control-bool", "control-name"])
@@ -636,7 +675,8 @@ def test_new_failure_diagnostics_are_closed_and_never_publish_raw_values(tmp_pat
 @pytest.mark.parametrize("stage, fields", [
     ("initial-wait-running", {
         "networkWait": {"state": "waiting"},
-        "startupRoutes": {"frameworkDefault": "present", "kernelIpv6MainDefault": "unavailable"},
+        "startupRoutes": {"frameworkDefault": "present", "kernelIpv6MainDefault": "unavailable",
+                          "uidIpv4RouteSources": "different"},
     }),
     ("file-link-webui-confirmation", {"fileLinkBrowser": {"phase": "confirm"}}),
     ("wait-stopped", {}),
@@ -649,7 +689,8 @@ def test_startup_and_browser_failure_evidence_is_stage_bound(tmp_path, stage, fi
         "schema": "emulebb.android.apk-lifecycle/1", "failure": {
             "stage": stage, "code": "test", "networkWait": {"state": "waiting"},
             "startupRoutes": {"frameworkDefault": "present", "kernelIpv4MainDefault": "synthetic-private",
-                              "kernelIpv6MainDefault": "unavailable", "raw": "synthetic-private"},
+                              "kernelIpv6MainDefault": "unavailable", "uidIpv4RouteSources": "different",
+                              "raw": "synthetic-private"},
             "fileLinkBrowser": {"phase": "confirm", "raw": "synthetic-private"},
         },
     }))

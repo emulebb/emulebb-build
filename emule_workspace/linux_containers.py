@@ -1177,11 +1177,12 @@ def remove_library_campaign_volume(layout, *, receipt: Path, wsl_distro: str = "
 
 
 def _linux_release_channel(*, libc: str, version: str, source: str, requested: str | None) -> str:
+    from .release import matches_rust_nightly
+
     if requested is None:
         return os.environ.get("RELEASE_CHANNEL", "candidate") if os.environ.get("GITHUB_ACTIONS") == "true" else "development"
-    match = re.fullmatch(r".+\.nightly\.\d{8}\.g([0-9a-f]{7,40})", version)
     if (os.environ.get("GITHUB_ACTIONS") == "true" or libc != "musl" or requested != "nightly"
-            or match is None or not source.startswith(match[1])):
+            or not matches_rust_nightly(version, source=source)):
         raise RuntimeError("A local musl release requires a nightly version bound to the exact Rust source")
     return requested
 

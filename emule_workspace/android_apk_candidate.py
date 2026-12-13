@@ -204,7 +204,7 @@ def verify_apk(root: Path, context: CandidateContext) -> dict:
     metadata = _read(root / names["manifest"])
     apk = root / names["apk"]
     apk_hash, manifest_hash = _sha256(apk), _sha256(root / names["manifest"])
-    identity = {"sourceRevision": context.source["emulebbRust"], "version": context.version, "channel": "nightly"}
+    identity = {"sourceRevision": context.source["emulebbRust"], "version": context.version, "channel": context.channel}
     _hosted(metadata, context, "APK producer")
     if "experimental" in metadata:
         raise RuntimeError("APK producer receipt uses retired qualification metadata")

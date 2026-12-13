@@ -14,6 +14,15 @@ VERSION = "0.1.0-beta.2.nightly.20261109.g11111111"
 
 def native_elf(path: Path, abi="arm64-v8a", *, shared=False):
     data = bytearray(4096)
+    if abi == "armeabi-v7a" and shared:
+        data[:7] = b"\x7fELF\x01\x01\x01"
+        struct.pack_into("<HHI", data, 16, 3, 40, 1)
+        struct.pack_into("<I", data, 28, 52)
+        struct.pack_into("<HH", data, 42, 32, 1)
+        struct.pack_into("<IIIIIIII", data, 52, 1, 0, 0, 0, 4096, 4096, 0, 4096)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        return path
     data[:7] = b"\x7fELF\x02\x01\x01"
     struct.pack_into("<HH", data, 16, 3, 183 if abi == "arm64-v8a" else 62)
     struct.pack_into("<Q", data, 32, 64)
@@ -28,7 +37,8 @@ def native_elf(path: Path, abi="arm64-v8a", *, shared=False):
     return path
 
 
-def synthetic_bundle(root, monkeypatch, *, abi="arm64-v8a", cpp=False):
+def synthetic_bundle(root, monkeypatch, *, abi="arm64-v8a", cpp=False, version=VERSION, channel="nightly",
+                     build_sha=SOURCE["emulebbBuild"]):
     root.mkdir(parents=True, exist_ok=True)
     output, rust, mini, pcp = (root / name for name in ("output", "rust", "mini", "pcp"))
     for path in (output, rust, mini / "miniupnpc", pcp):
@@ -43,7 +53,7 @@ def synthetic_bundle(root, monkeypatch, *, abi="arm64-v8a", cpp=False):
     webui.mkdir()
     (webui / "index.html").write_text("<html>Synthetic console</html>")
     provenance = {"schema": "emulebb.rust.package/2", "sourceDirty": False,
-                  "source": {name: {"commit": sha} for name, sha in SOURCE.items()},
+                  "source": {name: {"commit": sha} for name, sha in {**SOURCE, "emulebbBuild": build_sha}.items()},
                   "origin": "github-actions", "workflow": WORKFLOW}
     checks = [{"label": "fetch-locked", "command": ["fetch", "--locked"], "status": "passed"}]
     target = package.TARGETS[abi][0]
@@ -70,7 +80,7 @@ def synthetic_bundle(root, monkeypatch, *, abi="arm64-v8a", cpp=False):
             "licensePath": notice.relative_to(output).as_posix(), "licenseSha256": release._sha256(notice),
             "ndkVersion": ndk["version"], "ndkArchiveSha256": ndk["sha256"],
         })
-    report = {"status": "passed", "version": VERSION, "channel": "nightly", "source": provenance,
+    report = {"status": "passed", "version": version, "channel": channel, "source": provenance,
               "runtimeExecution": "not-run", "checks": checks, "inputs": tool_inputs(),
               "binaries": {abi: {"path": binary.relative_to(output).as_posix(),
                                 "sha256": release._sha256(binary), "sizeBytes": binary.stat().st_size}},

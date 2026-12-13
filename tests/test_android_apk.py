@@ -284,6 +284,14 @@ def test_api28_development_mode_cannot_produce_a_release():
                         channel="nightly", expected_source_sha="a" * 40, version_code=1, tv_development=True)
 
 
+@pytest.mark.parametrize("flags", [{}, {"universal_api28": True, "debug": True},
+                                    {"universal_api28": True, "reproducibility_input": True}])
+def test_stable_requires_the_production_universal_apk(flags):
+    with pytest.raises(ValueError, match="signed universal API 28 APK"):
+        apk.package_apk(SimpleNamespace(), release_version="1.0.0", channel="stable",
+                        expected_source_sha="a" * 40, version_code=1, **flags)
+
+
 def test_missing_release_signing_fails_before_build(monkeypatch):
     for name in apk.SIGNING_ENV:
         monkeypatch.delenv(name, raising=False)
@@ -440,6 +448,7 @@ def test_bad_keystore_and_alias_fail_before_signing(tmp_path):
 def test_gradle_preflight_never_compiles_native_or_claims_an_apk(tmp_path, monkeypatch, scope, fail_task, user):
     rust, output = tmp_path / "rust", tmp_path / "output"
     (rust / "android").mkdir(parents=True)
+    (rust / "Cargo.toml").write_text('[workspace.package]\nversion = "0.1.0-beta.2"\n', encoding="utf-8")
     (rust / "android/build.gradle.kts").write_text("synthetic staged Gradle source")
     (rust / "android/gradle").mkdir()
     (rust / "android/gradle/verification-metadata.xml").write_text("synthetic verification metadata")
@@ -462,7 +471,6 @@ def test_gradle_preflight_never_compiles_native_or_claims_an_apk(tmp_path, monke
     monkeypatch.setattr(apk.release, "_emulebb_rust_package_provenance", lambda *_args:
                         {"source": {"emulebbRust": {"commit": source}}})
     monkeypatch.setattr(apk.release, "_assert_emulebb_rust_package_provenance", lambda *_args: None)
-    monkeypatch.setattr(apk.release, "_emulebb_rust_workspace_version", lambda *_args: "0.1.0-beta.2")
     monkeypatch.setattr(apk.release, "_emulebb_rust_native_source_roots", lambda *_args: (mini, pcp))
     monkeypatch.setattr(apk, "prepare_toolchain", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(apk, "_builder_user", lambda _docker: user)

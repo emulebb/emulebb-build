@@ -49,9 +49,12 @@ def verify_hosted_s390x_package(
     for digest in (package_artifact_sha256, guest_archive_sha256, base_sha256):
         if not isinstance(digest, str) or HASH.fullmatch(digest) is None:
             raise ValueError("IBM Z evidence requires independent SHA-256 pins")
-    if (context.channel != "nightly" or not guest_archive.is_file() or guest_archive.is_symlink()
+    if (context.channel not in {"nightly", "stable"} or not guest_archive.is_file() or guest_archive.is_symlink()
             or _sha256(guest_archive) != guest_archive_sha256):
-        raise ValueError("Select an exact hosted Nightly guest evidence archive")
+        raise ValueError("Select an exact hosted release guest evidence archive")
+    if context.channel == "stable" and (context.workflow["repository"] != "emulebb/emulebb-rust"
+                                       or context.workflow["workflowSha"] != context.source["emulebbRust"]):
+        raise ValueError("Stable IBM Z evidence requires the exact Rust release workflow")
     asset = f"{context.stem}-{PLATFORM}.tar.zst"
     package = _regular_artifact(package_root, asset)
     manifest = _regular_artifact(package_root, asset + ".manifest.json")
@@ -72,7 +75,7 @@ def verify_hosted_s390x_package(
         if len(names) != len(set(names)):
             raise ValueError("IBM Z guest evidence archive contains duplicate members")
         authority = _document(archive, "package-artifact.json")
-        lane = {"emulebb/emulebb-build": "diagnostic", "emulebb/emulebb-rust": "nightly"}.get(context.workflow["repository"])
+        lane = {"emulebb/emulebb-build": "diagnostic", "emulebb/emulebb-rust": context.channel}.get(context.workflow["repository"])
         if lane is None:
             raise ValueError("IBM Z verification requires a trusted eMuleBB producer repository")
         _fields(authority, {

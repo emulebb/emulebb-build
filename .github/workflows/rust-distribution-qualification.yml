@@ -5,11 +5,18 @@ on:
       release_version:
         description: Exact published version, or the exact retained version for Linux smoke
         type: string
+      channel:
+        description: Release channel of the exact same-run base candidate
+        type: string
+        default: nightly
+      harness_ref:
+        description: Exact Harness revision from the stable base candidate
+        type: string
       builder_ref:
         description: Exact Builder workflow commit supplied by the Rust release caller
         type: string
       base_candidate_artifact_id:
-        description: Exact same-run base Nightly candidate artifact ID
+        description: Exact same-run base release candidate artifact ID
         type: string
       base_candidate_manifest_sha256:
         description: Trusted same-run base candidate manifest digest
@@ -72,13 +79,14 @@ env:
   BUILDER_SOURCE_DIR: .
   ARCH_ARM_ROOTFS_SHA256: 42a4eeaa038994ffd31fa173256ef2f0ef511358eeb41b9ea1f8626391b9b319
   BASE_MANIFEST_SHA: ${{ inputs.base_candidate_manifest_sha256 }}
+  BASE_RELEASE_CHANNEL: ${{ inputs.channel || 'nightly' }}
   ARCH_ARM_DIAGNOSTIC: ${{ inputs.arch_arm_diagnostic_id != '' || inputs.arch_arm_diagnostic_digest != '' ||
     inputs.arch_arm_diagnostic_sums != '' || inputs.arch_arm_diagnostic_source != '' }}
-  MACOS_SMOKE_HARNESS_SHA: c9b3f413a18780e62d0f385d23d39d08528e509b
-  MUSL_RECIPE_HARNESS_SHA: c9b3f413a18780e62d0f385d23d39d08528e509b
+  MACOS_SMOKE_HARNESS_SHA: ${{ inputs.channel == 'stable' && inputs.harness_ref || 'c9b3f413a18780e62d0f385d23d39d08528e509b' }}
+  MUSL_RECIPE_HARNESS_SHA: ${{ inputs.channel == 'stable' && inputs.harness_ref || 'c9b3f413a18780e62d0f385d23d39d08528e509b' }}
   # The direct-boot smoke keeps the signed kernel and records guest stage timings.
-  ARCH_ARM_HARNESS_SHA: 2fc08c88bf164da255a1e3fb6452d58c60882059
-  P2P_SMOKE_HARNESS_SHA: 905eb395237430127ddb59e09189de3fdc93c88f
+  ARCH_ARM_HARNESS_SHA: ${{ inputs.channel == 'stable' && inputs.harness_ref || '2fc08c88bf164da255a1e3fb6452d58c60882059' }}
+  P2P_SMOKE_HARNESS_SHA: ${{ inputs.channel == 'stable' && inputs.harness_ref || '905eb395237430127ddb59e09189de3fdc93c88f' }}
 jobs:
   retained-linux-smoke:
     name: Retained Linux package smoke (${{ matrix.machine }})
@@ -267,7 +275,8 @@ jobs:
             *) exit 1 ;;
           esac
       - name: Validate prepublication invocation
-        if: ${{ inputs.base_candidate_artifact_id != '' || inputs.base_candidate_manifest_sha256 != '' || inputs.base_candidate_source_sha != '' }}
+        if: ${{ inputs.channel == 'stable' || inputs.base_candidate_artifact_id != '' ||
+          inputs.base_candidate_manifest_sha256 != '' || inputs.base_candidate_source_sha != '' }}
         env:
           BASE_ID: ${{ inputs.base_candidate_artifact_id }}
           BASE_SOURCE: ${{ inputs.base_candidate_source_sha }}
@@ -318,6 +327,7 @@ jobs:
         env:
           RELEASE_VERSION: ${{ inputs.release_version }}
           EXPECTED_SOURCE: ${{ inputs.base_candidate_source_sha }}
+          EXPECTED_HARNESS: ${{ inputs.harness_ref }}
         run: |
           python -m pip install PyYAML==6.0.4 pydantic==2.14.3 click==8.4.1
           python -B - <<'PY'
@@ -333,11 +343,12 @@ jobs:
           digest = stage_base_distribution_inputs(
               root / "base-candidate", root / "distribution-stage",
               version=env["RELEASE_VERSION"], source=env["EXPECTED_SOURCE"],
-              digest=env["BASE_MANIFEST_SHA"], workflow=workflow,
+              digest=env["BASE_MANIFEST_SHA"], workflow=workflow, channel=env["BASE_RELEASE_CHANNEL"],
+              harness_sha=env["EXPECTED_HARNESS"],
           )
           with Path(env["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
               output.write(f'version={env["RELEASE_VERSION"]}\nsource={env["EXPECTED_SOURCE"]}\n')
-              output.write(f"channel=nightly\nsums_sha256={digest}\n")
+              output.write(f'channel={env["BASE_RELEASE_CHANNEL"]}\nsums_sha256={digest}\n')
           PY
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         id: linux
@@ -1076,6 +1087,8 @@ jobs:
             printf '%s  %s\n' "$digest" "$member" | sha256sum --check --strict
           done
       - name: Smoke the exact ARM64 firmware and APK on native ARM64
+        env:
+          EXPECTED_SOURCE: ${{ needs.select-release.outputs.source }}
         run: |
           test "$(uname -m)" = aarch64
           output="$RUNNER_TEMP/openwrt-arm64-reports"
@@ -1101,6 +1114,10 @@ jobs:
               -display none -serial none -monitor stdio > "$output/openwrt-kvm-probe.log" 2>&1; then
             accel=kvm
           fi
+          identity=()
+          if [[ "$BASE_RELEASE_CHANNEL" == stable ]]; then
+            identity=(--expected-channel "$BASE_RELEASE_CHANNEL" --expected-source-sha "$EXPECTED_SOURCE")
+          fi
           # The harness bounds ARM64 TCG boot to 300 seconds per boot. Never retry a failed guest as TCG.
           # QEMU and the host probes share a fresh, loopback-only network namespace.
           sudo unshare --net -- sh -ec '
@@ -1115,7 +1132,7 @@ jobs:
             --firmware "$RUNNER_TEMP/$FIRMWARE" --sdk "$RUNNER_TEMP/$SDK" --apk "$candidate"/emulebb-rust-*.apk \
             --payload "$RUNNER_TEMP/openwrt-arm64-input/"*.tar.zst --version "$RELEASE_VERSION" \
             --builder-sha "$(cat "$candidate/openwrt-builder-commit.txt")" --harness-sha "$(git rev-parse HEAD)" \
-            --work-directory "$RUNNER_TEMP/openwrt-arm64-smoke" --receipt "$output/openwrt-smoke.json"
+            --work-directory "$RUNNER_TEMP/openwrt-arm64-smoke" --receipt "$output/openwrt-smoke.json" "${identity[@]}"
       - name: Fetch the Builder commit for prepublication OpenWrt
         if: ${{ github.repository == 'emulebb/emulebb-rust' && inputs.base_candidate_artifact_id != '' }}
         shell: bash
@@ -1129,7 +1146,7 @@ jobs:
           DISTRIBUTION_HARNESS_SHA: ${{ env.P2P_SMOKE_HARNESS_SHA }}
         run: |
           python -m pip install PyYAML==6.0.4 pydantic==2.14.3 click==8.4.1
-          python -B -c 'import os; from pathlib import Path; from emule_workspace.release_candidate import stage_workflow_distribution as stage; env = os.environ; stage(Path(env["RUNNER_TEMP"]), env["DISTRIBUTION_LANE"], version=env["RELEASE_VERSION"], source=env["EXPECTED_SOURCE"], digest=env["BASE_MANIFEST_SHA"], harness_sha=env["DISTRIBUTION_HARNESS_SHA"])'
+          python -B -c 'import os; from pathlib import Path; from emule_workspace.release_candidate import stage_workflow_distribution as stage; env = os.environ; stage(Path(env["RUNNER_TEMP"]), env["DISTRIBUTION_LANE"], version=env["RELEASE_VERSION"], source=env["EXPECTED_SOURCE"], digest=env["BASE_MANIFEST_SHA"], harness_sha=env["DISTRIBUTION_HARNESS_SHA"], channel=env["BASE_RELEASE_CHANNEL"])'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: ${{ inputs.base_candidate_artifact_id != '' }}
         with:
@@ -1651,6 +1668,7 @@ jobs:
         env:
           FIRMWARE: openwrt-25.12.6-x86-64-generic-ext4-combined.img.gz
           SDK: openwrt-sdk-25.12.6-x86-64_gcc-14.3.0_musl.Linux-x86_64.tar.zst
+          EXPECTED_SOURCE: ${{ needs.select-release.outputs.source }}
         run: |
           candidate="$RUNNER_TEMP/artifacts/rust-distribution"
           sudo apt-get update -q
@@ -1665,6 +1683,10 @@ jobs:
           harness_sha=$(git rev-parse HEAD)
           accel=tcg
           if [[ -r /dev/kvm && -w /dev/kvm ]]; then accel=kvm; fi
+          identity=()
+          if [[ "$BASE_RELEASE_CHANNEL" == stable ]]; then
+            identity=(--expected-channel "$BASE_RELEASE_CHANNEL" --expected-source-sha "$EXPECTED_SOURCE")
+          fi
           # QEMU and the host probes share a fresh, loopback-only network namespace.
           sudo unshare --net -- sh -ec '
             runner_uid=$1
@@ -1678,7 +1700,7 @@ jobs:
             --firmware "$RUNNER_TEMP/$FIRMWARE" --sdk "$RUNNER_TEMP/$SDK" \
             --apk "$candidate"/emulebb-rust-*.apk --payload "$RUNNER_TEMP/distribution-input/"*.tar.zst \
             --builder-sha "$builder_sha" --harness-sha "$harness_sha" --version "$RELEASE_VERSION" \
-            --work-directory "$RUNNER_TEMP/openwrt-smoke" --receipt "$candidate/openwrt-smoke.json" --accel "$accel"
+            --work-directory "$RUNNER_TEMP/openwrt-smoke" --receipt "$candidate/openwrt-smoke.json" --accel "$accel" "${identity[@]}"
       - name: Stage the qualified OpenWrt x64 package
         if: ${{ inputs.base_candidate_artifact_id != '' && matrix.lane == 'openwrt' }}
         env:
@@ -1686,7 +1708,7 @@ jobs:
           DISTRIBUTION_HARNESS_SHA: ${{ env.P2P_SMOKE_HARNESS_SHA }}
           EXPECTED_SOURCE: ${{ needs.select-release.outputs.source }}
         run: |
-          python -B -c 'import os; from pathlib import Path; from emule_workspace.release_candidate import stage_workflow_distribution as stage; env = os.environ; stage(Path(env["RUNNER_TEMP"]), env["DISTRIBUTION_LANE"], version=env["RELEASE_VERSION"], source=env["EXPECTED_SOURCE"], digest=env["BASE_MANIFEST_SHA"], harness_sha=env["DISTRIBUTION_HARNESS_SHA"])'
+          python -B -c 'import os; from pathlib import Path; from emule_workspace.release_candidate import stage_workflow_distribution as stage; env = os.environ; stage(Path(env["RUNNER_TEMP"]), env["DISTRIBUTION_LANE"], version=env["RELEASE_VERSION"], source=env["EXPECTED_SOURCE"], digest=env["BASE_MANIFEST_SHA"], harness_sha=env["DISTRIBUTION_HARNESS_SHA"], channel=env["BASE_RELEASE_CHANNEL"])'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: ${{ inputs.base_candidate_artifact_id != '' && matrix.lane == 'openwrt' }}
         with:
@@ -1875,7 +1897,7 @@ jobs:
           DISTRIBUTION_HARNESS_SHA: ${{ matrix.lane == 'arch-arm' && env.ARCH_ARM_HARNESS_SHA || env.MUSL_RECIPE_HARNESS_SHA }}
           EXPECTED_SOURCE: ${{ needs.select-release.outputs.source }}
         run: |
-          python -B -c 'import os; from pathlib import Path; from emule_workspace.release_candidate import stage_workflow_distribution as stage; env = os.environ; stage(Path(env["RUNNER_TEMP"]), env["DISTRIBUTION_LANE"], version=env["RELEASE_VERSION"], source=env["EXPECTED_SOURCE"], digest=env["BASE_MANIFEST_SHA"], harness_sha=env["DISTRIBUTION_HARNESS_SHA"])'
+          python -B -c 'import os; from pathlib import Path; from emule_workspace.release_candidate import stage_workflow_distribution as stage; env = os.environ; stage(Path(env["RUNNER_TEMP"]), env["DISTRIBUTION_LANE"], version=env["RELEASE_VERSION"], source=env["EXPECTED_SOURCE"], digest=env["BASE_MANIFEST_SHA"], harness_sha=env["DISTRIBUTION_HARNESS_SHA"], channel=env["BASE_RELEASE_CHANNEL"])'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: ${{ inputs.base_candidate_artifact_id != '' && (startsWith(matrix.lane, 'arch') || startsWith(matrix.lane, 'alpine-')) }}
         with:
@@ -2074,7 +2096,7 @@ jobs:
           DISTRIBUTION_HARNESS_SHA: ${{ env.MACOS_SMOKE_HARNESS_SHA }}
         run: |
           python -m pip install PyYAML==6.0.4 pydantic==2.14.3 click==8.4.1
-          python -B -c 'import os; from pathlib import Path; from emule_workspace.release_candidate import stage_workflow_distribution as stage; env = os.environ; stage(Path(env["RUNNER_TEMP"]), env["DISTRIBUTION_LANE"], version=env["RELEASE_VERSION"], source=env["EXPECTED_SOURCE"], digest=env["BASE_MANIFEST_SHA"], harness_sha=env["DISTRIBUTION_HARNESS_SHA"])'
+          python -B -c 'import os; from pathlib import Path; from emule_workspace.release_candidate import stage_workflow_distribution as stage; env = os.environ; stage(Path(env["RUNNER_TEMP"]), env["DISTRIBUTION_LANE"], version=env["RELEASE_VERSION"], source=env["EXPECTED_SOURCE"], digest=env["BASE_MANIFEST_SHA"], harness_sha=env["DISTRIBUTION_HARNESS_SHA"], channel=env["BASE_RELEASE_CHANNEL"])'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: success()
         with:

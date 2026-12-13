@@ -254,12 +254,13 @@ def collect_linux_packages(layout, *, version: str, architectures: tuple[str, ..
     return destination
 
 
-def verified_smoke_platforms(result: dict, *, manifest: dict, architectures: tuple[str, ...]) -> dict[str, dict]:
+def verified_smoke_platforms(result: dict, *, manifest: dict, architectures: tuple[str, ...],
+                             expected_channel: str | None = None) -> dict[str, dict]:
     """Require complete fresh lifecycle proof for the exact image and CPU set."""
     items = result.get("platforms")
     variant = manifest["variant"]
     schemas = {"emulebb.rust.image-smoke/5"}
-    if variant == "alpine":
+    if variant == "alpine" and expected_channel is None:
         schemas.add("emulebb.rust.image-smoke/4")
     if (result.get("schema") not in schemas or result.get("status") != "passed"
             or result.get("image") != manifest["image"] or result.get("archiveSha256") != manifest["archiveSha256"]
@@ -273,6 +274,8 @@ def verified_smoke_platforms(result: dict, *, manifest: dict, architectures: tup
               "publishedPorts": 0, "restAuthentication": True, "authenticatedStatus": 200, "unauthenticatedStatus": 401,
               "appVersion": manifest["version"], "appBuild": "release", "gracefulShutdown": True,
               "networkIsolation": "internal-bridge", "dns": "loopback-only"}
+    if expected_channel is not None:
+        common.update(appChannel=expected_channel, appSourceRevision=manifest["sourceSha"])
     for item in items:
         arch = item["platform"].removeprefix("linux/")
         expected = {**common, "appPlatform": "x64" if arch == "amd64" else "arm64"}
@@ -317,7 +320,8 @@ def _verify_debian_runtime(runtime: object, architecture: str) -> None:
             raise RuntimeError("Debian image smoke has inconsistent GNU ELF, glibc or library evidence")
 
 
-def smoke_image(layout, *, archive: Path, image: str, architectures: tuple[str, ...], wsl_distro: str = "Ubuntu") -> Path:
+def smoke_image(layout, *, archive: Path, image: str, architectures: tuple[str, ...], wsl_distro: str = "Ubuntu",
+                expected_channel: str | None = None) -> Path:
     """Run the shared image contract against exact bytes through local Linux/WSL."""
     from .release import _sha256
 
@@ -350,6 +354,9 @@ def smoke_image(layout, *, archive: Path, image: str, architectures: tuple[str, 
         command = [*docker.prefix, python, "-B", docker.path(layout.tests_repo_root) + "/scripts/smoke-rust-container.py",
                    "--archive", docker.path(archive.parent) + "/" + archive.name, "--image", image,
                    "--report-path", docker.path(reports) + "/image-smoke.json", "--run-id", owner]
+        if expected_channel is not None:
+            command.extend(["--release-version", manifest["version"], "--expected-channel", expected_channel,
+                            "--expected-source-sha", source_sha])
         for arch in architectures:
             command.extend(["--platform", f"linux/{arch}"])
         print(f"Validating {image}; diagnostics: {reports}", flush=True)
@@ -357,7 +364,7 @@ def smoke_image(layout, *, archive: Path, image: str, architectures: tuple[str, 
             with log.open("w", encoding="utf-8") as stream:
                 subprocess.run(command, stdout=stream, stderr=subprocess.STDOUT, check=True, timeout=600)
             result = json.loads((reports / "image-smoke.json").read_text(encoding="utf-8"))
-            verified_smoke_platforms(result, manifest=manifest, architectures=architectures)
+            verified_smoke_platforms(result, manifest=manifest, architectures=architectures, expected_channel=expected_channel)
             report["status"] = "passed"
         except BaseException as error:
             report.update(status="failed", error=str(error))

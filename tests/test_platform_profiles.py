@@ -8,15 +8,18 @@ from emule_workspace import android_package, cli, release
 from emule_workspace.platform_profiles import package_layout
 
 
-@pytest.mark.parametrize("profile,version,count", [
-    ("full", "0.1.0-beta.2", 10),
-    ("windows-linux", "0.1.0-beta.2", 8),
-    ("full", "0.1.0-beta.2.nightly.20261111.g1234567", 12),
+@pytest.mark.parametrize("profile,version,channel,count", [
+    ("full", "0.1.0-beta.2", None, 10),
+    ("windows-linux", "0.1.0-beta.2", None, 8),
+    ("full", "0.1.0-beta.2.nightly.20261111.g1234567", None, 12),
+    ("full", "1.0.1-nightly.20261111.g0123456", "nightly", 12),
+    ("full", "1.0.0", "stable", 12),
+    ("full", "1.0.0", "candidate", 10),
 ])
-def test_assembler_checks_selected_payload_bytes_and_manifests(tmp_path, monkeypatch, profile, version, count):
+def test_assembler_checks_selected_payload_bytes_and_manifests(tmp_path, monkeypatch, profile, version, channel, count):
     names = [name for values in package_layout(version, profile).values() for name in values]
     android_names = {android_package.names(version, abi)["archive"] for abi in android_package.TARGETS
-                     if ".nightly." in version}
+                     if channel in {"nightly", "stable"} or ".nightly." in version}
     names.extend(sorted(android_names))
     assert len(names) == count
     monkeypatch.setattr(release, "_emulebb_rust_artifact_origin", lambda: {"origin": "local-development"})
@@ -31,10 +34,10 @@ def test_assembler_checks_selected_payload_bytes_and_manifests(tmp_path, monkeyp
             "version": version, "asset": name, "sha256": release._sha256(payload),
             "sbom": sbom.name, "sbomSha256": release._sha256(sbom),
         }), encoding="utf-8")
-    assert release.assemble_emulebb_rust_release_assets(tmp_path, version, platform_profile=profile).is_file()
+    assert release.assemble_emulebb_rust_release_assets(tmp_path, version, platform_profile=profile, channel=channel).is_file()
     (tmp_path / names[-1]).write_bytes(b"Changed synthetic package")
     with pytest.raises(RuntimeError, match="provenance mismatch"):
-        release.assemble_emulebb_rust_release_assets(tmp_path, version, platform_profile=profile)
+        release.assemble_emulebb_rust_release_assets(tmp_path, version, platform_profile=profile, channel=channel)
 
 
 def test_unknown_profile_cannot_choose_inventory_from_present_files():
@@ -49,18 +52,19 @@ def test_scoped_profile_cannot_assemble_a_nightly(tmp_path):
         )
 
 
-@pytest.mark.parametrize("options,expected", [
-    ([], "full"),
-    (["--platform-profile", "windows-linux"], "windows-linux"),
+@pytest.mark.parametrize("options,expected_profile,expected_channel", [
+    ([], "full", None),
+    (["--platform-profile", "windows-linux"], "windows-linux", None),
+    (["--channel", "stable"], "full", "stable"),
 ])
-def test_assembly_cli_preserves_default_and_forwards_explicit_profile(tmp_path, monkeypatch, options, expected):
+def test_assembly_cli_forwards_explicit_profile_and_channel(tmp_path, monkeypatch, options, expected_profile, expected_channel):
     assets = tmp_path / "assets"
     assets.mkdir()
     monkeypatch.setenv("EMULEBB_WORKSPACE_OUTPUT_ROOT", str(tmp_path))
     captured = []
 
-    def assemble(directory, version, *, platform_profile):
-        captured.append((directory, version, platform_profile))
+    def assemble(directory, version, *, platform_profile, channel):
+        captured.append((directory, version, platform_profile, channel))
         return directory / "SHA256SUMS"
 
     monkeypatch.setattr(cli, "assemble_emulebb_rust_release_assets", assemble)
@@ -68,4 +72,4 @@ def test_assembly_cli_preserves_default_and_forwards_explicit_profile(tmp_path, 
         "--release-version", "0.1.0-beta.2", "--assets-dir", str(assets), *options,
     ])
     assert result.exit_code == 0, result.output
-    assert captured == [(assets.resolve(), "0.1.0-beta.2", expected)]
+    assert captured == [(assets.resolve(), "0.1.0-beta.2", expected_profile, expected_channel)]

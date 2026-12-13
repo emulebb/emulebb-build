@@ -12,6 +12,7 @@ from contextlib import ExitStack, contextmanager
 from functools import wraps
 from typing import Any
 from uuid import uuid4
+from .release_support import _safe_path as _safe_path
 from .git_environment import git_environment
 from .locks import lifecycle_file_lock
 
@@ -46,22 +47,6 @@ def _id(value: str) -> str:
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", value):
         raise ValueError("Workstream IDs use lowercase letters, digits and hyphens (maximum 64)")
     return value
-
-
-def _safe_path(root: Path, path: Path) -> Path:
-    """Reject redirected ancestors before lifecycle operations touch source trees."""
-    root = root.absolute()
-    path = path.absolute()
-    if not path.is_relative_to(root) or path == root:
-        raise RuntimeError("Workstream path escapes its managed boundary")
-    current = path
-    while current != root.parent:
-        if current.is_symlink() or getattr(current, "is_junction", lambda: False)():
-            raise RuntimeError(f"Redirected workstream path is forbidden: {current}")
-        current = current.parent
-    if path.resolve() != path:
-        raise RuntimeError("Workstream path must resolve inside its managed boundary")
-    return path
 
 
 def _registry(root: Path, output: Path) -> Path:
