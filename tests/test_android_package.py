@@ -165,7 +165,8 @@ def test_version_is_compiled_once_before_export(tmp_path, monkeypatch, abi):
     directory, report, layout, archive = synthetic_bundle(tmp_path/"fixture", monkeypatch, abi=abi)
     marker = tmp_path / "validation.json"
     marker.write_text(json.dumps(report))
-    monkeypatch.setattr(release, "_emulebb_rust_workspace_version", lambda root: "0.1.0-beta.2")
+    (layout.emulebb_rust_repo_root / "Cargo.toml").write_text(
+        '[workspace.package]\nversion = "0.1.0-beta.2"\n', encoding="utf-8")
     calls = []
     def validate(*args, **kwargs):
         calls.append(kwargs)
