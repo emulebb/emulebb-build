@@ -252,7 +252,7 @@ def _cargo_failure_identity(log: Path) -> str:
         b"sigkill": "killed", b"exec format error": "execformat",
         b"linker command failed": "linker",
     }
-    category = script = compiler = crate = signal = None
+    category = script = compiler = crate = signal = panic = None
     with log.open("rb") as stream:
         for line in stream:
             if line.startswith(b"{"):
@@ -288,6 +288,13 @@ def _cargo_failure_identity(log: Path) -> str:
             # AWS-LC intentionally falls back when a compiler feature probe fails.
             if match and compiler is None and b"/compiler_features_tests/" not in line.replace(b"\\", b"/"):
                 compiler = (match[1].decode("ascii"), match[2].decode("ascii"))
+            if script and panic is None:
+                match = re.search(
+                    rb"\bpanicked at (?:[^\r\n]*[/\\])?([a-zA-Z0-9_-]{1,72}\.rs):([0-9]{1,6}):[0-9]{1,6}:?\s*$",
+                    line,
+                )
+                if match:
+                    panic = (match[1].decode("ascii"), match[2].decode("ascii"))
             if signal is None:
                 match = re.search(rb"\b(SIGSEGV|SIGBUS|SIGABRT)\b", line)
                 if match:
@@ -296,6 +303,8 @@ def _cargo_failure_identity(log: Path) -> str:
                 category = next((name for phrase, name in classes.items() if phrase in line.lower()), None)
     if script and compiler:
         return f"native {script} {' '.join(compiler)}"
+    if script and panic:
+        return f"rust none {script} {' '.join(panic)}"
     if script:
         return f"buildscript {script}"
     if signal:

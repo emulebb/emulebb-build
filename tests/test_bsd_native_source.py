@@ -317,6 +317,18 @@ def test_native_cargo_failure_ignores_optional_c_compiler_probes(tmp_path):
     assert source._cargo_failure_identity(log) == "native aws-lc-sys refcount.c 42"
 
 
+def test_buildscript_panic_reports_the_source_location_without_the_path_or_message(tmp_path):
+    log = tmp_path / "cargo.log"
+    log.write_text(
+        "error: failed to run custom build command for `aws-lc-sys v0.45.0 (/private/tree)`\n"
+        "cargo:warning=/private/source/compiler_features_tests/c11.c:24:1: error: feature probe failed\n"
+        "thread 'main' (765) panicked at /private/source/builder/main.rs:812:9:\n"
+        "private error detail\n",
+        encoding="utf-8",
+    )
+    assert source._cargo_failure_identity(log) == "rust none aws-lc-sys main.rs 812"
+
+
 @pytest.mark.parametrize(("note", "identity"), [
     ("ld: cannot find -lutil: No such file", "missing-library emulebb-rust util"),
     ("ld: undefined reference to 'getifaddrs'", "undefined-symbol emulebb-rust getifaddrs"),
