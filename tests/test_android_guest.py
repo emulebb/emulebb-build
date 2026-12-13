@@ -675,7 +675,8 @@ def test_new_failure_diagnostics_are_closed_and_never_publish_raw_values(tmp_pat
 @pytest.mark.parametrize("stage, fields", [
     ("initial-wait-running", {
         "networkWait": {"state": "waiting"},
-        "startupRoutes": {"frameworkDefault": "present", "kernelIpv6MainDefault": "unavailable"},
+        "startupRoutes": {"frameworkDefault": "present", "kernelIpv6MainDefault": "unavailable",
+                          "uidIpv4RouteSources": "different"},
     }),
     ("file-link-webui-confirmation", {"fileLinkBrowser": {"phase": "confirm"}}),
     ("wait-stopped", {}),
@@ -688,7 +689,8 @@ def test_startup_and_browser_failure_evidence_is_stage_bound(tmp_path, stage, fi
         "schema": "emulebb.android.apk-lifecycle/1", "failure": {
             "stage": stage, "code": "test", "networkWait": {"state": "waiting"},
             "startupRoutes": {"frameworkDefault": "present", "kernelIpv4MainDefault": "synthetic-private",
-                              "kernelIpv6MainDefault": "unavailable", "raw": "synthetic-private"},
+                              "kernelIpv6MainDefault": "unavailable", "uidIpv4RouteSources": "different",
+                              "raw": "synthetic-private"},
             "fileLinkBrowser": {"phase": "confirm", "raw": "synthetic-private"},
         },
     }))
