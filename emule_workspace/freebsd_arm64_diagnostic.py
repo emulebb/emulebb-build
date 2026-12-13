@@ -20,7 +20,7 @@ from .python_runtime import download_verified, sha256
 from .workstreams import _safe_path
 
 
-_TRUSTED_SIGNER = "b0170035af3acc5f3f3ae1859dc717101b4e6c1d0a794ad554928ca0cbb2f438"
+_CATALOG_PUBLIC_KEY_SHA256 = "b0170035af3acc5f3f3ae1859dc717101b4e6c1d0a794ad554928ca0cbb2f438"
 _ROOTS = ("pkg", "indexinfo", "python312", "py312-pyyaml", "py312-jsonschema", "py312-sqlite3", "py312-psutil")
 _FIRMWARE_POOL = "https://deb.debian.org/debian/pool/main/e/edk2/"
 _OPENAPI = "docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml"
@@ -102,7 +102,7 @@ def _verified_catalog(scratch: Path, guest: GuestInputs) -> dict[str, list[dict]
         key, signature, payload = (archive.extractfile(name).read(limit + 1) for name, limit in (
             ("packagesite.yaml.pub", 4096), ("packagesite.yaml.sig", 4096), ("packagesite.yaml", 96 * 1024**2),
         ))
-    if (hashlib.sha256(key).hexdigest() != _TRUSTED_SIGNER
+    if (hashlib.sha256(key).hexdigest() != _CATALOG_PUBLIC_KEY_SHA256
             or hashlib.sha256(payload).hexdigest() != guest.catalog_payload_sha):
         raise RuntimeError("FreeBSD package catalog differs from the pinned signer or payload")
     key_path, signature_path = scratch / "catalog.pem", scratch / "catalog.sig"
@@ -184,7 +184,7 @@ def _write_closure(directory: Path, catalog: dict[str, list[dict]], guest: Guest
     _write_json(directory / "closure.json", {
         "schema": f"emulebb.freebsd-{guest.architecture}-pkg-closure/1", "status": "passed", "abi": guest.abi,
         "source": guest.repository, "catalogArchiveSha256": guest.catalog_sha, "catalogPayloadSha256": guest.catalog_payload_sha,
-        "trustedSignerFingerprint": _TRUSTED_SIGNER, "rootPackages": list(_ROOTS), "installationOrder": entries,
+        "trustedSignerFingerprint": _CATALOG_PUBLIC_KEY_SHA256, "rootPackages": list(_ROOTS), "installationOrder": entries,
     })
     (directory / "install-order.txt").write_text("".join(f"{row['file']}\n" for row in entries), encoding="ascii", newline="\n")
 
