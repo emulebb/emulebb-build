@@ -594,13 +594,15 @@ def _guest_failure_details(directory: Path, *, apk_case_names: frozenset[str] = 
     phases = {"adb-start", "emulator-start", "guest-boot", "guest-properties", "guest-validation", "tls-execution", "apk-lifecycle", "complete"}
     phases.update("apk-rollback-" + stage for stage in (
         "guest", "adb-root", "install", "private-data", "save", "remove", "load", "readback", "cleanup",
+        "restore-adbd", "restore-adbd-after-timeout", "restore-adbd-reconnect", "restore-root", "restore-apk",
     ))
     phases.update("apk-upgrade-" + stage for stage in (
         "guest", "adb-root", "baseline", "profile", "partial", "baseline-peer", "history-admission", "history-delivery",
         "partial-admission", "partial-verification", "partial-stop", "baseline-peer-shutdown",
         "baseline-profile-capture", "save", "install", "candidate-start", "candidate-identity", "candidate-profile",
         "candidate-owner-peer", "candidate-defaults", "candidate-ownership", "backup", "backup-readback",
-        "backup-bootstrap", "load", "restore-adbd", "restore-adbd-after-timeout", "restore-root", "restore-apk",
+        "backup-bootstrap", "load", "restore-adbd", "restore-adbd-after-timeout", "restore-adbd-reconnect",
+        "restore-root", "restore-apk",
         "restore-forward", "restore-profile",
         "restore-start", "restore-readback",
         "resume-install", "resume-start", "resume", "resume-identity", "resume-retention", "resume-settings",
