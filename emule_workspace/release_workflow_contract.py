@@ -144,6 +144,9 @@ STABLE_SHELL_REF = (
     "|| env.EMULEBB_BUILD_REF }}"
 )
 DISTRIBUTIONS_REQUESTED = "needs.prepare.outputs.distributions == 'true'"
+RELEASE_READBACK_JOB = "verify-publication-release"
+_DISTRIBUTIONS_READY = (f"(({DISTRIBUTIONS_REQUESTED} && needs.seal-distributions.result == 'success') || "
+                        "(needs.prepare.outputs.distributions == 'false' && needs.seal-distributions.result == 'skipped'))")
 _GNU_PORT_WORKFLOWS = {
     "ibm-z-guest": "rust-ibm-z-diagnostic",
     "loongarch-guest": "rust-loongarch-install",
@@ -157,6 +160,41 @@ _LOONGARCH_MEDIA_SECRET = {"retained_media_read_token": "${{ secrets.EMULEBB_LOO
 
 def _condition(job: dict) -> str:
     return " ".join(job.get("if", "").strip().removeprefix("${{").removesuffix("}}").split())
+
+
+def _check_release_readback(jobs: dict, request: str, errors: list[str]) -> None:
+    job = jobs[RELEASE_READBACK_JOB]
+    image_permissions = jobs.get("publish-image", {}).get("permissions", {})
+    if (set(job.get("needs", ())) != {"prepare", "assemble-candidate", "seal-distributions"}
+            or _condition(job) != f"{request} && {_BASE_READY} && {_DISTRIBUTIONS_READY}"
+            or job.get("continue-on-error")):
+        errors.append(f"{RELEASE_READBACK_JOB}: require the exact publish request and final candidate before readback")
+    if (job.get("permissions") != {"contents": "write", "actions": "read"}
+            or image_permissions.get("contents") != "read" or image_permissions.get("packages") != "write"):
+        errors.append(f"{RELEASE_READBACK_JOB}: keep the draft-readable token separate from registry write access")
+    steps = job.get("steps", ())
+    checkout = [{"ref": "${{ github.workflow_sha }}", "path": "emulebb-rust", "persist-credentials": False}]
+    trusted = [step.get("with", {}) for step in steps
+               if step.get("uses", "").startswith("actions/checkout@") and "repository" not in step.get("with", {})
+               and not step.get("if") and not step.get("continue-on-error")]
+    if trusted != checkout:
+        errors.append(f"{RELEASE_READBACK_JOB}: check out the trusted workflow without persisted credentials")
+    release_dir = "${{ runner.temp }}/emulebb-rust-out/release/rust-v${{ env.RELEASE_VERSION }}"
+    artifact = {"name": "emulebb-rust-release-candidate", "path": release_dir}
+    downloads = [step for step in steps if step.get("uses", "").startswith("actions/download-artifact@")]
+    checks = [step for step in steps if "tools/release_publish.py" in step.get("run", "")]
+    digest = ("${{ (needs.prepare.outputs.distributions == 'false' && needs.assemble-candidate.outputs.candidate_sha256) "
+              "|| needs.seal-distributions.outputs.candidate_sha256 }}")
+    command = ('python -B emulebb-rust/tools/release_publish.py release-assets --release-dir "$RELEASE_DIR" '
+               '--build-repo emulebb-build --producer-build-repo emulebb-native-build --apk-harness-repo emulebb-apk-tests '
+               '--verified-candidate-sha256 "$ASSEMBLED_CANDIDATE_SHA" --phase before-upload')
+    if (len(downloads) != 1 or downloads[0].get("with") != artifact or len(checks) != 1
+            or steps.index(downloads[0]) >= steps.index(checks[0])
+            or any(step.get("if") or step.get("continue-on-error") for step in (*downloads, *checks))
+            or " ".join(checks[0]["run"].split()) != command
+            or checks[0].get("env") != {"RELEASE_DIR": release_dir, "GH_TOKEN": "${{ secrets.GITHUB_TOKEN }}",
+                                         "ASSEMBLED_CANDIDATE_SHA": digest}):
+        errors.append(f"{RELEASE_READBACK_JOB}: read back release state from the verified same-run candidate")
 
 
 def _check_distribution_jobs(jobs: dict, validator: str | None, harness: str | None, errors: list[str],
@@ -471,6 +509,9 @@ def check_workflow(workflow: dict, *, require_apk_admission: bool = False,
                                  stable_mode=stable_mode, split_oci=split_oci, stable_ports=stable_ports,
                                  gnu_ports=any(key in call_inputs for key in _GNU_PORT_MEDIA)
                                  or any(name in jobs for name in _GNU_PORT_WORKFLOWS))
+    if RELEASE_READBACK_JOB in jobs:
+        checkouts = {**checkouts, RELEASE_READBACK_JOB: checkouts["publish-native"]}
+        dependencies = {**dependencies, "publish-image": dependencies["publish-image"] | {RELEASE_READBACK_JOB}}
     pin_names = {pin for roles in checkouts.values() for _, pin in roles.values()}
     for path in ASSEMBLY_CONDITIONS:
         if path not in assembly:
@@ -578,14 +619,19 @@ def check_workflow(workflow: dict, *, require_apk_admission: bool = False,
     publication_conditions = SEALED_PUBLICATION_CONDITIONS if sealed else PUBLICATION_CONDITIONS
     if stable_mode and sealed:
         request = "!cancelled() && needs.prepare.outputs.publish == 'true'"
+        readback_guard = ""
+        if RELEASE_READBACK_JOB in jobs:
+            _check_release_readback(jobs, request, errors)
+            readback_guard = f"needs.{RELEASE_READBACK_JOB}.result == 'success' && "
         publication_conditions = {
             **publication_conditions,
             "publish-image": f"{request} && needs.prepare.result == 'success' && "
             "needs.image-candidate.result == 'success' && needs.assemble-candidate.result == 'success' && "
-            f"(({DISTRIBUTIONS_REQUESTED} && needs.seal-distributions.result == 'success') || "
-            "(needs.prepare.outputs.distributions == 'false' && needs.seal-distributions.result == 'skipped'))",
+            f"{readback_guard}{_DISTRIBUTIONS_READY}",
             "publish-native": f"{request} && {_BASE_READY} && needs.publish-image.result == 'success'",
         }
+    elif RELEASE_READBACK_JOB in jobs:
+        errors.append(f"{RELEASE_READBACK_JOB}: requires the sealed workflow's validated publication request")
     for name, condition in publication_conditions.items():
         if _condition(jobs.get(name, {})) != condition:
             errors.append(f"{name}: publication condition differs from the reviewed release condition")
