@@ -157,10 +157,13 @@ jobs:
       - name: Install QEMU from the signed Ubuntu package repositories
         run: |
           set -euo pipefail
-          sudo apt-get -o APT::Update::Error-Mode=any update
+          test -s /etc/apt/sources.list.d/ubuntu.sources
+          sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources \
+            -o Dir::Etc::sourceparts=- -o APT::Update::Error-Mode=any update
           qemu_packages=(qemu-system-x86)
           if [[ "$OPENBSD_ARCH" == arm64 ]]; then qemu_packages=(qemu-system-arm qemu-efi-aarch64); fi
-          sudo apt-get install -y --no-install-recommends "${qemu_packages[@]}" qemu-utils signify-openbsd
+          sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources \
+            -o Dir::Etc::sourceparts=- install -y --no-install-recommends "${qemu_packages[@]}" qemu-utils signify-openbsd
           mkdir -p "$EMULEBB_MECHANICAL_VOLUME_ROOT"
           printf '%s\n' 'pycdlib==1.14.0 --hash=sha256:a905827335f0066af3fd416c5cf9b1f29dffaf4d0914b714555213d1809f38d4' > "$RUNNER_TEMP/openbsd-requirements.txt"
           python -m pip install --require-hashes -r "$RUNNER_TEMP/openbsd-requirements.txt"
