@@ -7,6 +7,7 @@ import io
 import json
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -263,7 +264,8 @@ def test_emulator_preparation_never_fetches_or_prepares_compiler_tools(tmp_path,
     docker.run.side_effect = lambda *args, **kwargs: SimpleNamespace(stdout="amd64" if args[0] == "version" else identity)
     monkeypatch.setattr(linux_containers, "LinuxDocker", lambda distro: docker)
     monkeypatch.setattr(linux_containers, "_builder_user", lambda docker: "1000:1000")
-    monkeypatch.setattr(android.subprocess, "run", lambda *args, **kwargs: SimpleNamespace(returncode=0))
+    build = Mock()
+    monkeypatch.setattr(android, "_build_emulator_image", build)
     inputs = android.emulator_subset(android.emulator_inputs(), ())
     def probe(docker, arguments, log, **kwargs):
         assert identity in arguments and "none" in arguments
@@ -277,3 +279,17 @@ def test_emulator_preparation_never_fetches_or_prepares_compiler_tools(tmp_path,
     assert "toolchainReport" not in value
     compiler.assert_not_called()
     fetch.assert_called_once_with(images=())
+    assert "--progress=plain" in build.call_args.args[0]
+
+
+def test_emulator_build_reports_completed_stages_without_echoing_raw_output(tmp_path, capsys):
+    log = tmp_path / "build.log"
+    android._build_emulator_image(
+        [sys.executable, "-c", 'print("#4 preparing /private/path"); print("#4 DONE 5.0s"); print("#5 CACHED")'],
+        log,
+    )
+    assert "/private/path" in log.read_text()
+    assert capsys.readouterr().out.splitlines() == ["Docker stage 4 done", "Docker stage 5 cached"]
+
+    with pytest.raises(RuntimeError, match="exited with code 7"):
+        android._build_emulator_image([sys.executable, "-c", "raise SystemExit(7)"], log)

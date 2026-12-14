@@ -108,6 +108,21 @@ def run_native(
     return completed
 
 
+def run_logged_progress(
+    command: list[str], stream, *, observe: Callable[[str], None], env: dict[str, str] | None = None,
+) -> None:
+    """Retain combined output and expose only the caller's selected progress events."""
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env,
+                          text=True, encoding="utf-8", errors="replace") as process:
+        assert process.stdout is not None
+        for line in process.stdout:
+            stream.write(line)
+            observe(line)
+        result = process.wait()
+    if result:
+        raise subprocess.CalledProcessError(result, command)
+
+
 def run_captured(
     command: Sequence[str | os.PathLike[str]],
     *,
