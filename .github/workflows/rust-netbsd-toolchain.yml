@@ -157,13 +157,30 @@ jobs:
           printf '%s\n' 'pycdlib==1.14.0 --hash=sha256:a905827335f0066af3fd416c5cf9b1f29dffaf4d0914b714555213d1809f38d4' > "$RUNNER_TEMP/netbsd-requirements.txt"
           python -m pip install --require-hashes -r "$RUNNER_TEMP/netbsd-requirements.txt"
           python -B -m emule_test_harness.bsd_install_media "netbsd-$NETBSD_ARCH-boot" --report "$root/media.json"
-          download() {
+          download() (
+            base="$1" name="$2"
+            partial=$(mktemp "$root/rust/$name.XXXXXX")
+            trap 'rm -f -- "$partial"' EXIT
+            printf 'Fetching NetBSD Rust input %s from %s\n' "$name" "$base"
             curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
-              --connect-timeout 20 --max-time 420 --retry 1 --retry-max-time 420 \
-              --max-filesize 419430400 --output "$root/rust/$2" "$1/$2"
-          }
+              --connect-timeout 20 --speed-limit 1 --speed-time 90 --retry 2 --retry-connrefused \
+              --max-filesize 419430400 --output "$partial" "$base/$name"
+            python -B - "$NETBSD_ARCH" "$name" "$partial" <<'PY'
+          import hashlib
+          import sys
+          from emule_test_harness.netbsd_guest_boot import _RUST_INPUTS
+
+          architecture, name, partial = sys.argv[1:]
+          pins = {filename: (algorithm, digest) for filename, algorithm, digest in _RUST_INPUTS[architecture]}
+          algorithm, expected = pins[name]
+          with open(partial, "rb") as stream:
+              if hashlib.file_digest(stream, algorithm).hexdigest() != expected:
+                  raise SystemExit(f"NetBSD Rust input differs from its pinned {algorithm} digest: {name}")
+          PY
+            mv -- "$partial" "$root/rust/$name"
+          )
           if [[ "$NETBSD_ARCH" == arm64 ]]; then
-            base=https://ftp.netbsd.org/pub/pkgsrc/distfiles/LOCAL_PORTS/rust
+            base=https://cdn.netbsd.org/pub/pkgsrc/distfiles/LOCAL_PORTS/rust
             download "$base" rust-1.98.1-aarch64-unknown-netbsd.tar.xz
             download "$base" rust-std-1.98.1-aarch64-unknown-netbsd.tar.xz
           else
@@ -186,11 +203,19 @@ jobs:
             [[ "$name" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.+-]{0,100}\.tgz$ ]]
             [[ "$size" =~ ^[1-9][0-9]{0,8}$ && "$digest" =~ ^[a-f0-9]{128}$ ]]
             file="$root/pkgsrc/All/$name"
+            partial=$(mktemp "$file.XXXXXX")
+            trap 'rm -f -- "$partial"' EXIT
+            printf 'Fetching NetBSD pkgsrc package %s for %s from cdn.netbsd.org\n' "$name" "$arch"
             curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
-              --retry 2 --max-time 120 --max-filesize "$size" --output "$file" \
-              "https://ftp.netbsd.org/pub/pkgsrc/packages/NetBSD/$arch/11.0_2026Q3/All/$name"
-            test "$(stat -c %s "$file")" = "$size"
-            printf '%s  %s\n' "$digest" "$file" | sha512sum -c -
+              --connect-timeout 20 --speed-limit 1 --speed-time 90 --retry 2 --retry-connrefused \
+              --max-filesize "$size" --output "$partial" \
+              "https://cdn.netbsd.org/pub/pkgsrc/packages/NetBSD/$arch/11.0_2026Q3/All/$name"
+            if [[ "$(stat -c %s "$partial")" != "$size" ]] ||
+              ! printf '%s  %s\n' "$digest" "$partial" | sha512sum -c --status -; then
+              printf 'NetBSD pkgsrc package differs from its pinned size or digest: %s\n' "$name" >&2
+              exit 1
+            fi
+            mv -- "$partial" "$file"
           done < "$root/pkgsrc/packages.tsv"
       - name: Freeze the exact application inputs
         if: inputs.source_sha != ''
