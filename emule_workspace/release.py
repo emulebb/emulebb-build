@@ -774,13 +774,9 @@ def _stage_emulebb_rust_linux_tree(
 
     lib_root = destination / "lib" / "emulebb-rust"
     doc_root = destination / "share" / "doc" / "emulebb-rust"
-    applications_root = destination / "share" / "applications"
-    metainfo_root = destination / "share" / "metainfo"
     bin_root = destination / "bin"
     lib_root.mkdir(parents=True)
     doc_root.mkdir(parents=True)
-    applications_root.mkdir(parents=True)
-    metainfo_root.mkdir(parents=True)
     bin_root.mkdir(parents=True)
     shutil.copy2(executable, lib_root / "emulebb-rust")
     initializer = lib_root / "emulebb-profile-init"
@@ -810,10 +806,7 @@ def _stage_emulebb_rust_linux_tree(
         encoding="utf-8",
         newline="\n",
     )
-    desktop_assets = Path(__file__).parent / "release_assets" / "rust_linux"
-    shutil.copy2(desktop_assets / "io.github.emulebb.emulebb-rust.desktop", applications_root)
-    metainfo = desktop_assets / "io.github.emulebb.emulebb-rust.metainfo.xml"
-    _write_emulebb_rust_metainfo(metainfo, metainfo_root / metainfo.name, rust_root, version)
+    stage_linux_appstream(destination, rust_root, version)
     # WHY: install the same approved raster set for desktop lookup and AppImage
     # extraction; a desktop Icon name alone leaves Debian launchers unbranded.
     for size in (16, 24, 32, 48, 64, 128, 256, 512):
@@ -846,6 +839,19 @@ def _stage_emulebb_rust_linux_tree(
     )
 
 
+def stage_linux_appstream(destination: Path, rust_root: Path, version: str) -> None:
+    """Stage the desktop entry and exact release metainfo under a package's usr directory."""
+    assets = Path(__file__).parent / "release_assets" / "rust_linux"
+    applications = destination / "share" / "applications"
+    metainfo = destination / "share" / "metainfo"
+    applications.mkdir(parents=True)
+    metainfo.mkdir(parents=True)
+    desktop = assets / "io.github.emulebb.emulebb-rust.desktop"
+    template = assets / "io.github.emulebb.emulebb-rust.metainfo.xml"
+    shutil.copy2(desktop, applications)
+    _write_emulebb_rust_metainfo(template, metainfo / template.name, rust_root, version)
+
+
 def _write_emulebb_rust_metainfo(template: Path, destination: Path, rust_root: Path, version: str) -> None:
     """Include the packaged version in AppStream alongside existing release history."""
     document = ET.parse(template)
@@ -858,6 +864,13 @@ def _write_emulebb_rust_metainfo(template: Path, destination: Path, rust_root: P
     source_time = int(git_output(rust_root, "show", "-s", "--format=%ct", "HEAD"))
     source_date = datetime.fromtimestamp(source_time, timezone.utc).date().isoformat()
     release_type = "stable" if STABLE_VERSION_PATTERN.fullmatch(version) else "development"
+    if release_type == "stable":
+        # WHY: AppStream ranks a hyphen suffix above the bare version.
+        # Preserve the prior release and its tag URL using AppStream's prerelease sort marker.
+        for previous in history:
+            core, separator, suffix = previous.get("version", "").partition("-")
+            if previous.get("type") == "development" and separator and core == version:
+                previous.set("version", f"{core}~{suffix}")
     entry = ET.Element("release", {"type": release_type, "version": version, "date": source_date})
     ET.SubElement(entry, "url", {"type": "details"}).text = (
         f"https://github.com/emulebb/emulebb-rust/releases/tag/rust-v{version}"

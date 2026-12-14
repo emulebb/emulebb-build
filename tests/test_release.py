@@ -79,26 +79,33 @@ def test_linux_metadata_validation_requires_tools_and_one_component(tmp_path, mo
 
 
 @pytest.mark.parametrize(("version", "kind"), [
+    ("0.1.0", "stable"),
     ("1.2.3", "stable"),
     ("1.2.3-nightly.20261211.gabcdef10", "development"),
     ("0.1.0-beta.2", "development"),
 ])
 def test_appstream_metadata_identifies_the_packaged_release(tmp_path, monkeypatch, version, kind):
     root = Path(release.__file__).resolve().parent / "release_assets/rust_linux"
-    template = root / "io.github.emulebb.emulebb-rust.metainfo.xml"
-    destination = tmp_path / template.name
+    usr = tmp_path / "usr"
+    component = "io.github.emulebb.emulebb-rust"
     monkeypatch.setattr(release, "git_output", lambda *_: "1796947200")
 
-    release._write_emulebb_rust_metainfo(template, destination, tmp_path, version)
+    release.stage_linux_appstream(usr, tmp_path, version)
 
-    entries = ET.parse(destination).findall("releases/release")
+    desktop = f"{component}.desktop"
+    assert (usr / "share/applications" / desktop).read_bytes() == (root / desktop).read_bytes()
+    entries = ET.parse(usr / "share/metainfo" / f"{component}.metainfo.xml").findall("releases/release")
     assert entries[0].get("version") == version
     assert entries[0].get("type") == kind
     assert entries[0].get("date") == ("2026-10-02" if version == "0.1.0-beta.2" else "2026-12-11")
     assert entries[0].findtext("url[@type='details']") == (
         f"https://github.com/emulebb/emulebb-rust/releases/tag/rust-v{version}"
     )
-    assert [entry.get("version") for entry in entries].count("0.1.0-beta.2") == 1
+    previous = [entry for entry in entries if entry.findtext("url[@type='details']") ==
+                "https://github.com/emulebb/emulebb-rust/releases/tag/rust-v0.1.0-beta.2"]
+    assert len(previous) == 1
+    assert previous[0].attrib == {"type": "development", "date": "2026-10-02",
+                                  "version": "0.1.0~beta.2" if version == "0.1.0" else "0.1.0-beta.2"}
 
 
 @pytest.mark.parametrize(
