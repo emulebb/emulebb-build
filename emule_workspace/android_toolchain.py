@@ -460,6 +460,22 @@ def prepare_toolchain(layout, *, wsl_distro: str = "Ubuntu") -> Path:
     return report
 
 
+def _build_emulator_image(command: list[str], log: Path) -> None:
+    """Report completed Docker stages while retaining the detailed build log locally."""
+    from .process import run_logged_progress
+
+    def report_stage(line: str) -> None:
+        stage = re.fullmatch(r"#([0-9]{1,4}) (DONE|CACHED)(?: [0-9.]+s)?\s*", line)
+        if stage:
+            print(f"Docker stage {stage[1]} {stage[2].lower()}", flush=True)
+
+    try:
+        with log.open("w", encoding="utf-8", buffering=1) as stream:
+            run_logged_progress(command, stream, observe=report_stage)
+    except subprocess.CalledProcessError as error:
+        raise RuntimeError(f"Android emulator image build exited with code {error.returncode}; inspect {log}") from error
+
+
 def prepare_emulator_toolchain(layout, *, images: tuple[str, ...] = (), wsl_distro: str = "Ubuntu") -> Path:
     """Install and execute pinned emulator tools offline; guest boot remains separate."""
     from .config import resolve_required_workspace_roots
@@ -484,17 +500,13 @@ def prepare_emulator_toolchain(layout, *, images: tuple[str, ...] = (), wsl_dist
         if user.split(":")[0] == "0":
             raise RuntimeError("Run Android emulator probes as a non-root Linux/WSL operator")
         context = docker.path(root)
-        command = [*docker.prefix, "docker", "build", "--platform", "linux/amd64",
+        command = [*docker.prefix, "docker", "build", "--progress=plain", "--platform", "linux/amd64",
                    "--build-context", f"android-emulator-inputs={docker.path(cache)}",
                    "--build-arg", "ANDROID_SYSTEM_IMAGES=" + ",".join(sorted(images)),
                    "--file", context + "/emule_workspace/release_assets/android/Dockerfile.emulator",
                    "--tag", image, context]
         print(f"Building Android emulator tools; log: {build_log}", flush=True)
-        try:
-            with build_log.open("w", encoding="utf-8") as stream:
-                subprocess.run(command, stdout=stream, stderr=subprocess.STDOUT, check=True, timeout=1200)
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
-            raise RuntimeError(f"Android emulator image build failed; inspect {build_log}") from error
+        _build_emulator_image(command, build_log)
         image_id = docker.run("image", "inspect", "--format", "{{.Id}}", image, capture=True, timeout=30).stdout.strip()
         if re.fullmatch(r"sha256:[0-9a-f]{64}", image_id) is None:
             raise RuntimeError("Android emulator image requires a content identity")
@@ -522,11 +534,11 @@ def prepare_apk_emulator_toolchain(layout, *, image: str, wsl_distro: str = "Ubu
     tag = "local/emulebb-android-apk-emulator:" + image
     with LinuxDocker(wsl_distro) as docker:
         context = docker.path(root)
-        with (directory / "build.log").open("w", encoding="utf-8") as stream:
-            subprocess.run([*docker.prefix, "docker", "build", "--platform", "linux/amd64",
-                "--build-arg", "EMULATOR_IMAGE=" + base["image"]["tag"],
-                "--file", context + "/emule_workspace/release_assets/android/Dockerfile.apk-emulator",
-                "--tag", tag, context], stdout=stream, stderr=subprocess.STDOUT, check=True, timeout=1200)
+        print(f"Building Android APK emulator browser image for {image}", flush=True)
+        _build_emulator_image([*docker.prefix, "docker", "build", "--progress=plain", "--platform", "linux/amd64",
+            "--build-arg", "EMULATOR_IMAGE=" + base["image"]["tag"],
+            "--file", context + "/emule_workspace/release_assets/android/Dockerfile.apk-emulator",
+            "--tag", tag, context], directory / "build.log")
         if docker.run("image", "inspect", "--format", "{{.Id}}", base["image"]["tag"], capture=True, timeout=30).stdout.strip() != base["image"]["id"]:
             raise RuntimeError("Selected emulator SDK image changed during browser layering")
         identity = docker.run("image", "inspect", "--format", "{{.Id}}", tag, capture=True, timeout=30).stdout.strip()
