@@ -289,13 +289,18 @@ def verify_native_image_identity(inspected: dict, *, image: str, architecture: s
     return evidence
 
 
+def _package_progress(line: str) -> None:
+    crate = re.match(r"^\s*Compiling ([a-zA-Z0-9_-]{1,64}) v[0-9]", line)
+    if crate:
+        print(f"Prepared Linux build compiling {crate[1]}", flush=True)
+
+
 def package(*, image: str, release_version: str, target_platform: str) -> Path:
     """No host fallback: preserve package artifacts, source roots and Rust origin."""
     if (os.environ.get("GITHUB_ACTIONS") != "true" or platform.system() != "Linux"
             or not re.fullmatch(re.escape(PREPARED) + r"@sha256:[0-9a-f]{64}", image)):
         raise RuntimeError("Prepared packaging requires native hosted Linux and an exact dedicated image digest")
-    # One 35-minute launcher budget fits under the workflow's 40-minute step,
-    # reserving time for owned-container cleanup and final source rechecks.
+    # Bound admission and metadata calls. The hosted job owns the build lifetime.
     deadline = time.monotonic() + 2100
     def budget(cap):
         available = deadline - time.monotonic() - 90
@@ -391,7 +396,7 @@ def package(*, image: str, release_version: str, target_platform: str) -> Path:
                      "--workdir", str(ROOT), execution_image, "python3", "-B", "-m", "emule_workspace",
                      "package-emulebb-rust-ci", "--release-version", release_version, "--target-os", "linux",
                      "--platform", target_platform, "--prepared-image-receipt", str(receipt)]
-        run_owned_container(docker, arguments, report_dir / "package.log", timeout=budget(2100))
-    if snapshot(roots, deadline=deadline) != sources:
+        run_owned_container(docker, arguments, report_dir / "package.log", timeout=None, observe=_package_progress)
+    if snapshot(roots, deadline=time.monotonic() + 120) != sources:
         raise RuntimeError("Prepared package source changed during production")
     return receipt

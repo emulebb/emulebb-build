@@ -132,7 +132,7 @@ def test_existing_pipeline_same_paths_nonroot_and_no_credential_forwarding(host)
     assert "GIT_OPTIONAL_LOCKS=0" in args
     assert "package-emulebb-rust-ci" in args and "--prepared-image-receipt" in args
     assert args[-1] == str(receipt) and "--skip-build" not in args
-    assert kwargs["timeout"] == 990  # 2100 - 180 attest - 60 HTTP - 600 pull - 180 probe - 90 cleanup
+    assert kwargs == {"timeout": None, "observe": prepared._package_progress}
     assert log.resolve().is_relative_to(host.output)
     value = json.loads(receipt.read_text())
     assert value["buildEnvironment"]["producer"]["sourceSha"] == host.sources["build"]
@@ -260,6 +260,17 @@ def test_outer_deadline_is_shared_not_restarted_after_slow_pull(host, monkeypatc
     with pytest.raises(RuntimeError, match="overall deadline"):
         prepared.package(image=host.image, release_version="synthetic", target_platform="x64")
     assert not host.executed
+
+
+def test_slow_compilation_does_not_expire_admission_or_final_source_verification(host, monkeypatch):
+    run = prepared.run_owned_container
+    def compile_package(*args, **kwargs):
+        host.clock[0] += 4000
+        return run(*args, **kwargs)
+
+    monkeypatch.setattr(prepared, "run_owned_container", compile_package)
+    assert prepared.package(image=host.image, release_version="synthetic", target_platform="x64").is_file()
+    assert host.executed[0][2]["timeout"] is None
 
 
 def test_verified_baked_runtime_seeds_existing_cache_without_download(tmp_path, monkeypatch):

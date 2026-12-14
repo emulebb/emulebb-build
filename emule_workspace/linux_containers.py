@@ -10,6 +10,7 @@ import platform
 import re
 import runpy
 from pathlib import Path
+from typing import Callable
 import subprocess
 import shlex
 import shutil
@@ -125,14 +126,21 @@ def _builder_user(docker) -> str:
     return ":".join(values)
 
 
-def run_owned_container(docker, arguments: list[str], log: Path, *, timeout: int, append: bool = False,
+def run_owned_container(docker, arguments: list[str], log: Path, *, timeout: int | float | None, append: bool = False,
                         capture: bool = False, ownership: dict | None = None,
-                        environment: dict[str, str] | None = None) -> str:
+                        environment: dict[str, str] | None = None, observe: Callable[[str], None] | None = None) -> str:
     """@brief Retain failure output and stop only this invocation's container on interruption."""
     name = f"emulebb-linux-{uuid4().hex}"
     command = [*docker.prefix, "docker", "run", "--name", name, *arguments]
+    if observe is not None and (capture or timeout is not None):
+        raise ValueError("Observed containers use the caller's job deadline and a retained log")
     try:
         with log.open("a" if append else "w", encoding="utf-8") as stream:
+            if observe is not None:
+                from .process import run_logged_progress
+
+                run_logged_progress(command, stream, observe=observe, env=environment)
+                return ""
             result = subprocess.run(command, stdout=subprocess.PIPE if capture else stream,
                                     stderr=stream if capture else subprocess.STDOUT,
                                     text=True, check=True, timeout=timeout,
