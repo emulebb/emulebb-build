@@ -15,6 +15,22 @@ from emule_workspace.release_workflow_contract import (
 )
 
 
+@pytest.mark.parametrize("workflow", [
+    "rust-openbsd-install.yml", "rust-netbsd-toolchain.yml", "rust-dragonfly-toolchain.yml",
+    "rust-freebsd-arm64-diagnostic.yml", "rust-ibm-z-diagnostic.yml",
+])
+def test_release_guest_setup_uses_only_the_signed_ubuntu_sources(workflow):
+    root = Path(__file__).resolve().parents[1] / ".github/workflows"
+    jobs = yaml.safe_load((root / workflow).read_bytes())["jobs"]
+    commands = [shlex.split(line) for job in jobs.values() for step in job.get("steps", ())
+                for line in step.get("run", "").replace("\\\n", " ").splitlines()
+                if line.strip().startswith("sudo apt-get ")]
+    assert commands
+    for command in commands:
+        assert "Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources" in command
+        assert "Dir::Etc::sourceparts=-" in command
+
+
 def draft_release():
     jobs = {}
     for name, checkouts in CHECKOUTS.items():

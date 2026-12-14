@@ -202,8 +202,11 @@ jobs:
         run: |
           set -euo pipefail
           npm install --global npm@11.20.0
-          sudo apt-get -o APT::Update::Error-Mode=any update
-          sudo apt-get install --yes --no-install-recommends clang lld llvm
+          test -s /etc/apt/sources.list.d/ubuntu.sources
+          sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources \
+            -o Dir::Etc::sourceparts=- -o APT::Update::Error-Mode=any update
+          sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources \
+            -o Dir::Etc::sourceparts=- install --yes --no-install-recommends clang lld llvm
       - name: Verify and stage the schema-147 package and source
         if: inputs.upgrade
         env:
@@ -328,7 +331,8 @@ jobs:
             x64) qemu_package=qemu-system-x86 ;;
             *) exit 1 ;;
           esac
-          sudo apt-get install --yes --no-install-recommends "$qemu_package" qemu-utils
+          sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources \
+            -o Dir::Etc::sourceparts=- install --yes --no-install-recommends "$qemu_package" qemu-utils
           if [[ "$FREEBSD_ARCHITECTURE" == x64 ]]; then
             test -c /dev/kvm
             sudo setfacl -m "u:$(id -un):rw" /dev/kvm

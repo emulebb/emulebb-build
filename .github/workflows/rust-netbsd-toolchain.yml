@@ -149,8 +149,11 @@ jobs:
           root="$EMULEBB_WORKSPACE_OUTPUT_ROOT"
           apt_args=(qemu-system-x86)
           if [[ "$NETBSD_ARCH" == arm64 ]]; then apt_args=(qemu-system-arm qemu-efi-aarch64); fi
-          sudo apt-get -o APT::Update::Error-Mode=any update
-          sudo apt-get install -y --no-install-recommends "${apt_args[@]}" qemu-utils acl
+          test -s /etc/apt/sources.list.d/ubuntu.sources
+          sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources \
+            -o Dir::Etc::sourceparts=- -o APT::Update::Error-Mode=any update
+          sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources \
+            -o Dir::Etc::sourceparts=- install -y --no-install-recommends "${apt_args[@]}" qemu-utils acl
           printf '%s\n' 'pycdlib==1.14.0 --hash=sha256:a905827335f0066af3fd416c5cf9b1f29dffaf4d0914b714555213d1809f38d4' > "$RUNNER_TEMP/netbsd-requirements.txt"
           python -m pip install --require-hashes -r "$RUNNER_TEMP/netbsd-requirements.txt"
           python -B -m emule_test_harness.bsd_install_media "netbsd-$NETBSD_ARCH-boot" --report "$root/media.json"
