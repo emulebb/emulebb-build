@@ -35,6 +35,19 @@ def test_closure_picks_exact_dependency_records_and_ignores_unselected_catalog_d
         diagnostic._closure(catalog, guest)
 
 
+def test_signed_catalog_refresh_keeps_the_same_pinned_package_selection(monkeypatch, tmp_path):
+    monkeypatch.setattr(diagnostic, "_ROOTS", ("pkg",))
+    pkg = {**_row("pkg"), "pkgsize": 10, "sum": "2$exact-package"}
+    guest = replace(diagnostic.GUEST_INPUTS["arm64"], closure_sha=diagnostic._closure_sha([pkg]))
+    refreshed = {"pkg": [pkg], "unselected": [_row("unselected", version="2.0")]}
+    monkeypatch.setattr(diagnostic, "_verified_catalog", lambda *_: (refreshed, "a" * 64, "b" * 64))
+    assert diagnostic._verified_closure(tmp_path, guest) == ([pkg], "a" * 64, "b" * 64)
+
+    refreshed["pkg"] = [{**pkg, "sum": "2$changed-package"}]
+    with pytest.raises(RuntimeError, match="differs from the pinned closure"):
+        diagnostic._verified_closure(tmp_path, guest)
+
+
 @pytest.mark.parametrize("architecture", ["arm64", "x64"])
 def test_closure_selects_only_signed_package_bytes_and_independently_pinned_tool(monkeypatch, tmp_path, architecture):
     monkeypatch.setattr(diagnostic, "_ROOTS", ("pkg",))
@@ -56,10 +69,12 @@ def test_closure_selects_only_signed_package_bytes_and_independently_pinned_tool
         return raw
 
     monkeypatch.setattr(diagnostic, "_download_bounded", download)
-    diagnostic._write_closure(selected, {"pkg": [pkg]}, guest)
+    diagnostic._write_closure(selected, [pkg], guest, archive_sha="a" * 64, payload_sha="b" * 64)
     receipt = json.loads((selected / "closure.json").read_bytes())
     entry, = receipt["installationOrder"]
     assert receipt["abi"] == guest.abi
+    assert receipt["catalogArchiveSha256"] == "a" * 64
+    assert receipt["catalogPayloadSha256"] == "b" * 64
     assert entry["catalogDigest"] == pkg["sum"]
     assert (selected / "pkg-static").read_bytes() == static
     assert (selected / "install-order.txt").read_text() == "pkg-1.0.pkg\n"
@@ -67,7 +82,7 @@ def test_closure_selects_only_signed_package_bytes_and_independently_pinned_tool
     changed.mkdir()
     monkeypatch.setattr(diagnostic, "_download_bounded", lambda *_args: b"!" + raw[1:])
     with pytest.raises(RuntimeError, match="differs from the signed catalog"):
-        diagnostic._write_closure(changed, {"pkg": [pkg]}, guest)
+        diagnostic._write_closure(changed, [pkg], guest, archive_sha="a" * 64, payload_sha="b" * 64)
 
 
 @pytest.mark.parametrize("architecture", ["arm64", "x64"])
@@ -134,6 +149,9 @@ def test_manual_freebsd_dispatch_is_exclusive_and_admits_the_returned_package():
     native = worker["jobs"]["native-package"]
     assert native["runs-on"] == "${{ inputs.architecture == 'x64' && 'ubuntu-24.04' || 'ubuntu-24.04-arm' }}"
     steps = {step.get("name"): step for step in native["steps"] if "name" in step}
+    assert list(steps).index("Check the live signed FreeBSD package selection") < list(steps).index(
+        "Build, audit and stage the exact portable package"
+    )
     assert "package-rust-freebsd-port-ci" in steps["Build, audit and stage the exact portable package"]["run"]
     assert "stage-rust-freebsd-native" in steps["Build, audit and stage the exact portable package"]["run"]
     assert "--native" in steps["Seal and read back the native FreeBSD CIDATA"]["run"]

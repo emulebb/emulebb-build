@@ -36,8 +36,7 @@ class GuestInputs:
     image: str
     image_xz_sha: str
     image_sha: str
-    catalog_sha: str
-    catalog_payload_sha: str
+    closure_sha: str
     pkg_static_sha: str
     firmware_package: str
     firmware_package_sha: str
@@ -58,8 +57,7 @@ GUEST_INPUTS = {
         "arm64", "aarch64", "FreeBSD-15.1-RELEASE-arm64-aarch64-BASIC-CLOUDINIT-ufs.qcow2",
         "9722aea499610802de9a14bb645707fc4f6df49ff765cd9ce372b783c4693963",
         "ae13edc018ad2d862020de3fdccc24581fae12b3323bfd800db73cb2b7fce23c",
-        "211c0501a7303d1afe4e6d062660f2d9edb90baa709a5cf21016a99cd2e9c94c",
-        "8634da71cbfa11c5acf9414a3d0c18ff80f0c4b9f27221477ac290ce16915e87",
+        "0b2b102c83958848ca380670d7264ca92901b3ef65e89f286d741f6535e4eec3",
         "297b89c1c9da44360cb3f8f9129f9620fb48ae9393171e788b32403165ec03c6",
         "qemu-efi-aarch64_2025.02-8+deb13u1_all.deb",
         "a00b2411a79c8aeafd95a7c868ac3cd1aab592f1af9fff965f02d81a625276ed",
@@ -70,8 +68,7 @@ GUEST_INPUTS = {
         "x64", "amd64", "FreeBSD-15.1-RELEASE-amd64-BASIC-CLOUDINIT-ufs.qcow2",
         "e4ca4db889f8559c9b9dfcacc70405c038476f4b6d41649b152d3809a2ed9e1f",
         "a5289152ea5b9145cc89e58ab83186173e43b5ba1ed4e9358b8f357241476229",
-        "67e4c2d66593f6c5057672f59499c15ea1e68597868f699d9c382c899af05811",
-        "c6ac0b5ad948b3064d326a1392b148607edb34ea793ccd976c9e3bdef9fa7ee1",
+        "5838b485c977dab7ee28bceaad4a2ec9d7b9bcebe613308319fa106e5eba0955",
         "3415f873453d4c6b99daba0de328a30e0ce046fabe177938a9b09f742d87e761",
         "ovmf_2025.02-8+deb13u1_all.deb",
         "78e0d54df11fc77406cb7a0bc9a39e5bca6d1cbe06556b91d9a73491c52decdf",
@@ -95,26 +92,28 @@ def _download_bounded(url: str, limit: int) -> bytes:
     return raw
 
 
-def _verified_catalog(scratch: Path, guest: GuestInputs) -> dict[str, list[dict]]:
+def _verified_catalog(scratch: Path, guest: GuestInputs) -> tuple[dict[str, list[dict]], str, str]:
     catalog = scratch / "packagesite.pkg"
-    download_verified(guest.repository + catalog.name, catalog, guest.catalog_sha)
+    raw = _download_bounded(guest.repository + catalog.name, _SIZE)
+    catalog.write_bytes(raw)
     with tarfile.open(catalog, "r:*") as archive:
         key, signature, payload = (archive.extractfile(name).read(limit + 1) for name, limit in (
             ("packagesite.yaml.pub", 4096), ("packagesite.yaml.sig", 4096), ("packagesite.yaml", 96 * 1024**2),
         ))
-    if (hashlib.sha256(key).hexdigest() != _CATALOG_PUBLIC_KEY_SHA256
-            or hashlib.sha256(payload).hexdigest() != guest.catalog_payload_sha):
-        raise RuntimeError("FreeBSD package catalog differs from the pinned signer or payload")
+    if (len(payload) > 96 * 1024**2 or len(signature) > 4096
+            or hashlib.sha256(key).hexdigest() != _CATALOG_PUBLIC_KEY_SHA256):
+        raise RuntimeError("FreeBSD package catalog differs from the pinned signer or exceeds its bounds")
+    payload_sha = hashlib.sha256(payload).hexdigest()
     key_path, signature_path = scratch / "catalog.pem", scratch / "catalog.sig"
     key_path.write_bytes(key)
     signature_path.write_bytes(signature)
     subprocess.run(["openssl", "dgst", "-sha256", "-verify", str(key_path), "-signature", str(signature_path)],
-                   input=guest.catalog_payload_sha.encode("ascii"), check=True, timeout=30)
+                   input=payload_sha.encode("ascii"), check=True, timeout=30)
     records = {}
     for line in payload.splitlines():
         row = json.loads(line)
         records.setdefault(row["name"], []).append(row)
-    return records
+    return records, hashlib.sha256(raw).hexdigest(), payload_sha
 
 
 def _closure(catalog: dict[str, list[dict]], guest: GuestInputs) -> list[dict]:
@@ -154,8 +153,30 @@ def _catalog_checksum(raw: bytes) -> str:
     return "2$" + "".join(alphabet[(value >> index) & 31] for index in range(0, 512, 5))
 
 
-def _write_closure(directory: Path, catalog: dict[str, list[dict]], guest: GuestInputs) -> None:
+def _closure_sha(ordered: list[dict]) -> str:
+    # Unrelated entries in the signed quarterly catalogue can change at any time.
+    records = sorted(tuple(row[key] for key in ("name", "version", "path", "pkgsize", "sum")) for row in ordered)
+    return hashlib.sha256(json.dumps(records, separators=(",", ":")).encode("ascii")).hexdigest()
+
+
+def _verified_closure(scratch: Path, guest: GuestInputs) -> tuple[list[dict], str, str]:
+    catalog, archive_sha, payload_sha = _verified_catalog(scratch, guest)
     ordered = _closure(catalog, guest)
+    if _closure_sha(ordered) != guest.closure_sha:
+        raise RuntimeError(f"FreeBSD {guest.architecture} package selection differs from the pinned closure")
+    return ordered, archive_sha, payload_sha
+
+
+def check_catalog(*, architecture: str) -> dict:
+    guest = GUEST_INPUTS[architecture]
+    with TemporaryDirectory(prefix=f".freebsd-{architecture}-catalog-") as scratch:
+        ordered, archive_sha, payload_sha = _verified_closure(Path(scratch), guest)
+    return {"platform": f"freebsd-{architecture}", "catalogArchiveSha256": archive_sha,
+            "catalogPayloadSha256": payload_sha, "selectedClosureSha256": guest.closure_sha,
+            "packageCount": len(ordered)}
+
+
+def _write_closure(directory: Path, ordered: list[dict], guest: GuestInputs, *, archive_sha: str, payload_sha: str) -> None:
     if (any(type(row["pkgsize"]) is not int or row["pkgsize"] <= 0 for row in ordered)
             or sum(row["pkgsize"] for row in ordered) > _SIZE or ordered[0]["name"] != "pkg"):
         raise RuntimeError("FreeBSD package closure violates its size limit or bootstrap order")
@@ -183,7 +204,8 @@ def _write_closure(directory: Path, catalog: dict[str, list[dict]], guest: Guest
             (directory / "pkg-static").write_bytes(pkg_static)
     _write_json(directory / "closure.json", {
         "schema": f"emulebb.freebsd-{guest.architecture}-pkg-closure/1", "status": "passed", "abi": guest.abi,
-        "source": guest.repository, "catalogArchiveSha256": guest.catalog_sha, "catalogPayloadSha256": guest.catalog_payload_sha,
+        "source": guest.repository, "catalogArchiveSha256": archive_sha, "catalogPayloadSha256": payload_sha,
+        "selectedClosureSha256": guest.closure_sha,
         "trustedSignerFingerprint": _CATALOG_PUBLIC_KEY_SHA256, "rootPackages": list(_ROOTS), "installationOrder": entries,
     })
     (directory / "install-order.txt").write_text("".join(f"{row['file']}\n" for row in entries), encoding="ascii", newline="\n")
@@ -248,7 +270,8 @@ def stage_diagnostic(*, stage: Path, rust: Path, builder: Path, harness: Path, t
         files, media = pending / "input", pending / "boot"
         files.mkdir(parents=True)
         media.mkdir()
-        _write_closure(files, _verified_catalog(scratch, guest), guest)
+        ordered, archive_sha, payload_sha = _verified_closure(scratch, guest)
+        _write_closure(files, ordered, guest, archive_sha=archive_sha, payload_sha=payload_sha)
         _boot_media(media, scratch, guest)
         shutil.copyfile(stage / "stage.json", files / "stage.json")
         shutil.copyfile(tooling / _OPENAPI, files / "contract.yaml")
