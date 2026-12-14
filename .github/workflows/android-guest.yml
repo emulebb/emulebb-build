@@ -46,7 +46,8 @@ jobs:
   boot:
     name: Stable Android guest (${{ matrix.image }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    # A cold runner may still be downloading pinned browser layers after 35 minutes.
+    timeout-minutes: 360
     strategy:
       fail-fast: false
       matrix:
