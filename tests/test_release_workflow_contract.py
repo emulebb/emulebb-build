@@ -513,12 +513,25 @@ def test_manual_loongarch_install_is_isolated_from_distribution_qualification():
     restore = next(step for step in steps if step.get("name") == "Restore verified LoongArch media and tools")
     assert restore["with"]["artifact-ids"] == "${{ needs.media.outputs.artifact_id }}"
     assert restore["with"]["digest-mismatch"] == "error"
+    tools = next(step for step in steps if step.get("name") == "Verify the installer runner uses the pinned QEMU tools")
+    checkouts = [step for step in steps if step.get("with", {}).get("repository") in
+                 {"emulebb/emulebb-rust", "emulebb/emulebb-tooling"}]
+    package = next(step for step in steps if step.get("name") == "Verify the portable package from this workflow attempt")
+    admission = next(step for step in steps if step.get("name") == "Admit the exact LoongArch package and prepare replay media")
     install = next(step for step in steps if step.get("name") == "Install Debian offline and boot the installed UEFI disk")
+    replay = next(step for step in steps if step.get("name") == "Replay the exact package from the newly installed disk")
+    assert len(checkouts) == 2
+    positions = [steps.index(step) for step in (restore, tools, *checkouts, package, admission, install, replay)]
+    assert positions == sorted(positions)
+    for step in [*checkouts, package, admission, replay]:
+        assert step["if"] == "inputs.source_sha != ''"
+    assert "if" not in install
     assert "--iso \"$iso\" \"$ISO_SHA256\"" in stage["run"]
     assert "--media-receipt \"$receipt\" \"$receipt_sha\"" in install["run"]
-    replay = next(step for step in steps if step.get("name") == "Replay the exact package from the newly installed disk")
-    assert replay["if"] == "inputs.source_sha != ''"
-    assert "--hosted-run" in replay["run"] and "--base-disk-sha256" in replay["run"]
+    assert "prepare-loongarch-runtime-fixture.py" in admission["run"] and "--hosted-run" in admission["run"]
+    assert "prepare-loongarch-replay-media.py" in admission["run"] and "--boot-proof" not in admission["run"]
+    assert "smoke-loongarch-guest.py" in replay["run"] and "--base-disk-sha256" in replay["run"]
+    assert "installed-proof.json" in replay["run"] and "--boot-proof-sha256" in replay["run"]
     assert steps[-1]["with"]["path"] == "${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/evidence/"
 
 

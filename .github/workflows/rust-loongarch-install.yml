@@ -363,24 +363,6 @@ jobs:
           "$root/python/bin/python" -B scripts/verify-loongarch-linux-tools.py \
             --firmware "$root/inputs/edk2-loongarch64-code.fd" --firmware-vars "$root/inputs/edk2-loongarch64-vars.fd" \
             --receipt "$root/evidence/qemu-tools.json"
-      - name: Install Debian offline and boot the installed UEFI disk
-        id: install
-        working-directory: harness
-        run: |
-          set -euo pipefail
-          root="$EMULEBB_WORKSPACE_OUTPUT_ROOT"
-          inputs="$root/inputs"
-          receipt="$root/evidence/installer-media.json"
-          receipt_sha="$(sha256sum "$receipt" | cut -d ' ' -f 1)"
-          "$root/python/bin/python" -B scripts/run-loongarch-install.py \
-            --iso "$inputs/debian-testing-loong64-netinst.iso" --media-dir "$root/installer" \
-            --media-receipt "$receipt" "$receipt_sha" \
-            --qemu /usr/bin/qemu-system-loongarch64 --qemu-img /usr/bin/qemu-img \
-            --firmware "$inputs/edk2-loongarch64-code.fd" --firmware-vars "$inputs/edk2-loongarch64-vars.fd" \
-            --work-dir "$root/guest" --output-dir "$root/evidence/install"
-          base_sha="$(jq -er '.baseDiskSha256' "$root/evidence/install/installed-proof.json")"
-          [[ "$base_sha" =~ ^[0-9a-f]{64}$ ]]
-          printf 'base_sha=%s\n' "$base_sha" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: inputs.source_sha != ''
         with:
@@ -427,7 +409,7 @@ jobs:
           cd package
           printf '%s  %s\n%s  %s.manifest.json\n' "$PACKAGE_SHA" "$asset" "$MANIFEST_SHA" "$asset" | sha256sum -c -
           sha256sum -c --strict SHA256SUMS
-      - name: Replay the exact package from the newly installed disk
+      - name: Admit the exact LoongArch package and prepare replay media
         if: inputs.source_sha != ''
         working-directory: harness
         env:
@@ -441,8 +423,6 @@ jobs:
           asset="$root/package/emulebb-rust-v$RELEASE_VERSION-linux-loong64-gnu.tar.zst"
           contract="$GITHUB_WORKSPACE/tooling/$OPENAPI_PATH"
           tools_iso="$root/tools.iso"
-          tool_receipt="$root/evidence/qemu-tools.json"
-          proof="$root/evidence/install/installed-proof.json"
           "$python" -B scripts/prepare-loongarch-runtime-fixture.py \
             --package "$asset" "$(digest "$asset")" --manifest-sha256 "$MANIFEST_SHA" \
             --rust-repo "$GITHUB_WORKSPACE/rust" --source-sha "$SOURCE_SHA" \
@@ -454,6 +434,35 @@ jobs:
             --package "$asset" --guest-inputs "$root/runtime-fixture" \
             --guest-inputs-receipt "$root/evidence/runtime-fixture.json" --tools-iso "$tools_iso" \
             --output "$root/runtime.iso" --receipt "$root/evidence/runtime-media.json"
+      - name: Install Debian offline and boot the installed UEFI disk
+        id: install
+        working-directory: harness
+        run: |
+          set -euo pipefail
+          root="$EMULEBB_WORKSPACE_OUTPUT_ROOT"
+          inputs="$root/inputs"
+          receipt="$root/evidence/installer-media.json"
+          receipt_sha="$(sha256sum "$receipt" | cut -d ' ' -f 1)"
+          "$root/python/bin/python" -B scripts/run-loongarch-install.py \
+            --iso "$inputs/debian-testing-loong64-netinst.iso" --media-dir "$root/installer" \
+            --media-receipt "$receipt" "$receipt_sha" \
+            --qemu /usr/bin/qemu-system-loongarch64 --qemu-img /usr/bin/qemu-img \
+            --firmware "$inputs/edk2-loongarch64-code.fd" --firmware-vars "$inputs/edk2-loongarch64-vars.fd" \
+            --work-dir "$root/guest" --output-dir "$root/evidence/install"
+          base_sha="$(jq -er '.baseDiskSha256' "$root/evidence/install/installed-proof.json")"
+          [[ "$base_sha" =~ ^[0-9a-f]{64}$ ]]
+          printf 'base_sha=%s\n' "$base_sha" >> "$GITHUB_OUTPUT"
+      - name: Replay the exact package from the newly installed disk
+        if: inputs.source_sha != ''
+        working-directory: harness
+        run: |
+          set -euo pipefail
+          root="$EMULEBB_WORKSPACE_OUTPUT_ROOT"
+          python="$root/python/bin/python"
+          digest() { sha256sum "$1" | cut -d ' ' -f 1; }
+          tools_iso="$root/tools.iso"
+          tool_receipt="$root/evidence/qemu-tools.json"
+          proof="$root/evidence/install/installed-proof.json"
           "$python" -B scripts/smoke-loongarch-guest.py \
             --qemu /usr/bin/qemu-system-loongarch64 "$(jq -er '.tools.qemu.sha256' "$tool_receipt")" \
             --qemu-img /usr/bin/qemu-img "$(jq -er '.tools.qemu_img.sha256' "$tool_receipt")" \
