@@ -9,7 +9,8 @@ from emule_workspace.release_candidate import _DISTRIBUTION_HARNESS
 from emule_workspace.qnap_native import QDK_REVISION
 from emule_workspace.release_workflow_contract import (
     APK_PREFLIGHT_ARGUMENTS, APK_PREFLIGHT_CHECKOUTS, CHECKOUTS, RELEASE_PREFLIGHT_CHECKOUTS, RELEASE_PREFLIGHT_COMMAND,
-    RELEASE_BASE_INPUTS, REQUIRED_DEPENDENCIES, _check_distribution_jobs, check_nightly,
+    RELEASE_BASE_INPUTS, RELEASE_READBACK_JOB, REQUIRED_DEPENDENCIES,
+    _check_distribution_jobs, _check_release_readback, check_nightly,
     WINDOWS_X86_CANDIDATE_CONDITION, WINDOWS_X86_CANDIDATE_JOB, check_workflow,
     WINDOWS_X86_GUEST_CHECKOUTS, WINDOWS_X86_GUEST_CONDITION, WINDOWS_X86_GUEST_JOB,
 )
@@ -77,6 +78,46 @@ def test_workflow_cross_checks_effective_artifact_roles_and_gates():
     assert "missing dependencies android-apk-package" in str(error.value)
     assert "expected every Android API" in str(error.value)
     assert "publish-native: publication condition" in str(error.value)
+
+
+def test_release_readback_binds_the_final_candidate_and_isolates_permissions():
+    request = "!cancelled() && needs.prepare.outputs.publish == 'true'"
+    release_dir = "${{ runner.temp }}/emulebb-rust-out/release/rust-v${{ env.RELEASE_VERSION }}"
+    job = {
+        "if": request + " && needs.prepare.result == 'success' && needs.assemble-candidate.result == 'success' && "
+              "((needs.prepare.outputs.distributions == 'true' && needs.seal-distributions.result == 'success') || "
+              "(needs.prepare.outputs.distributions == 'false' && needs.seal-distributions.result == 'skipped'))",
+        "needs": ["prepare", "assemble-candidate", "seal-distributions"],
+        "permissions": {"contents": "write", "actions": "read"},
+        "steps": [
+            {"uses": "actions/checkout@fixture", "with": {"ref": "${{ github.workflow_sha }}", "path": "emulebb-rust",
+                                                           "persist-credentials": False}},
+            {"uses": "actions/download-artifact@fixture", "with": {"name": "emulebb-rust-release-candidate", "path": release_dir}},
+            {"run": 'python -B emulebb-rust/tools/release_publish.py release-assets --release-dir "$RELEASE_DIR" '
+                    '--build-repo emulebb-build --producer-build-repo emulebb-native-build '
+                    '--apk-harness-repo emulebb-apk-tests --verified-candidate-sha256 "$ASSEMBLED_CANDIDATE_SHA" '
+                    '--phase before-upload',
+             "env": {"RELEASE_DIR": release_dir, "GH_TOKEN": "${{ secrets.GITHUB_TOKEN }}",
+                     "ASSEMBLED_CANDIDATE_SHA": "${{ (needs.prepare.outputs.distributions == 'false' && "
+                                                "needs.assemble-candidate.outputs.candidate_sha256) || "
+                                                "needs.seal-distributions.outputs.candidate_sha256 }}"}},
+        ],
+    }
+    image_permissions = {"packages": "write", "contents": "read"}
+    jobs = {RELEASE_READBACK_JOB: job, "publish-image": {"permissions": image_permissions}}
+    errors = []
+    _check_release_readback(jobs, request, errors)
+    assert errors == []
+
+    job["continue-on-error"] = True
+    job["steps"][0]["with"]["ref"] = "main"
+    job["steps"][1]["with"]["run-id"] = "${{ inputs.other_run }}"
+    image_permissions["contents"] = "write"
+    _check_release_readback(jobs, request, errors)
+    assert any("exact publish request and final candidate" in error for error in errors)
+    assert any("separate from registry write access" in error for error in errors)
+    assert any("trusted workflow" in error for error in errors)
+    assert any("verified same-run candidate" in error for error in errors)
 
 
 def test_stable_workflow_rejects_independent_apk_and_validator_pins():
