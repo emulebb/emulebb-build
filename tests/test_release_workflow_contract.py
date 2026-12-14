@@ -31,6 +31,17 @@ def test_release_guest_setup_uses_only_the_signed_ubuntu_sources(workflow):
         assert "Dir::Etc::sourceparts=-" in command
 
 
+def test_openbsd_compiler_preparation_checks_the_pinned_builder_checkout():
+    workflow = Path(__file__).resolve().parents[1] / ".github/workflows/rust-openbsd-install.yml"
+    steps = yaml.safe_load(workflow.read_bytes())["jobs"]["install"]["steps"]
+    checkout = next(step for step in steps if step.get("with", {}).get("path") == "builder")
+    preparation = next(step for step in steps if "emule_workspace.openbsd_native_inputs" in step.get("run", ""))
+
+    assert checkout["with"]["ref"] == "${{ env.BUILDER_SHA }}"
+    assert preparation["working-directory"] == "builder"
+    assert 'test "$(git rev-parse HEAD)" = "$BUILDER_SHA"' in preparation["run"].splitlines()
+
+
 def draft_release():
     jobs = {}
     for name, checkouts in CHECKOUTS.items():
