@@ -1,0 +1,16 @@
+import org.gradle.api.artifacts.repositories.MavenArtifactRepository
+
+// WHY: Replace only Maven Central after the strict producer observes a rate limit.
+// Google Maven and the Gradle Plugin Portal keep their original repository order and URLs.
+gradle.beforeSettings { settings ->
+    [
+        settings.pluginManagement.repositories,
+        settings.dependencyResolutionManagement.repositories,
+    ].each { repositories ->
+        repositories.withType(MavenArtifactRepository).all { repository ->
+            if (repository.url?.toString()?.replaceFirst(/\/$/, '') == 'https://repo.maven.apache.org/maven2') {
+                repository.setUrl('https://maven-central.storage-download.googleapis.com/maven2')
+            }
+        }
+    }
+}

@@ -25,9 +25,10 @@ from emule_workspace.ci_linux_images import PYTHON_IMAGE
     ("update", "azure:update official:update official:download official:install", 0),
     ("download", "azure:update azure:download official:update official:download official:install", 0),
     ("install", "azure:update azure:download azure:install", 1),
+    ("both-updates", "azure:update official:update", 1),
     ("both-downloads", "azure:update azure:download official:update official:download", 1),
 ])
-def test_emulator_image_bounds_apt_recovery_before_install(tmp_path, failure, expected, exit_code):
+def test_emulator_image_retries_signed_fetch_once_before_offline_install(tmp_path, failure, expected, exit_code):
     shell = shutil.which("sh")
     if shell is None:
         shell = subprocess.check_output(["git", "var", "GIT_SHELL_PATH"], text=True).strip()
@@ -36,15 +37,24 @@ def test_emulator_image_bounds_apt_recovery_before_install(tmp_path, failure, ex
     assert "mirror=https://azure.archive.ubuntu.com/ubuntu" in recipe
     commands = recipe.split("<<'APT'\n", 1)[1].split("\nAPT\n", 1)[0]
     assert commands.count("apt-get") == 1
-    assert 'timeout --kill-after=3s "$limit" apt-get' in commands
+    assert all("timeout " not in line for line in commands.splitlines() if not line.lstrip().startswith("#"))
     commands = commands.replace(". /etc/os-release", "VERSION_CODENAME=resolute", 1)
-    # Intercept the bounded command. APT and network traffic stay outside this test.
+    # Intercept APT so we can verify the exact error and fallback sequence offline.
+    commands = commands.replace("apt-get", "fake_apt_get", 1)
     fake_apt = r"""
 PATH=/usr/bin:$PATH
 export TMPDIR=.
-timeout() {
-    [ "$1" = --kill-after=3s ] && [ "$3" = apt-get ] || return 99
-    shift 3
+fake_apt_get() {
+    [ "$DEBIAN_FRONTEND" = noninteractive ] || return 99
+    for option in Dir::Etc::sourceparts=- Acquire::Retries=0 Acquire::https::Timeout=20 \
+        Acquire::https::AllowRedirect=false Acquire::https::CAInfo=/run/emulebb-apt-ca.crt \
+        Acquire::https::Verify-Peer=true Acquire::https::Verify-Host=true \
+        Acquire::AllowInsecureRepositories=false APT::Get::AllowUnauthenticated=false; do
+        case " $* " in
+            *" $option "*) ;;
+            *) return 99 ;;
+        esac
+    done
     source_file= origin= operation=
     for argument do
         case "$argument" in
@@ -54,7 +64,7 @@ timeout() {
             --no-download) operation=install ;;
         esac
     done
-    grep -q 'signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg' "$source_file" || return 99
+    [ "$(grep -c '^deb \[signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg\] https://' "$source_file")" = 3 ] || return 99
     case "$(cat "$source_file")" in
         *azure.archive.ubuntu.com*) origin=azure ;;
         *archive.ubuntu.com*) origin=official ;;
@@ -62,6 +72,7 @@ timeout() {
     esac
     printf '%s:%s\n' "$origin" "$operation"
     [ "$origin:$operation" != "azure:$fixture_failure" ] &&
+        [ "$operation:$fixture_failure" != "update:both-updates" ] &&
         [ "$operation:$fixture_failure" != "download:both-downloads" ]
 }
 """
