@@ -157,6 +157,9 @@ jobs:
           python -m pip install PyYAML==6.0.4 click==8.4.1 pydantic==2.14.3
           printf '%s\n' 'pycdlib==1.14.0 --hash=sha256:a905827335f0066af3fd416c5cf9b1f29dffaf4d0914b714555213d1809f38d4' > "$RUNNER_TEMP/freebsd-requirements.txt"
           python -m pip install --require-hashes -r "$RUNNER_TEMP/freebsd-requirements.txt"
+      - name: Check the live signed FreeBSD package selection
+        working-directory: builder
+        run: python -B -m emule_workspace check-rust-freebsd-catalog --architecture "$FREEBSD_ARCHITECTURE"
       - name: Select the release dependencies from the exact Rust checkout
         id: pins
         shell: python

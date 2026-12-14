@@ -3103,6 +3103,19 @@ def package_rust_freebsd_native(*, pkg_tool: Path, pkg_tool_sha256: str, **argum
                                   pkg=pkg_tool, pkg_sha256=pkg_tool_sha256, **arguments)
 
 
+@main.command("check-rust-freebsd-catalog")
+@click.option("--architecture", type=click.Choice(["arm64", "x64"]), required=True)
+def check_rust_freebsd_catalog(architecture: str) -> None:
+    """Verify that the live signed catalogue provides the pinned native packages."""
+    from .freebsd_arm64_diagnostic import check_catalog
+
+    try:
+        receipt = check_catalog(architecture=architecture)
+    except (OSError, ValueError, RuntimeError, KeyError, subprocess.SubprocessError) as error:
+        raise click.ClickException(str(error)) from error
+    click.echo(json.dumps(receipt, indent=2))
+
+
 @main.command("stage-rust-freebsd-native")
 @_freebsd_native_input_options
 @click.option("--stage-dir", "destination", type=click.Path(path_type=Path, file_okay=False), required=True)
