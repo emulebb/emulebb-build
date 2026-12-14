@@ -34,7 +34,10 @@ UNIVERSAL_API28_ABIS = (*TARGETS, ARMV7_ABI)
 TARGET_SDK = 37
 SIGNING_ENV = ("EMULEBB_ANDROID_KEYSTORE", "EMULEBB_ANDROID_KEY_ALIAS",
                "EMULEBB_ANDROID_KEYSTORE_PASSWORD", "EMULEBB_ANDROID_KEY_PASSWORD")
-MAVEN_REPOSITORIES = {"repo.maven.apache.org", "dl.google.com", "plugins.gradle.org"}
+MAVEN_CENTRAL = "repo.maven.apache.org"
+MAVEN_MIRROR = "maven-central.storage-download.googleapis.com"
+MAVEN_MIRROR_INIT = Path(__file__).resolve().parent / "release_assets/android/maven-central-mirror.init.gradle"
+MAVEN_REPOSITORIES = {MAVEN_CENTRAL, MAVEN_MIRROR, "dl.google.com", "plugins.gradle.org"}
 TRANSIENT_MAVEN_STATUS = {"429", "502", "503", "504"}
 GRADLE_HTTP_FAILURE = re.compile(
     r"^[\t >]*Could not (?:GET|HEAD) 'https://([^/\s']+)/[^'\r\n]+'\.[\t ]*\n"
@@ -47,35 +50,55 @@ GRADLE_BUILD_FAILURE = re.compile(
 )
 
 
-def _transient_maven_failure(log: Path) -> bool:
+def _transient_maven_failures(log: Path) -> list[tuple[str, str]]:
     try:
         output = log.read_text(encoding="utf-8", errors="replace")
     except OSError:
-        return False
+        return []
     failures = GRADLE_HTTP_FAILURE.findall(output)
-    return bool(failures) and not GRADLE_BUILD_FAILURE.search(output) and all(
-        host in MAVEN_REPOSITORIES and status in TRANSIENT_MAVEN_STATUS for host, status in failures
-    )
+    if GRADLE_BUILD_FAILURE.search(output) or any(
+        host not in MAVEN_REPOSITORIES or status not in TRANSIENT_MAVEN_STATUS for host, status in failures
+    ):
+        return []
+    return failures
+
+
+def run_verified_gradle(log_root: Path, stage: str, run: Callable[[str, bool], object], *,
+                        use_mirror: bool, allow_mirror: bool = True) -> bool:
+    """Retry verified Gradle repository failures and remember the selected Central endpoint."""
+    backoffs = iter((15, 45))
+    attempt = 1
+    while True:
+        label = stage if attempt == 1 else f"{stage}-attempt-{attempt}"
+        try:
+            run(label, use_mirror)
+        except (RuntimeError, subprocess.CalledProcessError) as exc:
+            failure = exc if isinstance(exc, subprocess.CalledProcessError) else exc.__cause__
+            if not isinstance(failure, subprocess.CalledProcessError):
+                raise
+            failures = _transient_maven_failures(log_root / f"{label}.log")
+            if not failures:
+                raise
+            # WHY: Gradle disables a rate-limited repository for this invocation.
+            # Replace only Central and keep strict artifact and metadata checks.
+            if allow_mirror and not use_mirror and (MAVEN_CENTRAL, "429") in failures:
+                use_mirror = True
+                print(f"{label}: Maven Central returned HTTP 429. Retrying via {MAVEN_MIRROR}.", flush=True)
+            else:
+                delay = next(backoffs, None)
+                if delay is None:
+                    raise
+                print(f"{label}: Maven repository temporarily unavailable. Retrying in {delay}s.", flush=True)
+                time.sleep(delay)
+            attempt += 1
+        else:
+            return use_mirror
 
 
 def run_kotlin_preflight(log_root: Path, run: Callable[[str], object]) -> None:
-    """Retry only Gradle repository failures, keeping one log per attempt."""
-    backoffs = (15, 45)
-    for index in range(len(backoffs) + 1):
-        label = "kotlin-preflight" if index == 0 else f"kotlin-preflight-attempt-{index + 1}"
-        try:
-            run(label)
-        except (RuntimeError, subprocess.CalledProcessError) as exc:
-            failure = exc if isinstance(exc, subprocess.CalledProcessError) else exc.__cause__
-            if (index == len(backoffs) or not isinstance(failure, subprocess.CalledProcessError)
-                    or not _transient_maven_failure(log_root / f"{label}.log")):
-                raise
-            # WHY: Gradle disables a repository for this invocation after a transient HTTP error.
-            delay = backoffs[index]
-            print(f"{label}: Maven repository temporarily unavailable. Retrying in {delay}s.", flush=True)
-            time.sleep(delay)
-        else:
-            return
+    """Retry the native runner's existing Kotlin check on its configured repositories."""
+    run_verified_gradle(log_root, "kotlin-preflight", lambda label, _mirror: run(label),
+                        use_mirror=False, allow_mirror=False)
 
 
 def gradle_plugin_version(rust: Path) -> str:
@@ -484,7 +507,10 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
                     env["CARGO_HOME"], env["CARGO_TARGET_DIR"],
                 )
 
+            use_maven_mirror = False
+
             def gradle(task, label):
+                nonlocal use_maven_mirror
                 try:
                     command = gradle_apk_command(
                         task, project_dir=path(project), project_cache_dir="/apk-home/gradle-project-cache",
@@ -495,12 +521,18 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
                         reproducibility_input=reproducibility_input or universal_api28, tv_development=tv_development,
                         universal_api28=universal_api28, x86_diagnostic=x86_diagnostic,
                     )
-                    if label == "kotlin-preflight" and not author_gradle_verification:
-                        run_kotlin_preflight(report_root, lambda log_label: execute(
-                            label, command, network="bridge", log_label=log_label,
-                        ))
-                    else:
+                    if author_gradle_verification:
                         execute(label, command, network="bridge")
+                    else:
+                        def run(log_label, use_mirror):
+                            if not use_mirror:
+                                return execute(label, command, network="bridge", log_label=log_label)
+                            init_script = "/emulebb-maven-central-mirror.init.gradle"
+                            mount = ("--mount", f"type=bind,source={docker.path(MAVEN_MIRROR_INIT)},target={init_script},readonly")
+                            return execute(label, [command[0], "--init-script", init_script, *command[1:]], extra=mount,
+                                           network="bridge", log_label=log_label)
+
+                        use_maven_mirror = run_verified_gradle(report_root, label, run, use_mirror=use_maven_mirror)
                 finally:
                     metadata = project / "gradle/verification-metadata.xml"
                     if author_gradle_verification and metadata.is_file():
