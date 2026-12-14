@@ -10,9 +10,7 @@ trap 'rm -f "$sources"' EXIT
 chmod 0644 "$sources"
 
 apt() {
-    limit=$1
-    shift
-    timeout --kill-after=3s "$limit" apt-get \
+    apt-get \
         -o "Dir::Etc::sourcelist=$sources" -o Dir::Etc::sourceparts=- \
         -o Acquire::Retries=0 -o Acquire::https::Timeout=20 \
         -o Acquire::https::AllowRedirect=false -o Acquire::https::CAInfo=/run/emulebb-apt-ca.crt \
@@ -21,23 +19,23 @@ apt() {
 }
 
 fetch_packages() {
-    archive=$1 security=$2 budget=$3
-    shift 3
+    archive=$1 security=$2
+    shift 2
     printf 'deb [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] %s %s main universe\n' \
         "$archive" "$VERSION_CODENAME" "$archive" "$VERSION_CODENAME-updates" \
         "$security" "$VERSION_CODENAME-security" > "$sources" &&
-    apt 60s -o APT::Update::Error-Mode=any update &&
-    apt "$budget" install --download-only --no-install-recommends -y "$@"
+    apt -o APT::Update::Error-Mode=any update &&
+    apt install --download-only --no-install-recommends -y "$@"
 }
 
 set -- python3 unzip ca-certificates libasound2t64 libdbus-1-3 libegl1 libgl1 libnss3 \
     libpulse0 libxcb1 libx11-6 libxkbcommon0
-# WHY: Prefer Ubuntu's Azure archive for hosted runners. Keep one bounded
-# alternate fetch before installing the verified packages once.
+# WHY: Fall back once after an APT error. The HTTPS timeout catches inactive
+# connections while allowing slow transfers to finish.
 mirror=https://azure.archive.ubuntu.com/ubuntu
-fetch_packages "$mirror" "$mirror" 180s "$@" ||
-    fetch_packages https://archive.ubuntu.com/ubuntu https://security.ubuntu.com/ubuntu 420s "$@"
-apt 180s install --no-download --no-install-recommends -y "$@"
+fetch_packages "$mirror" "$mirror" "$@" ||
+    fetch_packages https://archive.ubuntu.com/ubuntu https://security.ubuntu.com/ubuntu "$@"
+apt install --no-download --no-install-recommends -y "$@"
 APT
 COPY emule_workspace/__init__.py emule_workspace/python_runtime.py \
      emule_workspace/android_inputs.py emule_workspace/android_install.py /opt/emulebb/emule_workspace/
