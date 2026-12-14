@@ -14,6 +14,14 @@ from emule_workspace import android_toolchain as subject
 from emule_workspace import config, linux_containers
 
 
+def test_hosted_guest_boot_allows_cold_image_construction():
+    import yaml
+
+    workflow = Path(__file__).resolve().parents[1] / ".github/workflows/android-guest.yml"
+    boot = yaml.safe_load(workflow.read_text(encoding="utf-8"))["jobs"]["boot"]
+    assert boot["timeout-minutes"] == 360
+
+
 def test_kvm_absence_fails_before_downloading_or_building(monkeypatch):
     monkeypatch.setattr(subject.subprocess, "run", lambda *a, **k: SimpleNamespace(returncode=1))
     inspect = Mock(side_effect=AssertionError("no further commands"))
