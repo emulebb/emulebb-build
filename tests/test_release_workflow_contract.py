@@ -1,5 +1,6 @@
 from copy import deepcopy
 from pathlib import Path
+import re
 import shlex
 
 import pytest
@@ -51,6 +52,62 @@ def test_openbsd_compiler_preparation_checks_the_pinned_builder_checkout():
     assert checkout["with"]["ref"] == "${{ env.BUILDER_SHA }}"
     assert preparation["working-directory"] == "builder"
     assert 'test "$(git rev-parse HEAD)" = "$BUILDER_SHA"' in preparation["run"].splitlines()
+
+
+@pytest.mark.parametrize(("workflow", "job", "last_guest_setup"), [
+    ("rust-openbsd-install.yml", "install", "Prepare the signed OpenBSD compiler and its offline dependencies"),
+    ("rust-netbsd-toolchain.yml", "native", "Stage the verified pkgsrc prerequisite closure"),
+])
+def test_bsd_diagnostic_admits_rust_before_guest_setup_without_moving_release_freeze(workflow, job, last_guest_setup):
+    path = Path(__file__).resolve().parents[1] / ".github/workflows" / workflow
+    steps = yaml.safe_load(path.read_bytes())["jobs"][job]["steps"]
+    early, release = [index for index, step in enumerate(steps)
+                      if step.get("uses") == "./builder/.github/actions/freeze-bsd-source"]
+    verified_harness = next(index for index, step in enumerate(steps)
+                            if 'merge-base --is-ancestor "$HARNESS_SHA"' in step.get("run", ""))
+    guest_setup = next(index for index, step in enumerate(steps) if "sudo apt-get " in step.get("run", ""))
+    setup_finished = next(index for index, step in enumerate(steps) if step.get("name") == last_guest_setup)
+
+    assert verified_harness < early < guest_setup <= setup_finished < release
+    assert steps[early]["if"] == "inputs.source_sha != '' && github.repository == 'emulebb/emulebb-build'"
+    assert steps[release]["if"] == "inputs.source_sha != '' && github.repository == 'emulebb/emulebb-rust'"
+    assert steps[early]["with"] == steps[release]["with"] == {
+        key: "${{ inputs." + key + " }}" for key in ("source_sha", "release_version", "release_channel", "schema147_baseline")
+    }
+
+
+def test_bsd_source_freeze_uses_exact_branch_ancestry_before_selecting_companions():
+    path = Path(__file__).resolve().parents[1] / ".github/actions/freeze-bsd-source/action.yml"
+    checkout, admission, *_ = yaml.safe_load(path.read_bytes())["runs"]["steps"]
+    assert checkout["with"]["repository"] == "emulebb/emulebb-rust"
+    assert checkout["with"]["ref"] == "${{ inputs.source_sha }}"
+    assert checkout["with"]["persist-credentials"] is False
+    run = admission["run"]
+    assert 'source_ref="$GITHUB_REF"' in run
+    assert "source_ref=refs/heads/feature/distribution-phase-4-bsd-schema147" in run
+    assert run.index('git -C rust fetch --no-tags origin "$source_ref"') < run.index('git -C rust merge-base --is-ancestor "$SOURCE_SHA" FETCH_HEAD') < run.index("jq -er")
+
+
+@pytest.mark.parametrize(("workflow", "job"), [
+    ("rust-openbsd-install.yml", "install"), ("rust-netbsd-toolchain.yml", "native"),
+])
+def test_bsd_topic_nightly_version_admits_canonical_bases_with_exact_source_suffix(workflow, job):
+    path = Path(__file__).resolve().parents[1] / ".github/workflows" / workflow
+    steps = yaml.safe_load(path.read_bytes())["jobs"][job]["steps"]
+    run = next(step["run"] for step in steps if "BASELINE_BUILD" in step.get("env", {}))
+    assert '&& "$BASELINE_BUILD" == false ]]; then' in run
+    assert '[[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]' in run
+    assert r'[[ "$BASELINE_VERSION" =~ ^0\.1\.0-beta\.2\.nightly\.[0-9]{8}\.g[0-9a-f]{8}$ ]]' in run
+    number = next(line.split("'")[1] for line in run.splitlines() if line.strip().startswith("version_number="))
+    regex = next(line.strip().split(" =~ ", 1)[1].removesuffix(" ]]") for line in run.splitlines()
+                 if '[[ "$RELEASE_VERSION" =~ ' in line and "nightly" in line)
+    regex = regex.replace("$version_number", number).replace("${SOURCE_SHA:0:8}", "cdd37454")
+
+    assert re.fullmatch(regex, "0.1.0-nightly.20261215.gcdd37454")
+    assert re.fullmatch(regex, "0.1.0-beta.2.nightly.20261215.gcdd37454")
+    assert not re.fullmatch(regex, "0.1.0-nightly.20261215.g00000000")
+    assert not re.fullmatch(regex, "0.1.0.nightly.20261215.gcdd37454")
+    assert not re.fullmatch(regex, "00.1.0-nightly.20261215.gcdd37454")
 
 
 def test_openbsd_full_arm64_guest_uses_the_hosted_budget_with_cleanup_time():
