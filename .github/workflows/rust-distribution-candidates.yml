@@ -99,14 +99,63 @@ permissions:
   actions: read
   contents: read
 jobs:
+  bsd-source-admission:
+    name: Check the diagnostic Rust source branch
+    if: >-
+      github.repository == 'emulebb/emulebb-build' && github.ref_type == 'branch' &&
+      github.ref != 'refs/heads/main' && github.ref_name != github.event.repository.default_branch &&
+      inputs.freebsd_arm64_source_sha != '' && inputs.gnu_port_preflight == 'none' &&
+      !inputs.freebsd_arm64_prepare_only &&
+      ((inputs.openbsd_harness_sha != '' && inputs.freebsd_arm64_harness_sha == '' &&
+        inputs.freebsd_diagnostic_architecture == 'arm64') ||
+       (inputs.openbsd_harness_sha == '' && startsWith(inputs.freebsd_diagnostic_architecture, 'netbsd-') &&
+        inputs.freebsd_diagnostic_architecture != 'netbsd-arm64-scratch'))
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Look up the exact branch and verify ancestry
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ inputs.freebsd_arm64_source_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" == refs/heads/* ]]
+          if [[ ! "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo '::error::Specify the full 40-character diagnostic Rust commit SHA.'
+            exit 1
+          fi
+          branch="$(jq -nr --arg branch "${GITHUB_REF#refs/heads/}" '$branch | @uri')"
+          repository=repos/emulebb/emulebb-rust
+          if ! ref="$(gh api --method GET "$repository/git/ref/heads/$branch")"; then
+            printf '::error::Could not read %s in emulebb/emulebb-rust. Verify that the same-name branch is published and reachable.\n' "$GITHUB_REF"
+            exit 1
+          fi
+          tip="$(jq -er --arg ref "$GITHUB_REF" 'select(.ref == $ref and .object.type == "commit") | .object.sha' <<< "$ref")"
+          [[ "$tip" =~ ^[0-9a-f]{40}$ ]]
+          if ! comparison="$(gh api --method GET "$repository/compare/$SOURCE_SHA...$tip?per_page=1")"; then
+            printf '::error::Could not compare Rust revision %s with branch %s. Verify that both are reachable.\n' "$SOURCE_SHA" "$GITHUB_REF"
+            exit 1
+          fi
+          if ! jq -e --arg source "$SOURCE_SHA" '
+            (.status == "ahead" or .status == "identical") and .behind_by == 0
+            and .base_commit.sha == $source and .merge_base_commit.sha == $source
+          ' <<< "$comparison" > /dev/null; then
+            printf '::error::Rust revision %s is not an ancestor of the selected branch %s.\n' "$SOURCE_SHA" "$GITHUB_REF"
+            exit 1
+          fi
+
   # WHY: these diagnostics execute selected checkouts. Exclude the default
   # branch cache scope at job admission, before any runner or checkout starts.
   openbsd-install:
-    if: github.ref_type == 'branch' && github.ref != 'refs/heads/main' &&
+    needs: bsd-source-admission
+    if: "!cancelled() && github.ref_type == 'branch' && github.ref != 'refs/heads/main' &&
       github.ref_name != github.event.repository.default_branch &&
       inputs.openbsd_harness_sha != '' && inputs.gnu_port_preflight == 'none' &&
       inputs.freebsd_arm64_harness_sha == '' &&
-      !inputs.freebsd_arm64_prepare_only && inputs.freebsd_diagnostic_architecture == 'arm64'
+      !inputs.freebsd_arm64_prepare_only && inputs.freebsd_diagnostic_architecture == 'arm64' &&
+      (inputs.freebsd_arm64_source_sha == '' || needs.bsd-source-admission.result == 'success')"
     uses: ./.github/workflows/rust-openbsd-install.yml
     with:
       harness_sha: ${{ inputs.openbsd_harness_sha }}
@@ -116,10 +165,13 @@ jobs:
       release_version: ${{ inputs.release_version }}
 
   netbsd-toolchain:
-    if: github.ref_type == 'branch' && github.ref != 'refs/heads/main' &&
+    needs: bsd-source-admission
+    if: "!cancelled() && github.ref_type == 'branch' && github.ref != 'refs/heads/main' &&
       github.ref_name != github.event.repository.default_branch &&
       startsWith(inputs.freebsd_diagnostic_architecture, 'netbsd-') && inputs.openbsd_harness_sha == '' &&
-      inputs.gnu_port_preflight == 'none' && !inputs.freebsd_arm64_prepare_only
+      inputs.gnu_port_preflight == 'none' && !inputs.freebsd_arm64_prepare_only &&
+      (inputs.freebsd_diagnostic_architecture == 'netbsd-arm64-scratch' ||
+       inputs.freebsd_arm64_source_sha == '' || needs.bsd-source-admission.result == 'success')"
     uses: ./.github/workflows/rust-netbsd-toolchain.yml
     with:
       harness_sha: ${{ inputs.freebsd_arm64_harness_sha }}
