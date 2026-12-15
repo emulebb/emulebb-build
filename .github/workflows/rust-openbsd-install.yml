@@ -46,7 +46,7 @@ jobs:
   install:
     name: Install OpenBSD 8.0 and boot its ${{ inputs.architecture }} disk
     runs-on: ${{ inputs.architecture == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
-    timeout-minutes: ${{ inputs.compile_probe && 75 || inputs.source_sha == '' && 40 || (inputs.architecture == 'arm64' && 355 || 140) }}
+    timeout-minutes: ${{ inputs.compile_probe && 75 || inputs.source_sha == '' && 40 || (inputs.architecture == 'arm64' && 360 || 140) }}
     outputs:
       package_artifact_id: ${{ steps.native-artifact.outputs.artifact-id }}
     env:
@@ -231,7 +231,8 @@ jobs:
               source_inputs+=(--upgrade-inputs "$root/upgrade/upgrade-baseline.json" "$(hash "$root/upgrade/upgrade-baseline.json")")
             fi
             deadline=6000
-            if [[ "$OPENBSD_ARCH" == arm64 ]]; then deadline=20100; fi
+            # Leave 15 minutes of the hosted window for setup, cold install and evidence upload.
+            if [[ "$OPENBSD_ARCH" == arm64 ]]; then deadline=20700; fi
             disk_capacity=64
           fi
           compile_probe=()

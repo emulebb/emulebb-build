@@ -43,6 +43,17 @@ def test_openbsd_compiler_preparation_checks_the_pinned_builder_checkout():
     assert 'test "$(git rev-parse HEAD)" = "$BUILDER_SHA"' in preparation["run"].splitlines()
 
 
+def test_openbsd_full_arm64_guest_uses_the_hosted_budget_with_cleanup_time():
+    workflow = Path(__file__).resolve().parents[1] / ".github/workflows/rust-openbsd-install.yml"
+    job = yaml.safe_load(workflow.read_bytes())["jobs"]["install"]
+    guest = next(step["run"] for step in job["steps"] if step.get("id") == "guest")
+
+    assert "inputs.compile_probe && 75 || inputs.source_sha == '' && 40" in job["timeout-minutes"]
+    assert "inputs.architecture == 'arm64' && 360 || 140" in job["timeout-minutes"]
+    assert 'if [[ "$OPENBSD_ARCH" == arm64 ]]; then deadline=20700; fi' in guest
+    assert "deadline=3600" in guest
+
+
 def draft_release():
     jobs = {}
     for name, checkouts in CHECKOUTS.items():
