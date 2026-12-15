@@ -1,0 +1,45 @@
+name: Check the BSD diagnostic source ref
+description: Verify branch existence and source ancestry through read-only GitHub metadata.
+inputs:
+  source_sha:
+    description: Exact diagnostic Rust revision
+    required: true
+  schema147_baseline:
+    description: Select the reviewed schema-147 source branch
+    required: false
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        SOURCE_SHA: ${{ inputs.source_sha }}
+        SCHEMA147_BASELINE: ${{ inputs.schema147_baseline }}
+      run: |
+        set -euo pipefail
+        [[ "$GITHUB_REPOSITORY" == emulebb/emulebb-build && "$GITHUB_EVENT_NAME" == workflow_dispatch ]]
+        [[ "$GITHUB_REF_TYPE" == branch && "$GITHUB_REF" == refs/heads/* && "$GITHUB_REF" != refs/heads/main ]]
+        [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+        source_ref="$GITHUB_REF"
+        if [[ "$SCHEMA147_BASELINE" == true ]]; then
+          source_ref=refs/heads/feature/distribution-phase-4-bsd-schema147
+        fi
+        branch="$(jq -nr --arg branch "${source_ref#refs/heads/}" '$branch | @uri')"
+        repository=repos/emulebb/emulebb-rust
+        if ! ref="$(gh api --method GET "$repository/git/ref/heads/$branch")"; then
+          printf '::error::Could not look up %s in emulebb/emulebb-rust. Verify that the branch is published and reachable.\n' "$source_ref"
+          exit 1
+        fi
+        tip="$(jq -er --arg ref "$source_ref" 'select(.ref == $ref and .object.type == "commit") | .object.sha' <<< "$ref")"
+        [[ "$tip" =~ ^[0-9a-f]{40}$ ]]
+        if ! comparison="$(gh api --method GET "$repository/compare/$SOURCE_SHA...$tip?per_page=1")"; then
+          printf '::error::Could not compare Rust revision %s with branch %s. Verify that both are reachable.\n' "$SOURCE_SHA" "$source_ref"
+          exit 1
+        fi
+        if ! jq -e --arg source "$SOURCE_SHA" '
+          (.status == "ahead" or .status == "identical") and .behind_by == 0
+          and .base_commit.sha == $source and .merge_base_commit.sha == $source
+        ' <<< "$comparison" > /dev/null; then
+          printf '::error::Rust revision %s is not an ancestor of the selected branch %s.\n' "$SOURCE_SHA" "$source_ref"
+          exit 1
+        fi

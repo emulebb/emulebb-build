@@ -116,10 +116,10 @@ jobs:
           elif [[ "$RELEASE_CHANNEL" == stable && "$NETBSD_ARCH" == x64 ]]; then
             exit 1
           fi
-          if [[ "$RELEASE_CHANNEL" = nightly && -n "$SOURCE_SHA" ]]; then
+          if [[ "$RELEASE_CHANNEL" = nightly && -n "$SOURCE_SHA" && "$BASELINE_BUILD" == false ]]; then
             [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
-            [[ "$RELEASE_VERSION" =~ ^0\.1\.0-beta\.2\.nightly\.[0-9]{8}\.g[0-9a-f]{8}$ ]]
-            [[ "$RELEASE_VERSION" == *".g${SOURCE_SHA:0:8}" ]]
+            version_number='(0|[1-9][0-9]*)'
+            [[ "$RELEASE_VERSION" =~ ^$version_number\.$version_number\.$version_number(-beta\.$version_number\.|-)nightly\.[0-9]{8}\.g${SOURCE_SHA:0:8}$ ]]
           fi
           case "$NETBSD_ARCH:$(uname -m)" in
             arm64:aarch64|x64:x86_64) ;;
@@ -153,6 +153,16 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: '3.15.2'
+      - name: Check the diagnostic Rust source before guest setup
+        if: >-
+          inputs.source_sha != '' && github.repository == 'emulebb/emulebb-build' &&
+          github.ref_type == 'branch' && github.ref_name != github.event.repository.default_branch
+        uses: ./builder/.github/actions/check-bsd-diagnostic-source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        with:
+          source_sha: ${{ inputs.source_sha }}
+          schema147_baseline: ${{ inputs.schema147_baseline }}
       - name: Stage official NetBSD boot media and pinned Rust packages
         working-directory: harness
         run: |
