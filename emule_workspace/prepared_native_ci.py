@@ -21,7 +21,7 @@ from .ci_linux_images import (
 from .ci_linux_tools import tool_inputs, RUNTIME
 from .config import resolve_required_workspace_roots, resolve_required_cargo_target_dir
 from .git_environment import git_environment
-from .linux_containers import LinuxDocker, _builder_user, run_owned_container
+from .linux_containers import LinuxDocker, _builder_user, report_linux_cargo_progress, run_owned_container
 
 SIGNER = "https://github.com/emulebb/emulebb-build/.github/workflows/ci-linux-images.yml@refs/heads/main"
 REPOSITORY_METADATA_URL = "https://api.github.com/repos/emulebb/emulebb-build"
@@ -290,9 +290,7 @@ def verify_native_image_identity(inspected: dict, *, image: str, architecture: s
 
 
 def _package_progress(line: str) -> None:
-    crate = re.match(r"^\s*Compiling ([a-zA-Z0-9_-]{1,64}) v[0-9]", line)
-    if crate:
-        print(f"Prepared Linux build compiling {crate[1]}", flush=True)
+    report_linux_cargo_progress(line, "Prepared Linux build")
 
 
 def package(*, image: str, release_version: str, target_platform: str) -> Path:
