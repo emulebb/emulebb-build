@@ -54,6 +54,17 @@ def test_openbsd_full_arm64_guest_uses_the_hosted_budget_with_cleanup_time():
     assert "deadline=3600" in guest
 
 
+def test_netbsd_full_arm64_guest_leaves_twenty_minutes_for_host_staging_and_readback():
+    workflow = Path(__file__).resolve().parents[1] / ".github/workflows/rust-netbsd-toolchain.yml"
+    job = yaml.safe_load(workflow.read_bytes())["jobs"]["native"]
+    guest = next(step["run"] for step in job["steps"] if step.get("id") == "native-guest")
+
+    assert "inputs.source_sha != '' && (inputs.architecture == 'arm64' && 355 || 135) || 40" in job["timeout-minutes"]
+    assert 'if [[ "$NETBSD_ARCH" == arm64 ]]; then deadline=20100; fi' in guest
+    assert "deadline=850" in guest
+    assert "deadline=6000" in guest
+
+
 def draft_release():
     jobs = {}
     for name, checkouts in CHECKOUTS.items():
