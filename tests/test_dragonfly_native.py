@@ -1,12 +1,29 @@
 from io import BytesIO
 import json
 from pathlib import Path
+import shlex
 import struct
 import tarfile
 
 import pytest
+import yaml
 
 from emule_workspace import bsd_native_payload as bsd, dragonfly_native as native, release
+
+
+def test_dports_download_bounds_inactivity_and_checks_pinned_bytes():
+    workflow = Path(__file__).resolve().parents[1] / ".github/workflows/rust-dragonfly-toolchain.yml"
+    steps = yaml.safe_load(workflow.read_bytes())["jobs"]["native"]["steps"]
+    run = next(step["run"] for step in steps if step.get("name") == "Stage verified release media and the reviewed DPorts closure")
+    curl = next(line for line in run.replace("\\\n", " ").splitlines() if line.strip().startswith("curl "))
+    args = shlex.split(curl)
+    for option, value in (("--proto", "=https"), ("--proto-redir", "=https"), ("--connect-timeout", "20"),
+                          ("--speed-limit", "1"), ("--speed-time", "90"), ("--retry", "2"), ("--max-filesize", "$size")):
+        assert args[args.index(option) + 1] == value
+    assert "--retry-connrefused" in args
+    assert "--max-time" not in args and "--retry-max-time" not in args
+    assert 'test "$(stat -c %s "$file")" = "$size"' in run
+    assert 'printf \'%s  %s\\n\' "$digest" "$file" | sha256sum -c -' in run
 
 
 @pytest.fixture

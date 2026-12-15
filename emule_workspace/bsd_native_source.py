@@ -717,11 +717,11 @@ def build_bsd_payload(
         cargo_log = stage / "cargo-build.log"
         if compile_probe:
             compile_timeout = 1_800
-        elif slug == "openbsd-arm64":
+        elif slug in {"netbsd-arm64", "openbsd-arm64"}:
             # The guest deadline covers the source build and native package checks.
             compile_timeout = None
         else:
-            compile_timeout = 18_600 if slug == "netbsd-arm64" else 5_400
+            compile_timeout = 5_400
         progress("cargo")
         try:
             _run([str(native_tools["cargo"]), "build", "--offline", "--locked", "--release",
