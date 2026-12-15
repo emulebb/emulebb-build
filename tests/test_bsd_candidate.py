@@ -4,19 +4,20 @@ import pytest
 
 from emule_workspace import bsd_candidate
 from emule_workspace.bsd_candidate import (
-    _LANES, _UPGRADE_BASELINES, admit_native_bsd, stage_upgrade_baseline, verify_native_bsd,
+    _LANES, _UPGRADE_BASELINES, admit_native_bsd, native_bsd_deferred, native_bsd_release_lanes,
+    stage_upgrade_baseline, verify_native_bsd,
 )
 from emule_workspace.release_candidate import CandidateContext, SOURCE_NAMES, _record, _sha256
 
 
 @pytest.fixture
-def sealed_bsd(tmp_path):
+def sealed_bsd(tmp_path, request):
     context = CandidateContext(
-        "0.1.0", "stable", {name: "a" * 40 for name in SOURCE_NAMES},
+        getattr(request, "param", "0.1.1"), "stable", {name: "a" * 40 for name in SOURCE_NAMES},
         {"repository": "emulebb/emulebb-rust", "runId": "7", "runAttempt": "1", "workflowSha": "a" * 40},
     )
     packages = {}
-    for lane, (version, _, target, suffix) in _LANES.items():
+    for lane, (version, _, target, suffix) in native_bsd_release_lanes(context.version).items():
         family = lane.split("-", 1)[0]
         archive = tmp_path / f"{context.stem}-{lane}.{suffix}"
         archive.write_bytes(lane.encode())
@@ -38,6 +39,8 @@ def sealed_bsd(tmp_path):
     data = {"schema": "emulebb.rust.native-bsd-seal/1", "version": context.version, "source": context.source.copy(),
             "origin": "github-actions", "workflow": context.workflow, "baseCandidateManifestSha256": "c" * 64,
             "packages": packages}
+    if deferred := native_bsd_deferred(context.version):
+        data["deferred"] = deferred
     receipt.write_text(json.dumps(data), encoding="utf-8")
     return context, receipt, data
 
@@ -46,6 +49,31 @@ def test_stable_bsd_seal_must_match_all_seven_packages(sealed_bsd):
     context, receipt, data = sealed_bsd
     found, names = verify_native_bsd(receipt.parent, context, required=True)
     assert found == data and len(names) == 15
+
+
+@pytest.mark.parametrize("sealed_bsd", ["0.1.0"], indirect=True)
+def test_stable_010_seal_explicitly_defers_only_openbsd_arm64(sealed_bsd):
+    context, receipt, data = sealed_bsd
+    found, names = verify_native_bsd(receipt.parent, context, required=True)
+    assert found == data and len(names) == 13
+    assert set(found["packages"]) == set(_LANES) - {"openbsd-arm64"}
+    assert found["deferred"] == {"openbsd-arm64": "native-build-hosted-runtime-limit"}
+    assert not any("openbsd-arm64" in name for name in names)
+
+
+@pytest.mark.parametrize("sealed_bsd", ["0.1.0"], indirect=True)
+@pytest.mark.parametrize("fault", ["another-lane", "missing-deferral", "misstated-deferral"])
+def test_stable_010_rejects_other_omissions_or_incorrect_disclosure(sealed_bsd, fault):
+    context, receipt, data = sealed_bsd
+    if fault == "another-lane":
+        data["packages"].pop("openbsd-x64")
+    elif fault == "missing-deferral":
+        data.pop("deferred")
+    else:
+        data["deferred"]["openbsd-arm64"] = "unknown"
+    receipt.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(RuntimeError):
+        verify_native_bsd(receipt.parent, context, required=True)
 
 
 @pytest.mark.parametrize("fault", ["missing-lane", "source", "package", "upgrade", "openbsd-single-cpu"])
@@ -71,7 +99,18 @@ def test_stable_bsd_requires_all_same_run_downloads(sealed_bsd):
     downloads = receipt.parent / "incoming"
     downloads.mkdir()
     (downloads / "freebsd-arm64").mkdir()
-    with pytest.raises(RuntimeError, match="all seven"):
+    with pytest.raises(RuntimeError, match="exact native BSD artifact directories"):
+        admit_native_bsd(receipt.parent, downloads, context, "c" * 64)
+
+
+@pytest.mark.parametrize("sealed_bsd", ["0.1.0"], indirect=True)
+def test_stable_010_refuses_an_extra_openbsd_arm64_download(sealed_bsd):
+    context, receipt, _ = sealed_bsd
+    downloads = receipt.parent / "incoming"
+    downloads.mkdir()
+    for lane in _LANES:
+        (downloads / lane).mkdir()
+    with pytest.raises(RuntimeError, match="exact native BSD artifact directories"):
         admit_native_bsd(receipt.parent, downloads, context, "c" * 64)
 
 

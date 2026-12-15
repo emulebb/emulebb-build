@@ -6,6 +6,7 @@ import pytest
 import yaml
 
 from emule_workspace.release_candidate import _DISTRIBUTION_HARNESS
+from emule_workspace.bsd_candidate import native_bsd_release_lanes
 from emule_workspace.qnap_native import QDK_REVISION
 from emule_workspace.release_workflow_contract import (
     APK_PREFLIGHT_ARGUMENTS, APK_PREFLIGHT_CHECKOUTS, CHECKOUTS, RELEASE_PREFLIGHT_CHECKOUTS, RELEASE_PREFLIGHT_COMMAND,
@@ -30,6 +31,15 @@ def test_release_guest_setup_uses_only_the_signed_ubuntu_sources(workflow):
     for command in commands:
         assert "Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources" in command
         assert "Dir::Etc::sourceparts=-" in command
+
+
+def test_native_bsd_workflow_limits_openbsd_arm64_deferral_to_010():
+    workflow = Path(__file__).resolve().parents[1] / ".github/workflows/rust-bsd-stable-candidates.yml"
+    jobs = yaml.safe_load(workflow.read_bytes())["jobs"]
+    lanes = native_bsd_release_lanes("0.1.1")
+    assert {lane for lane in lanes if "if" in jobs[lane]} == {"openbsd-arm64"}
+    assert jobs["openbsd-arm64"]["if"] == "inputs.release_version != '0.1.0'"
+    assert set(lanes) - set(native_bsd_release_lanes("0.1.0")) == {"openbsd-arm64"}
 
 
 def test_openbsd_compiler_preparation_checks_the_pinned_builder_checkout():
