@@ -43,6 +43,17 @@ def test_openbsd_compiler_preparation_checks_the_pinned_builder_checkout():
     assert 'test "$(git rev-parse HEAD)" = "$BUILDER_SHA"' in preparation["run"].splitlines()
 
 
+def test_openbsd_full_arm64_guest_uses_the_hosted_budget_with_cleanup_time():
+    workflow = Path(__file__).resolve().parents[1] / ".github/workflows/rust-openbsd-install.yml"
+    job = yaml.safe_load(workflow.read_bytes())["jobs"]["install"]
+    guest = next(step["run"] for step in job["steps"] if step.get("id") == "guest")
+
+    assert "inputs.compile_probe && 75 || inputs.source_sha == '' && 40" in job["timeout-minutes"]
+    assert "inputs.architecture == 'arm64' && 360 || 140" in job["timeout-minutes"]
+    assert 'if [[ "$OPENBSD_ARCH" == arm64 ]]; then deadline=20700; fi' in guest
+    assert "deadline=3600" in guest
+
+
 def draft_release():
     jobs = {}
     for name, checkouts in CHECKOUTS.items():
@@ -502,12 +513,25 @@ def test_manual_loongarch_install_is_isolated_from_distribution_qualification():
     restore = next(step for step in steps if step.get("name") == "Restore verified LoongArch media and tools")
     assert restore["with"]["artifact-ids"] == "${{ needs.media.outputs.artifact_id }}"
     assert restore["with"]["digest-mismatch"] == "error"
+    tools = next(step for step in steps if step.get("name") == "Verify the installer runner uses the pinned QEMU tools")
+    checkouts = [step for step in steps if step.get("with", {}).get("repository") in
+                 {"emulebb/emulebb-rust", "emulebb/emulebb-tooling"}]
+    package = next(step for step in steps if step.get("name") == "Verify the portable package from this workflow attempt")
+    admission = next(step for step in steps if step.get("name") == "Admit the exact LoongArch package and prepare replay media")
     install = next(step for step in steps if step.get("name") == "Install Debian offline and boot the installed UEFI disk")
+    replay = next(step for step in steps if step.get("name") == "Replay the exact package from the newly installed disk")
+    assert len(checkouts) == 2
+    positions = [steps.index(step) for step in (restore, tools, *checkouts, package, admission, install, replay)]
+    assert positions == sorted(positions)
+    for step in [*checkouts, package, admission, replay]:
+        assert step["if"] == "inputs.source_sha != ''"
+    assert "if" not in install
     assert "--iso \"$iso\" \"$ISO_SHA256\"" in stage["run"]
     assert "--media-receipt \"$receipt\" \"$receipt_sha\"" in install["run"]
-    replay = next(step for step in steps if step.get("name") == "Replay the exact package from the newly installed disk")
-    assert replay["if"] == "inputs.source_sha != ''"
-    assert "--hosted-run" in replay["run"] and "--base-disk-sha256" in replay["run"]
+    assert "prepare-loongarch-runtime-fixture.py" in admission["run"] and "--hosted-run" in admission["run"]
+    assert "prepare-loongarch-replay-media.py" in admission["run"] and "--boot-proof" not in admission["run"]
+    assert "smoke-loongarch-guest.py" in replay["run"] and "--base-disk-sha256" in replay["run"]
+    assert "installed-proof.json" in replay["run"] and "--boot-proof-sha256" in replay["run"]
     assert steps[-1]["with"]["path"] == "${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/evidence/"
 
 

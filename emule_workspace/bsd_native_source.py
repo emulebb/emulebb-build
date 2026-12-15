@@ -241,7 +241,7 @@ def _openbsd_cargo_workers(group: int) -> list[str]:
     return workers
 
 
-def _run_openbsd_cargo(command: list[str], *, cwd: Path, timeout: int, stream, env: dict | None) -> None:
+def _run_openbsd_cargo(command: list[str], *, cwd: Path, timeout: int | None, stream, env: dict | None) -> None:
     with subprocess.Popen(command, cwd=cwd, env=env, stdout=stream, stderr=subprocess.STDOUT,
                           start_new_session=True) as cargo:
         try:
@@ -258,7 +258,7 @@ def _run_openbsd_cargo(command: list[str], *, cwd: Path, timeout: int, stream, e
             raise subprocess.CalledProcessError(result, command)
 
 
-def _run(command: list[str], *, cwd: Path, timeout: int, log: Path | None = None, env: dict | None = None,
+def _run(command: list[str], *, cwd: Path, timeout: int | None, log: Path | None = None, env: dict | None = None,
          openbsd_cargo: bool = False) -> None:
     """Keep raw command output private and identify a failed stage without dumping paths."""
     try:
@@ -715,11 +715,13 @@ def build_bsd_payload(
         )
         target_dir = stage / "target"
         cargo_log = stage / "cargo-build.log"
-        # The larger software-emulated ARM64 windows also reserve time for guest setup and package checks.
         if compile_probe:
             compile_timeout = 1_800
+        elif slug == "openbsd-arm64":
+            # The guest deadline covers the source build and native package checks.
+            compile_timeout = None
         else:
-            compile_timeout = 18_600 if slug in {"openbsd-arm64", "netbsd-arm64"} else 5_400
+            compile_timeout = 18_600 if slug == "netbsd-arm64" else 5_400
         progress("cargo")
         try:
             _run([str(native_tools["cargo"]), "build", "--offline", "--locked", "--release",
