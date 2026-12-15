@@ -3,6 +3,10 @@ name: NetBSD native Rust toolchain
 on:
   workflow_call:
     inputs:
+      scratch_only:
+        description: Exercise the ARM64 release-sized scratch disk without building or returning a package
+        type: boolean
+        default: false
       schema147_baseline:
         type: boolean
         default: false
@@ -53,6 +57,7 @@ jobs:
       RELEASE_CHANNEL: ${{ inputs.release_channel }}
       HARNESS_SHA: ${{ inputs.harness_sha }}
       NETBSD_ARCH: ${{ inputs.architecture }}
+      SCRATCH_ONLY: ${{ inputs.scratch_only }}
       SOURCE_SHA: ${{ inputs.source_sha }}
       RELEASE_VERSION: ${{ inputs.release_version }}
       EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
@@ -89,6 +94,12 @@ jobs:
             fi
           fi
           [[ "$HARNESS_SHA" =~ ^[0-9a-f]{40}$ ]]
+          if [[ "$SCRATCH_ONLY" == true ]]; then
+            test "$NETBSD_ARCH" = arm64
+            test "$GITHUB_WORKFLOW_REF" = "emulebb/emulebb-build/.github/workflows/rust-distribution-candidates.yml@$GITHUB_REF"
+            test "$BASELINE_BUILD" = false
+            test -z "$REQUESTED_BUILDER$SOURCE_SHA$RELEASE_VERSION$BASELINE_ID$BASELINE_SOURCE$BASELINE_VERSION"
+          fi
           if [[ "$BASELINE_BUILD" == true || -n "$BASELINE_ID" ]]; then
             test "$NETBSD_ARCH" = x64
             test -n "$SOURCE_SHA"
@@ -154,9 +165,12 @@ jobs:
             -o Dir::Etc::sourceparts=- -o APT::Update::Error-Mode=any update
           sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources \
             -o Dir::Etc::sourceparts=- install -y --no-install-recommends "${apt_args[@]}" qemu-utils acl
-          printf '%s\n' 'pycdlib==1.14.0 --hash=sha256:a905827335f0066af3fd416c5cf9b1f29dffaf4d0914b714555213d1809f38d4' > "$RUNNER_TEMP/netbsd-requirements.txt"
-          python -m pip install --require-hashes -r "$RUNNER_TEMP/netbsd-requirements.txt"
+          if [[ "$SCRATCH_ONLY" != true ]]; then
+            printf '%s\n' 'pycdlib==1.14.0 --hash=sha256:a905827335f0066af3fd416c5cf9b1f29dffaf4d0914b714555213d1809f38d4' > "$RUNNER_TEMP/netbsd-requirements.txt"
+            python -m pip install --require-hashes -r "$RUNNER_TEMP/netbsd-requirements.txt"
+          fi
           python -B -m emule_test_harness.bsd_install_media "netbsd-$NETBSD_ARCH-boot" --report "$root/media.json"
+          if [[ "$SCRATCH_ONLY" == true ]]; then exit 0; fi
           download() (
             base="$1" name="$2"
             partial=$(mktemp "$root/rust/$name.XXXXXX")
@@ -187,6 +201,7 @@ jobs:
             download https://static.rust-lang.org/dist rust-1.98.1-x86_64-unknown-netbsd.tar.xz
           fi
       - name: Stage the verified pkgsrc prerequisite closure
+        if: ${{ !inputs.scratch_only }}
         run: |
           set -euo pipefail
           root="$EMULEBB_WORKSPACE_OUTPUT_ROOT"
@@ -260,6 +275,26 @@ jobs:
             vars=/usr/share/AAVMF/AAVMF_VARS.fd
             firmware=(--firmware-code "$code" "$(hash "$code")" --firmware-vars "$vars" "$(hash "$vars")")
           fi
+          deadline=850
+          run_native() {
+            local mode="$1"
+            shift
+            python -B -m emule_test_harness.netbsd_guest_boot --architecture "$NETBSD_ARCH" --accelerator "$mode" \
+              --qemu "$qemu" "$(hash "$qemu")" --qemu-img "$image" "$(hash "$image")" "${firmware[@]}" \
+              --media "$root/media.json" "$(hash "$root/media.json")" --report-dir "$root/native" \
+              --deadline-seconds "$deadline" "$@"
+          }
+          if [[ "$SCRATCH_ONLY" == true ]]; then
+            printf '%s\n' 'NetBSD scratch-only probe accelerator: tcg'
+            run_native tcg --probe-build-scratch-only
+            jq -e '
+              .status == "passed" and .architecture == "arm64" and .accelerator == "tcg" and
+              .nativeDiskRoot == true and .scratch.capacityBytes == 34359738368 and
+              .scratch.filesystem == "ffs" and .scratch.unmounted == true and
+              .publicationEligible == false and ((has("nativeRust") or has("nativePackage")) | not)
+            ' "$root/native/validation.json" >/dev/null
+            exit 0
+          fi
           if test -c /dev/kvm && sudo setfacl -m "u:$(id -un):rw" /dev/kvm && test -r /dev/kvm && test -w /dev/kvm; then
             if [[ "$NETBSD_ARCH" != arm64 ]]; then
               accelerator=kvm
@@ -271,7 +306,6 @@ jobs:
           fi
           printf 'NetBSD guest accelerator: %s\n' "$accelerator"
           source_inputs=()
-          deadline=850
           if [[ -n "$SOURCE_SHA" ]]; then
             source_inputs+=(--builder "$root/builder.tar" "$(hash "$root/builder.tar")")
             source_inputs+=(--source-bundle "$root/source/source-bundle.tar.gz" "$(hash "$root/source/source-bundle.tar.gz")")
@@ -282,14 +316,9 @@ jobs:
             deadline=6000
             if [[ "$NETBSD_ARCH" == arm64 ]]; then deadline=20100; fi
           fi
-          run_native() {
-            python -B -m emule_test_harness.netbsd_guest_boot --architecture "$NETBSD_ARCH" --accelerator "$1" \
-              --qemu "$qemu" "$(hash "$qemu")" --qemu-img "$image" "$(hash "$image")" "${firmware[@]}" \
-              --media "$root/media.json" "$(hash "$root/media.json")" --report-dir "$root/native" \
-              --deadline-seconds "$deadline" --rust-input-dir "$root/rust" \
-              --pkgsrc "$root/pkgsrc/toolchain.json" "$(hash "$root/pkgsrc/toolchain.json")" "${source_inputs[@]}"
-          }
-          if run_native "$accelerator"; then
+          toolchain_inputs=(--rust-input-dir "$root/rust" \
+            --pkgsrc "$root/pkgsrc/toolchain.json" "$(hash "$root/pkgsrc/toolchain.json")" "${source_inputs[@]}")
+          if run_native "$accelerator" "${toolchain_inputs[@]}"; then
             exit 0
           fi
           # The harness writes a failure receipt only after shutdown, scratch cleanup and lease release.
@@ -301,7 +330,7 @@ jobs:
           fi
           mv -- "$root/native" "$root/native-kvm"
           printf 'kvm_no_serial=true\n' >> "$GITHUB_OUTPUT"
-          run_native tcg
+          run_native tcg "${toolchain_inputs[@]}"
       - name: Retain the KVM boot failure before the software-emulated retry
         if: ${{ !cancelled() && steps.native-guest.outputs.kvm_no_serial == 'true' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
@@ -310,7 +339,16 @@ jobs:
           path: ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/native-kvm/failure.json
           if-no-files-found: error
           retention-days: 7
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      - name: Retain the release-sized scratch-only validation
+        if: ${{ inputs.scratch_only }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: netbsd-arm64-build-scratch-${{ github.run_attempt }}
+          path: ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/native/validation.json
+          if-no-files-found: error
+          retention-days: 7
+      - if: ${{ !inputs.scratch_only }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: netbsd-${{ inputs.architecture }}-native-toolchain-${{ github.run_attempt }}
           path: ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/native/validation.json

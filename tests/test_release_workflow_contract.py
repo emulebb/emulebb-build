@@ -65,6 +65,54 @@ def test_netbsd_full_arm64_guest_leaves_twenty_minutes_for_host_staging_and_read
     assert "deadline=6000" in guest
 
 
+def test_netbsd_release_sized_scratch_probe_is_only_available_on_nondefault_diagnostics():
+    root = Path(__file__).resolve().parents[1] / ".github/workflows"
+    dispatch = yaml.safe_load((root / "rust-distribution-candidates.yml").read_bytes())
+    choices = dispatch[True]["workflow_dispatch"]["inputs"]["freebsd_diagnostic_architecture"]["options"]
+    assert "netbsd-arm64-scratch" in choices
+    caller = dispatch["jobs"]["netbsd-toolchain"]
+    assert "github.ref != 'refs/heads/main'" in caller["if"]
+    assert "github.ref_name != github.event.repository.default_branch" in caller["if"]
+    assert caller["with"]["scratch_only"] == "${{ inputs.freebsd_diagnostic_architecture == 'netbsd-arm64-scratch' }}"
+    assert "startsWith(inputs.freebsd_diagnostic_architecture, 'netbsd-arm64')" in caller["with"]["architecture"]
+    assert "inputs.release_version != 'unused'" in caller["with"]["release_version"]
+    assert caller["with"]["source_sha"] == "${{ inputs.freebsd_arm64_source_sha }}"
+
+    callee = yaml.safe_load((root / "rust-netbsd-toolchain.yml").read_bytes())
+    assert callee[True]["workflow_call"]["inputs"]["scratch_only"]["default"] is False
+    native = callee["jobs"]["native"]
+    assert native["runs-on"] == "${{ inputs.architecture == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}"
+    assert native["env"]["SCRATCH_ONLY"] == "${{ inputs.scratch_only }}"
+    steps = native["steps"]
+    guard = steps[0]["run"]
+    assert 'test "$NETBSD_ARCH" = arm64' in guard
+    assert 'test "$BASELINE_BUILD" = false' in guard
+    assert 'test -z "$REQUESTED_BUILDER$SOURCE_SHA$RELEASE_VERSION$BASELINE_ID$BASELINE_SOURCE$BASELINE_VERSION"' in guard
+    assert 'test "$GITHUB_WORKFLOW_REF" = "emulebb/emulebb-build/.github/workflows/rust-distribution-candidates.yml@$GITHUB_REF"' in guard
+    media = next(step["run"] for step in steps if "emule_test_harness.bsd_install_media" in step.get("run", ""))
+    assert media.index("emule_test_harness.bsd_install_media") < media.index('if [[ "$SCRATCH_ONLY" == true ]]')
+    assert media.index('if [[ "$SCRATCH_ONLY" == true ]]') < media.index("download()")
+    pkgsrc = next(step for step in steps if step.get("name") == "Stage the verified pkgsrc prerequisite closure")
+    assert pkgsrc["if"] == "${{ !inputs.scratch_only }}"
+    guest = next(step["run"] for step in steps if step.get("id") == "native-guest")
+    scratch = guest.split('if [[ "$SCRATCH_ONLY" == true ]]; then\n', 1)[1].split("\nfi\n", 1)[0]
+    assert "run_native tcg --probe-build-scratch-only" in scratch
+    assert "deadline=850" in guest
+    assert "34359738368" in scratch and '.scratch.unmounted == true' in scratch
+    assert '.publicationEligible == false' in scratch
+    assert 'has("nativeRust") or has("nativePackage")' in scratch
+    assert "--rust-input-dir" not in scratch
+    assert "exit 0" in scratch
+    proof = next(step for step in steps if step.get("name") == "Retain the release-sized scratch-only validation")
+    assert proof["if"] == "${{ inputs.scratch_only }}"
+    assert proof["with"]["name"] == "netbsd-arm64-build-scratch-${{ github.run_attempt }}"
+    assert proof["with"]["path"].endswith("/native/validation.json")
+    native_artifact = next(step for step in steps if step.get("id") == "native-artifact")
+    assert native_artifact["if"] == "inputs.source_sha != ''"
+    failure = next(step for step in steps if step.get("name") == "Retain bounded guest failure stages")
+    assert failure["with"]["path"].endswith("/native/failure.json")
+
+
 def draft_release():
     jobs = {}
     for name, checkouts in CHECKOUTS.items():
