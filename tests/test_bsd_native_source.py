@@ -336,6 +336,83 @@ def test_openbsd_cargo_snapshot_reports_only_compiler_workers_in_the_selected_gr
     ]
 
 
+def test_openbsd_cargo_live_cpu_snapshot_requires_owned_group_and_valid_workers(monkeypatch):
+    started = "Tue Dec 15 10:17:23 2026"
+    leader = f"91 91 {started} 0:00.01 cargo\n"
+    first = f"91 92 {started} 133:11.54 rustc\n"
+    unrelated = f"90 93 {started} 0:50.00 rustc\n"
+    linker = f"91 94 {started} 0:02.30 ld.lld\n"
+    snapshot = leader + first + unrelated + linker
+
+    def check_output(args, **kwargs):
+        assert args[-2:] == ["-o", "ucomm="]
+        assert "command=" not in args and kwargs["timeout"] == 10
+        return snapshot
+
+    monkeypatch.setattr(source.subprocess, "check_output", check_output)
+    assert source._openbsd_rustc_cpu_times(91) == {("92", started): 799154}
+    snapshot = leader + unrelated + linker
+    assert source._openbsd_rustc_cpu_times(91) == {}
+    snapshot = first
+    assert source._openbsd_rustc_cpu_times(91) is None
+    snapshot = leader + f"91 92 {started} 0:99.50 rustc\n"
+    assert source._openbsd_rustc_cpu_times(91) is None
+    snapshot = leader + "".join(f"91 {pid} {started} 0:00.01 rustc\n" for pid in range(92, 109))
+    assert source._openbsd_rustc_cpu_times(91) is None
+
+
+def test_openbsd_cargo_live_cpu_snapshot_suppresses_failed_process_probe(monkeypatch):
+    def check_output(*args, **kwargs):
+        raise subprocess.TimeoutExpired("ps", 10)
+
+    monkeypatch.setattr(source.subprocess, "check_output", check_output)
+    assert source._openbsd_rustc_cpu_times(91) is None
+
+
+def test_openbsd_cargo_live_activity_only_counts_complete_private_artifact_events(tmp_path, monkeypatch):
+    log = tmp_path / "cargo.log"
+    assert source._openbsd_cargo_log_activity(log) is None
+    log.write_bytes(b'{"reason":"compiler-artifact","path":"/private/target"}\n'
+                    b'{"reason":"compiler-artifact","incomplete"')
+    monkeypatch.setattr(source.time, "time", lambda: log.stat().st_mtime + 123456)
+    assert source._openbsd_cargo_log_activity(log) == (1, 99999)
+
+
+def test_openbsd_cargo_live_sample_counts_only_observed_cpu_advances(monkeypatch, capsys, tmp_path):
+    old_worker = ("92", "old")
+    unchanged_worker = ("93", "old")
+    new_worker = ("92", "new")
+    samples = iter((
+        {old_worker: 100, unchanged_worker: 80},
+        {old_worker: 120, unchanged_worker: 80},
+        {new_worker: 900},
+        None,
+        {new_worker: 901},
+        {new_worker: 902},
+        {new_worker: 903},
+    ))
+    activity = iter(((23, 300), (24, 101), None, (25, 301)))
+    monkeypatch.setattr(source, "_openbsd_rustc_cpu_times", lambda group: next(samples))
+    monkeypatch.setattr(source, "_openbsd_cargo_log_activity", lambda path: next(activity))
+
+    class SamplerStop:
+        intervals = iter((False, False, False, False, False, False, True))
+
+        def wait(self, seconds):
+            assert seconds == 300
+            return next(self.intervals)
+
+        def is_set(self):
+            return False
+
+    source._sample_openbsd_cargo(91, tmp_path / "private.log", SamplerStop())
+    assert capsys.readouterr().out == (
+        "EMULEBB_BSD_CARGO_SAMPLE 23 300 2 1\n"
+        "EMULEBB_BSD_CARGO_SAMPLE 24 101 1 0\n"
+        "EMULEBB_BSD_CARGO_SAMPLE 25 301 1 1\n"
+    )
+
+
 def test_openbsd_cargo_timeout_observes_workers_before_group_cleanup(tmp_path, monkeypatch, capsys):
     actions = []
 
@@ -362,6 +439,7 @@ def test_openbsd_cargo_timeout_observes_workers_before_group_cleanup(tmp_path, m
 
     monkeypatch.setattr(source.subprocess, "Popen", launch)
     monkeypatch.setattr(source, "_openbsd_cargo_workers", snapshot)
+    monkeypatch.setattr(source, "Thread", lambda **kwargs: pytest.fail("short probe must keep its original wait"))
     monkeypatch.setattr(source.signal, "SIGKILL", 9, raising=False)
     monkeypatch.setattr(source.os, "killpg", lambda pid, sig: actions.append(("kill", pid, sig)), raising=False)
     with pytest.raises(RuntimeError) as failure:
@@ -378,7 +456,10 @@ def test_openbsd_cargo_without_inner_timeout_keeps_logging_and_exit_status(tmp_p
 
     context = MagicMock()
     cargo = context.__enter__.return_value
+    cargo.pid = 91
     cargo.wait.return_value = return_code
+    sampler = MagicMock()
+    launcher = MagicMock(return_value=sampler)
 
     def launch(command, **options):
         assert command == ["cargo"]
@@ -388,6 +469,7 @@ def test_openbsd_cargo_without_inner_timeout_keeps_logging_and_exit_status(tmp_p
         return context
 
     monkeypatch.setattr(source.subprocess, "Popen", launch)
+    monkeypatch.setattr(source, "Thread", launcher)
     log = tmp_path / "cargo.log"
     if return_code == 0:
         source._run(["cargo"], cwd=tmp_path, log=log, timeout=None, openbsd_cargo=True)
@@ -397,6 +479,11 @@ def test_openbsd_cargo_without_inner_timeout_keeps_logging_and_exit_status(tmp_p
         assert isinstance(failure.value.__cause__, subprocess.CalledProcessError)
         assert failure.value.__cause__.returncode == return_code
     cargo.wait.assert_called_once_with(timeout=None)
+    launch_options = launcher.call_args.kwargs
+    assert launch_options["daemon"] is True and launch_options["target"] is source._sample_openbsd_cargo
+    assert launch_options["args"][:2] == (91, log) and launch_options["args"][2].is_set()
+    sampler.start.assert_called_once_with()
+    sampler.join.assert_not_called()
     assert log.read_bytes() == b"private Cargo output"
 
 

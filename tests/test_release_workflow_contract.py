@@ -75,6 +75,33 @@ def test_netbsd_full_arm64_guest_leaves_twenty_minutes_for_host_staging_and_read
     assert "deadline=6000" in guest
 
 
+def test_bsd_source_admission_is_a_read_only_dependency_for_source_diagnostics():
+    root = Path(__file__).resolve().parents[1] / ".github/workflows"
+    jobs = yaml.safe_load((root / "rust-distribution-candidates.yml").read_bytes())["jobs"]
+    check = jobs["bsd-source-admission"]
+    assert check["permissions"] == {"contents": "read"}
+    assert "github.ref_name != github.event.repository.default_branch" in check["if"]
+    assert "inputs.freebsd_arm64_source_sha != ''" in check["if"]
+    assert "inputs.freebsd_diagnostic_architecture != 'netbsd-arm64-scratch'" in check["if"]
+    step, = check["steps"]
+    assert "uses" not in step
+    assert step["env"]["SOURCE_SHA"] == "${{ inputs.freebsd_arm64_source_sha }}"
+    run = step["run"]
+    assert run.count("gh api --method GET") == 2
+    assert '"$repository/git/ref/heads/$branch"' in run
+    assert '"$repository/compare/$SOURCE_SHA...$tip?per_page=1"' in run
+    assert ".behind_by == 0" in run and ".merge_base_commit.sha == $source" in run
+    assert {name for name, job in jobs.items() if job.get("needs") == "bsd-source-admission"} == {
+        "openbsd-install", "netbsd-toolchain",
+    }
+    for name in ("openbsd-install", "netbsd-toolchain"):
+        condition = jobs[name]["if"]
+        assert condition.startswith("!cancelled()")
+        assert "github.ref_name != github.event.repository.default_branch" in condition
+        assert "inputs.freebsd_arm64_source_sha == '' || needs.bsd-source-admission.result == 'success'" in condition
+    assert "inputs.freebsd_diagnostic_architecture == 'netbsd-arm64-scratch' ||" in jobs["netbsd-toolchain"]["if"]
+
+
 def test_netbsd_release_sized_scratch_probe_is_only_available_on_nondefault_diagnostics():
     root = Path(__file__).resolve().parents[1] / ".github/workflows"
     dispatch = yaml.safe_load((root / "rust-distribution-candidates.yml").read_bytes())
