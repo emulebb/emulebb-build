@@ -684,7 +684,8 @@ def test_new_failure_diagnostics_are_closed_and_never_publish_raw_values(tmp_pat
     ("initial-wait-running", {
         "networkWait": {"state": "waiting"},
         "startupRoutes": {"frameworkDefault": "present", "kernelIpv6MainDefault": "unavailable",
-                          "uidIpv4RouteSources": "different"},
+                          "uidIpv4RouteSources": "one-reported",
+                          "uidIpv4RouteQueries": ["query-failed", "source-present"]},
     }),
     ("file-link-webui-confirmation", {"fileLinkBrowser": {"phase": "confirm"}}),
     ("wait-stopped", {}),
@@ -697,7 +698,8 @@ def test_startup_and_browser_failure_evidence_is_stage_bound(tmp_path, stage, fi
         "schema": "emulebb.android.apk-lifecycle/1", "failure": {
             "stage": stage, "code": "test", "networkWait": {"state": "waiting"},
             "startupRoutes": {"frameworkDefault": "present", "kernelIpv4MainDefault": "synthetic-private",
-                              "kernelIpv6MainDefault": "unavailable", "uidIpv4RouteSources": "different",
+                              "kernelIpv6MainDefault": "unavailable", "uidIpv4RouteSources": "one-reported",
+                              "uidIpv4RouteQueries": ["query-failed", "source-present"],
                               "raw": "synthetic-private"},
             "fileLinkBrowser": {"phase": "confirm", "raw": "synthetic-private"},
         },
@@ -707,6 +709,26 @@ def test_startup_and_browser_failure_evidence_is_stage_bound(tmp_path, stage, fi
     failure = result["apkProgress"]["failure"]
     for key in ("startupRoutes", "fileLinkBrowser"):
         assert failure.get(key) == fields.get(key)
+    assert "synthetic-private" not in json.dumps(result)
+
+
+@pytest.mark.parametrize("queries", [
+    None, ["source-absent"], ["query-failed", "source-absent", "source-present"],
+    ["query-failed", "synthetic-private"], ["source-absent", {"command": "synthetic-private"}],
+])
+def test_android_startup_uid_query_sanitizer_rejects_unexpected_shapes_and_values(tmp_path, queries):
+    guest = tmp_path / "guest"
+    guest.mkdir()
+    (guest / "report.json").write_text(json.dumps({"schema": "emulebb.android.emulator-boot/1", "phase": "apk-lifecycle"}))
+    (guest / "apk-lifecycle.json").write_text(json.dumps({
+        "schema": "emulebb.android.apk-lifecycle/1", "failure": {
+            "stage": "initial-wait-running", "code": "test", "networkWait": {"state": "waiting"},
+            "startupRoutes": {"uidIpv4RouteQueries": queries, "uidIpv4RouteSources": "neither-reported"},
+        },
+    }))
+    result = subject._guest_failure_details(tmp_path, apk_case_names=frozenset({"install"}),
+        apk_failure_stages=frozenset({"initial-wait-running"}), apk_failure_codes=frozenset({"test"}))
+    assert result["apkProgress"]["failure"]["startupRoutes"] == {"uidIpv4RouteSources": "neither-reported"}
     assert "synthetic-private" not in json.dumps(result)
 
 

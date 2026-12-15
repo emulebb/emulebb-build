@@ -156,7 +156,8 @@ jobs:
             [[ "$size" =~ ^[1-9][0-9]{0,8}$ && "$digest" =~ ^[a-f0-9]{64}$ ]]
             file="$root/dports/All/$package-$version.pkg"
             curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
-              --retry 2 --max-time 180 --max-filesize "$size" --output "$file" "$origin"
+              --connect-timeout 20 --speed-limit 1 --speed-time 90 --retry 2 --retry-connrefused \
+              --max-filesize "$size" --output "$file" "$origin"
             test "$(stat -c %s "$file")" = "$size"
             printf '%s  %s\n' "$digest" "$file" | sha256sum -c -
           done < "$root/dports/files.tsv"
