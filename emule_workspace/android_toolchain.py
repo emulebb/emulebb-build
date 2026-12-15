@@ -793,6 +793,11 @@ def _guest_failure_details(directory: Path, *, apk_case_names: frozenset[str] = 
                     if (isinstance(uid_route_sources, str)
                             and uid_route_sources in {"same", "different", "one-reported", "neither-reported"}):
                         safe_routes["uidIpv4RouteSources"] = uid_route_sources
+                    uid_queries = routes.get("uidIpv4RouteQueries")
+                    if (isinstance(uid_queries, list) and len(uid_queries) == 2 and all(
+                            isinstance(outcome, str) and outcome in {"query-failed", "source-absent", "source-present"}
+                            for outcome in uid_queries)):
+                        safe_routes["uidIpv4RouteQueries"] = uid_queries
                     if safe_routes:
                         safe_failure["startupRoutes"] = safe_routes
                 browser = failure.get("fileLinkBrowser")
