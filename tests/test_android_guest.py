@@ -509,6 +509,33 @@ def test_upgrade_install_failure_projects_its_closed_adb_reason(tmp_path):
     }
 
 
+@pytest.mark.parametrize("operation", [
+    "shell-wm-size", "shell-ui-snapshot-cleanup", "shell-uiautomator-dump",
+    "device-command", "shell-uiautomator-dump /synthetic-private",
+])
+def test_file_link_stop_evidence_keeps_only_closed_adb_operations(tmp_path, operation):
+    guest = tmp_path / "guest"
+    guest.mkdir()
+    (guest / "report.json").write_text(json.dumps({
+        "schema": "emulebb.android.emulator-boot/1", "phase": "apk-lifecycle",
+    }))
+    (guest / "apk-lifecycle.json").write_text(json.dumps({
+        "schema": "emulebb.android.apk-lifecycle/1",
+        "failure": {
+            "stage": "file-link-stop-observe", "code": "adb-command-failed",
+            "adb": {"operation": operation, "reason": "unclassified-command-failure",
+                    "exitCategory": "nonzero", "stderr": "synthetic-private"},
+        },
+    }))
+    result = subject._guest_failure_details(tmp_path, apk_case_names=frozenset({"graceful-stop"}),
+        apk_failure_stages=frozenset({"file-link-stop-observe"}), apk_failure_codes=frozenset({"adb-command-failed"}))
+    expected = {"reason": "unclassified-command-failure", "exitCategory": "nonzero"}
+    if "synthetic-private" not in operation:
+        expected["operation"] = operation
+    assert result["apkProgress"]["failure"]["adb"] == expected
+    assert "synthetic-private" not in json.dumps(result)
+
+
 @pytest.mark.parametrize("fault", [None, "stage", "code", "phase", "control-bool", "control-name"])
 def test_apk_failure_substage_and_ui_facts_are_enum_and_bool_only(tmp_path, fault):
     (tmp_path / "guest").mkdir()

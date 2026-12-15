@@ -116,7 +116,11 @@ TRANSFER_FAILURE_PHASES = frozenset({
     "server-inventory", "allocate-owned-loopback-endpoint", "server-create", "created-configuration-admission",
     "directed-connect", "connect-acknowledgement", "ready", "owned-server-disable-precondition", "owned-server-disable",
     "owned-disabled-row-verification", "preexisting-server-configuration-preservation")})
-ADB_OPERATIONS = frozenset({"shell-mkdir", "shell-chmod", "shell-sha256", "shell-cat", "shell-script", "shell-input", "shell-dumpsys", "binary-read", "push", "forward", "install", "device-command"})
+ADB_OPERATIONS = frozenset({
+    "shell-mkdir", "shell-chmod", "shell-sha256", "shell-cat", "shell-script", "shell-input", "shell-dumpsys",
+    "shell-wm-size", "shell-ui-snapshot-cleanup", "shell-uiautomator-dump", "binary-read", "push", "forward",
+    "install", "device-command",
+})
 ADB_REASONS = frozenset({
     "unclassified-command-failure", "output-bound-exceeded", "command-timeout", "permission-denied",
     "operation-not-permitted", "missing-file", "already-exists", "no-space", "connection-reset",
