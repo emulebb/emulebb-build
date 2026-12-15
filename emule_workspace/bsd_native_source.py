@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tarfile
 from tempfile import TemporaryDirectory
+from threading import Event, Thread
 import time
 import tomllib
 
@@ -241,9 +242,78 @@ def _openbsd_cargo_workers(group: int) -> list[str]:
     return workers
 
 
+def _openbsd_rustc_cpu_times(group: int) -> dict[tuple[str, str], int] | None:
+    """Observe cumulative centiseconds for identified rustc workers in the owned group."""
+    try:
+        snapshot = subprocess.check_output(
+            ["/bin/ps", "-ax", "-o", "pgid=", "-o", "pid=", "-o", "lstart=", "-o", "time=", "-o", "ucomm="],
+            text=True, errors="replace", stderr=subprocess.DEVNULL, timeout=10,
+            env={**os.environ, "LC_ALL": "C"},
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    owned = False
+    workers = {}
+    for line in snapshot.splitlines():
+        fields = line.split()
+        if len(fields) < 2 or fields[0] != str(group):
+            continue
+        pid = fields[1]
+        owned |= pid == str(group)
+        if fields[-1] != "rustc":
+            continue
+        if len(fields) != 9 or re.fullmatch(r"[1-9][0-9]{0,9}", pid) is None:
+            return None
+        cpu = re.fullmatch(r"([0-9]{1,10}):([0-5][0-9])[.]([0-9]{2})", fields[-2])
+        identity = (pid, " ".join(fields[2:7]))
+        if cpu is None or identity in workers or len(workers) == 16:
+            return None
+        minutes, seconds, centiseconds = map(int, cpu.groups())
+        workers[identity] = (minutes * 60 + seconds) * 100 + centiseconds
+    return workers if owned else None
+
+
+def _openbsd_cargo_log_activity(log: Path) -> tuple[int, int] | None:
+    """Count complete Cargo artifact events from a bounded private log snapshot."""
+    try:
+        with log.open("rb") as stream:
+            status = os.fstat(stream.fileno())
+            if status.st_size > 16 * 1024**2:
+                return None
+            data = stream.read(status.st_size)
+    except OSError:
+        return None
+    if len(data) != status.st_size:
+        return None
+    last_line = data.rfind(b"\n") + 1
+    pattern = re.compile(rb'^\{"reason":"compiler-artifact",', re.M)
+    completed = sum(1 for _ in pattern.finditer(data, 0, last_line))
+    return min(99999, completed), min(99999, max(0, int(time.time() - status.st_mtime)))
+
+
+def _sample_openbsd_cargo(group: int, log: Path, done: Event) -> None:
+    """Emit closed progress records while the unbounded guest Cargo build runs."""
+    previous = _openbsd_rustc_cpu_times(group)
+    while not done.wait(300):
+        current = _openbsd_rustc_cpu_times(group)
+        if previous is not None and current is not None:
+            activity = _openbsd_cargo_log_activity(log)
+            if activity is not None and not done.is_set():
+                artifacts, idle = activity
+                advancing = sum(cpu > previous[worker] for worker, cpu in current.items() if worker in previous)
+                with suppress(OSError):
+                    print(f"EMULEBB_BSD_CARGO_SAMPLE {artifacts} {idle} {len(current)} {advancing}", flush=True)
+        previous = current
+
+
 def _run_openbsd_cargo(command: list[str], *, cwd: Path, timeout: int | None, stream, env: dict | None) -> None:
     with subprocess.Popen(command, cwd=cwd, env=env, stdout=stream, stderr=subprocess.STDOUT,
                           start_new_session=True) as cargo:
+        done = Event()
+        if timeout is None:
+            # Do not delay a finished Cargo process to collect or join diagnostics.
+            with suppress(RuntimeError):
+                Thread(target=_sample_openbsd_cargo, args=(cargo.pid, Path(stream.name), done), daemon=True).start()
         try:
             result = cargo.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
@@ -254,6 +324,8 @@ def _run_openbsd_cargo(command: list[str], *, cwd: Path, timeout: int | None, st
                 with suppress(ProcessLookupError):
                     os.killpg(cargo.pid, signal.SIGKILL)
             raise
+        finally:
+            done.set()
         if result:
             raise subprocess.CalledProcessError(result, command)
 
