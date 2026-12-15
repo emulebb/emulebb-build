@@ -184,7 +184,7 @@ def test_vendored_crate_requires_locked_checksum(tmp_path, material_repositories
 
 
 @pytest.mark.parametrize(("slug", "cargo_timeout"), [
-    ("openbsd-arm64", None), ("openbsd-x64", 5_400), ("netbsd-arm64", 18_600),
+    ("openbsd-arm64", None), ("openbsd-x64", 5_400), ("netbsd-arm64", None), ("netbsd-x64", 5_400),
 ])
 def test_frozen_source_emits_existing_native_receipt(tmp_path, source_bundle, monkeypatch, slug, cargo_timeout):
     archive = source_bundle / "source-bundle.tar.gz"

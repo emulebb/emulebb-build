@@ -8,7 +8,7 @@ on:
         options: [none, ibm-z, loongarch64]
         default: none
       release_version:
-        description: Exact release version for package diagnostics and qualification, unused by readiness and the LoongArch install
+        description: Exact release version for package diagnostics. Use unused for the NetBSD scratch-only probe.
         required: true
         type: string
       nas_image:
@@ -44,7 +44,7 @@ on:
       freebsd_diagnostic_architecture:
         description: Native BSD package, compiler and upgrade diagnostics
         type: choice
-        options: [arm64, x64, x64-upgrade, x64-upgrade-rebuild, netbsd-x64, netbsd-arm64, dragonfly-x64,
+        options: [arm64, x64, x64-upgrade, x64-upgrade-rebuild, netbsd-x64, netbsd-arm64, netbsd-arm64-scratch, dragonfly-x64,
           bsd-openbsd-upgrade, bsd-netbsd-upgrade, bsd-dragonfly-upgrade, bsd-dragonfly-baseline]
         default: arm64
       openbsd_harness_sha:
@@ -123,9 +123,12 @@ jobs:
     uses: ./.github/workflows/rust-netbsd-toolchain.yml
     with:
       harness_sha: ${{ inputs.freebsd_arm64_harness_sha }}
-      architecture: ${{ inputs.freebsd_diagnostic_architecture == 'netbsd-arm64' && 'arm64' || 'x64' }}
+      architecture: ${{ startsWith(inputs.freebsd_diagnostic_architecture, 'netbsd-arm64') && 'arm64' || 'x64' }}
+      scratch_only: ${{ inputs.freebsd_diagnostic_architecture == 'netbsd-arm64-scratch' }}
       source_sha: ${{ inputs.freebsd_arm64_source_sha }}
-      release_version: ${{ inputs.release_version }}
+      release_version: >-
+        ${{ (inputs.freebsd_diagnostic_architecture != 'netbsd-arm64-scratch' || inputs.release_version != 'unused')
+            && inputs.release_version || '' }}
 
   dragonfly-toolchain:
     if: github.ref_type == 'branch' && github.ref != 'refs/heads/main' &&
