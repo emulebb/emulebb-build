@@ -183,14 +183,17 @@ def test_vendored_crate_requires_locked_checksum(tmp_path, material_repositories
         source._vendor_lockfiles(repo, vendor)
 
 
-def test_frozen_source_emits_existing_native_receipt(tmp_path, source_bundle, monkeypatch):
+@pytest.mark.parametrize(("slug", "cargo_timeout"), [
+    ("openbsd-arm64", None), ("openbsd-x64", 5_400), ("netbsd-arm64", 18_600),
+])
+def test_frozen_source_emits_existing_native_receipt(tmp_path, source_bundle, monkeypatch, slug, cargo_timeout):
     archive = source_bundle / "source-bundle.tar.gz"
     manifest = source_bundle / "source-bundle.json"
     bundle = source._read(manifest)
     assert bundle["bundle"]["sha256"] == source.release._sha256(archive)
     assert len({item["commit"] for item in bundle["source"].values()}) == 5
     toolchain = tmp_path / "toolchain.json"
-    target = "aarch64-unknown-netbsd"
+    os_version, target, machine, _ = source.PORTS[slug]
     tools = {name: tmp_path / name for name in source.TOOLS}
     for name, path in tools.items():
         path.write_bytes(name.encode("ascii"))
@@ -204,10 +207,12 @@ def test_frozen_source_emits_existing_native_receipt(tmp_path, source_bundle, mo
         if Path(command[0]).name == "cargo":
             return f"cargo 1.98.1 (1234abcd 2026-01-01)\nrelease: 1.98.1\nhost: {target}\n"
         assert command[1:] == ["--version"]
-        return f"emulebb-rust 0.1.0 (stable; arm64; {release_sha})\n"
+        return f"emulebb-rust 0.1.0 (stable; {slug.rsplit('-', 1)[1]}; {release_sha})\n"
 
-    def build(command, *, env, cwd, **_kwargs):
+    def build(command, *, env, cwd, timeout, openbsd_cargo, **_kwargs):
         assert command[1:6] == ["build", "--offline", "--locked", "--release", "--target"]
+        assert timeout == cargo_timeout
+        assert openbsd_cargo == (slug == "openbsd-arm64")
         cargo_config = Path(env["CARGO_HOME"]) / "config.toml"
         assert 'replace-with = "vendored-sources"' in cargo_config.read_text(encoding="utf-8")
         assert env["EMULEBB_SOURCE_REVISION"] == release_sha
@@ -216,10 +221,10 @@ def test_frozen_source_emits_existing_native_receipt(tmp_path, source_bundle, mo
         target_directory = Path(command[command.index("--target-dir") + 1])
         _write(target_directory, f"{target}/release/emulebb-rust", "synthetic native ELF fixture")
 
-    monkeypatch.setattr(source, "_check_native_host", lambda slug: ("11.1", target, 183))
+    monkeypatch.setattr(source, "_check_native_host", lambda _slug: (os_version, target, machine))
     monkeypatch.setattr(source.subprocess, "check_output", output)
     def admit(digest):
-        return source.admit_bsd_toolchain(slug="netbsd-arm64", rust_version="1.98.1", tools=tools,
+        return source.admit_bsd_toolchain(slug=slug, rust_version="1.98.1", tools=tools,
                                           materials=[(compiler_archive, "sha256", digest)],
                                           output_root=tmp_path, destination=toolchain)
 
@@ -227,21 +232,22 @@ def test_frozen_source_emits_existing_native_receipt(tmp_path, source_bundle, mo
         admit("e" * 64)
     assert not toolchain.exists()
     assert admit(source.release._sha256(compiler_archive)) == toolchain
-    assert source._read(toolchain)["osVersion"] == "11.1"
+    assert source._read(toolchain)["osVersion"] == os_version
     monkeypatch.setattr(source, "_run", build)
     monkeypatch.setattr(source.bsd, "audit_elf", lambda *_args, **_kwargs: ["libc.so.1"])
+    monkeypatch.setattr(source, "openbsd_libraries", lambda *_args: ["libc.so.1"])
     scratch = tmp_path / "scratch"
     scratch.mkdir()
     result = source.build_bsd_payload(
         archive=archive, expected_archive_sha256=source.release._sha256(archive),
         manifest=manifest, expected_manifest_sha256=source.release._sha256(manifest),
         toolchain_receipt=toolchain, expected_toolchain_sha256=source.release._sha256(toolchain),
-        tools=tools, slug="netbsd-arm64", output_root=tmp_path, scratch_root=scratch,
+        tools=tools, slug=slug, output_root=tmp_path, scratch_root=scratch,
         destination=tmp_path / "result", minimum_free_bytes=1,
     )
     receipt = result / "native-build.json"
     revisions, inventory = bsd.read_build_receipt(
-        receipt, source.release._sha256(receipt), platform="netbsd-arm64", target=target, os_version="11.1",
+        receipt, source.release._sha256(receipt), platform=slug, target=target, os_version=os_version,
         version="0.1.0", channel="stable", expected_source=release_sha,
     )
     assert revisions == bundle["source"]
@@ -343,6 +349,7 @@ def test_openbsd_cargo_timeout_observes_workers_before_group_cleanup(tmp_path, m
             actions.append("reaped")
 
         def wait(self, *, timeout):
+            assert timeout == 1_800
             raise source.subprocess.TimeoutExpired(["cargo"], timeout)
 
     def launch(*args, **kwargs):
@@ -358,11 +365,39 @@ def test_openbsd_cargo_timeout_observes_workers_before_group_cleanup(tmp_path, m
     monkeypatch.setattr(source.signal, "SIGKILL", 9, raising=False)
     monkeypatch.setattr(source.os, "killpg", lambda pid, sig: actions.append(("kill", pid, sig)), raising=False)
     with pytest.raises(RuntimeError) as failure:
-        source._run(["cargo"], cwd=tmp_path, log=tmp_path / "cargo.log", timeout=1, openbsd_cargo=True)
+        source._run(["cargo"], cwd=tmp_path, log=tmp_path / "cargo.log", timeout=1_800, openbsd_cargo=True)
 
     assert isinstance(failure.value.__cause__, source.subprocess.TimeoutExpired)
     assert actions == [("snapshot", 91), ("kill", 91, 9), "reaped"]
     assert capsys.readouterr().out == "EMULEBB_BSD_CARGO_WORKER rustc emulebb_rest R 1:14.05\n"
+
+
+@pytest.mark.parametrize("return_code", [0, 1])
+def test_openbsd_cargo_without_inner_timeout_keeps_logging_and_exit_status(tmp_path, monkeypatch, return_code):
+    from unittest.mock import MagicMock
+
+    context = MagicMock()
+    cargo = context.__enter__.return_value
+    cargo.wait.return_value = return_code
+
+    def launch(command, **options):
+        assert command == ["cargo"]
+        assert options["start_new_session"] is True
+        assert options["stderr"] == subprocess.STDOUT
+        options["stdout"].write(b"private Cargo output")
+        return context
+
+    monkeypatch.setattr(source.subprocess, "Popen", launch)
+    log = tmp_path / "cargo.log"
+    if return_code == 0:
+        source._run(["cargo"], cwd=tmp_path, log=log, timeout=None, openbsd_cargo=True)
+    else:
+        with pytest.raises(RuntimeError) as failure:
+            source._run(["cargo"], cwd=tmp_path, log=log, timeout=None, openbsd_cargo=True)
+        assert isinstance(failure.value.__cause__, subprocess.CalledProcessError)
+        assert failure.value.__cause__.returncode == return_code
+    cargo.wait.assert_called_once_with(timeout=None)
+    assert log.read_bytes() == b"private Cargo output"
 
 
 def test_native_cargo_failure_reports_only_bounded_rust_identity(tmp_path):
