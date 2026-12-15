@@ -259,7 +259,9 @@ jobs:
             --download "$root/baseline-download" --destination "$root/upgrade" \
             --lane netbsd-x64 --version "$BASELINE_VERSION" --source-sha "$BASELINE_SOURCE" \
             --builder-sha "$BUILDER_SHA" --harness-sha "$HARNESS_SHA"
-      - name: Install and run the pinned compiler on the isolated native guest
+      - name: >-
+          ${{ inputs.scratch_only && 'Verify the release-sized NetBSD ARM64 scratch disk'
+              || 'Install and run the pinned compiler on the isolated native guest' }}
         id: native-guest
         working-directory: harness
         run: |

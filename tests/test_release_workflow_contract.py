@@ -94,7 +94,12 @@ def test_netbsd_release_sized_scratch_probe_is_only_available_on_nondefault_diag
     assert media.index('if [[ "$SCRATCH_ONLY" == true ]]') < media.index("download()")
     pkgsrc = next(step for step in steps if step.get("name") == "Stage the verified pkgsrc prerequisite closure")
     assert pkgsrc["if"] == "${{ !inputs.scratch_only }}"
-    guest = next(step["run"] for step in steps if step.get("id") == "native-guest")
+    guest_step = next(step for step in steps if step.get("id") == "native-guest")
+    assert " ".join(guest_step["name"].split()) == (
+        "${{ inputs.scratch_only && 'Verify the release-sized NetBSD ARM64 scratch disk' "
+        "|| 'Install and run the pinned compiler on the isolated native guest' }}"
+    )
+    guest = guest_step["run"]
     scratch = guest.split('if [[ "$SCRATCH_ONLY" == true ]]; then\n', 1)[1].split("\nfi\n", 1)[0]
     assert "run_native tcg --probe-build-scratch-only" in scratch
     assert "deadline=850" in guest
