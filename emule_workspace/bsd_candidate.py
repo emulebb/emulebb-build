@@ -37,6 +37,19 @@ _UPGRADE_BASELINES = {
 }
 
 
+def native_bsd_deferred(version: str) -> dict[str, str]:
+    """Record the launch-only release exception without making it an operator switch."""
+    if version == "0.1.0":
+        return {"openbsd-arm64": "native-build-hosted-runtime-limit"}
+    return {}
+
+
+def native_bsd_release_lanes(version: str) -> dict[str, tuple[str, str, str, str]]:
+    """Select the exact native BSD proof inventory for a numbered release."""
+    deferred = native_bsd_deferred(version)
+    return {lane: platform for lane, platform in _LANES.items() if lane not in deferred}
+
+
 def _digest(value: object, label: str) -> str:
     if not isinstance(value, str) or HASH.fullmatch(value) is None:
         raise RuntimeError(f"BSD evidence requires an exact SHA-256 for {label}")
@@ -173,14 +186,15 @@ def _receipt_name(context: CandidateContext) -> str:
 
 
 def admit_native_bsd(release_dir: Path, downloads: Path, context: CandidateContext, base_sha256: str) -> None:
-    """Admit seven same-run native artifacts inside the private finalization directory."""
+    """Admit the exact same-run native artifacts inside the private finalization directory."""
     if context.channel != "stable" or downloads.is_symlink() or not downloads.is_dir():
         raise RuntimeError("Native BSD admission requires a Stable release and a real artifact directory")
-    if {entry.name for entry in downloads.iterdir()} != set(_LANES) or any(
+    lanes = native_bsd_release_lanes(context.version)
+    if {entry.name for entry in downloads.iterdir()} != set(lanes) or any(
             entry.is_symlink() or not entry.is_dir() for entry in downloads.iterdir()):
-        raise RuntimeError("Stable requires all seven exact native BSD artifact directories")
+        raise RuntimeError("Stable requires the exact native BSD artifact directories")
     base = _digest(base_sha256, "base candidate")
-    admitted = {lane: read_bsd_candidate(downloads / lane, lane, context) for lane in _LANES}
+    admitted = {lane: read_bsd_candidate(downloads / lane, lane, context) for lane in lanes}
     results = {}
     for lane, (package, manifest, proof) in admitted.items():
         for path in (package, manifest):
@@ -188,10 +202,13 @@ def admit_native_bsd(release_dir: Path, downloads: Path, context: CandidateConte
                 shutil.copyfileobj(contents, output)
         results[lane] = {**proof, "asset": _record(package), "manifest": _record(manifest)}
     receipt = release_dir / _receipt_name(context)
+    record = {"schema": "emulebb.rust.native-bsd-seal/1", "version": context.version,
+              "source": context.source, "origin": "github-actions", "workflow": context.workflow,
+              "baseCandidateManifestSha256": base, "packages": results}
+    if deferred := native_bsd_deferred(context.version):
+        record["deferred"] = deferred
     with receipt.open("x", encoding="utf-8", newline="\n") as output:
-        json.dump({"schema": "emulebb.rust.native-bsd-seal/1", "version": context.version,
-                   "source": context.source, "origin": "github-actions", "workflow": context.workflow,
-                   "baseCandidateManifestSha256": base, "packages": results}, output, sort_keys=True, indent=2)
+        json.dump(record, output, sort_keys=True, indent=2)
         output.write("\n")
     verify_native_bsd(release_dir, context, required=True)
     files = tuple(path for path in sorted(release_dir.iterdir()) if path.name != "SHA256SUMS")
@@ -200,7 +217,7 @@ def admit_native_bsd(release_dir: Path, downloads: Path, context: CandidateConte
 
 
 def verify_native_bsd(root: Path, context: CandidateContext, *, required: bool = False) -> tuple[dict, set[str]]:
-    """Reverify the seven public package byte pairs and the same-run seal."""
+    """Reverify the selected public package byte pairs and the same-run seal."""
     receipt_name = _receipt_name(context)
     if not required and not (root / receipt_name).exists():
         return {}, set()
@@ -212,10 +229,12 @@ def verify_native_bsd(root: Path, context: CandidateContext, *, required: bool =
                    "source": context.source}, receipt_name)
     _digest(seal.get("baseCandidateManifestSha256"), "base candidate")
     packages = _object(seal.get("packages"), receipt_name)
-    if set(packages) != set(_LANES):
-        raise RuntimeError("Stable native BSD seal must contain exactly seven lanes")
+    lanes = native_bsd_release_lanes(context.version)
+    if set(packages) != set(lanes):
+        raise RuntimeError("Stable native BSD seal must contain exactly the required lanes")
+    _same(seal.get("deferred", {}), native_bsd_deferred(context.version), "Stable native BSD release deferral")
     names = {receipt_name}
-    for lane, (_, _, target, suffix) in _LANES.items():
+    for lane, (_, _, target, suffix) in lanes.items():
         row = _object(packages[lane], lane)
         _hosted({"origin": "github-actions", "workflow": row.get("producer")}, context, lane)
         for key in ("producerSha256", "serialSha256", "guestProofSha256"):

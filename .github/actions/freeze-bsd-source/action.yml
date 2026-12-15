@@ -39,8 +39,14 @@ runs:
         if [[ "$SCHEMA147_BASELINE" == true ]]; then
           source_ref=refs/heads/feature/distribution-phase-4-bsd-schema147
         fi
-        git -C rust fetch --no-tags origin "$source_ref"
-        git -C rust merge-base --is-ancestor "$SOURCE_SHA" FETCH_HEAD
+        if ! git -C rust fetch --no-tags origin "$source_ref"; then
+          printf '::error::Could not fetch %s from emulebb/emulebb-rust. Verify that the selected branch is published and reachable.\n' "$source_ref"
+          exit 1
+        fi
+        if ! git -C rust merge-base --is-ancestor "$SOURCE_SHA" FETCH_HEAD; then
+          printf '::error::The requested Rust revision %s is not in the selected branch %s.\n' "$SOURCE_SHA" "$source_ref"
+          exit 1
+        fi
         for repo in emulebb-tooling emulebb-miniupnp emulebb-libpcpnatpmp; do
           pin="$(jq -er --arg repo "$repo" '.inputs[$repo]' rust/tools/ci-toolchain.json)"
           [[ "$pin" =~ ^[0-9a-f]{40}$ ]]
@@ -82,6 +88,7 @@ runs:
         set -euo pipefail
         root="$EMULEBB_WORKSPACE_OUTPUT_ROOT"
         test "$(git rev-parse HEAD)" = "$BUILDER_SHA"
+        mkdir -p -- "$root"
         python -m pip install click==8.4.1 pydantic==2.14.3
         npm install --global npm@11.20.0
         rustup toolchain install 1.98.1 --profile minimal
