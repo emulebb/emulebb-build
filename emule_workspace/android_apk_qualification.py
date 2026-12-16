@@ -400,11 +400,29 @@ def diagnose(layout, *, producer_run_id: str, producer_source_sha: str, manifest
         "provenance": provenance})
 
 
+def recheck_prepared_peer(directory: Path, manifest_sha256: str) -> None:
+    """Protect the exact flattened bytes mounted by both fresh guest invocations."""
+    manifest = directory / "manifest.json"
+    if directory.is_symlink() or manifest.is_symlink() or not manifest.is_file() or manifest.stat().st_size > 65536:
+        raise RuntimeError("Android fresh guest peer manifest is missing or redirected")
+    files = _read(manifest, expected_sha256=manifest_sha256).get("files")
+    if not isinstance(files, dict) or set(files) not in ({"emulebb-rust"}, {"emulebb-rust", "libc++_shared.so"}):
+        raise RuntimeError("Android fresh guest peer files differ from the admitted native subset")
+    for name, record in files.items():
+        path = directory / name
+        if (not isinstance(record, dict) or path.is_symlink() or not path.is_file()
+                or type(record.get("sizeBytes")) is not int
+                or not 0 < record["sizeBytes"] <= 512 * 1024**2 or path.stat().st_size != record["sizeBytes"]
+                or release._sha256(path) != record.get("sha256")):
+            raise RuntimeError("Android fresh guest peer bytes differ from the admitted native subset")
+
+
 def qualify(layout, *, image: str, payload: Path, manifest_name: str, manifest_sha256: str,
             source_sha: str, signer_sha256: str, version_code: int, version: str,
             peer_artifacts: Path | None, peer_build_ref: str | None, build_ref: str, harness_ref: str,
             soak_seconds: int = 0, universal_api28: bool = False, channel: str = "nightly",
             profile_upgrade: bool = False) -> Path:
+    from .android_apk_fresh_guest import enabled
     from .android_toolchain import probe_emulator_guest
     if image not in {"apk" + str(api) for api in qualification_apis(universal_api28)}:
         raise ValueError("Select an APK guest in the independently requested qualification matrix")
@@ -435,7 +453,8 @@ def qualify(layout, *, image: str, payload: Path, manifest_name: str, manifest_s
     return probe_emulator_guest(layout, image=image, apk_payload={"context": context, "metadata": metadata,
         "payload": payload.resolve(), "manifestName": manifest_name, "manifestSha256": manifest_sha256,
         "soakSeconds": soak_seconds, **peer_inputs, **baseline_inputs,
-        "provenance": release._emulebb_rust_package_provenance(layout, layout.emulebb_rust_repo_root)})
+        "provenance": release._emulebb_rust_package_provenance(layout, layout.emulebb_rust_repo_root)},
+        fresh_guest_recovery=enabled(context, image, profile_upgrade=profile_upgrade))
 
 
 def assemble(layout, *, payload: Path, manifest_name: str, manifest_sha256: str, evidence_dir: Path,
