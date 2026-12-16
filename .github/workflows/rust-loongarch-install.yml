@@ -134,12 +134,17 @@ jobs:
           if [[ -n "$SOURCE_SHA$MEDIA_ARTIFACT_ID" ]]; then
             DEBIAN_FRONTEND=noninteractive apt-get install -qq --yes --no-install-recommends gh unzip
           fi
-          printf '%s\n' 'deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] https://deb.debian.org/debian trixie-backports main' \
+          # WHY: the rolling backports index replaces old builds. APT still verifies
+          # the Debian signature and package hashes for this dated snapshot.
+          printf '%s\n' 'deb [arch=amd64 signed-by=/usr/share/keyrings/debian-archive-keyring.gpg check-valid-until=no] https://snapshot.debian.org/archive/debian/20261129T103815Z/ trixie-backports main' \
             > /etc/apt/sources.list.d/emulebb-qemu.list
-          apt-get -qq -o APT::Update::Error-Mode=any update
+          apt-get -qq -o APT::Update::Error-Mode=any -o Acquire::Retries=3 update
           version=1:11.1.3+ds-2~bpo13+1
-          DEBIAN_FRONTEND=noninteractive apt-get install -qq --yes --no-install-recommends -t trixie-backports \
-            "qemu-system-misc=$version" "qemu-utils=$version" "qemu-system-common=$version" "qemu-system-data=$version"
+          packages=("qemu-system-misc=$version" "qemu-utils=$version" "qemu-system-common=$version" "qemu-system-data=$version")
+          apt-get --simulate install --no-install-recommends -t trixie-backports "${packages[@]}" \
+            | tee "$EMULEBB_WORKSPACE_OUTPUT_ROOT/evidence/qemu-package-plan.txt"
+          DEBIAN_FRONTEND=noninteractive apt-get install -qq --yes --no-install-recommends \
+            -o Acquire::Retries=3 -t trixie-backports "${packages[@]}"
           dpkg-query -W qemu-system-misc qemu-utils qemu-system-common qemu-system-data \
             > "$EMULEBB_WORKSPACE_OUTPUT_ROOT/evidence/qemu-packages.txt"
           python3 -m venv "$EMULEBB_WORKSPACE_OUTPUT_ROOT/python"
