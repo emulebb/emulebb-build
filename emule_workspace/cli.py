@@ -3056,7 +3056,7 @@ def package_rust_freebsd_port_ci(*, architecture: str, release_version: str, exp
         options, layout = _portable_port_ci_layout(release_version, expected_source_sha)
         path = _locked("package Rust FreeBSD port CI", lambda **kwargs: build_freebsd_port(
             kwargs["layout"], architecture=architecture, version=release_version,
-            expected_source_sha=expected_source_sha, destination=artifact_dir,
+            expected_source_sha=expected_source_sha, destination=artifact_dir, hosted_job=True,
         ))(workspace_options=options, layout=layout)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         raise click.ClickException(str(error)) from error

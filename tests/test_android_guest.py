@@ -509,6 +509,33 @@ def test_upgrade_install_failure_projects_its_closed_adb_reason(tmp_path):
     }
 
 
+@pytest.mark.parametrize("operation", [
+    "shell-wm-size", "shell-ui-snapshot-cleanup", "shell-uiautomator-dump",
+    "device-command", "shell-uiautomator-dump /synthetic-private",
+])
+def test_file_link_stop_evidence_keeps_only_closed_adb_operations(tmp_path, operation):
+    guest = tmp_path / "guest"
+    guest.mkdir()
+    (guest / "report.json").write_text(json.dumps({
+        "schema": "emulebb.android.emulator-boot/1", "phase": "apk-lifecycle",
+    }))
+    (guest / "apk-lifecycle.json").write_text(json.dumps({
+        "schema": "emulebb.android.apk-lifecycle/1",
+        "failure": {
+            "stage": "file-link-stop-observe", "code": "adb-command-failed",
+            "adb": {"operation": operation, "reason": "unclassified-command-failure",
+                    "exitCategory": "nonzero", "stderr": "synthetic-private"},
+        },
+    }))
+    result = subject._guest_failure_details(tmp_path, apk_case_names=frozenset({"graceful-stop"}),
+        apk_failure_stages=frozenset({"file-link-stop-observe"}), apk_failure_codes=frozenset({"adb-command-failed"}))
+    expected = {"reason": "unclassified-command-failure", "exitCategory": "nonzero"}
+    if "synthetic-private" not in operation:
+        expected["operation"] = operation
+    assert result["apkProgress"]["failure"]["adb"] == expected
+    assert "synthetic-private" not in json.dumps(result)
+
+
 @pytest.mark.parametrize("fault", [None, "stage", "code", "phase", "control-bool", "control-name"])
 def test_apk_failure_substage_and_ui_facts_are_enum_and_bool_only(tmp_path, fault):
     (tmp_path / "guest").mkdir()
@@ -749,6 +776,7 @@ def test_initial_visibility_recovery_keeps_only_closed_stage_bound_facts(tmp_pat
                                    "hierarchyOwner": "other", "process": "synthetic-private",
                                    "keyguard": ["synthetic-private"], "raw": "synthetic-private"},
                "focusedWindowFallback": {"selection": "focus-not-application", "defaultDisplayFocus": "other",
+                                         "windowType": "input-method",
                                          "raw": "synthetic-private"},
                "postRelaunchHierarchyOwner": "empty", "raw": "synthetic-private"}
     (guest / "apk-lifecycle.json").write_text(json.dumps({"schema": "emulebb.android.apk-lifecycle/1",
@@ -760,7 +788,8 @@ def test_initial_visibility_recovery_keeps_only_closed_stage_bound_facts(tmp_pat
         assert actual == {"ran": True, "decision": "relaunch-owned-activity", "result": "controls-wait-failed",
                           "firstVisibility": {"resumed": "owned", "window": "present", "windowFocus": "other",
                                               "hierarchyOwner": "other"}, "postRelaunchHierarchyOwner": "empty",
-                          "focusedWindowFallback": {"selection": "focus-not-application", "defaultDisplayFocus": "other"}}
+                          "focusedWindowFallback": {"selection": "focus-not-application", "defaultDisplayFocus": "other",
+                                                    "windowType": "input-method"}}
     else:
         assert actual is None
     assert "synthetic-private" not in json.dumps(report)
@@ -778,6 +807,28 @@ def test_focused_window_failure_projection_excludes_invalid_or_misplaced_facts(r
         "focusedWindowFallback": {"selection": selection, "defaultDisplayFocus": focus},
     })
     assert recovery == {"ran": True, "decision": "relaunch-owned-activity", "result": result}
+
+
+@pytest.mark.parametrize(("selection", "window_type", "expected"), [
+    ("focus-not-application", "system", "system"),
+    ("focus-not-application", "unknown", "unknown"),
+    ("focus-not-application", "system /synthetic-private", None),
+    ("focus-not-application", {"title": "synthetic-private"}, None),
+    ("focus-not-application", None, None),
+    ("hierarchy-not-owned", "system", None),
+    ("accepted", "system", None),
+])
+def test_focused_window_failure_projection_keeps_only_closed_rejected_window_types(selection, window_type, expected):
+    recovery = subject._safe_visibility_recovery({
+        "ran": True, "decision": "relaunch-owned-activity", "result": "controls-wait-failed",
+        "focusedWindowFallback": {"selection": selection, "defaultDisplayFocus": "unavailable", "windowType": window_type,
+                                  "title": "synthetic-private", "raw": "/synthetic-private"},
+    })
+    fallback = {"selection": selection, "defaultDisplayFocus": "unavailable"}
+    if expected is not None:
+        fallback["windowType"] = expected
+    assert recovery["focusedWindowFallback"] == fallback
+    assert "synthetic-private" not in json.dumps(recovery)
 
 
 @pytest.mark.parametrize("invalid", [False, True])

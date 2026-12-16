@@ -116,7 +116,11 @@ TRANSFER_FAILURE_PHASES = frozenset({
     "server-inventory", "allocate-owned-loopback-endpoint", "server-create", "created-configuration-admission",
     "directed-connect", "connect-acknowledgement", "ready", "owned-server-disable-precondition", "owned-server-disable",
     "owned-disabled-row-verification", "preexisting-server-configuration-preservation")})
-ADB_OPERATIONS = frozenset({"shell-mkdir", "shell-chmod", "shell-sha256", "shell-cat", "shell-script", "shell-input", "shell-dumpsys", "binary-read", "push", "forward", "install", "device-command"})
+ADB_OPERATIONS = frozenset({
+    "shell-mkdir", "shell-chmod", "shell-sha256", "shell-cat", "shell-script", "shell-input", "shell-dumpsys",
+    "shell-wm-size", "shell-ui-snapshot-cleanup", "shell-uiautomator-dump", "binary-read", "push", "forward",
+    "install", "device-command",
+})
 ADB_REASONS = frozenset({
     "unclassified-command-failure", "output-bound-exceeded", "command-timeout", "permission-denied",
     "operation-not-permitted", "missing-file", "already-exists", "no-space", "connection-reset",
@@ -203,7 +207,14 @@ def _safe_visibility_recovery(value: object) -> dict:
                 "hierarchy-invalid", "hierarchy-not-owned", "controls-missing", "controls-ambiguous",
                 "service-status-missing", "accepted",
         } and isinstance(focus, str) and focus in {"owned", "other", "absent", "unavailable"}):
-            safe["focusedWindowFallback"] = {"selection": selection, "defaultDisplayFocus": focus}
+            safe_fallback = {"selection": selection, "defaultDisplayFocus": focus}
+            window_type = fallback.get("windowType")
+            if selection == "focus-not-application" and isinstance(window_type, str) and window_type in {
+                    "input-method", "system", "accessibility-overlay", "split-screen-divider",
+                    "magnification-overlay", "window-control", "unknown",
+            }:
+                safe_fallback["windowType"] = window_type
+            safe["focusedWindowFallback"] = safe_fallback
     return safe
 
 
@@ -921,8 +932,10 @@ TLS_CASE_NAMES = frozenset({
 
 def probe_emulator_guest(layout, *, image: str, wsl_distro: str = "Ubuntu", tls_startup: bool = False,
                          apk_payload: dict | None = None,
-                         local_apk_payload: LocalApkGuestPayload | None = None) -> Path:
+                         local_apk_payload: LocalApkGuestPayload | None = None,
+                         fresh_guest_recovery: bool = False) -> Path:
     """Run the shared owned guest harness; APK mode adds its existing production UI proof."""
+    from .android_apk_fresh_guest import enabled, recoverable_failure, recovery_record
     from .android_install import emulator_layout
     from .config import resolve_required_workspace_roots
     from .linux_containers import LinuxDocker, _builder_user, run_owned_container
@@ -942,6 +955,9 @@ def probe_emulator_guest(layout, *, image: str, wsl_distro: str = "Ubuntu", tls_
             or apk_payload is not None and local_apk_payload is not None
             or upgrade_baseline is not None and (image != "apk34" or not universal_api28 or "diagnosticReplay" in apk_payload)):
         raise ValueError("Select one native or APK guest qualification mode")
+    if fresh_guest_recovery and (apk_payload is None or "diagnosticReplay" in apk_payload
+            or upgrade_baseline is not None or not enabled(hosted_context, image, profile_upgrade=False)):
+        raise ValueError("Fresh guest recovery requires ordinary hosted APK36 qualification")
     inputs = emulator_subset(emulator_inputs(), (image,))
     workspace, output = resolve_required_workspace_roots()
     if layout.output_root.resolve() != output:
@@ -1035,10 +1051,15 @@ def probe_emulator_guest(layout, *, image: str, wsl_distro: str = "Ubuntu", tls_
     image_path = emulator_layout(inputs)[role][1]
     api = int(inputs["assets"][role]["version"].split(".")[0].split("-")[0])
     page_size = 16384 if image in {"current", "apk37"} else 4096
-    directory = output / "reports/android-emulator-boot" / uuid4().hex
-    if not directory.resolve().is_relative_to(output):
-        raise RuntimeError("Android boot evidence must remain below the output root")
-    directory.mkdir(parents=True, mode=0o700)
+
+    def new_guest_directory() -> Path:
+        directory = output / "reports/android-emulator-boot" / uuid4().hex
+        if not directory.resolve().is_relative_to(output):
+            raise RuntimeError("Android boot evidence must remain below the output root")
+        directory.mkdir(parents=True, mode=0o700)
+        return directory
+
+    directory = new_guest_directory()
     report = directory / "validation.json"
     value = {"schema": "emulebb.android.guest-validation/1", "status": "failed", "scope": "guest-boot",
              "applicationQualification": "not-run", "source": source, "inputs": inputs,
@@ -1073,15 +1094,14 @@ def probe_emulator_guest(layout, *, image: str, wsl_distro: str = "Ubuntu", tls_
         if upgrade_baseline is not None:
             value["baseline"] = {key: item for key, item in upgrade_baseline.items() if key != "payload"}
     rollback_preflight = value.get("diagnosticReplay", {}).get("apk34RollbackPreflight") is True
-    try:
-        if _guest_sources(layout) != source:
-            raise RuntimeError("Android guest boot sources changed during tool preparation")
-        if local_apk_payload is not None and sha256(openapi_contract) != local_apk_payload.openapi_sha256:
-            raise RuntimeError("Local APK guest OpenAPI contract changed during tool preparation")
-        if tls_startup:
-            from .release import _assert_emulebb_rust_package_provenance
 
-            _assert_emulebb_rust_package_provenance(layout, layout.emulebb_rust_repo_root, compiled["source"])
+    def failure_details(directory):
+        return _guest_failure_details(directory, apk_case_names=apk_case_names,
+            apk_failure_stages=apk_failure_stages, apk_failure_codes=apk_failure_codes,
+            apk_navigation_controls=apk_navigation_controls,
+            apk_post_failure_error_categories=apk_post_failure_error_categories)
+
+    def run_guest(directory, ownership=None):
         with LinuxDocker(wsl_distro) as docker:
             # WHY: only this fresh run directory is writable. ADB has no host
             # ports, USB access, Docker socket, credentials or shared server.
@@ -1120,7 +1140,49 @@ def probe_emulator_guest(layout, *, image: str, wsl_distro: str = "Ubuntu", tls_
                    "--upgrade-baseline-manifest-name", upgrade_baseline["manifestName"]] if upgrade_baseline is not None else []),
                 *(["--apk-peer-manifest-sha256", apk_inputs["peerManifestSha256"], "--apk-rust-source", "/rust-source",
                    "--apk-soak-seconds", str(apk_inputs["soakSeconds"])] if has_apk and not older_basic else [])],
-                directory / "container.log", timeout=(1800 + apk_inputs["soakSeconds"]) if has_apk else 900 if tls_startup else 480)
+                directory / "container.log", timeout=(1800 + apk_inputs["soakSeconds"]) if has_apk else 900 if tls_startup else 480,
+                **({"ownership": ownership} if ownership is not None else {}))
+
+    try:
+        contract_sha256 = sha256(openapi_contract) if fresh_guest_recovery else None
+        if _guest_sources(layout) != source:
+            raise RuntimeError("Android guest boot sources changed during tool preparation")
+        if local_apk_payload is not None and sha256(openapi_contract) != local_apk_payload.openapi_sha256:
+            raise RuntimeError("Local APK guest OpenAPI contract changed during tool preparation")
+        if tls_startup:
+            from .release import _assert_emulebb_rust_package_provenance
+
+            _assert_emulebb_rust_package_provenance(layout, layout.emulebb_rust_repo_root, compiled["source"])
+        ownership = {} if fresh_guest_recovery else None
+        try:
+            run_guest(directory, ownership)
+        except RuntimeError as error:
+            if not fresh_guest_recovery:
+                raise
+            details = failure_details(directory)
+            if not recoverable_failure(error, ownership, details):
+                raise
+            value["peerManifestSha256"] = apk_payload["peerManifestSha256"]
+            first_failure = {**value, "failureType": type(error).__name__, "failureDetails": details}
+            report.write_text(json.dumps(first_failure, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+            from .android_apk_qualification import admitted_apk, recheck_prepared_peer
+            from .release import _assert_emulebb_rust_package_provenance
+
+            if (_guest_sources(layout) != source or sha256(openapi_contract) != contract_sha256
+                    or admitted_apk(apk_payload["payload"], manifest_name=apk_payload["manifestName"],
+                        manifest_sha256=apk_payload["manifestSha256"], context=hosted_context) != metadata):
+                raise RuntimeError("Android fresh guest inputs changed after the first failure") from error
+            _assert_emulebb_rust_package_provenance(layout, layout.emulebb_rust_repo_root, apk_payload["provenance"])
+            recheck_prepared_peer(apk_payload["peer"], apk_payload["peerManifestSha256"])
+            directory = new_guest_directory()
+            report = directory / "validation.json"
+            value["freshGuestRecovery"] = recovery_record(first_failure, details["apkProgress"])
+            print("Android API 36 pre-Start visibility recovery is running one fresh isolated guest", flush=True)
+            run_guest(directory, {})
+            if sha256(openapi_contract) != contract_sha256:
+                raise RuntimeError("Android fresh guest inputs changed during recovery")
+            recheck_prepared_peer(apk_payload["peer"], apk_payload["peerManifestSha256"])
         guest = json.loads((directory / "guest/report.json").read_text(encoding="utf-8"))
         expected = {"sdk": api, "codename": "REL", "machine": "x86_64", "pageSize": page_size, "emulator": True}
         facts = guest.get("guest")
@@ -1224,10 +1286,7 @@ def probe_emulator_guest(layout, *, image: str, wsl_distro: str = "Ubuntu", tls_
         value.update(status="passed", guest=expected, kvm=True)
     except BaseException as error:
         value.update(status="failed", failureType=type(error).__name__,
-                     failureDetails=_guest_failure_details(directory, apk_case_names=apk_case_names,
-                         apk_failure_stages=apk_failure_stages, apk_failure_codes=apk_failure_codes,
-                         apk_navigation_controls=apk_navigation_controls,
-                         apk_post_failure_error_categories=apk_post_failure_error_categories))
+                     failureDetails=failure_details(directory))
         print(json.dumps({"failureDetails": value["failureDetails"]}, sort_keys=True))
         raise
     finally:
