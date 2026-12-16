@@ -11,8 +11,10 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 from tempfile import TemporaryDirectory
+from urllib.error import HTTPError
 from urllib.request import urlopen
 
 from .config import resolve_required_workspace_roots
@@ -21,9 +23,9 @@ from .workstreams import _safe_path
 
 
 _CATALOG_PUBLIC_KEY_SHA256 = "b0170035af3acc5f3f3ae1859dc717101b4e6c1d0a794ad554928ca0cbb2f438"
-# The previous authenticated qualification retained these exact closure receipts.
+# These receipts bind publisher-signed catalogues to independently verified package bytes.
 _LOCKED_CLOSURES = {
-    "arm64": "30ae53be119fc7d0a877d24a027c73db52e7ae12a5153ef1228ce8b8d2c74a79",
+    "arm64": "9abb9f4bf5fb2def07617a2ef892664884e31b18823eb74bcaa63d8af2b71075",
     "x64": "7f67da90d7770b634af57fccac8c0cbdaee8f3123b1210bc398c47cba584a043",
 }
 _MANIFESTS = Path(__file__).resolve().parents[1] / "manifests"
@@ -63,7 +65,7 @@ GUEST_INPUTS = {
         "arm64", "aarch64", "FreeBSD-15.1-RELEASE-arm64-aarch64-BASIC-CLOUDINIT-ufs.qcow2",
         "9722aea499610802de9a14bb645707fc4f6df49ff765cd9ce372b783c4693963",
         "ae13edc018ad2d862020de3fdccc24581fae12b3323bfd800db73cb2b7fce23c",
-        "0b2b102c83958848ca380670d7264ca92901b3ef65e89f286d741f6535e4eec3",
+        "7d6997ffaaec6aa6c392bdfbbe218cac651dad46b38e8689f1efa18ebfe20ee5",
         "297b89c1c9da44360cb3f8f9129f9620fb48ae9393171e788b32403165ec03c6",
         "qemu-efi-aarch64_2025.02-8+deb13u1_all.deb",
         "a00b2411a79c8aeafd95a7c868ac3cd1aab592f1af9fff965f02d81a625276ed",
@@ -98,6 +100,18 @@ def _download_bounded(url: str, limit: int) -> bytes:
     return raw
 
 
+def _download_catalogue_object(guest: GuestInputs, path: str, limit: int, *, fallback: str | None = None) -> bytes:
+    try:
+        return _download_bounded(guest.repository + path, limit)
+    except HTTPError as error:
+        if error.code == 503 and fallback is not None:
+            # FreeBSD's CDN can reject large uncached objects under the hashed path.
+            print(f"FreeBSD {guest.architecture} input {path} returned HTTP 503, trying {fallback}",
+                  file=sys.stderr, flush=True)
+            return _download_catalogue_object(guest, fallback, limit)
+        raise RuntimeError(f"FreeBSD {guest.architecture} input {path} returned HTTP {error.code}") from error
+
+
 def _read_staged(directory: Path, name: str, limit: int) -> bytes:
     path = _safe_path(directory, directory / name)
     if not path.is_file():
@@ -113,7 +127,7 @@ def _verified_catalog(scratch: Path, guest: GuestInputs, *,
                       staged: tuple[Path, str] | None = None) -> tuple[dict[str, list[dict]], str, str]:
     catalog = scratch / "packagesite.pkg"
     raw = (_read_staged(staged[0], catalog.name, _SIZE) if staged is not None
-           else _download_bounded(guest.repository + catalog.name, _SIZE))
+           else _download_catalogue_object(guest, catalog.name, _SIZE))
     archive_sha = hashlib.sha256(raw).hexdigest()
     if staged is not None and archive_sha != staged[1]:
         raise RuntimeError("Staged FreeBSD catalogue differs from the early verified archive")
@@ -234,10 +248,9 @@ def check_catalog(*, architecture: str, stage_dir: Path | None = None) -> dict:
         catalog = scratch / "packagesite.pkg"
         live_archive_sha = sha256(catalog)
         locked = live_archive_sha != archive_sha
-        if stage_dir is not None or locked:
-            pending = scratch / "ready"
-            pending.mkdir()
-            _write_closure(pending, ordered, guest, archive_sha=archive_sha, payload_sha=payload_sha)
+        pending = scratch / "ready"
+        pending.mkdir()
+        _write_closure(pending, ordered, guest, archive_sha=archive_sha, payload_sha=payload_sha)
         if stage_dir is not None:
             catalog.rename(pending / "packagesite.pkg")
             pending.rename(stage_dir)
@@ -262,7 +275,7 @@ def _write_closure(directory: Path, ordered: list[dict], guest: GuestInputs, *, 
             raise RuntimeError("FreeBSD catalog contains an invalid package path")
         url = guest.repository + row["path"]
         raw = (_read_staged(staged_dir, f"packages/{name}", row["pkgsize"]) if staged_dir is not None
-               else _download_bounded(url, row["pkgsize"]))
+               else _download_catalogue_object(guest, row["path"], row["pkgsize"], fallback=f"All/{name}"))
         raw_sha = hashlib.sha256(raw).hexdigest()
         if (len(raw) != row["pkgsize"] or _catalog_checksum(raw) != row["sum"]
                 or row.get("retainedSha256", raw_sha) != raw_sha):

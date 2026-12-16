@@ -3,9 +3,9 @@
   "status": "passed",
   "abi": "FreeBSD:15:aarch64",
   "source": "https://pkg.FreeBSD.org/FreeBSD:15:aarch64/quarterly/",
-  "catalogArchiveSha256": "211c0501a7303d1afe4e6d062660f2d9edb90baa709a5cf21016a99cd2e9c94c",
-  "catalogPayloadSha256": "8634da71cbfa11c5acf9414a3d0c18ff80f0c4b9f27221477ac290ce16915e87",
-  "selectedClosureSha256": "0b2b102c83958848ca380670d7264ca92901b3ef65e89f286d741f6535e4eec3",
+  "catalogArchiveSha256": "352a4df83f977bb51973ce4fd3483f6e25df788999b313692ea6a3ac2d2a0cd9",
+  "catalogPayloadSha256": "cf4169747790fe2846bcfdbd151a9635aec76c5632743bc168998480c1f486f6",
+  "selectedClosureSha256": "7d6997ffaaec6aa6c392bdfbbe218cac651dad46b38e8689f1efa18ebfe20ee5",
   "trustedSignerFingerprint": "b0170035af3acc5f3f3ae1859dc717101b4e6c1d0a794ad554928ca0cbb2f438",
   "rootPackages": [
     "pkg",
@@ -21,181 +21,181 @@
       "name": "pkg",
       "version": "2.9.2",
       "file": "pkg-2.9.2.pkg",
-      "url": "https://pkg.FreeBSD.org/FreeBSD:15:aarch64/quarterly/All/Hashed/pkg-2.9.2~2$xdpgagui.pkg",
-      "catalogDigest": "2$xdpgagui6nttdo77kgkbq88rq9cnzzzpmj4cka81cnfaicexstbg94sux4j3cf3nsk11yiccqcneurerhb9crodeqis5rues1d136py",
-      "sha256": "772b72b8aae679dec1c659480c9ff0f25383fd2e436d1c5503729cfe89673bcb",
-      "sizeBytes": 5558533
+      "url": "https://pkg.FreeBSD.org/FreeBSD:15:aarch64/quarterly/All/Hashed/pkg-2.9.2~2$fec6qkzm.pkg",
+      "catalogDigest": "2$fec6qkzmfcizcmmzyxq6xkuyx8okwuwn635s3i7rea5u6smne88hwz8n8i4gzk8tttbk8nowmmj8quf7ixent9a61tx7i34ro91togb",
+      "sha256": "7259b8a59eba2c9ff162bdc821b8c1d847bd6c9e410620d6a2e40e7aa978acd5",
+      "sizeBytes": 5558689
     },
     {
       "name": "indexinfo",
       "version": "0.3.1_1",
       "file": "indexinfo-0.3.1_1.pkg",
-      "url": "https://pkg.FreeBSD.org/FreeBSD:15:aarch64/quarterly/All/Hashed/indexinfo-0.3.1_1~2$d9rc7i4f.pkg",
-      "catalogDigest": "2$d9rc7i4fq17smgswpjrycku36j1r9incnatpak3ps6qyfa911a7sbm5e1d8r5iyop78ky3oeemo77p8wr7dcbzg3m8ctdudzrnmrjxb",
-      "sha256": "d8c7e82fbd0401ce6832e38a1cb29b5cfed76c1dbaec4915f5d1bf2380f4592d",
-      "sizeBytes": 5783
+      "url": "https://pkg.FreeBSD.org/FreeBSD:15:aarch64/quarterly/All/Hashed/indexinfo-0.3.1_1~2$8co5axki.pkg",
+      "catalogDigest": "2$8co5axkizk9ygeo171m8tndr356gu55bzmubnmq8qd5knmydhyt559ynjc8mybsoar778f9o91tgfef3x14pfr589p9woqwf3ytyd9n",
+      "sha256": "3ccd571066cf7f6c8820fa97376d877b521d5a3fdb69e50c9be73d766e653597",
+      "sizeBytes": 5820
     },
     {
       "name": "expat",
       "version": "2.10.0_1",
       "file": "expat-2.10.0_1.pkg",
-      "url": "https://pkg.FreeBSD.org/FreeBSD:15:aarch64/quarterly/All/Hashed/expat-2.10.0_1~2$58iok4ti.pkg",
-      "catalogDigest": "2$58iok4ti4hu6x41hb5w7z16qm3h6fizkighj9erdit4c1m4diqa5rdg5s58e5oi7gm8zhpcbrtdyopzdrxtax8rtni1n3kj53i716gb",
-      "sha256": "678908245b78c18b2cff73a6b548aefcb1f204776459518edc4f49ae0028a516",
-      "sizeBytes": 133424
+      "url": "https://pkg.FreeBSD.org/FreeBSD:15:aarch64/quarterly/All/Hashed/expat-2.10.0_1~2$o93hekuf.pkg",
+      "catalogDigest": "2$o93hekuf4kr9bxztkqugmdojhddhqamzroo5ihxd3qquczebo1mp7pi9ioatrrgfmzihhedutf5qd9rw7yyt4x49ojgn3w9njiwud5n",
+      "sha256": "3010ecb963528a7645ac32e2dd0ab98ed63ceccc962d705dc401085c5ce8d4bc",
+      "sizeBytes": 133415
     },
     {
       "name": "gettext-runtime",
       "version": "1.0_2",
       "file": "gettext-runtime-1.0_2.pkg",
-      "url": "https://pkg.FreeBSD.org/FreeBSD:15:aarch64/quarterly/All/Hashed/gettext-runtime-1.0_2~2$yzrghoey.pkg",
-      "catalogDigest": "2$yzrghoey8mcqbhkni5bogz47nd8pjn8hj141tzeuzabcxqjbmjcc5tousism9tnzgwom7d3wwmpdgy18dy5meegzxjr1s9ckxu8gdib",
-      "sha256": "1f8fdb6a30fcfd0ba7a8e02867a5fcb93e9d6328b252e2586227b21f1e8cd3ef",
-      "sizeBytes": 285103
+      "url": "https://pkg.FreeBSD.org/FreeBSD:15:aarch64/quarterly/All/Hashed/gettext-runtime-1.0_2~2$nbpzgfnb.pkg",
+      "catalogDigest": "2$nbpzgfnbphzdnyim4cw77kaufmpcdyhhi9cqzzk84ah9u66ss4o5um4hgb67ujezmpbn94ggijum3kb7cnbstg3rsu1jtgx6i6r7xcb",
+      "sha256": "16c46609e14be0b48a61dd0755a177805196ea238bc774ec402c8f939f4ac9e4",
+      "sizeBytes": 285063
     },
     {
       "name": "libffi",
       "version": "3.8.0_1",
       "file": "libffi-3.8.0_1.pkg",
-      "url": "https://pkg.FreeBSD.org/FreeBSD:15:aarch64/quarterly/All/Hashed/libffi-3.8.0_1~2$3xwgjnry.pkg",
-      "catalogDigest": "2$3xwgjnrym3mdrrp9zuepbyig4jsohz5ybywikqdbaz6zxps1p3s9wj7enxqhiur4cqinob6mhqfgmfphz1tq3164pm3mhhoisp6br9b",
-      "sha256": "d6e476611e2fc5978851b311ba6d1eab3e38e530ce47b55ff353af217e09dec8",
-      "sizeBytes": 50025
+      "url": "https://pkg.FreeBSD.org/FreeBSD:15:aarch64/quarterly/All/Hashed/libffi-3.8.0_1~2$uqsqq1bu.pkg",
+      "catalogDigest": "2$uqsqq1bupw67e54fu8b6pxnmz6z8wr4k9osnshzuydoa48qjkutm9fyc8opzukfxjoka46kqmqamojdboz38e5nhtmxjsxqj37pxzwn",
+      "sha256": "a701b21a6f2f91fb38129c2508a66f56c3c0804b0f70a673265f3e4e2135fea3",
+      "sizeBytes": 50044
     },
     {
       "name": "mpdecimal",
       "version": "4.0.1",
       "file": "mpdecimal-4.0.1.pkg",
-      "url": "https://pkg.FreeBSD.org/FreeBSD:15:aarch64/quarterly/All/Hashed/mpdecimal-4.0.1~2$rbk7kup4.pkg",
-      "catalogDigest": "2$rbk7kup49wu4ekqt4j4wt3ak3qrxp691rqaybrmtah5ofaqb7b4a3eefxc1pezzqntc6z6rx8t5gppnf36h6u96jfqjsrp6twgmp5fb",
-      "sha256": "872e97057fc2a3c59e1ccd8ba8c565abc59f1929ad58bffdf87edc386003e65f",
-      "sizeBytes": 144912
+      "url": "https://pkg.FreeBSD.org/FreeBSD:15:aarch64/quarterly/All/Hashed/mpdecimal-4.0.1~2$erqms7ma.pkg",
+      "catalogDigest": "2$erqms7ma5dxf7wgj465fmw87owb5dx4b97ge9c6hw6zzidd1buz4r6zkx6bgd1epnxjai94oo7h47pspkke9potzujgj435hd9ibdhy",
+      "sha256": "4f2f0e3eb261085e4fa30fbd7518b05ee723e29c696e0b94ecb82ba93c1bc2f0",
+      "sizeBytes": 145115
     },
     {
       "name": "readline",
       "version": "8.3.6_1",
       "file": "readline-8.3.6_1.pkg",
-      "url": "https://pkg.FreeBSD.org/FreeBSD:15:aarch64/quarterly/All/Hashed/readline-8.3.6_1~2$zwdxb6fe.pkg",
-      "catalogDigest": "2$zwdxb6feejcp3m6p4jcead6uitmyz74w5zbxzrmojamtg7wo7ujz7rp3qbbiahpwxjxuxztcdqzb5hrgn8n6t6xycfa19r8axemq3wb",
-      "sha256": "efb75904465363b79cec1c2f8c3d6b34bfd990b0f7e2230d7bc70d80cb8be565",
-      "sizeBytes": 478929
+      "url": "https://pkg.FreeBSD.org/FreeBSD:15:aarch64/quarterly/All/Hashed/readline-8.3.6_1~2$khjfsgja.pkg",
+      "catalogDigest": "2$khjfsgja7h471eszom1tcggu1qrzqq8bgjsuh4mgzjyduagchugfprikzx59kzq7fewpc73jmmj5n1qahtn5qr3oje7wjcpo9bspsin",
+      "sha256": "9aa9f26591ebe94e7e78143449eb5645b5a18bfb0905a7b34b1ca18bb975cb56",
+      "sizeBytes": 478946
     },
     {
       "name": "python312",
       "version": "3.12.16_1",
       "file": "python312-3.12.16_1.pkg",
-      "url": "https://pkg.FreeBSD.org/FreeBSD:15:aarch64/quarterly/All/Hashed/python312-3.12.16_1~2$b6p5z6u3.pkg",
-      "catalogDigest": "2$b6p5z6u3a66gwptfoocwqw6drky7n8mabtpcfnuqmo5kbe97cnre66g7hgen3uqpztuntznfw8izt11nqcosjmqopqk4i3d31ewpdtn",
-      "sha256": "9acd0eb63d3a3e4ab4cd57c37e8adafb9cbc398c98a922cd029ccdb75b1ed62e",
-      "sizeBytes": 38216428
+      "url": "https://pkg.FreeBSD.org/FreeBSD:15:aarch64/quarterly/All/Hashed/python312-3.12.16_1~2$es9ct7uq.pkg",
+      "catalogDigest": "2$es9ct7uq1sutj7yg6jo1g5rzfuxnghfj7rz3u9qxt3ejn3xcsjqdyuwps3hbdaubtf77n69goerkmzed5zdkjz1dtr1yjo78pfoihrd",
+      "sha256": "73209bbbee9cac4e8b514ac48c4b6ce3170626a5f5a6503611a264b244fe3ece",
+      "sizeBytes": 38214553
     },
     {
       "name": "libyaml",
       "version": "0.2.7",
       "file": "libyaml-0.2.7.pkg",
-      "url": "https://pkg.FreeBSD.org/FreeBSD:15:aarch64/quarterly/All/Hashed/libyaml-0.2.7~2$iwyhum6a.pkg",
-      "catalogDigest": "2$iwyhum6a7q3xxy6gcfwr1dgnt4g354nmn7ofs1khy4jon3tiztdx4ahfo8j31ucwwnj798wdn5kd5yweyo9p5i1ehupm9sqyx3ku15d",
-      "sha256": "5ba12fb6aec484aaf62a2e1904b57489558446702734d654b90e9649a961b0fb",
-      "sizeBytes": 52300
+      "url": "https://pkg.FreeBSD.org/FreeBSD:15:aarch64/quarterly/All/Hashed/libyaml-0.2.7~2$b5km444r.pkg",
+      "catalogDigest": "2$b5km444rqztsbnrhff5szfdy1uqi6r574unxu6x1m96idtrkummdhdobtrsx94syramoaugntr73ngumhgrtwy9f51tonafespeao7y",
+      "sha256": "51fbc52a73db508c0ee509155b71883cba8b307ee9aa367d9ccc378263d4d137",
+      "sizeBytes": 52302
     },
     {
       "name": "py312-pyyaml",
       "version": "6.0.3_2",
       "file": "py312-pyyaml-6.0.3_2.pkg",
-      "url": "https://pkg.FreeBSD.org/FreeBSD:15:aarch64/quarterly/All/Hashed/py312-pyyaml-6.0.3_2~2$rws18xbs.pkg",
-      "catalogDigest": "2$rws18xbsqx3w8oite3cqkck1tucz37haaantdpqmzn9cjc3bughpwd1kqz9w4n3izyzsnri6cc6gp5rb8hqmjup68k4osszyi785yub",
-      "sha256": "7990dfb9d977632b2c67ecb7d0bc26bacfc598ba13e4cde2f4a5977772cbefb6",
-      "sizeBytes": 179643
+      "url": "https://pkg.FreeBSD.org/FreeBSD:15:aarch64/quarterly/All/Hashed/py312-pyyaml-6.0.3_2~2$8tomdrnh.pkg",
+      "catalogDigest": "2$8tomdrnhu7k8inpduougkbokwzws4kmwkspbyfeh96ddf8mqyfua8pnd6y8881srraf3mubqy5itbbtysdj5twjshpjopo3b84dha1b",
+      "sha256": "69db513f3752399d0a087e758983b7bda7d64185b02f7faacde13e8c309818e4",
+      "sizeBytes": 179650
     },
     {
       "name": "py312-attrs",
       "version": "26.1.0_1",
       "file": "py312-attrs-26.1.0_1.pkg",
-      "url": "https://pkg.FreeBSD.org/FreeBSD:15:aarch64/quarterly/All/Hashed/py312-attrs-26.1.0_1~2$grruuu96.pkg",
-      "catalogDigest": "2$grruuu96nke16w6s3tbzetkru4ifimrhxhwchf6u94o14sohsowynjiq1u78oyiynyjq16yt4qjtzrrquqofurjhp8m77js5ae9t39n",
-      "sha256": "941a5142aedb0bc86ab8a61f9901855b485647b80f61d8f339a4ba2f9ffa79d8",
-      "sizeBytes": 113753
+      "url": "https://pkg.FreeBSD.org/FreeBSD:15:aarch64/quarterly/All/Hashed/py312-attrs-26.1.0_1~2$mtymipgk.pkg",
+      "catalogDigest": "2$mtymipgku3tpd4684ndwf44p9bted8ud3mnb854dywxtednwr63ojatfn39t5fmzhijst9ya75efqqwgxy15dpkzx4jdpgz7d1rnary",
+      "sha256": "9c10fbc41199e3b6e7264f8df1036e42984d727940cfeb37fa023d7eea2734f8",
+      "sizeBytes": 113770
     },
     {
       "name": "py312-rpds-py",
       "version": "2026.6.3",
       "file": "py312-rpds-py-2026.6.3.pkg",
-      "url": "https://pkg.FreeBSD.org/FreeBSD:15:aarch64/quarterly/All/Hashed/py312-rpds-py-2026.6.3~2$4fhwytk7.pkg",
-      "catalogDigest": "2$4fhwytk7ifd3ugjnmkyepyzhhfa6by96wbzbcj9rt3ix6nnoehp17cz5aoz67k1ibeff7sj3itbfszgozyisy1tfkocxtupu5turqsb",
-      "sha256": "0b8658e952798820cf719c5b96cd35376126cef7d49caedac09cf962df2d838f",
-      "sizeBytes": 245279
+      "url": "https://pkg.FreeBSD.org/FreeBSD:15:aarch64/quarterly/All/Hashed/py312-rpds-py-2026.6.3~2$4opxqmdb.pkg",
+      "catalogDigest": "2$4opxqmdbu86hafpj8jrtxgb5kr58o8bfmt9rww6epgmfusjurr39sqs5huujnd3srdtc17i7i9hiw6zrha7obgtdyjmky6s1pmioqty",
+      "sha256": "88b5b77b84ff745435550b06ca2552b25323c7073b916ae7da6459c715916576",
+      "sizeBytes": 245322
     },
     {
       "name": "py312-typing-extensions",
       "version": "4.16.0",
       "file": "py312-typing-extensions-4.16.0.pkg",
-      "url": "https://pkg.FreeBSD.org/FreeBSD:15:aarch64/quarterly/All/Hashed/py312-typing-extensions-4.16.0~2$8fthb84o.pkg",
-      "catalogDigest": "2$8fthb84oqtwenqmodk4me9zf1kfcu8eiwettgzpkbekdwmhumohzdotnpirmqge7ifi59z9jtfwfz1cw851jkfupy4zk6t6pntc9ydd",
-      "sha256": "2d367eaf51f6f8a4b6f11b4ac9cb691fb2f0f7a0fa678a7ce3cde9a452b0c8c0",
+      "url": "https://pkg.FreeBSD.org/FreeBSD:15:aarch64/quarterly/All/Hashed/py312-typing-extensions-4.16.0~2$ejzpoqfz.pkg",
+      "catalogDigest": "2$ejzpoqfzrmujao74qbiszj6obcayodwdnmstk1j6d435xue53rmufx8ek76ofdy4srxduw54t64s9nweq8czij4fm8tjbqae83zq6dd",
+      "sha256": "3036eeb814ff45fe3d38c1c31849ab47d84cc43e9751cf9e08f5801ad0b08736",
       "sizeBytes": 91321
     },
     {
       "name": "py312-referencing",
       "version": "0.37.0",
       "file": "py312-referencing-0.37.0.pkg",
-      "url": "https://pkg.FreeBSD.org/FreeBSD:15:aarch64/quarterly/All/Hashed/py312-referencing-0.37.0~2$8mprhtpu.pkg",
-      "catalogDigest": "2$8mprhtpu7tsdoq6r4zmrpjbir5t7u4kdfj5u5cqu11gkgfap7kjj5cu4rs58r57u4cg15mt7qqfft17hsmrypacxy5dmk66376rx3hd",
-      "sha256": "672963c81754faaddcb16dfc39ac77b15a62ac8c9c8948561886322a60b2a08d",
-      "sizeBytes": 67887
+      "url": "https://pkg.FreeBSD.org/FreeBSD:15:aarch64/quarterly/All/Hashed/py312-referencing-0.37.0~2$7cotr6wi.pkg",
+      "catalogDigest": "2$7cotr6wi4gogbx16ftnt7o1d5kzbx7c4fm994ydhytodoj81h3tx9kn478ob1rbd5c37q9wntgyb5uus1wuhtuzmbqzuk4t6akrxm4n",
+      "sha256": "bdf3825dd2180ada7621697e6524985e72cccebb37ba9f9b98920bf21c3e07ca",
+      "sizeBytes": 67872
     },
     {
       "name": "py312-jsonschema-specifications",
       "version": "2025.9.1",
       "file": "py312-jsonschema-specifications-2025.9.1.pkg",
-      "url": "https://pkg.FreeBSD.org/FreeBSD:15:aarch64/quarterly/All/Hashed/py312-jsonschema-specifications-2025.9.1~2$m5qoynpz.pkg",
-      "catalogDigest": "2$m5qoynpze17zr5w61he4jt9nyztdnkzda7ecqqa4ziqc66u9wmxmomigzpwq4ogx8ruactnbumtkw5437da5ufj4y3mjqajmayqf7dy",
-      "sha256": "b3afaa790bb1f9f44b75a1ab46394353a9a4fe33ede680c38f5037d5746ef3dc",
-      "sizeBytes": 13066
+      "url": "https://pkg.FreeBSD.org/FreeBSD:15:aarch64/quarterly/All/Hashed/py312-jsonschema-specifications-2025.9.1~2$ou4esm6i.pkg",
+      "catalogDigest": "2$ou4esm6iwc3kef7ar7rbhwbes7qneixn3md1qby98nnftt6wawqfye1imoojrbdjeps6fzkkatbfmoten1i7kchptt5xdsanigrbr5d",
+      "sha256": "b3d6aae6e9a163837fab08347fc26a9a45b5257de7bf185105b7c4ad774f65d3",
+      "sizeBytes": 13064
     },
     {
       "name": "py312-jsonschema",
       "version": "4.26.0",
       "file": "py312-jsonschema-4.26.0.pkg",
-      "url": "https://pkg.FreeBSD.org/FreeBSD:15:aarch64/quarterly/All/Hashed/py312-jsonschema-4.26.0~2$daztoiw6.pkg",
-      "catalogDigest": "2$daztoiw65pmx75z8iayssz6o7qz5objkgru3jfhgeyp9inuunasjf59bjx8um3d7d8t6quyry5jtd66m1c1uzt8nejfgpom54ztrkky",
-      "sha256": "e5353c2b9e6e4d9667187bcf972f512142dbedad73d59b1e07d83afc96d023f1",
-      "sizeBytes": 193552
+      "url": "https://pkg.FreeBSD.org/FreeBSD:15:aarch64/quarterly/All/Hashed/py312-jsonschema-4.26.0~2$timzaeu9.pkg",
+      "catalogDigest": "2$timzaeu9xs39wgjtp5fqou5o71hsyzdr1i6oneradnwownbuggppim1bzd9kwdbgemsxxnauk3nuiip3k49a9116pfkmghkupurisoy",
+      "sha256": "a18d40081813717c56aadaa0adb077f3232d055209c69566c9f0ec2100fde188",
+      "sizeBytes": 193630
     },
     {
       "name": "libedit",
       "version": "3.1.20260512_1,1",
       "file": "libedit-3.1.20260512_1,1.pkg",
-      "url": "https://pkg.FreeBSD.org/FreeBSD:15:aarch64/quarterly/All/Hashed/libedit-3.1.20260512_1,1~2$8ofh3hwt.pkg",
-      "catalogDigest": "2$8ofh3hwt6eubwsfqzo1gjw83tkrdmnuyzbza8nm7e5o6jn1sy9zgdzqyiyzrf1ddxg9qq5w45ka518tbmtg5j4ocoafjc7pa5fbh77n",
-      "sha256": "884d4ea2fb897969292eccdac10ed4561197ef33ab5fcfa507c57d9025884701",
-      "sizeBytes": 147555
+      "url": "https://pkg.FreeBSD.org/FreeBSD:15:aarch64/quarterly/All/Hashed/libedit-3.1.20260512_1,1~2$m3cbf3tb.pkg",
+      "catalogDigest": "2$m3cbf3tbctd78gigmqkinmxuefq76dgfsekpywx3kmncxfxit67bm4kx6raxoi16oirapu495w1efnkqquawim3cpzaxuqk8ggwpd8d",
+      "sha256": "cbe0bf363d6c5c8ff63c8a0e98bf30e449be57950ef6fc973b2c48a54a7ce13d",
+      "sizeBytes": 147549
     },
     {
       "name": "sqlite3",
       "version": "3.54.1_1,1",
       "file": "sqlite3-3.54.1_1,1.pkg",
-      "url": "https://pkg.FreeBSD.org/FreeBSD:15:aarch64/quarterly/All/Hashed/sqlite3-3.54.1_1,1~2$6rsh71ij.pkg",
-      "catalogDigest": "2$6rsh71ij9pu56dt67pfdbuwkbwbg4urt6mwt771x6wcqozeq74uquzxi9j4gin3xmnscxryfg8jzhuoetb3nws1bh59rigi5zj8uoiy",
-      "sha256": "781b1a97674ae81a13aec98e965c2e9c97dccb9e06f526eabcbcd1d33cda5f26",
-      "sizeBytes": 1333248
+      "url": "https://pkg.FreeBSD.org/FreeBSD:15:aarch64/quarterly/All/Hashed/sqlite3-3.54.1_1,1~2$mjwgttyu.pkg",
+      "catalogDigest": "2$mjwgttyufupmuczgwjjfnthwjdafa9y6gt68b7hasw6i8qhwbbi41ekichcpd6nq816i5bhcbhmezhu9x64z5nr6sqnpost38cgbzmn",
+      "sha256": "b3c81ef341239857d79ff8acb6fd0958fc6963eef1b1fd7ed566ff31b0c19db1",
+      "sizeBytes": 1333188
     },
     {
       "name": "py312-sqlite3",
       "version": "3.12.16_10",
       "file": "py312-sqlite3-3.12.16_10.pkg",
-      "url": "https://pkg.FreeBSD.org/FreeBSD:15:aarch64/quarterly/All/Hashed/py312-sqlite3-3.12.16_10~2$jysafyrn.pkg",
-      "catalogDigest": "2$jysafyrni337dktqc1x5p4ojm7r3w8hy9xh7gbgu53gk79j19ts7ts9ii5gws79b1f1f6kpiz91hw81bdewa8x8jdy8whqzn4xa9tcy",
-      "sha256": "0323952c75765f91055598b4f8a0a924d776deaa04ed13dd0ee42e23323820b8",
-      "sizeBytes": 41274
+      "url": "https://pkg.FreeBSD.org/FreeBSD:15:aarch64/quarterly/All/Hashed/py312-sqlite3-3.12.16_10~2$1qwr4y3c.pkg",
+      "catalogDigest": "2$1qwr4y3cdo5u6woyg6ydr9b5xgo9ekgor9er31gwfbuxrnbpt43xot37goek8ep8mbpfodrpeq49nxjtraxkca9dptgd55gh7stkz6b",
+      "sha256": "3c7b4494a2a6322843cab714ff1eb16e376f91b811159da5f5979e5bff68dd39",
+      "sizeBytes": 41276
     },
     {
       "name": "py312-psutil",
       "version": "7.2.2_2",
       "file": "py312-psutil-7.2.2_2.pkg",
-      "url": "https://pkg.FreeBSD.org/FreeBSD:15:aarch64/quarterly/All/Hashed/py312-psutil-7.2.2_2~2$jjdew6jn.pkg",
-      "catalogDigest": "2$jjdew6jnsiw7xqkjaqh5nzs5qt6shz7ck7kqes4iszdqso41txs5xn1c1zuwy9e3srrb458cuc9r8cieefmtm78ojaxjn981ur85bwy",
-      "sha256": "2051684b277fa28f9025bed6513fb7515ab46ed3e347c39a49b6a0b58407fc76",
-      "sizeBytes": 217499
+      "url": "https://pkg.FreeBSD.org/FreeBSD:15:aarch64/quarterly/All/Hashed/py312-psutil-7.2.2_2~2$mexen4uy.pkg",
+      "catalogDigest": "2$mexen4uyfjxzuqxq36i4nat7yrxqzeydkgwigkqg76fdi1644h1q8upyx6ekcdkhw7yernnmw7duqrbkohu47u9ngpthdm5n1u798rb",
+      "sha256": "c692eba429eaa5985f92e038aa7a2028cce11d2e46c9d4732282114e1a821303",
+      "sizeBytes": 217486
     }
   ]
 }
