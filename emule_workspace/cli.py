@@ -3622,6 +3622,8 @@ def assemble_emulebb_rust_release_ci(*, release_version: str, assets_dir: Path,
 @click.option("--local-prepared-image-receipt", "local_image", type=click.Path(path_type=Path, exists=True, dir_okay=False),
               help="Verify a prepared image built locally from the pinned proposed Builder commit.")
 @click.option("--local-apk-signer-sha256", "local_apk_signer", help="Independently selected unpublished candidate certificate SHA-256.")
+@click.option("--coordinated-refresh", nargs=3, metavar="BUILDER_SHA HARNESS_SHA IMAGE",
+              help="Require independently selected provider revisions and prepared image in both release callers.")
 @click.option("--plan-only", is_flag=True, help="List required local PR evidence without running checks.")
 def check_rust_release_inputs(*, rust_sha: str, windows_x64: bool, windows_smoke: Path | None, linux_native: bool,
                               linux_proof: tuple[tuple[Path, Path], ...], native_release_dir: Path | None, plan_only: bool,
@@ -3632,6 +3634,7 @@ def check_rust_release_inputs(*, rust_sha: str, windows_x64: bool, windows_smoke
                               apk_sha256: str | None, apk_version_code: int | None,
                               apk_runtime_report: tuple[Path, ...],
                               local_image: Path | None, local_apk_signer: str | None,
+                              coordinated_refresh: tuple[str, str, str] | None,
                               workspace_options: WorkspaceOptions, layout) -> None:
     """Check the exact proposed Rust release inputs without starting a GitHub workflow."""
     from .local_release_inputs import (
@@ -3684,7 +3687,9 @@ def check_rust_release_inputs(*, rust_sha: str, windows_x64: bool, windows_smoke
                     native_platform_dirs, android_shell_dirs, oci_archives, oci_reports, apk_requested, local_image,
                     local_apk_signer)):
                 raise click.UsageError("Use --plan-only without requesting package qualification")
-            click.echo(json.dumps(plan_release_checks(layout.emule_workspace_root, rust_sha, proposals=proposals), indent=2))
+            plan = plan_release_checks(layout.emule_workspace_root, rust_sha, proposals=proposals,
+                                       coordinated_refresh=coordinated_refresh)
+            click.echo(json.dumps(plan, indent=2))
             return
         path = check_inputs(layout.emule_workspace_root, layout.output_root, rust_sha,
                             windows=windows_runner if windows_x64 or windows_smoke is not None else None,
@@ -3695,7 +3700,8 @@ def check_rust_release_inputs(*, rust_sha: str, windows_x64: bool, windows_smoke
                             android_shell_dirs=android_shell_dirs,
                             oci_archives=oci_archives, oci_reports=oci_reports,
                             policy=layout.tooling_repo_root / "docs/reference/DELIVERY-POLICY.md", proposals=proposals,
-                            local_prepared_image=local_image, local_apk_signer=local_apk_signer)
+                            local_prepared_image=local_image, local_apk_signer=local_apk_signer,
+                            coordinated_refresh=coordinated_refresh)
     except (click.ClickException, OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         for note in getattr(error, "__notes__", ()):
             click.echo(note, err=True)
@@ -3709,12 +3715,15 @@ def check_rust_release_inputs(*, rust_sha: str, windows_x64: bool, windows_smoke
 @_common_options
 @click.option("--rust-sha", required=True)
 @click.option("--receipt", required=True, type=click.Path(path_type=Path, exists=True, dir_okay=False))
+@click.option("--coordinated-refresh", nargs=3, metavar="BUILDER_SHA HARNESS_SHA IMAGE",
+              help="Require the same independently selected coordinated refresh in the receipt.")
 @click.option("--require-windows-x64", is_flag=True)
 @click.option("--require-android-apk-admission", is_flag=True)
 @click.option("--for-pr", is_flag=True, help="Require exact static release inputs and current pushed batch revisions.")
 @click.option("--require-full-candidate", is_flag=True, help="Require the complete planned local candidate evidence.")
 def verify_rust_release_inputs(*, rust_sha: str, receipt: Path, require_windows_x64: bool, require_android_apk_admission: bool,
-                               for_pr: bool, require_full_candidate: bool, workspace_options: WorkspaceOptions, layout) -> None:
+                               for_pr: bool, require_full_candidate: bool, coordinated_refresh: tuple[str, str, str] | None,
+                               workspace_options: WorkspaceOptions, layout) -> None:
     """Verify local release evidence without starting a new build."""
     from .local_release_inputs import release_proposal_checkouts, verify_receipt
 
@@ -3725,7 +3734,8 @@ def verify_rust_release_inputs(*, rust_sha: str, receipt: Path, require_windows_
         verify_receipt(layout.emule_workspace_root, layout.output_root, rust_sha, receipt,
                        layout.tooling_repo_root / "docs/reference/DELIVERY-POLICY.md",
                        require_windows=require_windows_x64, require_apk=require_android_apk_admission, for_pr=for_pr,
-                       require_full_candidate=require_full_candidate, proposals=proposals)
+                       require_full_candidate=require_full_candidate, proposals=proposals,
+                       coordinated_refresh=coordinated_refresh)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         raise click.ClickException(str(error)) from error
     click.echo("Local release receipt matches the selected inputs")
@@ -3838,6 +3848,8 @@ def stage_rust_gnu_port_distribution_ci(*, lane: str, base_release_dir: Path, ba
 @click.option("--approved-head", required=True, help="Full target repository SHA approved for PR creation.")
 @click.option("--rust-sha", required=True, help="Full Rust source SHA from the original release receipt.")
 @click.option("--receipt", required=True, type=click.Path(path_type=Path, exists=True, dir_okay=False))
+@click.option("--coordinated-refresh", nargs=3, metavar="BUILDER_SHA HARNESS_SHA IMAGE",
+              help="Require the same independently selected coordinated refresh in the receipt.")
 @click.option("--title", required=True)
 @click.option("--body-file", "body", required=True, type=click.Path(path_type=Path, exists=True, dir_okay=False))
 @click.option("--draft", is_flag=True)

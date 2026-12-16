@@ -304,6 +304,92 @@ def _check_distribution_jobs(jobs: dict, validator: str | None, harness: str | N
         errors.append("seal-distributions: must be read-only")
 
 
+def check_coordinated_provider_refresh(release: dict, fedora: dict, *, builder: str, harness: str, image: str) -> None:
+    """Require the explicitly selected provider revisions across both release callers."""
+    builder_pins = {"EMULEBB_BUILD_REF", "EMULEBB_OCI_BUILD_REF",
+                    "EMULEBB_RELEASE_VALIDATOR_REF", "EMULEBB_APK_BUILD_REF"}
+    harness_pins = {"EMULEBB_BUILD_TESTS_REF", "EMULEBB_APK_BUILD_TESTS_REF"}
+    pin_values = dict.fromkeys(builder_pins, builder) | dict.fromkeys(harness_pins, harness) | {
+        "EMULEBB_LINUX_PREPARED_IMAGE": image,
+    }
+    launch_prefix = "emulebb/emulebb-build/.github/workflows/"
+    # Role names are explicit because an omitted checkout or reusable input
+    # must fail too. General split-pin releases keep independent authorities.
+    launches = {
+        "optional-distributions": ("rust-distribution-qualification.yml", "ref"),
+        "optional-nas": ("rust-nas-candidate.yml", "ref"),
+        "optional-compose": ("rust-nas-candidate.yml", "ref"),
+        "gluetun-controlled": ("rust-nas-candidate.yml", "ref"),
+        "optional-scoop": ("release-scoop.yml", "ref"),
+        "ibm-z-guest": ("rust-ibm-z-diagnostic.yml", "sha"),
+        "loongarch-guest": ("rust-loongarch-install.yml", "sha"),
+        "bsd-packages": ("rust-bsd-stable-candidates.yml", "sha"),
+    }
+    errors = []
+
+    def require(path: str, actual: object, expected: object) -> None:
+        if actual != expected:
+            errors.append(f"{path}: expected {expected} in the coordinated release pin refresh")
+
+    jobs = release.get("jobs", {})
+    env = release.get("env", {})
+    for key, expected in sorted(pin_values.items()):
+        require(f"release.yml env.{key}", env.get(key), expected)
+    require("release.yml optional-windows-x86-package env.EMULEBB_BUILD_REF",
+            jobs.get("optional-windows-x86-package", {}).get("env", {}).get("EMULEBB_BUILD_REF"), builder)
+    require("release.yml prepare outputs.harness_ref",
+            jobs.get("prepare", {}).get("outputs", {}).get("harness_ref"), "${{ env.EMULEBB_BUILD_TESTS_REF }}")
+    require("release.yml managed Builder jobs",
+            sorted(name for name, job in jobs.items() if str(job.get("uses", "")).startswith(launch_prefix)),
+            sorted(launches))
+    for name, (filename, suffix) in launches.items():
+        job = jobs.get(name, {})
+        options = job.get("with", {})
+        require(f"release.yml {name}.uses", job.get("uses"), f"{launch_prefix}{filename}@{builder}")
+        require(f"release.yml {name}.with.builder_{suffix}", options.get(f"builder_{suffix}"), builder)
+        require(f"release.yml {name}.with.harness_{suffix}", options.get(f"harness_{suffix}"),
+                harness if suffix == "sha" else "${{ needs.prepare.outputs.harness_ref }}")
+
+    refs = {"emulebb/emulebb-build": builder, "emulebb/emulebb-build-tests": harness}
+    fedora_jobs = fedora.get("jobs", {})
+    for name in ("installed-rpm", "retained-diagnostic"):
+        steps = fedora_jobs.get(name, {}).get("steps", ())
+        for repo, role in (("emulebb/emulebb-build", "builder"), ("emulebb/emulebb-build-tests", "harness")):
+            selected = [
+                step["with"].get("ref") for step in steps
+                if str(step.get("uses", "")).startswith("actions/checkout@")
+                and step.get("with", {}).get("repository") == repo and step["with"].get("path") == role
+            ]
+            require(f"release-fedora.yml {name} {role} checkout", selected, [refs[repo]])
+
+    # Validate extra effective checkouts and pin overrides as well as the
+    # required slots. The ordinary role checks validate the expression wiring.
+    expressions = {
+        "emulebb/emulebb-build": {"${{ env." + key + " }}" for key in builder_pins},
+        "emulebb/emulebb-build-tests": {"${{ env." + key + " }}" for key in harness_pins},
+    }
+    expressions["emulebb/emulebb-build"].add(
+        "${{ needs.prepare.outputs.channel == 'stable' && needs.prepare.outputs.apk_build_ref || env.EMULEBB_BUILD_REF }}",
+    )
+    for filename, workflow in (("release.yml", release), ("release-fedora.yml", fedora)):
+        for name, job in workflow.get("jobs", {}).items():
+            for node in (job, *job.get("steps", ())):
+                node_env = node.get("env", {})
+                for key in sorted(node_env.keys() & pin_values.keys()):
+                    # Equalities using the same global env are already checked in the role contract.
+                    if node_env[key] != "${{ env." + key + " }}":
+                        require(f"{filename} {name} env.{key}", node_env[key], pin_values[key])
+                options = node.get("with", {})
+                repo = options.get("repository")
+                if repo in refs and str(node.get("uses", "")).startswith("actions/checkout@"):
+                    actual = options.get("ref")
+                    if filename == "release.yml" and actual in expressions[repo]:
+                        continue
+                    require(f"{filename} {name} {repo} checkout", actual, refs[repo])
+    if errors:
+        raise RuntimeError("\n".join(dict.fromkeys(errors)))
+
+
 def has_release_preflight(workflow: dict) -> bool:
     """Identify workflows that already introduced the shared input gate."""
     source = workflow.get("jobs", {}).get("verify-source", {})

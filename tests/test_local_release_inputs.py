@@ -3,9 +3,115 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import yaml
 
 from emule_workspace import local_release_inputs as local
 from emule_workspace.android_release_contract import _apk_manifest_schemas, _harness_schema, check_apk_manifest_contract
+
+
+@pytest.fixture
+def coordinated_callers():
+    builder, harness = (digit * 40 for digit in "ab")
+    image = local.prepared_native_ci.PREPARED + "@sha256:" + "c" * 64
+    env = {
+        "EMULEBB_BUILD_REF": builder, "EMULEBB_OCI_BUILD_REF": builder,
+        "EMULEBB_RELEASE_VALIDATOR_REF": builder, "EMULEBB_APK_BUILD_REF": builder,
+        "EMULEBB_BUILD_TESTS_REF": harness, "EMULEBB_APK_BUILD_TESTS_REF": harness,
+        "EMULEBB_LINUX_PREPARED_IMAGE": image,
+    }
+    jobs = {
+        "prepare": {"outputs": {"harness_ref": "${{ env.EMULEBB_BUILD_TESTS_REF }}"}},
+        "optional-windows-x86-package": {"env": {"EMULEBB_BUILD_REF": builder}},
+    }
+    workflows = {
+        "optional-distributions": "rust-distribution-qualification",
+        "optional-nas": "rust-nas-candidate",
+        "optional-compose": "rust-nas-candidate",
+        "gluetun-controlled": "rust-nas-candidate",
+        "optional-scoop": "release-scoop",
+        "ibm-z-guest": "rust-ibm-z-diagnostic",
+        "loongarch-guest": "rust-loongarch-install",
+        "bsd-packages": "rust-bsd-stable-candidates",
+    }
+    for job, workflow in workflows.items():
+        inputs = {"builder_ref": builder, "harness_ref": "${{ needs.prepare.outputs.harness_ref }}"}
+        if job in {"ibm-z-guest", "loongarch-guest", "bsd-packages"}:
+            inputs = {"builder_sha": builder, "harness_sha": harness}
+        jobs[job] = {"uses": f"emulebb/emulebb-build/.github/workflows/{workflow}.yml@{builder}", "with": inputs}
+    steps = [{"uses": "actions/checkout@" + "d" * 40, "with": {"path": role, "repository": repo, "ref": sha}}
+             for role, repo, sha in (("builder", "emulebb/emulebb-build", builder),
+                                    ("harness", "emulebb/emulebb-build-tests", harness))]
+    return (builder, harness, image), {
+        "release.yml": {"env": env, "jobs": jobs},
+        "release-fedora.yml": {"jobs": {job: {"steps": steps} for job in ("installed-rpm", "retained-diagnostic")}},
+    }
+
+
+@pytest.mark.parametrize(("fault", "message"), [
+    ("fedora", "release-fedora.yml installed-rpm builder checkout"),
+    ("apk", "EMULEBB_APK_BUILD_TESTS_REF"),
+    ("oci", "EMULEBB_OCI_BUILD_REF"),
+    ("native-image", "EMULEBB_LINUX_PREPARED_IMAGE"),
+    ("missing-slot", "loongarch-guest.with.harness_sha"),
+    ("missing-fedora-slot", "release-fedora.yml retained-diagnostic harness checkout"),
+])
+def test_coordinated_provider_gate_rejects_omissions(coordinated_callers, fault, message):
+    expected, callers = coordinated_callers
+    release = callers["release.yml"]
+    fedora = callers["release-fedora.yml"]["jobs"]
+    if fault == "fedora":
+        fedora["installed-rpm"]["steps"][0]["with"]["ref"] = "d" * 40
+    elif fault == "apk":
+        release["env"]["EMULEBB_APK_BUILD_TESTS_REF"] = "d" * 40
+    elif fault == "oci":
+        release["env"]["EMULEBB_OCI_BUILD_REF"] = "d" * 40
+    elif fault == "native-image":
+        release["env"]["EMULEBB_BUILD_REF"] = "d" * 40
+        release["env"]["EMULEBB_LINUX_PREPARED_IMAGE"] = expected[2].replace("c" * 64, "d" * 64)
+    elif fault == "missing-slot":
+        del release["jobs"]["loongarch-guest"]["with"]["harness_sha"]
+    else:
+        fedora["retained-diagnostic"]["steps"] = fedora["retained-diagnostic"]["steps"][:1]
+    with pytest.raises(RuntimeError, match=message):
+        local.check_coordinated_provider_refresh(release, callers["release-fedora.yml"],
+                                                 builder=expected[0], harness=expected[1], image=expected[2])
+
+
+def test_coordinated_refresh_binds_expected_intent_and_both_caller_blobs(tmp_path, monkeypatch, coordinated_callers):
+    expected, callers = coordinated_callers
+    sha = "1" * 40
+
+    def git(repo, command, *args):
+        if command == "show":
+            return yaml.safe_dump(callers[args[0].split("/")[-1]]).encode()
+        if command in {"merge-base", "diff"}:
+            return b""
+        return b"2" * 40
+
+    monkeypatch.setattr(local, "_git", git)
+    monkeypatch.setattr(local, "_identity", lambda *_: {"baseSha": "2" * 40})
+    monkeypatch.setattr(local, "_check_inputs", lambda *_: {"pins": {}})
+    report = local.check_inputs(tmp_path, tmp_path, sha, coordinated_refresh=expected)
+    data = json.loads(report.read_text())
+    assert local.verify_receipt(tmp_path, tmp_path, sha, report, None, coordinated_refresh=expected) == (
+        local.verify_receipt(tmp_path, tmp_path, sha, report, None)
+    )
+    assert data["coordinatedRefresh"]["expected"] == list(expected)
+    assert set(data["coordinatedRefresh"]["callerSha256"]) == {"release.yml", "release-fedora.yml"}
+    with pytest.raises(RuntimeError, match="does not match the selected coordinated refresh intent"):
+        local.verify_receipt(tmp_path, tmp_path, sha, report, None,
+                             coordinated_refresh=("d" * 40, *expected[1:]))
+    callers["release-fedora.yml"]["name"] = "Rerendered Fedora"
+    with pytest.raises(RuntimeError, match="does not match the exact coordinated caller inputs"):
+        local.verify_receipt(tmp_path, tmp_path, sha, report, None)
+
+    # Legacy split inputs continue to use the existing checker and receipt.
+    callers["release.yml"]["env"]["EMULEBB_OCI_BUILD_REF"] = "e" * 40
+    split = local.check_inputs(tmp_path, tmp_path, sha)
+    assert "coordinatedRefresh" not in json.loads(split.read_text())
+    assert local.verify_receipt(tmp_path, tmp_path, sha, split, None) is None
+    with pytest.raises(RuntimeError, match="lacks the selected coordinated refresh intent"):
+        local.verify_receipt(tmp_path, tmp_path, sha, split, None, coordinated_refresh=expected)
 
 
 def test_openapi_preflight_preserves_the_proposed_rust_source_layout(tmp_path, monkeypatch):
