@@ -207,7 +207,14 @@ def _safe_visibility_recovery(value: object) -> dict:
                 "hierarchy-invalid", "hierarchy-not-owned", "controls-missing", "controls-ambiguous",
                 "service-status-missing", "accepted",
         } and isinstance(focus, str) and focus in {"owned", "other", "absent", "unavailable"}):
-            safe["focusedWindowFallback"] = {"selection": selection, "defaultDisplayFocus": focus}
+            safe_fallback = {"selection": selection, "defaultDisplayFocus": focus}
+            window_type = fallback.get("windowType")
+            if selection == "focus-not-application" and isinstance(window_type, str) and window_type in {
+                    "input-method", "system", "accessibility-overlay", "split-screen-divider",
+                    "magnification-overlay", "window-control", "unknown",
+            }:
+                safe_fallback["windowType"] = window_type
+            safe["focusedWindowFallback"] = safe_fallback
     return safe
 
 
