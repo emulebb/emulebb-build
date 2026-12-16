@@ -83,6 +83,7 @@ def test_bsd_source_admission_is_a_read_only_dependency_for_source_diagnostics()
     assert "github.ref_name != github.event.repository.default_branch" in check["if"]
     assert "inputs.freebsd_arm64_source_sha != ''" in check["if"]
     assert "inputs.freebsd_diagnostic_architecture != 'netbsd-arm64-scratch'" in check["if"]
+    assert "inputs.freebsd_diagnostic_architecture != 'netbsd-arm64-scratch-toolchain'" in check["if"]
     step, = check["steps"]
     assert "uses" not in step
     assert step["env"]["SOURCE_SHA"] == "${{ inputs.freebsd_arm64_source_sha }}"
@@ -100,6 +101,7 @@ def test_bsd_source_admission_is_a_read_only_dependency_for_source_diagnostics()
         assert "github.ref_name != github.event.repository.default_branch" in condition
         assert "inputs.freebsd_arm64_source_sha == '' || needs.bsd-source-admission.result == 'success'" in condition
     assert "inputs.freebsd_diagnostic_architecture == 'netbsd-arm64-scratch' ||" in jobs["netbsd-toolchain"]["if"]
+    assert "inputs.freebsd_diagnostic_architecture == 'netbsd-arm64-scratch-toolchain' ||" in jobs["netbsd-toolchain"]["if"]
 
 
 def test_netbsd_release_sized_scratch_probe_is_only_available_on_nondefault_diagnostics():
@@ -134,6 +136,7 @@ def test_netbsd_release_sized_scratch_probe_is_only_available_on_nondefault_diag
     guest_step = next(step for step in steps if step.get("id") == "native-guest")
     assert " ".join(guest_step["name"].split()) == (
         "${{ inputs.scratch_only && 'Verify the release-sized NetBSD ARM64 scratch disk' "
+        "|| inputs.scratch_toolchain && 'Verify the release-sized NetBSD ARM64 scratch disk and pinned toolchain' "
         "|| 'Install and run the pinned compiler on the isolated native guest' }}"
     )
     guest = guest_step["run"]
@@ -153,6 +156,54 @@ def test_netbsd_release_sized_scratch_probe_is_only_available_on_nondefault_diag
     assert native_artifact["if"] == "inputs.source_sha != ''"
     failure = next(step for step in steps if step.get("name") == "Retain bounded guest failure stages")
     assert failure["with"]["path"].endswith("/native/failure.json")
+
+
+def test_netbsd_scratch_toolchain_diagnostic_admits_only_tcg_native_toolchain_proof():
+    root = Path(__file__).resolve().parents[1] / ".github/workflows"
+    dispatch = yaml.safe_load((root / "rust-distribution-candidates.yml").read_bytes())
+    choices = dispatch[True]["workflow_dispatch"]["inputs"]["freebsd_diagnostic_architecture"]["options"]
+    caller = dispatch["jobs"]["netbsd-toolchain"]
+    stable = yaml.safe_load((root / "rust-bsd-stable-candidates.yml").read_bytes())
+    assert "netbsd-arm64-scratch-toolchain" in choices
+    assert caller["with"]["scratch_toolchain"] == (
+        "${{ inputs.freebsd_diagnostic_architecture == 'netbsd-arm64-scratch-toolchain' }}"
+    )
+    assert "inputs.freebsd_diagnostic_architecture != 'netbsd-arm64-scratch-toolchain'" in caller["with"]["release_version"]
+    assert all("scratch_toolchain" not in job.get("with", {}) for job in stable["jobs"].values())
+
+    callee = yaml.safe_load((root / "rust-netbsd-toolchain.yml").read_bytes())
+    assert callee[True]["workflow_call"]["inputs"]["scratch_toolchain"]["default"] is False
+    native = callee["jobs"]["native"]
+    assert native["env"]["SCRATCH_TOOLCHAIN"] == "${{ inputs.scratch_toolchain }}"
+    steps = native["steps"]
+    guard = steps[0]["run"]
+    assert 'if [[ "$SCRATCH_ONLY" == true || "$SCRATCH_TOOLCHAIN" == true ]]; then' in guard
+    assert 'test "$SCRATCH_ONLY:$SCRATCH_TOOLCHAIN" != true:true' in guard
+    assert 'test "$BUILDER_SHA" = "$RESOLVED_BUILDER"' in guard
+    assert any('git merge-base --is-ancestor "$HARNESS_SHA" FETCH_HEAD' in step.get("run", "") for step in steps)
+    guest = next(step["run"] for step in steps if step.get("id") == "native-guest")
+    combined = guest.split('if [[ "$SCRATCH_TOOLCHAIN" == true ]]; then\n', 1)[1].split("\nfi\n", 1)[0]
+    assert guest.index(combined) < guest.index("/dev/kvm")
+    assert '--rust-input-dir "$root/rust"' in guest
+    assert 'pkgsrc_manifest="$root/pkgsrc/toolchain.json"' in guest
+    assert 'pkgsrc_sha="$(hash "$pkgsrc_manifest")"' in guest
+    assert '--pkgsrc "$pkgsrc_manifest" "$pkgsrc_sha"' in guest
+    assert 'jq -e --arg pkgsrc "$pkgsrc_sha"' in combined
+    assert 'run_native tcg --probe-build-scratch-with-toolchain "${toolchain_inputs[@]}"' in combined
+    assert "source_inputs" not in combined and "exit 0" in combined
+    for condition in (
+        '.scratch.capacityBytes == 34359738368', '.scratch.unmounted == true',
+        '.nativeRust.host == "aarch64-unknown-netbsd"', '.nativeRust.nativeLinkAndExecution == true',
+        '.nativeRust.pkgsrc.inputsSha256 == $pkgsrc', '.nativeRust.pkgsrc.dependencyImportsVerified == true',
+        '.publicationEligible == false', 'has("nativePackage") | not',
+    ):
+        assert condition in combined
+    proof = next(step for step in steps if step.get("name") == "Retain the release-sized scratch and toolchain validation")
+    assert proof["if"] == "${{ inputs.scratch_toolchain }}"
+    assert proof["with"]["name"] == "netbsd-arm64-build-scratch-toolchain-${{ github.run_attempt }}"
+    assert proof["with"]["path"].endswith("/native/validation.json")
+    ordinary = next(step for step in steps if "-native-toolchain-" in step.get("with", {}).get("name", ""))
+    assert ordinary["if"] == "${{ !inputs.scratch_only && !inputs.scratch_toolchain }}"
 
 
 def draft_release():
