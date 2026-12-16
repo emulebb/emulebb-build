@@ -46,6 +46,8 @@ def test_local_prepared_image_uses_the_real_recipe_and_exact_loaded_id(tmp_path,
             if args[:2] == ("buildx", "version"):
                 return SimpleNamespace(stdout="github.com/docker/buildx v0.35.0 1234")
             if args[:2] == ("buildx", "build"):
+                assert kwargs.get("timeout") is None
+                assert "--progress=plain" in args
                 assert "--load" in args and not any("push" in flag for flag in args)
                 assert "RUST_IMAGE=" + bases["RUST_IMAGE"] in args
                 assert args[args.index("--file") + 1] == (checkout / local.images.RECIPE).as_posix()

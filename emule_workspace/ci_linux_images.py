@@ -37,7 +37,7 @@ ACCEPT = ", ".join(("application/vnd.oci.image.index.v1+json", "application/vnd.
                     "application/vnd.docker.distribution.manifest.v2+json"))
 
 
-def execute(arguments: list[str], *, timeout: int = 600, raw: bool = False):
+def execute(arguments: list[str], *, timeout: int | None = 600, raw: bool = False):
     """Use installed pinned registry/Docker clients without shell interpolation."""
     result = subprocess.check_output(arguments, timeout=timeout)
     return result if raw else result.decode("utf-8").strip()
@@ -210,7 +210,7 @@ def native_build_arguments(arch: str, metadata: Path, source_sha: str) -> list[s
             or not re.fullmatch(r"[0-9a-f]{40}", source_sha)):
         raise RuntimeError("Prepared image build requires a supported CPU and exact source SHA")
     materials = material_hashes()
-    command = ["docker", "buildx", "build", "--platform", "linux/" + arch,
+    command = ["docker", "buildx", "build", "--progress=plain", "--platform", "linux/" + arch,
                "--file", str(ROOT / RECIPE), "--metadata-file", str(metadata),
                "--label", "org.opencontainers.image.source=https://github.com/emulebb/emulebb-build",
                "--label", "org.opencontainers.image.revision=" + source_sha,
@@ -233,7 +233,8 @@ def build_platform(arch: str, report_dir: Path, identity: dict, *, client=execut
     bases = prepared_bases()
     command = [*native_build_arguments(arch, metadata, identity["sourceSha"]), "--provenance", "mode=max",
                "--output", "type=image,name=" + PREPARED + ",push-by-digest=true,name-canonical=true,push=true"]
-    client([*command, str(ROOT)], timeout=1800)
+    # Hosted native jobs own this BuildKit build and its registry image export.
+    client([*command, str(ROOT)], timeout=None)
     digest = json.loads(metadata.read_text(encoding="utf-8"))["containerimage.digest"]
     if not DIGEST.fullmatch(digest):
         raise RuntimeError("Buildx did not produce an actual prepared-image digest")
