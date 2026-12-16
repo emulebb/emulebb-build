@@ -37,7 +37,7 @@ def test_image_entrypoint_publishes_receipt_and_preserves_failure(tmp_path, monk
         assert raised.value is failure
     else:
         ubuntu_ci.image_build_main(arguments)
-    assert calls == [{"profile": "rust-prepared-builder", "deadline_seconds": 600}]
+    assert calls == [{"profile": "rust-prepared-builder", "deadline_seconds": 600, "image_build": True}]
     assert json.loads(capsys.readouterr().out) == receipt
     assert json.loads(report.read_text(encoding="utf-8")) == receipt
 
@@ -70,6 +70,76 @@ class AptHost:
                                                 os_release={"ID": "ubuntu", "VERSION_CODENAME": "noble"},
                                                 keyring=self.keyring, scratch_root=self.root,
                                                 privileged=False, **kwargs)
+
+
+def test_productive_image_install_survives_the_old_total_limit(tmp_path, capsys):
+    host = AptHost(tmp_path)
+    elapsed = 0
+
+    def install(arguments):
+        nonlocal elapsed
+        assert elapsed == 0
+        assert arguments[:4] == ["env", "DEBIAN_FRONTEND=noninteractive", "LC_ALL=C", "apt-get"]
+        assert "timeout" not in arguments and "sudo" not in arguments
+        assert "Acquire::https::Timeout=20" in arguments and "Acquire::Retries=0" in arguments
+        assert "Acquire::https::Verify-Host=true" in arguments
+        assert "APT::Get::AllowUnauthenticated=false" in arguments
+        assert arguments[-len(ubuntu_ci.PROFILES["rust-prepared-builder"]):] == list(
+            ubuntu_ci.PROFILES["rust-prepared-builder"])
+        elapsed = 601
+        return host.run(arguments)
+
+    proof = ubuntu_ci.provision_dependencies(
+        profile="rust-prepared-builder", deadline_seconds=600, runner=host.run, clock=lambda: elapsed,
+        os_release={"ID": "ubuntu", "VERSION_CODENAME": "noble"}, keyring=host.keyring,
+        scratch_root=tmp_path, privileged=True, image_build=True, image_installer=install,
+    )
+    assert proof["status"] == "passed" and proof["elapsedSeconds"] == 601
+    assert proof["installDeadlineSeconds"] is None
+    assert proof["sourceGroup"] == "official" and proof["hostSourcesModified"] is False
+    assert host.sources[0] == host.sources[1]
+    assert [entry["returncode"] for entry in proof["operations"]] == [0, 0]
+    assert host.commands[-1][1]["timeout"] == 30
+    assert "timeout" in host.commands[-1][0] and "dpkg-query" in host.commands[-1][0]
+    assert "install attempt 1/3" in capsys.readouterr().out
+
+
+def test_image_install_preserves_the_finite_attempt_limit(tmp_path):
+    host = AptHost(tmp_path, failures=[0, 100, 100, 100])
+    with pytest.raises(ubuntu_ci.ProvisioningError) as error:
+        ubuntu_ci.provision_dependencies(
+            profile="rust-prepared-builder", deadline_seconds=600, runner=host.run,
+            os_release={"ID": "ubuntu", "VERSION_CODENAME": "noble"}, keyring=host.keyring,
+            scratch_root=tmp_path, privileged=True, image_build=True, image_installer=host.run,
+        )
+    result = error.value.receipt
+    assert result["status"] == "failed" and result["maximumAttempts"] == 3
+    installs = [entry for entry in result["operations"] if entry["operation"] == "install"]
+    assert [(entry["attempt"], entry["returncode"]) for entry in installs] == [(1, 100), (2, 100), (3, 100)]
+    assert all("dpkg-query" not in args for args, _ in host.commands)
+
+
+def test_image_install_reports_closed_progress_and_keeps_failure_diagnostic(monkeypatch, capsys):
+    proc = SimpleNamespace(stdout=iter([
+        "Unpacking libc6:amd64 (2.39) ...\n",
+        "synthetic private line\n",
+        "Setting up cmake (3.28.3) ...\n",
+        "synthetic public install error\n",
+    ]), wait=lambda: 100)
+    class FakeProcess:
+        def __enter__(self):
+            return proc
+
+        def __exit__(self, *_):
+            return False
+
+    monkeypatch.setattr(ubuntu_ci.subprocess, "Popen", lambda *a, **kw: FakeProcess())
+    result = ubuntu_ci._install_in_image(["apt-get", "install"])
+    assert result.returncode == 100 and result.stdout.endswith("synthetic public install error\n")
+    assert capsys.readouterr().out.splitlines() == [
+        "Ubuntu image provisioning: Unpacking libc6:amd64",
+        "Ubuntu image provisioning: Setting up cmake",
+    ]
 
 
 @pytest.mark.parametrize("architecture,archive,security", [

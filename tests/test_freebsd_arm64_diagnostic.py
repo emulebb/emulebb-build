@@ -4,7 +4,9 @@ import hashlib
 import json
 import lzma
 from pathlib import Path
+import subprocess
 import tarfile
+from urllib.error import HTTPError
 
 import pytest
 import yaml
@@ -38,26 +40,161 @@ def test_closure_picks_exact_dependency_records_and_ignores_unselected_catalog_d
 def test_signed_catalog_refresh_keeps_the_same_pinned_package_selection(monkeypatch, tmp_path):
     monkeypatch.setattr(diagnostic, "_ROOTS", ("pkg",))
     pkg = {**_row("pkg"), "pkgsize": 10, "sum": "2$exact-package"}
-    guest = replace(diagnostic.GUEST_INPUTS["arm64"], closure_sha=diagnostic._closure_sha([pkg]))
+    pkg["abi"] = diagnostic.GUEST_INPUTS["x64"].abi
+    guest = replace(diagnostic.GUEST_INPUTS["x64"], closure_sha=diagnostic._closure_sha([pkg]))
     refreshed = {"pkg": [pkg], "unselected": [_row("unselected", version="2.0")]}
-    monkeypatch.setattr(diagnostic, "_verified_catalog", lambda *_: (refreshed, "a" * 64, "b" * 64))
+    monkeypatch.setattr(diagnostic, "_verified_catalog", lambda *_, **_kwargs: (refreshed, "a" * 64, "b" * 64))
     assert diagnostic._verified_closure(tmp_path, guest) == ([pkg], "a" * 64, "b" * 64)
 
     refreshed["pkg"] = [{**pkg, "sum": "2$changed-package"}]
-    with pytest.raises(RuntimeError, match="differs from the pinned closure"):
+    with pytest.raises(RuntimeError, match="differs from the selected guest identity"):
         diagnostic._verified_closure(tmp_path, guest)
+
+
+@pytest.mark.parametrize(("architecture", "archive_sha", "payload_sha"), [
+    ("arm64", "352a4df83f977bb51973ce4fd3483f6e25df788999b313692ea6a3ac2d2a0cd9",
+     "cf4169747790fe2846bcfdbd151a9635aec76c5632743bc168998480c1f486f6"),
+    ("x64", "c1aa001a5bc9b0f61bc9951a23175a35c98a6c1a2ad982f08768833525134fe9",
+     "551a891558bee633cf16969e8b16b66e61f47d9db54926a466bda220c552ee21"),
+])
+def test_locked_selection_requires_a_verified_new_catalogue_and_exact_reviewed_receipt(
+        monkeypatch, tmp_path, architecture, archive_sha, payload_sha):
+    guest = diagnostic.GUEST_INPUTS[architecture]
+    # Keep the real locked receipt check, while representing a signed catalogue with changed rows.
+    monkeypatch.setattr(diagnostic, "_verified_catalog", lambda *_, **_kwargs: ({}, "a" * 64, "b" * 64))
+    monkeypatch.setattr(diagnostic, "_closure", lambda *_: [])
+    rows, archive, payload = diagnostic._verified_closure(tmp_path, guest)
+    assert diagnostic._closure_sha(rows) == guest.closure_sha
+    assert len(rows) == 20 and rows[0]["name"] == "pkg"
+    assert all(diagnostic._HASH.fullmatch(row["retainedSha256"]) for row in rows)
+    assert archive == archive_sha and payload == payload_sha
+    with pytest.raises(RuntimeError, match="different|differs"):
+        diagnostic._verified_closure(tmp_path, replace(guest, closure_sha="a" * 64))
+
+    name = f"freebsd-{architecture}-locked-pkg-closure.json"
+    (tmp_path / name).write_bytes((diagnostic._MANIFESTS / name).read_bytes() + b"\n")
+    monkeypatch.setattr(diagnostic, "_MANIFESTS", tmp_path)
+    with pytest.raises(RuntimeError, match="previously authenticated receipt"):
+        diagnostic._verified_closure(tmp_path, guest)
+    def reject_signature(*_, **_kwargs):
+        raise RuntimeError("unauthenticated catalogue")
+    monkeypatch.setattr(diagnostic, "_verified_catalog", reject_signature)
+    with pytest.raises(RuntimeError, match="unauthenticated catalogue"):
+        diagnostic._verified_closure(tmp_path, guest)
+
+
+def test_staged_catalogue_checks_early_archive_digest_and_publisher_signature(monkeypatch, tmp_path):
+    staged, late = tmp_path / "staged", tmp_path / "late"
+    staged.mkdir()
+    late.mkdir()
+    key, signature = b"trusted key fixture", b"trusted signature fixture"
+    payload = json.dumps(_row("pkg")).encode()
+    archived = staged / "packagesite.pkg"
+    with tarfile.open(archived, "w:xz") as archive:
+        for name, raw in (("packagesite.yaml.pub", key), ("packagesite.yaml.sig", signature),
+                          ("packagesite.yaml", payload)):
+            member = tarfile.TarInfo(name)
+            member.size = len(raw)
+            archive.addfile(member, BytesIO(raw))
+    digest = diagnostic.sha256(archived)
+    monkeypatch.setattr(diagnostic, "_CATALOG_PUBLIC_KEY_SHA256", hashlib.sha256(key).hexdigest())
+    monkeypatch.setattr(diagnostic, "_download_bounded", lambda *_: pytest.fail("unexpected catalogue re-selection"))
+    verified = []
+
+    def verify(command, *, input, stdout, check, timeout):
+        assert command[:4] == ["openssl", "dgst", "-sha256", "-verify"]
+        assert Path(command[4]).read_bytes() == key and Path(command[6]).read_bytes() == signature
+        assert check and timeout == 30 and stdout == subprocess.DEVNULL
+        verified.append(input)
+
+    monkeypatch.setattr(diagnostic.subprocess, "run", verify)
+    guest = diagnostic.GUEST_INPUTS["arm64"]
+    with pytest.raises(RuntimeError, match="early verified archive"):
+        diagnostic._verified_catalog(late, guest, staged=(staged, "0" * 64))
+    assert verified == []
+    _, returned, payload_sha = diagnostic._verified_catalog(late, guest, staged=(staged, digest))
+    assert returned == digest and verified == [payload_sha.encode("ascii")]
+
+
+@pytest.mark.parametrize("path", ["packagesite.pkg", "All/Hashed/pkg-2.9.2~2$fec6qkzm.pkg"])
+def test_freebsd_download_errors_report_only_public_object_and_http_status(monkeypatch, path):
+    def missing(*_):
+        raise HTTPError("https://example.invalid/private?token=unpublished", 404, "private origin message", {}, None)
+
+    monkeypatch.setattr(diagnostic, "_download_bounded", missing)
+    with pytest.raises(RuntimeError) as failure:
+        diagnostic._download_catalogue_object(diagnostic.GUEST_INPUTS["arm64"], path, 1)
+    assert str(failure.value) == f"FreeBSD arm64 input {path} returned HTTP 404"
+
+
+def test_freebsd_no_stage_preflight_verifies_package_bytes_even_if_live_selection_matches(monkeypatch):
+    def select(scratch, _guest):
+        raw = b"signed catalogue fixture"
+        (scratch / "packagesite.pkg").write_bytes(raw)
+        return [], hashlib.sha256(raw).hexdigest(), "a" * 64
+
+    def reject(*_, **_kwargs):
+        raise RuntimeError("package transfer failed")
+
+    monkeypatch.setattr(diagnostic, "_verified_closure", select)
+    monkeypatch.setattr(diagnostic, "_write_closure", reject)
+    with pytest.raises(RuntimeError, match="package transfer failed"):
+        diagnostic.check_catalog(architecture="arm64")
+
+
+def _pkg_archive(static):
+    archive = BytesIO()
+    with tarfile.open(fileobj=archive, mode="w:xz") as bundle:
+        member = tarfile.TarInfo("/usr/local/sbin/pkg-static")
+        member.size = len(static)
+        bundle.addfile(member, BytesIO(static))
+    return archive.getvalue()
+
+
+@pytest.mark.parametrize(("status", "fallback_result"), [
+    (503, "exact"), (503, "wrong-size"), (503, "wrong-digest"),
+    (401, None), (403, None), (404, None), (429, None),
+])
+def test_freebsd_cdn_fallback_stays_on_canonical_versioned_path_and_verifies_bytes(
+        monkeypatch, tmp_path, capsys, status, fallback_result):
+    static = b"exact native pkg-static"
+    raw = _pkg_archive(static)
+    guest = replace(diagnostic.GUEST_INPUTS["arm64"], pkg_static_sha=hashlib.sha256(static).hexdigest())
+    row = _row("pkg", abi=guest.abi)
+    row.update(pkgsize=len(raw), sum=diagnostic._catalog_checksum(raw), retainedSha256=hashlib.sha256(raw).hexdigest())
+    requested = []
+
+    def download(url, limit):
+        requested.append(url)
+        assert limit == len(raw)
+        if url == guest.repository + row["path"]:
+            raise HTTPError(url, status, "private HTTP detail", {}, None)
+        assert url == guest.repository + "All/pkg-1.0.pkg"
+        return {"exact": raw, "wrong-size": raw[:-1], "wrong-digest": b"!" + raw[1:]}[fallback_result]
+
+    monkeypatch.setattr(diagnostic, "_download_bounded", download)
+    if fallback_result == "exact":
+        diagnostic._write_closure(tmp_path, [row], guest, archive_sha="a" * 64, payload_sha="b" * 64)
+        assert (tmp_path / "packages/pkg-1.0.pkg").read_bytes() == raw
+        receipt = json.loads((tmp_path / "closure.json").read_bytes())
+        assert receipt["installationOrder"][0]["url"] == guest.repository + row["path"]
+    else:
+        match = "differs from the signed catalog" if status == 503 else f"returned HTTP {status}"
+        with pytest.raises(RuntimeError, match=match):
+            diagnostic._write_closure(tmp_path, [row], guest, archive_sha="a" * 64, payload_sha="b" * 64)
+        assert not (tmp_path / "closure.json").exists()
+    assert requested[0] == guest.repository + row["path"]
+    assert len(requested) == (2 if status == 503 else 1)
+    stderr = capsys.readouterr().err
+    assert ("returned HTTP 503, trying All/pkg-1.0.pkg" in stderr) == (status == 503)
+    assert "private HTTP detail" not in stderr
 
 
 @pytest.mark.parametrize("architecture", ["arm64", "x64"])
 def test_closure_selects_only_signed_package_bytes_and_independently_pinned_tool(monkeypatch, tmp_path, architecture):
     monkeypatch.setattr(diagnostic, "_ROOTS", ("pkg",))
     static = b"exact native pkg-static"
-    archive = BytesIO()
-    with tarfile.open(fileobj=archive, mode="w:xz") as bundle:
-        member = tarfile.TarInfo("/usr/local/sbin/pkg-static")
-        member.size = len(static)
-        bundle.addfile(member, BytesIO(static))
-    raw = archive.getvalue()
+    raw = _pkg_archive(static)
     guest = replace(diagnostic.GUEST_INPUTS[architecture], pkg_static_sha=hashlib.sha256(static).hexdigest())
     pkg = _row("pkg", abi=guest.abi)
     pkg.update(pkgsize=len(raw), sum=diagnostic._catalog_checksum(raw))
@@ -78,11 +215,48 @@ def test_closure_selects_only_signed_package_bytes_and_independently_pinned_tool
     assert entry["catalogDigest"] == pkg["sum"]
     assert (selected / "pkg-static").read_bytes() == static
     assert (selected / "install-order.txt").read_text() == "pkg-1.0.pkg\n"
+
+    offline = tmp_path / "offline"
+    offline.mkdir()
+    monkeypatch.setattr(diagnostic, "_download_bounded", lambda *_: pytest.fail("unexpected live package fetch"))
+    diagnostic._write_closure(offline, [pkg], guest, archive_sha="a" * 64, payload_sha="b" * 64, staged_dir=selected)
+    assert (offline / "closure.json").read_bytes() == (selected / "closure.json").read_bytes()
+    assert (offline / "packages/pkg-1.0.pkg").read_bytes() == raw
+    wrong_pin = tmp_path / "wrong-retained-pin"
+    wrong_pin.mkdir()
+    with pytest.raises(RuntimeError, match="differs from the signed"):
+        diagnostic._write_closure(wrong_pin, [{**pkg, "retainedSha256": "0" * 64}], guest,
+                                  archive_sha="a" * 64, payload_sha="b" * 64, staged_dir=selected)
+
+    for filename, error in (("pkg-static", "pkg-static differs"), ("packages/pkg-1.0.pkg", "differs from the signed")):
+        staged_file = selected / filename
+        before = staged_file.read_bytes()
+        staged_file.write_bytes(b"!" + before[1:])
+        bad = tmp_path / filename.rsplit("/", 1)[-1]
+        bad.mkdir()
+        with pytest.raises(RuntimeError, match=error):
+            diagnostic._write_closure(bad, [pkg], guest, archive_sha="a" * 64, payload_sha="b" * 64,
+                                      staged_dir=selected)
+        staged_file.write_bytes(before)
     changed = tmp_path / "changed"
     changed.mkdir()
     monkeypatch.setattr(diagnostic, "_download_bounded", lambda *_args: b"!" + raw[1:])
     with pytest.raises(RuntimeError, match="differs from the signed catalog"):
         diagnostic._write_closure(changed, [pkg], guest, archive_sha="a" * 64, payload_sha="b" * 64)
+
+
+def test_freebsd_guest_workflow_stages_packages_before_build_and_reuses_immutable_catalogue():
+    root = Path(__file__).resolve().parents[1] / ".github/workflows"
+    worker = yaml.safe_load((root / "rust-freebsd-arm64-diagnostic.yml").read_bytes())["jobs"]["native-package"]
+    steps = worker["steps"]
+    early = next(step for step in steps if step.get("id") == "catalog")
+    compile_step = next(step for step in steps if step.get("name") == "Build, audit and stage the exact portable package")
+    prepare = next(step for step in steps if step.get("name") == "Verify the signed package closure and exact boot inputs")
+    assert steps.index(early) < steps.index(compile_step) < steps.index(prepare)
+    assert '--stage-dir "$root/verified-packages"' in early["run"]
+    assert ".verifiedLiveCatalogArchiveSha256" in early["run"]
+    assert prepare["env"]["CATALOG_SHA"] == "${{ steps.catalog.outputs.archive_sha }}"
+    assert '--staged-packages "$root/verified-packages" "$CATALOG_SHA"' in prepare["run"]
 
 
 @pytest.mark.parametrize("architecture", ["arm64", "x64"])
@@ -151,7 +325,7 @@ def test_manual_freebsd_dispatch_is_exclusive_and_admits_the_returned_package():
     assert native["timeout-minutes"] == 360
     assert native["runs-on"] == "${{ inputs.architecture == 'x64' && 'ubuntu-24.04' || 'ubuntu-24.04-arm' }}"
     steps = {step.get("name"): step for step in native["steps"] if "name" in step}
-    assert list(steps).index("Check the live signed FreeBSD package selection") < list(steps).index(
+    assert list(steps).index("Stage the live signed FreeBSD package selection") < list(steps).index(
         "Build, audit and stage the exact portable package"
     )
     assert "package-rust-freebsd-port-ci" in steps["Build, audit and stage the exact portable package"]["run"]

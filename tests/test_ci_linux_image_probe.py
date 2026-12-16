@@ -108,7 +108,7 @@ def docker_conformance(architecture: str, report: Path) -> None:
             arguments = images.native_build_arguments(architecture, report.with_suffix(".buildx.json"), source_sha)
             # Local loading is a recipe conformance proof, never a producer or
             # attestation. Only the trusted-main publisher selects registry output.
-            docker.run(*arguments[1:], "--provenance=false", "--load", "--tag", image, str(images.ROOT), timeout=1800)
+            docker.run(*arguments[1:], "--provenance=false", "--load", "--tag", image, str(images.ROOT))
             raw = run_owned_container(docker, [
                 "--rm", "--platform", "linux/" + architecture, "--network", "none", "--read-only",
                 "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--user", "10000:10000",
@@ -172,7 +172,8 @@ def test_hosted_conformance_loads_local_recipe_and_requires_actual_nonroot_probe
     assert "--load" in build and "--provenance=false" in build and "--push" not in build
     assert not any("push-by-digest" in item for item in build)
     assert build[build.index("--tag") + 1] == "emulebb-prepared-conformance:" + "a" * 40 + "-amd64"
-    assert build_options == {"timeout": 1800}
+    assert build_options.get("timeout") is None
+    assert "--progress=plain" in build
     native, options = calls[2]
     for option, expected in (("--network", "none"), ("--user", "10000:10000"), ("--cap-drop", "ALL")):
         assert native[native.index(option) + 1] == expected

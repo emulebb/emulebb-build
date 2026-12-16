@@ -21,6 +21,7 @@ class Registry:
     def __init__(self, *, config_arch=None):
         self.objects = {}
         self.commands = []
+        self.options = []
         descriptors = []
         for arch in ("amd64", "arm64"):
             digest, raw = encoded({"architecture": config_arch or arch, "os": "linux"})
@@ -34,6 +35,7 @@ class Registry:
 
     def run(self, arguments, **kwargs):
         self.commands.append(arguments)
+        self.options.append(kwargs)
         if arguments[1:3] == ["image", "copy"]:
             return ""
         if arguments[1:3] == ["image", "digest"]:
@@ -55,6 +57,9 @@ def test_replication_preserves_exact_index_children_and_configs(monkeypatch):
     assert set(result[0]["platforms"]) == {"amd64", "arm64"}
     copy = next(command for command in registry.commands if command[1:3] == ["image", "copy"])
     assert copy[3] == "--force-recursive" and copy[4] == upstream
+    assert copy[-2:] == ["--verbosity", "info"]
+    assert registry.options[registry.commands.index(copy)] == {"timeout": None, "stream": True}
+    assert all("timeout" not in options for cmd, options in zip(registry.commands, registry.options) if cmd != copy)
     assert not any("--platform" in command for command in registry.commands)
     # Both actual config blobs and all source+destination CPU manifests were read.
     assert len([command for command in registry.commands if command[1:3] == ["blob", "get"]]) == 2
@@ -163,10 +168,16 @@ def test_native_builder_uses_actual_buildx_digest_and_nonroot_probe(tmp_path, mo
         if arguments[:2] == ["docker", "version"]:
             return "amd64"
         if arguments[:3] == ["docker", "buildx", "build"]:
+            assert kwargs["timeout"] is None
+            assert "--progress=plain" in arguments
             metadata = Path(arguments[arguments.index("--metadata-file") + 1])
             metadata.write_text(json.dumps({"containerimage.digest": digest}), encoding="utf-8")
             return ""
+        if arguments[:2] == ["docker", "pull"]:
+            assert kwargs == {"timeout": None, "stream": True}
+            return ""
         if arguments[:2] == ["docker", "run"]:
+            assert kwargs["timeout"] == 120
             return json.dumps({"status": "passed", "architecture": "amd64"})
         raise AssertionError(arguments)
     result = images.build_platform("amd64", tmp_path, {"sourceSha": "a" * 40}, client=client)
@@ -177,7 +188,10 @@ def test_native_builder_uses_actual_buildx_digest_and_nonroot_probe(tmp_path, mo
     assert "mode=max" in build
     assert any("push-by-digest=true" in argument for argument in build)
     assert not any("BUILD_UID" in argument or "BUILD_GID" in argument for argument in build)
-    probe = commands[2]
+    reference = images.PREPARED + "@" + digest
+    assert commands[2] == ["docker", "pull", "--platform", "linux/amd64", reference]
+    probe = commands[3]
+    assert "--pull=never" in probe and "--read-only" in probe
     assert probe[probe.index("--user") + 1] == "10000:10000"
     assert probe[probe.index("--network") + 1] == "none"
     assert images.PREPARED + "@" + digest in probe
@@ -191,7 +205,7 @@ def test_shared_native_build_arguments_require_an_exact_cpu_and_source(tmp_path,
 
 def test_shared_recipe_arguments_bind_materials_without_selecting_publication(tmp_path):
     command = images.native_build_arguments("arm64", tmp_path / "metadata.json", "a" * 40)
-    assert command[:5] == ["docker", "buildx", "build", "--platform", "linux/arm64"]
+    assert command[:6] == ["docker", "buildx", "build", "--progress=plain", "--platform", "linux/arm64"]
     assert command[command.index("--file") + 1] == str(images.ROOT / images.RECIPE)
     assert "io.emulebb.ci.recipe-sha256=" + images.material_hashes()[images.RECIPE] in command
     for name, value in images.prepared_bases().items():
@@ -348,6 +362,8 @@ def test_producer_permissions_and_native_matrix_have_no_untrusted_publication_pa
     triggers = workflow.get("on", workflow.get(True))
     assert set(triggers) == {"workflow_dispatch", "pull_request", "push"}
     assert workflow["permissions"] == {"contents": "read"}
+    assert workflow["jobs"]["native"]["timeout-minutes"] == 360
+    assert workflow["jobs"]["mirrors"]["timeout-minutes"] == 360
     for name, job in workflow["jobs"].items():
         if name == "tests":
             assert "permissions" not in job
@@ -365,7 +381,7 @@ def test_producer_permissions_and_native_matrix_have_no_untrusted_publication_pa
             checkout = next(step for step in job["steps"] if step.get("uses", "").startswith("actions/checkout@"))
             assert checkout["with"]["persist-credentials"] is False
             assert checkout["with"]["ref"] == "${{ github.event.pull_request.head.sha || github.sha }}"
-            assert job["timeout-minutes"] == 35
+            assert job["timeout-minutes"] == 360
             execution = next(step for step in job["steps"] if "--docker-conformance" in step.get("run", ""))
             assert execution["env"] == {"PYTHONPATH": "${{ github.workspace }}"}
             assert "--architecture ${{ matrix.architecture }}" in execution["run"]

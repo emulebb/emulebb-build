@@ -158,9 +158,16 @@ jobs:
           python -m pip install PyYAML==6.0.4 click==8.4.1 pydantic==2.14.3
           printf '%s\n' 'pycdlib==1.14.0 --hash=sha256:a905827335f0066af3fd416c5cf9b1f29dffaf4d0914b714555213d1809f38d4' > "$RUNNER_TEMP/freebsd-requirements.txt"
           python -m pip install --require-hashes -r "$RUNNER_TEMP/freebsd-requirements.txt"
-      - name: Check the live signed FreeBSD package selection
+      - name: Stage the live signed FreeBSD package selection
+        id: catalog
         working-directory: builder
-        run: python -B -m emule_workspace check-rust-freebsd-catalog --architecture "$FREEBSD_ARCHITECTURE"
+        run: |
+          set -euo pipefail
+          root="$EMULEBB_WORKSPACE_OUTPUT_ROOT"
+          python -B -m emule_workspace check-rust-freebsd-catalog --architecture "$FREEBSD_ARCHITECTURE" \
+            --stage-dir "$root/verified-packages" | tee "$root/catalog.json"
+          digest="$(jq -er '.verifiedLiveCatalogArchiveSha256 | select(test("^[0-9a-f]{64}$"))' "$root/catalog.json")"
+          printf 'archive_sha=%s\n' "$digest" >> "$GITHUB_OUTPUT"
       - name: Select the release dependencies from the exact Rust checkout
         id: pins
         shell: python
@@ -279,11 +286,13 @@ jobs:
         working-directory: builder
         env:
           TOOLING_SHA: ${{ steps.pins.outputs.tooling }}
+          CATALOG_SHA: ${{ steps.catalog.outputs.archive_sha }}
         run: |
           set -euo pipefail
           root="$EMULEBB_WORKSPACE_OUTPUT_ROOT"
           python -B -m emule_workspace.freebsd_arm64_diagnostic \
             --architecture "$FREEBSD_ARCHITECTURE" \
+            --staged-packages "$root/verified-packages" "$CATALOG_SHA" \
             --stage "$root/stage" --rust "$EMULEBB_RUST_REPO" --builder "$PWD" \
             --harness "$GITHUB_WORKSPACE/harness" --tooling "$EMULEBB_TOOLING_REPO" \
             --source-sha "$SOURCE_SHA" --builder-sha "$BUILDER_SHA" --harness-sha "$HARNESS_SHA" --tooling-sha "$TOOLING_SHA" \

@@ -84,7 +84,7 @@ jobs:
             runner: ubuntu-24.04
           - architecture: arm64
             runner: ubuntu-24.04-arm
-    timeout-minutes: 35
+    timeout-minutes: 360
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -129,7 +129,7 @@ jobs:
     needs: [tests, docker-conformance]
     if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.repository == 'emulebb/emulebb-build' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 360
     permissions:
       contents: read
       packages: write
@@ -173,7 +173,7 @@ jobs:
           - architecture: arm64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 40
+    timeout-minutes: 360
     permissions:
       contents: read
       packages: write
