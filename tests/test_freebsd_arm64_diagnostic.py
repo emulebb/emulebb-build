@@ -97,8 +97,9 @@ def test_boot_media_checks_uncompressed_base_and_both_firmware_files(monkeypatch
                     firmware_code=(guest.firmware_code[0], hashlib.sha256(material["firmware-code.fd"]).hexdigest()),
                     firmware_vars=(guest.firmware_vars[0], hashlib.sha256(material["firmware-vars.fd"]).hexdigest()))
 
-    def stage_xz(url, path, pin):
+    def stage_xz(url, path, pin, *, progress_label):
         assert url.endswith(path.name) and pin == guest.image_xz_sha
+        assert progress_label == "FreeBSD boot image"
         path.write_bytes(lzma.compress(material["base.qcow2"]))
 
     def unpack(command, *, check, timeout):
@@ -147,6 +148,7 @@ def test_manual_freebsd_dispatch_is_exclusive_and_admits_the_returned_package():
         assert selected in job["with"] and selected in worker[True]["workflow_call"]["inputs"]
     assert worker["permissions"] == {"actions": "read", "contents": "read"}
     native = worker["jobs"]["native-package"]
+    assert native["timeout-minutes"] == 360
     assert native["runs-on"] == "${{ inputs.architecture == 'x64' && 'ubuntu-24.04' || 'ubuntu-24.04-arm' }}"
     steps = {step.get("name"): step for step in native["steps"] if "name" in step}
     assert list(steps).index("Check the live signed FreeBSD package selection") < list(steps).index(

@@ -53,7 +53,8 @@ jobs:
   native-package:
     name: Build and replay the exact FreeBSD ${{ inputs.architecture }} package
     runs-on: ${{ inputs.architecture == 'x64' && 'ubuntu-24.04' || 'ubuntu-24.04-arm' }}
-    timeout-minutes: 100
+    # Cold compilation, verified media transfers and native replay share the hosted job allowance.
+    timeout-minutes: 360
     outputs:
       package_artifact_id: ${{ steps.native-artifact.outputs.artifact-id }}
     env:

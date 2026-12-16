@@ -1,6 +1,7 @@
 """Keep workspace tooling isolated from operator Python and Git input streams."""
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -134,6 +135,64 @@ def test_downloaded_checksum_mismatch_cannot_enter_the_cache(tmp_path, monkeypat
     with pytest.raises(RuntimeError, match="checksum mismatch"):
         runtime.download_verified("https://example.invalid/fixture", archive, "0" * 64)
     assert not archive.exists() and not list(tmp_path.iterdir())
+
+
+def test_verified_download_reports_bounded_numeric_progress(tmp_path, monkeypatch, capsys):
+    payload = b"twelve-bytes"
+    destination = tmp_path / "private-name.txz"
+
+    class ChunkedResponse(io.BytesIO):
+        def read1(self, size):
+            return super().read1(min(size, 2))
+
+    now = iter((0, 1, 20, 31, 35, 62, 63, 64))
+    monkeypatch.setattr(runtime.time, "monotonic", lambda: next(now))
+    monkeypatch.setattr(runtime.urllib.request, "urlopen", lambda *args, **kwargs: ChunkedResponse(payload))
+    runtime.download_verified("https://example.invalid/private-source", destination, hashlib.sha256(payload).hexdigest(),
+                              progress_label="FreeBSD boot image")
+
+    assert destination.read_bytes() == payload
+    assert capsys.readouterr().out.splitlines() == [
+        "FreeBSD boot image: attempt 1 started",
+        "FreeBSD boot image: attempt 1 transferred 6 bytes in 31s",
+        "FreeBSD boot image: attempt 1 transferred 10 bytes in 62s",
+        "FreeBSD boot image: attempt 1 verified 12 bytes in 64s",
+    ]
+
+
+@pytest.mark.parametrize("payload", [b"verified", b"modified bytes"])
+def test_progress_download_rejects_truncated_or_mismatched_bytes(tmp_path, monkeypatch, capsys, payload):
+    destination = tmp_path / "sysroot.txz"
+    monkeypatch.setattr(runtime.urllib.request, "urlopen", lambda *args, **kwargs: io.BytesIO(payload))
+    with pytest.raises(RuntimeError, match="checksum mismatch"):
+        runtime.download_verified("https://example.invalid/sysroot", destination,
+                                  hashlib.sha256(b"verified bytes").hexdigest(), progress_label="FreeBSD sysroot")
+    assert capsys.readouterr().out.splitlines() == ["FreeBSD sysroot: attempt 1 started"]
+    assert not list(tmp_path.iterdir())
+
+
+def test_progress_download_preserves_retry_backoff_and_socket_timeout(tmp_path, monkeypatch, capsys):
+    payload = b"verified bytes"
+    replies = iter((TimeoutError, ConnectionResetError, io.BytesIO(payload)))
+    delays = []
+
+    def open_response(_request, *, timeout):
+        assert timeout == 60
+        reply = next(replies)
+        if isinstance(reply, type):
+            raise reply
+        return reply
+
+    monkeypatch.setattr(runtime.urllib.request, "urlopen", open_response)
+    monkeypatch.setattr(runtime.time, "sleep", delays.append)
+    destination = tmp_path / "sysroot.txz"
+    runtime.download_verified("https://example.invalid/sysroot", destination, hashlib.sha256(payload).hexdigest(),
+                              progress_label="FreeBSD sysroot")
+    assert delays == [1, 2]
+    assert destination.read_bytes() == payload
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[:3] == [f"FreeBSD sysroot: attempt {attempt} started" for attempt in (1, 2, 3)]
+    assert lines[3].startswith("FreeBSD sysroot: attempt 3 verified 14 bytes")
 
 
 @pytest.mark.parametrize("kind", ["zip", "tar"])

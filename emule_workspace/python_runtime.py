@@ -131,8 +131,23 @@ def selected_python() -> Path:
     return executable
 
 
-def download_verified(url: str, destination: Path, expected: str) -> None:
+def _copy_download_with_progress(source, target, label: str, attempt: int, started: float) -> None:
+    """Report transferred bytes no more than once per 30 seconds."""
+    received = 0
+    last_report = started
+    while chunk := source.read1(shutil.COPY_BUFSIZE):
+        target.write(chunk)
+        received += len(chunk)
+        now = time.monotonic()
+        if now - last_report >= 30:
+            print(f"{label}: attempt {attempt} transferred {received} bytes in {int(now - started)}s", flush=True)
+            last_report = now
+
+
+def download_verified(url: str, destination: Path, expected: str, *, progress_label: str | None = None) -> None:
     """Publish an official tool archive only after validating its pinned digest."""
+    if progress_label is not None and not re.fullmatch(r"[A-Za-z0-9 -]{1,48}", progress_label):
+        raise ValueError("Download progress label must be a short printable name")
     destination.parent.mkdir(parents=True, exist_ok=True)
     if destination.is_file():
         if sha256(destination) != expected:
@@ -141,21 +156,30 @@ def download_verified(url: str, destination: Path, expected: str) -> None:
     with tempfile.NamedTemporaryFile(dir=destination.parent, delete=False) as temporary:
         temporary_path = Path(temporary.name)
     try:
-        for attempt in range(3):
+        for attempt in range(1, 4):
+            if progress_label:
+                started = time.monotonic()
+                print(f"{progress_label}: attempt {attempt} started", flush=True)
             try:
                 request = urllib.request.Request(url, headers={"User-Agent": "emulebb-workspace-bootstrap"})
                 with urllib.request.urlopen(request, timeout=60) as source, temporary_path.open("wb") as target:
-                    shutil.copyfileobj(source, target)
+                    if progress_label:
+                        _copy_download_with_progress(source, target, progress_label, attempt, started)
+                    else:
+                        shutil.copyfileobj(source, target)
                 break
             except (urllib.error.URLError, TimeoutError, ConnectionResetError) as error:
                 if isinstance(error, urllib.error.HTTPError) and error.code not in {429, 500, 502, 503, 504}:
                     raise
-                if attempt == 2:
+                if attempt == 3:
                     raise
-                time.sleep(2 ** attempt)
+                time.sleep(2 ** (attempt - 1))
         if sha256(temporary_path) != expected:
             raise RuntimeError("Downloaded workspace tool checksum mismatch")
         temporary_path.replace(destination)
+        if progress_label:
+            print(f"{progress_label}: attempt {attempt} verified {destination.stat().st_size} bytes "
+                  f"in {int(time.monotonic() - started)}s", flush=True)
     finally:
         temporary_path.unlink(missing_ok=True)
 
