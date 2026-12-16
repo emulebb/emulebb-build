@@ -46,8 +46,9 @@ def test_freebsd_cross_build_stages_audited_archive(tmp_path, monkeypatch, archi
     target, machine, directory, sysroot_sha256 = freebsd.FREEBSD_PORTS[architecture]
     calls = []
 
-    def download(url, destination, digest):
+    def download(url, destination, digest, *, progress_label):
         assert url == f"https://download.freebsd.org/releases/{directory}/15.1-RELEASE/base.txz"
+        assert progress_label == "FreeBSD sysroot"
         assert digest == sysroot_sha256
         assert destination == output / "cache/freebsd-sysroots" / (digest + ".txz")
         destination.parent.mkdir(parents=True, exist_ok=True)

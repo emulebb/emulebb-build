@@ -214,7 +214,7 @@ def _write_closure(directory: Path, ordered: list[dict], guest: GuestInputs, *, 
 def _boot_media(media: Path, scratch: Path, guest: GuestInputs) -> None:
     compressed = scratch / (guest.image + ".xz")
     image_url = f"https://download.freebsd.org/releases/VM-IMAGES/15.1-RELEASE/{guest.cpu}/Latest/{compressed.name}"
-    download_verified(image_url, compressed, guest.image_xz_sha)
+    download_verified(image_url, compressed, guest.image_xz_sha, progress_label="FreeBSD boot image")
     with lzma.open(compressed) as stream, (media / "base.qcow2").open("xb") as target:
         shutil.copyfileobj(stream, target)
     if sha256(media / "base.qcow2") != guest.image_sha:

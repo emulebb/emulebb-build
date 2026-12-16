@@ -134,7 +134,7 @@ def build_freebsd_port(layout: WorkspaceLayout, *, architecture: str, version: s
     miniupnp, pcpnatpmp = release._emulebb_rust_native_source_roots(layout)
     base = _safe_path(output, output / "cache/freebsd-sysroots" / (pinned_digest + ".txz"))
     download_verified(f"https://download.freebsd.org/releases/{directory}/{FREEBSD_VERSION}-RELEASE/base.txz",
-                      base, pinned_digest)
+                      base, pinned_digest, progress_label="FreeBSD sysroot")
     destination.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=".freebsd-port-", dir=destination.parent) as temporary:
         scratch = Path(temporary)
