@@ -8,7 +8,7 @@ on:
         options: [none, ibm-z, loongarch64]
         default: none
       release_version:
-        description: Exact release version for package diagnostics. Use unused for the NetBSD scratch-only probe.
+        description: Exact release version for package diagnostics. Use unused for NetBSD release-sized scratch probes.
         required: true
         type: string
       nas_image:
@@ -44,7 +44,7 @@ on:
       freebsd_diagnostic_architecture:
         description: Native BSD package, compiler and upgrade diagnostics
         type: choice
-        options: [arm64, x64, x64-upgrade, x64-upgrade-rebuild, netbsd-x64, netbsd-arm64, netbsd-arm64-scratch, dragonfly-x64,
+        options: [arm64, x64, x64-upgrade, x64-upgrade-rebuild, netbsd-x64, netbsd-arm64, netbsd-arm64-scratch, netbsd-arm64-scratch-toolchain, dragonfly-x64,
           bsd-openbsd-upgrade, bsd-netbsd-upgrade, bsd-dragonfly-upgrade, bsd-dragonfly-baseline]
         default: arm64
       openbsd_harness_sha:
@@ -109,7 +109,8 @@ jobs:
       ((inputs.openbsd_harness_sha != '' && inputs.freebsd_arm64_harness_sha == '' &&
         inputs.freebsd_diagnostic_architecture == 'arm64') ||
        (inputs.openbsd_harness_sha == '' && startsWith(inputs.freebsd_diagnostic_architecture, 'netbsd-') &&
-        inputs.freebsd_diagnostic_architecture != 'netbsd-arm64-scratch'))
+        inputs.freebsd_diagnostic_architecture != 'netbsd-arm64-scratch' &&
+        inputs.freebsd_diagnostic_architecture != 'netbsd-arm64-scratch-toolchain'))
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -171,15 +172,18 @@ jobs:
       startsWith(inputs.freebsd_diagnostic_architecture, 'netbsd-') && inputs.openbsd_harness_sha == '' &&
       inputs.gnu_port_preflight == 'none' && !inputs.freebsd_arm64_prepare_only &&
       (inputs.freebsd_diagnostic_architecture == 'netbsd-arm64-scratch' ||
+       inputs.freebsd_diagnostic_architecture == 'netbsd-arm64-scratch-toolchain' ||
        inputs.freebsd_arm64_source_sha == '' || needs.bsd-source-admission.result == 'success')"
     uses: ./.github/workflows/rust-netbsd-toolchain.yml
     with:
       harness_sha: ${{ inputs.freebsd_arm64_harness_sha }}
       architecture: ${{ startsWith(inputs.freebsd_diagnostic_architecture, 'netbsd-arm64') && 'arm64' || 'x64' }}
       scratch_only: ${{ inputs.freebsd_diagnostic_architecture == 'netbsd-arm64-scratch' }}
+      scratch_toolchain: ${{ inputs.freebsd_diagnostic_architecture == 'netbsd-arm64-scratch-toolchain' }}
       source_sha: ${{ inputs.freebsd_arm64_source_sha }}
       release_version: >-
-        ${{ (inputs.freebsd_diagnostic_architecture != 'netbsd-arm64-scratch' || inputs.release_version != 'unused')
+        ${{ ((inputs.freebsd_diagnostic_architecture != 'netbsd-arm64-scratch' &&
+              inputs.freebsd_diagnostic_architecture != 'netbsd-arm64-scratch-toolchain') || inputs.release_version != 'unused')
             && inputs.release_version || '' }}
 
   dragonfly-toolchain:
