@@ -355,7 +355,7 @@ def validate_android(layout, *, abis: tuple[str, ...] = ("arm64-v8a", "x86_64"),
         release._assert_emulebb_rust_version_matches(rust, release_version)
     if expected_source_sha is not None and provenance["source"]["emulebbRust"]["commit"] != expected_source_sha:
         raise RuntimeError("Android compilation source differs from the expected source revision")
-    toolchain_report = prepare_toolchain(layout, wsl_distro=wsl_distro)
+    toolchain_report = prepare_toolchain(layout, wsl_distro=wsl_distro, hosted=provenance["origin"] == "github-actions")
     report = output / "reports/rust-android" / uuid4().hex / "validation.json"
     report.parent.mkdir(parents=True)
     value = {"schema": "emulebb.rust.android-validation/1", "status": "running", "source": provenance,

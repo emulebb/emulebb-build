@@ -400,10 +400,11 @@ APK_TOOLCHAIN_IMAGE = "local/emulebb-android-apk-toolchain:reviewed"
 APK_X86_TOOLCHAIN_IMAGE = "local/emulebb-android-apk-toolchain:x86-diagnostic"
 
 
-def prepare_apk_toolchain(layout, *, wsl_distro: str = "Ubuntu", x86_diagnostic: bool = False) -> Path:
+def prepare_apk_toolchain(layout, *, wsl_distro: str = "Ubuntu", x86_diagnostic: bool = False,
+                          hosted: bool = False) -> Path:
     """Layer SDKmanager's registered metadata/licenses without changing CLI tools."""
     from .linux_containers import LinuxDocker, _builder_user, run_owned_container
-    prepare_toolchain(layout, wsl_distro=wsl_distro)
+    prepare_toolchain(layout, wsl_distro=wsl_distro, hosted=hosted)
     root = Path(__file__).resolve().parents[1]
     cache = layout.output_root.resolve() / "cache/android-tool-inputs"
     report = layout.output_root.resolve() / "reports/android-apk-toolchain" / uuid4().hex / "toolchain-probe.json"
@@ -413,9 +414,10 @@ def prepare_apk_toolchain(layout, *, wsl_distro: str = "Ubuntu", x86_diagnostic:
     stage = ("--target", "x86-diagnostic") if x86_diagnostic else ()
     with LinuxDocker(wsl_distro) as docker:
         context = docker.path(root)
-        docker.run("build", "--platform", "linux/amd64", "--build-context", f"android-inputs={docker.path(cache)}",
+        arguments = ["--platform", "linux/amd64", "--build-context", f"android-inputs={docker.path(cache)}",
             "--file", context + "/emule_workspace/release_assets/android/Dockerfile.apk",
-            *stage, "--tag", image, context, timeout=1800)
+            *stage, "--tag", image, context]
+        _build_compiler_image(docker, arguments, report, "Android APK toolchain", hosted=hosted, local_timeout=1800)
         user = _builder_user(docker)
         if user.split(":")[0] == "0":
             raise RuntimeError("Run APK tool validation as a non-root Linux/WSL operator")
@@ -431,7 +433,7 @@ def prepare_apk_toolchain(layout, *, wsl_distro: str = "Ubuntu", x86_diagnostic:
     return report
 
 
-def prepare_toolchain(layout, *, wsl_distro: str = "Ubuntu") -> Path:
+def prepare_toolchain(layout, *, wsl_distro: str = "Ubuntu", hosted: bool = False) -> Path:
     """Build and probe one reviewed native Android toolchain through Linux/WSL Docker."""
     from .config import resolve_required_workspace_roots
     from .linux_containers import LinuxDocker, _builder_user, run_owned_container
@@ -454,9 +456,10 @@ def prepare_toolchain(layout, *, wsl_distro: str = "Ubuntu") -> Path:
         if user.split(":")[0] == "0":
             raise RuntimeError("Run Android validation as a non-root Linux/WSL operator")
         context = docker.path(root)
-        docker.run("build", "--platform", "linux/amd64", "--build-context", f"android-inputs={docker.path(cache)}",
+        arguments = ["--platform", "linux/amd64", "--build-context", f"android-inputs={docker.path(cache)}",
                    "--file", context + "/emule_workspace/release_assets/android/Dockerfile",
-                   "--tag", image, context, timeout=1200)
+                   "--tag", image, context]
+        _build_compiler_image(docker, arguments, report, "Android native toolchain", hosted=hosted, local_timeout=1200)
         run_owned_container(docker, ["--rm", "--platform", "linux/amd64", "--user", user,
                              "--network", "none", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
                              # The pinned CLI unpacks its embedded JVM here;
@@ -471,7 +474,17 @@ def prepare_toolchain(layout, *, wsl_distro: str = "Ubuntu") -> Path:
     return report
 
 
-def _build_emulator_image(command: list[str], log: Path) -> None:
+def _build_compiler_image(docker, arguments: list[str], report: Path, label: str, *,
+                          hosted: bool, local_timeout: int) -> None:
+    if hosted:
+        log = report.with_name("build.log")
+        print(f"Building {label}; log: {log}", flush=True)
+        _build_android_image([*docker.prefix, "docker", "build", "--progress=plain", *arguments], log, label=label)
+    else:
+        docker.run("build", *arguments, timeout=local_timeout)
+
+
+def _build_android_image(command: list[str], log: Path, *, label: str = "Android emulator image") -> None:
     """Report completed Docker stages while retaining the detailed build log locally."""
     from .process import run_logged_progress
 
@@ -484,7 +497,7 @@ def _build_emulator_image(command: list[str], log: Path) -> None:
         with log.open("w", encoding="utf-8", buffering=1) as stream:
             run_logged_progress(command, stream, observe=report_stage)
     except subprocess.CalledProcessError as error:
-        raise RuntimeError(f"Android emulator image build exited with code {error.returncode}; inspect {log}") from error
+        raise RuntimeError(f"{label} build exited with code {error.returncode}; inspect {log}") from error
 
 
 def prepare_emulator_toolchain(layout, *, images: tuple[str, ...] = (), wsl_distro: str = "Ubuntu") -> Path:
@@ -517,7 +530,7 @@ def prepare_emulator_toolchain(layout, *, images: tuple[str, ...] = (), wsl_dist
                    "--file", context + "/emule_workspace/release_assets/android/Dockerfile.emulator",
                    "--tag", image, context]
         print(f"Building Android emulator tools; log: {build_log}", flush=True)
-        _build_emulator_image(command, build_log)
+        _build_android_image(command, build_log)
         image_id = docker.run("image", "inspect", "--format", "{{.Id}}", image, capture=True, timeout=30).stdout.strip()
         if re.fullmatch(r"sha256:[0-9a-f]{64}", image_id) is None:
             raise RuntimeError("Android emulator image requires a content identity")
@@ -546,7 +559,7 @@ def prepare_apk_emulator_toolchain(layout, *, image: str, wsl_distro: str = "Ubu
     with LinuxDocker(wsl_distro) as docker:
         context = docker.path(root)
         print(f"Building Android APK emulator browser image for {image}", flush=True)
-        _build_emulator_image([*docker.prefix, "docker", "build", "--progress=plain", "--platform", "linux/amd64",
+        _build_android_image([*docker.prefix, "docker", "build", "--progress=plain", "--platform", "linux/amd64",
             "--build-arg", "EMULATOR_IMAGE=" + base["image"]["tag"],
             "--file", context + "/emule_workspace/release_assets/android/Dockerfile.apk-emulator",
             "--tag", tag, context], directory / "build.log")

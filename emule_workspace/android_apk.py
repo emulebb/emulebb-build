@@ -418,7 +418,8 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
     if provenance["source"]["emulebbRust"]["commit"] != expected_source_sha:
         raise RuntimeError("APK source differs from the requested revision")
     release._assert_emulebb_rust_version_matches(rust, release_version)
-    prepare_toolchain(layout, wsl_distro=wsl_distro, x86_diagnostic=x86_diagnostic)
+    prepare_toolchain(layout, wsl_distro=wsl_distro, x86_diagnostic=x86_diagnostic,
+                      hosted=provenance["origin"] == "github-actions")
     run_id = uuid4().hex
     scratch = output / "tmp/android-apk" / run_id
     report_root = output / "reports/android-apk" / run_id

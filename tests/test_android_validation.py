@@ -282,7 +282,8 @@ def test_checks_remain_locked_offline_and_include_canonical_target_lints(tmp_pat
 
 
 @pytest.mark.parametrize("fail", [False, True])
-def test_prefetch_covers_host_dependencies_and_failures_never_report_success(tmp_path, monkeypatch, fail):
+@pytest.mark.parametrize("hosted", [False, True])
+def test_prefetch_covers_host_dependencies_and_failures_never_report_success(tmp_path, monkeypatch, fail, hosted):
     guarded = []
     monkeypatch.setattr("emule_workspace.rust_source_cache.ensure_rust_source_cache",
                         lambda layout, **kwargs: guarded.append(kwargs))
@@ -291,14 +292,18 @@ def test_prefetch_covers_host_dependencies_and_failures_never_report_success(tmp
     output = tmp_path / "output"
     output.mkdir()
     layout = SimpleNamespace(output_root=output, emulebb_rust_repo_root=tmp_path / "rust")
-    provenance = {"source": {"emulebbRust": {"commit": "a" * 40}}}
+    provenance = {"source": {"emulebbRust": {"commit": "a" * 40}},
+                  "origin": "github-actions" if hosted else "local-development"}
     monkeypatch.setattr(release, "_emulebb_rust_package_provenance", lambda *args: provenance)
     monkeypatch.setattr(release, "_assert_emulebb_rust_package_provenance", lambda *args: None)
     monkeypatch.setattr(release, "_emulebb_rust_workspace_version", lambda *args: "0.1.0-beta.2")
     monkeypatch.setattr(release, "_emulebb_rust_native_source_roots", lambda *args: (tmp_path / "nat1", tmp_path / "nat2"))
     monkeypatch.setattr(android, "resolve_required_workspace_roots", lambda: (tmp_path, output))
     monkeypatch.setattr(android, "resolve_required_cargo_target_dir", lambda *args: output)
-    monkeypatch.setattr(android, "prepare_toolchain", lambda *args, **kwargs: output / "toolchain.json")
+    def prepare_toolchain(_layout, *, wsl_distro, hosted):
+        assert wsl_distro == "Ubuntu" and hosted == (provenance["origin"] == "github-actions")
+        return output / "toolchain.json"
+    monkeypatch.setattr(android, "prepare_toolchain", prepare_toolchain)
     monkeypatch.setattr(android, "_builder_user", lambda *args: "1000:1000")
     monkeypatch.setattr(android, "validation_plan", lambda *args: [])
     def audited_fixture(path, *args):
@@ -350,7 +355,7 @@ def test_android_release_build_receives_identity_before_fresh_link(tmp_path, mon
     layout.emulebb_rust_repo_root.mkdir()
     (layout.emulebb_rust_repo_root / "Cargo.toml").write_text('[workspace.package]\nversion="1.0.0"\n')
     sha = "1"*40
-    provenance = {"source": {"emulebbRust": {"commit": sha}}}
+    provenance = {"source": {"emulebbRust": {"commit": sha}}, "origin": "local-development"}
     monkeypatch.setattr(release, "_emulebb_rust_package_provenance", lambda *args: provenance)
     monkeypatch.setattr(release, "_assert_emulebb_rust_package_provenance", lambda *args: None)
     monkeypatch.setattr(release, "_emulebb_rust_native_source_roots", lambda *args: (tmp_path/"mini", tmp_path/"pcp"))
