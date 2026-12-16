@@ -10,12 +10,14 @@ import lzma
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
 from tempfile import TemporaryDirectory
 from urllib.error import HTTPError
 from urllib.request import urlopen
+from zipfile import ZIP_STORED, ZipFile
 
 from .config import resolve_required_workspace_roots
 from .python_runtime import download_verified, sha256
@@ -35,6 +37,8 @@ _OPENAPI = "docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml"
 _SHA = re.compile(r"[0-9a-f]{40}")
 _HASH = re.compile(r"[0-9a-f]{64}")
 _SIZE = 64 * 1024**2
+_PKG_STATIC_SIZE = 16 * 1024**2
+_BUNDLE_SIZE = 2 * _SIZE + _PKG_STATIC_SIZE + 1024**2
 
 
 @dataclass(frozen=True)
@@ -260,6 +264,14 @@ def check_catalog(*, architecture: str, stage_dir: Path | None = None) -> dict:
             "lockedSelection": locked}
 
 
+def _package_filename(row: dict) -> str:
+    name = f"{row['name']}-{row['version']}.pkg"
+    if (re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.+,~-]*\.pkg", name) is None
+            or re.fullmatch(r"All/Hashed/[a-zA-Z0-9_.+,~$-]+\.pkg", row["path"]) is None):
+        raise RuntimeError("FreeBSD catalog contains an invalid package path")
+    return name
+
+
 def _write_closure(directory: Path, ordered: list[dict], guest: GuestInputs, *, archive_sha: str, payload_sha: str,
                    staged_dir: Path | None = None) -> None:
     if (any(type(row["pkgsize"]) is not int or row["pkgsize"] <= 0 for row in ordered)
@@ -269,10 +281,7 @@ def _write_closure(directory: Path, ordered: list[dict], guest: GuestInputs, *, 
     packages.mkdir()
     entries = []
     for row in ordered:
-        name = f"{row['name']}-{row['version']}.pkg"
-        if (re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.+,~-]*\.pkg", name) is None
-                or re.fullmatch(r"All/Hashed/[a-zA-Z0-9_.+,~$-]+\.pkg", row["path"]) is None):
-            raise RuntimeError("FreeBSD catalog contains an invalid package path")
+        name = _package_filename(row)
         url = guest.repository + row["path"]
         raw = (_read_staged(staged_dir, f"packages/{name}", row["pkgsize"]) if staged_dir is not None
                else _download_catalogue_object(guest, row["path"], row["pkgsize"], fallback=f"All/{name}"))
@@ -286,10 +295,10 @@ def _write_closure(directory: Path, ordered: list[dict], guest: GuestInputs, *, 
                         "catalogDigest": row["sum"], "sha256": raw_sha, "sizeBytes": len(raw)})
         if row["name"] == "pkg":
             with tarfile.open(path, "r:*") as archive, archive.extractfile("/usr/local/sbin/pkg-static") as stream:
-                pkg_static = stream.read(16 * 1024**2 + 1)
+                pkg_static = stream.read(_PKG_STATIC_SIZE + 1)
             if hashlib.sha256(pkg_static).hexdigest() != guest.pkg_static_sha:
                 raise RuntimeError("FreeBSD pkg-static differs from the independently verified tool")
-            if staged_dir is not None and _read_staged(staged_dir, "pkg-static", 16 * 1024**2) != pkg_static:
+            if staged_dir is not None and _read_staged(staged_dir, "pkg-static", _PKG_STATIC_SIZE) != pkg_static:
                 raise RuntimeError("Staged FreeBSD pkg-static differs from the signed package")
             (directory / "pkg-static").write_bytes(pkg_static)
     _write_json(directory / "closure.json", {
@@ -299,6 +308,75 @@ def _write_closure(directory: Path, ordered: list[dict], guest: GuestInputs, *, 
         "trustedSignerFingerprint": _CATALOG_PUBLIC_KEY_SHA256, "rootPackages": list(_ROOTS), "installationOrder": entries,
     })
     (directory / "install-order.txt").write_text("".join(f"{row['file']}\n" for row in entries), encoding="ascii", newline="\n")
+
+
+def export_package_bundle(*, architecture: str, staged_dir: Path, catalog_sha256: str, destination: Path) -> str:
+    """Export only reverified, source-independent FreeBSD package inputs."""
+    _, root = resolve_required_workspace_roots()
+    staged_dir = _safe_path(root, staged_dir)
+    destination = _safe_path(root, destination)
+    if destination.exists() or _HASH.fullmatch(catalog_sha256) is None:
+        raise RuntimeError("Select a fresh FreeBSD package bundle and its verified catalogue SHA-256")
+    guest = GUEST_INPUTS[architecture]
+    with TemporaryDirectory(prefix=".freebsd-export-", dir=destination.parent) as temporary:
+        scratch = Path(temporary)
+        rows, archive_sha, payload_sha = _verified_closure(scratch, guest, staged=(staged_dir, catalog_sha256))
+        _write_closure(scratch, rows, guest, archive_sha=archive_sha, payload_sha=payload_sha, staged_dir=staged_dir)
+        bundle = scratch / "packages.zip"
+        names = ["packagesite.pkg", "pkg-static", *(f"packages/{_package_filename(row)}" for row in rows)]
+        with ZipFile(bundle, "x", compression=ZIP_STORED) as archive:
+            for name in sorted(names):
+                archive.write(scratch / name, name)
+        digest = sha256(bundle)
+        bundle.rename(destination)
+    return digest
+
+
+def import_package_bundle(*, architecture: str, bundle: Path, bundle_sha256: str, catalog_sha256: str,
+                          destination: Path) -> None:
+    """Admit exact offline bytes under digests supplied by the trusted caller."""
+    _, root = resolve_required_workspace_roots()
+    bundle = _safe_path(root, bundle)
+    destination = _safe_path(root, destination)
+    if (destination.exists() or not bundle.is_file() or not 0 < bundle.stat().st_size <= _BUNDLE_SIZE
+            or any(_HASH.fullmatch(digest) is None for digest in (bundle_sha256, catalog_sha256))):
+        raise RuntimeError("Select a bounded FreeBSD package bundle, independent SHA-256 pins and fresh output")
+    guest = GUEST_INPUTS[architecture]
+    with bundle.open("rb") as stream:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != bundle_sha256:
+            raise RuntimeError("FreeBSD package bundle differs from its expected SHA-256")
+        stream.seek(0)
+        with (TemporaryDirectory(prefix=".freebsd-import-", dir=destination.parent) as temporary,
+              ZipFile(stream) as archive):
+            scratch = Path(temporary)
+            entries = archive.infolist()
+            members = {entry.filename: entry for entry in entries}
+            if (len(entries) != len(members) or "packagesite.pkg" not in members
+                    or sum(entry.file_size for entry in entries) > _BUNDLE_SIZE
+                    or any(entry.compress_type != ZIP_STORED or entry.file_size != entry.compress_size
+                           or entry.file_size <= 0 or entry.flag_bits & 1
+                           or stat.S_IFMT(entry.external_attr >> 16) not in (0, stat.S_IFREG)
+                           for entry in entries)):
+                raise RuntimeError("FreeBSD package bundle has an invalid member inventory")
+            incoming = scratch / "incoming"
+            incoming.mkdir()
+            if members["packagesite.pkg"].file_size > _SIZE:
+                raise RuntimeError("FreeBSD package bundle catalogue exceeds its bound")
+            (incoming / "packagesite.pkg").write_bytes(archive.read("packagesite.pkg"))
+            rows, archive_sha, payload_sha = _verified_closure(scratch, guest, staged=(incoming, catalog_sha256))
+            sizes = {f"packages/{_package_filename(row)}": row["pkgsize"] for row in rows}
+            if (members.keys() != sizes.keys() | {"packagesite.pkg", "pkg-static"}
+                    or sum(sizes.values()) > _SIZE or members["pkg-static"].file_size > _PKG_STATIC_SIZE
+                    or any(members[name].file_size != size for name, size in sizes.items())):
+                raise RuntimeError("FreeBSD package bundle differs from its signed closure inventory")
+            (incoming / "packages").mkdir()
+            for name in (*sizes, "pkg-static"):
+                (incoming / name).write_bytes(archive.read(name))
+            output = scratch / "ready"
+            output.mkdir()
+            _write_closure(output, rows, guest, archive_sha=archive_sha, payload_sha=payload_sha, staged_dir=incoming)
+            (scratch / "packagesite.pkg").rename(output / "packagesite.pkg")
+            output.rename(destination)
 
 
 def _boot_media(media: Path, scratch: Path, guest: GuestInputs) -> None:

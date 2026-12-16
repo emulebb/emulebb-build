@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import tarfile
 from urllib.error import HTTPError
+from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 import pytest
 import yaml
@@ -149,6 +150,142 @@ def _pkg_archive(static):
         member.size = len(static)
         bundle.addfile(member, BytesIO(static))
     return archive.getvalue()
+
+
+@pytest.fixture
+def freebsd_input_bundle(monkeypatch, tmp_path):
+    static = b"exact native pkg-static"
+    raw = _pkg_archive(static)
+    row = _row("pkg")
+    row.update(pkgsize=len(raw), sum=diagnostic._catalog_checksum(raw))
+    guest = replace(diagnostic.GUEST_INPUTS["arm64"], pkg_static_sha=hashlib.sha256(static).hexdigest(),
+                    closure_sha=diagnostic._closure_sha([row]))
+    monkeypatch.setitem(diagnostic.GUEST_INPUTS, "arm64", guest)
+    monkeypatch.setattr(diagnostic, "_ROOTS", ("pkg",))
+    monkeypatch.setattr(diagnostic, "resolve_required_workspace_roots", lambda: (tmp_path, tmp_path))
+    monkeypatch.setattr(diagnostic, "_download_bounded", lambda *_: pytest.fail("offline bundle used the network"))
+    staged = tmp_path / "staged"
+    (staged / "packages").mkdir(parents=True)
+    (staged / "pkg-static").write_bytes(static)
+    (staged / "packages/pkg-1.0.pkg").write_bytes(raw)
+    (staged / "closure.json").write_text("untrusted cached receipt")
+    key, signature = b"publisher fixture key", b"publisher fixture signature"
+    catalogue = staged / "packagesite.pkg"
+    with tarfile.open(catalogue, "w:xz") as archive:
+        for name, data in (("packagesite.yaml.pub", key), ("packagesite.yaml.sig", signature),
+                           ("packagesite.yaml", json.dumps(row).encode())):
+            member = tarfile.TarInfo(name)
+            member.size = len(data)
+            archive.addfile(member, BytesIO(data))
+    monkeypatch.setattr(diagnostic, "_CATALOG_PUBLIC_KEY_SHA256", hashlib.sha256(key).hexdigest())
+
+    def verify(command, *, input, stdout, check, timeout):
+        assert command[:4] == ["openssl", "dgst", "-sha256", "-verify"]
+        assert Path(command[4]).read_bytes() == key and Path(command[6]).read_bytes() == signature
+        assert input == hashlib.sha256(json.dumps(row).encode()).hexdigest().encode()
+        assert check and timeout == 30 and stdout == subprocess.DEVNULL
+
+    monkeypatch.setattr(diagnostic.subprocess, "run", verify)
+    bundle = tmp_path / "verified.zip"
+    catalog_sha = diagnostic.sha256(catalogue)
+    digest = diagnostic.export_package_bundle(architecture="arm64", staged_dir=staged, catalog_sha256=catalog_sha,
+                                              destination=bundle)
+    return bundle, digest, catalog_sha, staged, guest
+
+
+def test_freebsd_input_bundle_roundtrips_exact_offline_catalogue_and_package_bytes(tmp_path, freebsd_input_bundle):
+    bundle, digest, catalog_sha, staged, guest = freebsd_input_bundle
+    with ZipFile(bundle) as archive:
+        assert archive.namelist() == ["packages/pkg-1.0.pkg", "packagesite.pkg", "pkg-static"]
+    restored = tmp_path / "restored"
+    diagnostic.import_package_bundle(architecture="arm64", bundle=bundle, bundle_sha256=digest,
+                                     catalog_sha256=catalog_sha, destination=restored)
+    for name in ("packages/pkg-1.0.pkg", "packagesite.pkg", "pkg-static"):
+        assert (restored / name).read_bytes() == (staged / name).read_bytes()
+    generated = json.loads((restored / "closure.json").read_bytes())
+    assert generated["abi"] == guest.abi and generated["selectedClosureSha256"] == guest.closure_sha
+    assert (restored / "install-order.txt").read_text() == "pkg-1.0.pkg\n"
+
+
+@pytest.mark.parametrize(("architecture", "pin", "message"), [
+    ("arm64", "bundle", "expected SHA-256"),
+    ("arm64", "catalogue", "early verified archive"),
+    ("x64", None, "wrong ABI"),
+])
+def test_freebsd_input_bundle_rejects_wrong_digest_or_guest_abi(tmp_path, freebsd_input_bundle, architecture, pin, message):
+    bundle, digest, catalog_sha, _, _ = freebsd_input_bundle
+    restored = tmp_path / "restored"
+    with pytest.raises(RuntimeError, match=message):
+        diagnostic.import_package_bundle(architecture=architecture, bundle=bundle,
+                                         bundle_sha256="a" * 64 if pin == "bundle" else digest,
+                                         catalog_sha256="b" * 64 if pin == "catalogue" else catalog_sha,
+                                         destination=restored)
+    assert not restored.exists()
+
+
+def test_freebsd_input_bundle_rejects_unverified_signature_or_wrong_compiled_closure(
+        tmp_path, monkeypatch, freebsd_input_bundle):
+    bundle, digest, catalog_sha, _, guest = freebsd_input_bundle
+    restored = tmp_path / "restored"
+    inputs = {"architecture": "arm64", "bundle": bundle, "bundle_sha256": digest,
+              "catalog_sha256": catalog_sha, "destination": restored}
+    with monkeypatch.context() as check:
+        def bad_signature(command, **_):
+            raise subprocess.CalledProcessError(1, command)
+        check.setattr(diagnostic.subprocess, "run", bad_signature)
+        with pytest.raises(subprocess.CalledProcessError):
+            diagnostic.import_package_bundle(**inputs)
+    assert not restored.exists()
+    monkeypatch.setitem(diagnostic.GUEST_INPUTS, "arm64", replace(guest, closure_sha="b" * 64))
+    with pytest.raises(RuntimeError, match="differs from the selected guest identity"):
+        diagnostic.import_package_bundle(**inputs)
+    assert not restored.exists()
+
+
+@pytest.mark.parametrize(("fault", "message"), [
+    ("foreign-member", "signed closure inventory"),
+    ("missing-package", "signed closure inventory"),
+    ("compressed", "invalid member inventory"),
+    ("duplicate", "invalid member inventory"),
+    ("symlink", "invalid member inventory"),
+    ("package-digest", "differs from the signed catalog"),
+    ("static-digest", "differs from the signed package"),
+])
+def test_freebsd_input_bundle_rejects_tampered_members_even_with_matching_outer_sha(
+        tmp_path, freebsd_input_bundle, fault, message):
+    bundle, _, catalog_sha, _, _ = freebsd_input_bundle
+    changed = tmp_path / "changed.zip"
+    with ZipFile(bundle) as good, ZipFile(changed, "w") as bad:
+        for name in good.namelist():
+            data = good.read(name)
+            if name == "packages/pkg-1.0.pkg":
+                if fault == "missing-package":
+                    continue
+                if fault == "package-digest":
+                    data = b"!" + data[1:]
+                if fault == "compressed":
+                    bad.writestr(name, data, compress_type=ZIP_DEFLATED)
+                    continue
+            if name == "pkg-static":
+                if fault == "static-digest":
+                    data = b"!" + data[1:]
+                if fault == "symlink":
+                    link = ZipInfo(name)
+                    link.create_system = 3
+                    link.external_attr = 0o120777 << 16
+                    bad.writestr(link, data)
+                    continue
+            bad.writestr(name, data)
+            if fault == "duplicate" and name == "pkg-static":
+                with pytest.warns(UserWarning, match="Duplicate name"):
+                    bad.writestr(name, data)
+        if fault == "foreign-member":
+            bad.writestr("../unexpected", b"outside")
+    restored = tmp_path / "restored"
+    with pytest.raises(RuntimeError, match=message):
+        diagnostic.import_package_bundle(architecture="arm64", bundle=changed, bundle_sha256=diagnostic.sha256(changed),
+                                         catalog_sha256=catalog_sha, destination=restored)
+    assert not restored.exists() and not (tmp_path / "unexpected").exists()
 
 
 @pytest.mark.parametrize(("status", "fallback_result"), [
