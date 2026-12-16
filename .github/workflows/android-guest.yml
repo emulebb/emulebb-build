@@ -11,6 +11,7 @@ on:
     branches: [main]
     paths:
       - '.github/workflows/android-guest.yml'
+      - '.github/ci/android_guest_scope.py'
       - 'emule_workspace/android_toolchain.py'
       - 'emule_workspace/android_validation.py'
       - 'emule_workspace/cli.py'
@@ -24,6 +25,7 @@ on:
   pull_request:
     paths:
       - '.github/workflows/android-guest.yml'
+      - '.github/ci/android_guest_scope.py'
       - 'emule_workspace/android_toolchain.py'
       - 'emule_workspace/android_validation.py'
       - 'emule_workspace/cli.py'
@@ -43,8 +45,48 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  change-scope:
+    name: Android guest change scope
+    if: >-
+      github.repository == 'emulebb/emulebb-build' &&
+      ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'pull_request' && github.base_ref == 'main' &&
+      github.event.pull_request.base.repo.full_name == github.repository))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      freebsd-only-sha: ${{ steps.classify.outputs.freebsd_only_sha }}
+    steps:
+      - name: Read exact Builder revisions
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Set up pinned Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.15.2'
+      - name: Evaluate the classifier from the immutable base
+        id: classify
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          classifier='.github/ci/android_guest_scope.py'
+          trusted_classifier="$RUNNER_TEMP/android-guest-scope.py"
+          if [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] &&
+              entry="$(git --no-replace-objects ls-tree "$BASE_SHA" -- "$classifier")" &&
+              [[ "$entry" =~ ^100644\ blob\ ([0-9a-f]{40})[[:space:]] ]] &&
+              git --no-replace-objects cat-file blob "${BASH_REMATCH[1]}" >"$trusted_classifier"; then
+            python -I -B "$trusted_classifier"
+          else
+            printf '%s\n' 'Android scope: full qualification (trusted classifier unavailable)'
+          fi
+
   boot:
     name: Stable Android guest (${{ matrix.image }})
+    needs: change-scope
+    if: ${{ !cancelled() && needs.change-scope.outputs.freebsd-only-sha != github.sha }}
     runs-on: ubuntu-24.04
     # A cold runner may still be downloading pinned browser layers after 35 minutes.
     timeout-minutes: 360
@@ -110,6 +152,8 @@ jobs:
           retention-days: 14
 
   tls-runtime:
+    needs: change-scope
+    if: ${{ !cancelled() && needs.change-scope.outputs.freebsd-only-sha != github.sha }}
     name: Android TLS startup (API 37, x86_64, 16 KiB)
     runs-on: ubuntu-24.04
     timeout-minutes: 60
