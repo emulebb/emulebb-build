@@ -14,7 +14,8 @@ from emule_workspace.layout import build_ci_layout
 
 
 @pytest.mark.parametrize("architecture", ["x64", "arm64"])
-def test_freebsd_cross_build_stages_audited_archive(tmp_path, monkeypatch, architecture):
+@pytest.mark.parametrize("hosted_job", [False, True])
+def test_freebsd_cross_build_stages_audited_archive(tmp_path, monkeypatch, architecture, hosted_job):
     workspace = tmp_path / "workspace"
     rust, tooling, miniupnp, pcpnatpmp = (
         workspace / name for name in ("rust", "tooling", "miniupnp", "pcpnatpmp")
@@ -45,6 +46,7 @@ def test_freebsd_cross_build_stages_audited_archive(tmp_path, monkeypatch, archi
     monkeypatch.setattr(freebsd.release, "_emulebb_rust_native_source_roots", lambda *_: (miniupnp, pcpnatpmp))
     target, machine, directory, sysroot_sha256 = freebsd.FREEBSD_PORTS[architecture]
     calls = []
+    timeouts = []
 
     def download(url, destination, digest, *, progress_label):
         assert url == f"https://download.freebsd.org/releases/{directory}/15.1-RELEASE/base.txz"
@@ -56,7 +58,8 @@ def test_freebsd_cross_build_stages_audited_archive(tmp_path, monkeypatch, archi
         calls.append("verified sysroot")
 
     def run(command, *, check, timeout, cwd=None, env=None):
-        assert check and timeout > 0
+        assert check
+        timeouts.append(timeout)
         if command[0] == "tar":
             assert calls == ["verified sysroot"]
             calls.append("extracted")
@@ -93,10 +96,12 @@ def test_freebsd_cross_build_stages_audited_archive(tmp_path, monkeypatch, archi
                         "[Requesting program interpreter: /libexec/ld-elf.so.1]\n (NEEDED) [libc.so.7]")
     monkeypatch.setattr(freebsd.release, "_assert_emulebb_rust_package_provenance",
                         lambda *a: calls.append("source rechecked"))
+    options = {"hosted_job": True} if hosted_job else {}
     archive = freebsd.build_freebsd_port(layout, architecture=architecture, version="0.1.0",
-                                        expected_source_sha=source, destination=destination)
+                                        expected_source_sha=source, destination=destination, **options)
 
     assert calls == ["verified sysroot", "extracted", "toolchain", "fetch", "build", "webui", "source rechecked"]
+    assert timeouts == ([None] * 5 if hosted_job else [180, 600, 900, 5400, 900])
     assert archive.name == f"emulebb-rust-v0.1.0-freebsd-{architecture}.tar.zst"
     manifest = json.loads(archive.with_name(archive.name + ".manifest.json").read_text(encoding="utf-8"))
     assert manifest["target"] == target and manifest["sysrootSha256"] == sysroot_sha256
@@ -157,6 +162,8 @@ def test_hosted_port_commands_require_exact_source_and_use_selected_layout(
         assert arguments["expected_source_sha"] == source
         assert arguments["destination"] == archive.parent
         assert arguments[option.removeprefix("--")] == target
+        if module is freebsd:
+            assert arguments["hosted_job"] is True
         calls.append("produced")
         return archive
 
