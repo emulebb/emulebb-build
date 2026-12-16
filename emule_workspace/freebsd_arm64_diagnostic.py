@@ -21,6 +21,12 @@ from .workstreams import _safe_path
 
 
 _CATALOG_PUBLIC_KEY_SHA256 = "b0170035af3acc5f3f3ae1859dc717101b4e6c1d0a794ad554928ca0cbb2f438"
+# The previous authenticated qualification retained these exact closure receipts.
+_LOCKED_CLOSURES = {
+    "arm64": "30ae53be119fc7d0a877d24a027c73db52e7ae12a5153ef1228ce8b8d2c74a79",
+    "x64": "7f67da90d7770b634af57fccac8c0cbdaee8f3123b1210bc398c47cba584a043",
+}
+_MANIFESTS = Path(__file__).resolve().parents[1] / "manifests"
 _ROOTS = ("pkg", "indexinfo", "python312", "py312-pyyaml", "py312-jsonschema", "py312-sqlite3", "py312-psutil")
 _FIRMWARE_POOL = "https://deb.debian.org/debian/pool/main/e/edk2/"
 _OPENAPI = "docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml"
@@ -92,9 +98,25 @@ def _download_bounded(url: str, limit: int) -> bytes:
     return raw
 
 
-def _verified_catalog(scratch: Path, guest: GuestInputs) -> tuple[dict[str, list[dict]], str, str]:
+def _read_staged(directory: Path, name: str, limit: int) -> bytes:
+    path = _safe_path(directory, directory / name)
+    if not path.is_file():
+        raise RuntimeError(f"Missing staged FreeBSD input: {name}")
+    with path.open("rb") as stream:
+        raw = stream.read(limit + 1)
+    if len(raw) > limit:
+        raise RuntimeError(f"Staged FreeBSD input exceeds its declared limit: {name}")
+    return raw
+
+
+def _verified_catalog(scratch: Path, guest: GuestInputs, *,
+                      staged: tuple[Path, str] | None = None) -> tuple[dict[str, list[dict]], str, str]:
     catalog = scratch / "packagesite.pkg"
-    raw = _download_bounded(guest.repository + catalog.name, _SIZE)
+    raw = (_read_staged(staged[0], catalog.name, _SIZE) if staged is not None
+           else _download_bounded(guest.repository + catalog.name, _SIZE))
+    archive_sha = hashlib.sha256(raw).hexdigest()
+    if staged is not None and archive_sha != staged[1]:
+        raise RuntimeError("Staged FreeBSD catalogue differs from the early verified archive")
     catalog.write_bytes(raw)
     with tarfile.open(catalog, "r:*") as archive:
         key, signature, payload = (archive.extractfile(name).read(limit + 1) for name, limit in (
@@ -108,12 +130,12 @@ def _verified_catalog(scratch: Path, guest: GuestInputs) -> tuple[dict[str, list
     key_path.write_bytes(key)
     signature_path.write_bytes(signature)
     subprocess.run(["openssl", "dgst", "-sha256", "-verify", str(key_path), "-signature", str(signature_path)],
-                   input=payload_sha.encode("ascii"), check=True, timeout=30)
+                   input=payload_sha.encode("ascii"), stdout=subprocess.DEVNULL, check=True, timeout=30)
     records = {}
     for line in payload.splitlines():
         row = json.loads(line)
         records.setdefault(row["name"], []).append(row)
-    return records, hashlib.sha256(raw).hexdigest(), payload_sha
+    return records, archive_sha, payload_sha
 
 
 def _closure(catalog: dict[str, list[dict]], guest: GuestInputs) -> list[dict]:
@@ -159,24 +181,74 @@ def _closure_sha(ordered: list[dict]) -> str:
     return hashlib.sha256(json.dumps(records, separators=(",", ":")).encode("ascii")).hexdigest()
 
 
-def _verified_closure(scratch: Path, guest: GuestInputs) -> tuple[list[dict], str, str]:
-    catalog, archive_sha, payload_sha = _verified_catalog(scratch, guest)
+def _locked_closure(guest: GuestInputs) -> tuple[list[dict], str, str]:
+    receipt = (_MANIFESTS / f"freebsd-{guest.architecture}-locked-pkg-closure.json").read_bytes()
+    if hashlib.sha256(receipt).hexdigest() != _LOCKED_CLOSURES[guest.architecture]:
+        raise RuntimeError("FreeBSD locked closure differs from the previously authenticated receipt")
+    value = json.loads(receipt)
+    if (value["schema"], value["status"], value["abi"], value["source"], value["selectedClosureSha256"],
+            value["trustedSignerFingerprint"], value["rootPackages"]) != (
+            f"emulebb.freebsd-{guest.architecture}-pkg-closure/1", "passed", guest.abi, guest.repository, guest.closure_sha,
+            _CATALOG_PUBLIC_KEY_SHA256, list(_ROOTS)):
+        raise RuntimeError("FreeBSD locked closure differs from the selected guest identity")
+    rows = []
+    for item in value["installationOrder"]:
+        if (not item["url"].startswith(guest.repository)
+                or item["file"] != f"{item['name']}-{item['version']}.pkg"
+                or _HASH.fullmatch(item["sha256"]) is None):
+            raise RuntimeError("FreeBSD locked package differs from its authenticated identity")
+        rows.append({"name": item["name"], "version": item["version"],
+                     "path": item["url"].removeprefix(guest.repository),
+                     "pkgsize": item["sizeBytes"], "sum": item["catalogDigest"], "retainedSha256": item["sha256"]})
+    archive, payload = value["catalogArchiveSha256"], value["catalogPayloadSha256"]
+    if (_closure_sha(rows) != guest.closure_sha or not rows or rows[0]["name"] != "pkg"
+            or len({row["name"] for row in rows}) != len(rows)
+            or not set(_ROOTS).issubset(row["name"] for row in rows)
+            or not all(_HASH.fullmatch(value) for value in (archive, payload))):
+        raise RuntimeError("FreeBSD locked package selection differs from the pinned closure")
+    return rows, archive, payload
+
+
+def _verified_closure(scratch: Path, guest: GuestInputs, *,
+                      staged: tuple[Path, str] | None = None) -> tuple[list[dict], str, str]:
+    catalog, archive_sha, payload_sha = _verified_catalog(scratch, guest, staged=staged)
     ordered = _closure(catalog, guest)
-    if _closure_sha(ordered) != guest.closure_sha:
-        raise RuntimeError(f"FreeBSD {guest.architecture} package selection differs from the pinned closure")
+    selected = _closure_sha(ordered)
+    if selected != guest.closure_sha:
+        # Keep the previously authenticated inputs when the publisher rebuilds the quarterly selection.
+        return _locked_closure(guest)
     return ordered, archive_sha, payload_sha
 
 
-def check_catalog(*, architecture: str) -> dict:
+def check_catalog(*, architecture: str, stage_dir: Path | None = None) -> dict:
     guest = GUEST_INPUTS[architecture]
-    with TemporaryDirectory(prefix=f".freebsd-{architecture}-catalog-") as scratch:
-        ordered, archive_sha, payload_sha = _verified_closure(Path(scratch), guest)
+    if stage_dir is not None:
+        _, root = resolve_required_workspace_roots()
+        stage_dir = _safe_path(root, stage_dir)
+        if stage_dir == root or stage_dir.exists():
+            raise RuntimeError("Select a fresh FreeBSD catalogue staging directory below workspace output")
+    with TemporaryDirectory(prefix=f".freebsd-{architecture}-catalog-",
+                            dir=stage_dir.parent if stage_dir is not None else None) as temporary:
+        scratch = Path(temporary)
+        ordered, archive_sha, payload_sha = _verified_closure(scratch, guest)
+        catalog = scratch / "packagesite.pkg"
+        live_archive_sha = sha256(catalog)
+        locked = live_archive_sha != archive_sha
+        if stage_dir is not None or locked:
+            pending = scratch / "ready"
+            pending.mkdir()
+            _write_closure(pending, ordered, guest, archive_sha=archive_sha, payload_sha=payload_sha)
+        if stage_dir is not None:
+            catalog.rename(pending / "packagesite.pkg")
+            pending.rename(stage_dir)
     return {"platform": f"freebsd-{architecture}", "catalogArchiveSha256": archive_sha,
             "catalogPayloadSha256": payload_sha, "selectedClosureSha256": guest.closure_sha,
-            "packageCount": len(ordered)}
+            "packageCount": len(ordered), "verifiedLiveCatalogArchiveSha256": live_archive_sha,
+            "lockedSelection": locked}
 
 
-def _write_closure(directory: Path, ordered: list[dict], guest: GuestInputs, *, archive_sha: str, payload_sha: str) -> None:
+def _write_closure(directory: Path, ordered: list[dict], guest: GuestInputs, *, archive_sha: str, payload_sha: str,
+                   staged_dir: Path | None = None) -> None:
     if (any(type(row["pkgsize"]) is not int or row["pkgsize"] <= 0 for row in ordered)
             or sum(row["pkgsize"] for row in ordered) > _SIZE or ordered[0]["name"] != "pkg"):
         raise RuntimeError("FreeBSD package closure violates its size limit or bootstrap order")
@@ -189,18 +261,23 @@ def _write_closure(directory: Path, ordered: list[dict], guest: GuestInputs, *, 
                 or re.fullmatch(r"All/Hashed/[a-zA-Z0-9_.+,~$-]+\.pkg", row["path"]) is None):
             raise RuntimeError("FreeBSD catalog contains an invalid package path")
         url = guest.repository + row["path"]
-        raw = _download_bounded(url, row["pkgsize"])
-        if len(raw) != row["pkgsize"] or _catalog_checksum(raw) != row["sum"]:
+        raw = (_read_staged(staged_dir, f"packages/{name}", row["pkgsize"]) if staged_dir is not None
+               else _download_bounded(url, row["pkgsize"]))
+        raw_sha = hashlib.sha256(raw).hexdigest()
+        if (len(raw) != row["pkgsize"] or _catalog_checksum(raw) != row["sum"]
+                or row.get("retainedSha256", raw_sha) != raw_sha):
             raise RuntimeError(f"FreeBSD package differs from the signed catalog: {name}")
         path = packages / name
         path.write_bytes(raw)
         entries.append({"name": row["name"], "version": row["version"], "file": name, "url": url,
-                        "catalogDigest": row["sum"], "sha256": hashlib.sha256(raw).hexdigest(), "sizeBytes": len(raw)})
+                        "catalogDigest": row["sum"], "sha256": raw_sha, "sizeBytes": len(raw)})
         if row["name"] == "pkg":
             with tarfile.open(path, "r:*") as archive, archive.extractfile("/usr/local/sbin/pkg-static") as stream:
                 pkg_static = stream.read(16 * 1024**2 + 1)
             if hashlib.sha256(pkg_static).hexdigest() != guest.pkg_static_sha:
                 raise RuntimeError("FreeBSD pkg-static differs from the independently verified tool")
+            if staged_dir is not None and _read_staged(staged_dir, "pkg-static", 16 * 1024**2) != pkg_static:
+                raise RuntimeError("Staged FreeBSD pkg-static differs from the signed package")
             (directory / "pkg-static").write_bytes(pkg_static)
     _write_json(directory / "closure.json", {
         "schema": f"emulebb.freebsd-{guest.architecture}-pkg-closure/1", "status": "passed", "abi": guest.abi,
@@ -243,12 +320,19 @@ def _checkout(path: Path, expected: str) -> None:
 
 def stage_diagnostic(*, stage: Path, rust: Path, builder: Path, harness: Path, tooling: Path, source_sha: str,
                      builder_sha: str, harness_sha: str, tooling_sha: str, release_version: str, output: Path,
-                     architecture: str = "arm64", channel: str = "nightly") -> None:
+                     architecture: str = "arm64", channel: str = "nightly",
+                     staged_packages: tuple[Path, str] | None = None) -> None:
     """Prepare fresh guest boot and CIDATA inputs under the configured output root."""
     guest = GUEST_INPUTS[architecture]
     workspace, root = resolve_required_workspace_roots()
     output = _safe_path(root, output)
     stage = _safe_path(root, stage)
+    if staged_packages is not None:
+        directory, archive_sha = staged_packages
+        directory = _safe_path(root, directory)
+        if directory == root or _HASH.fullmatch(archive_sha) is None:
+            raise RuntimeError("Select staged FreeBSD packages below workspace output and their catalogue SHA-256")
+        staged_packages = (directory, archive_sha)
     for path, expected in ((rust, source_sha), (builder, builder_sha), (harness, harness_sha), (tooling, tooling_sha)):
         _checkout(_safe_path(workspace, path), expected)
     selected = json.loads((stage / "stage.json").read_bytes())
@@ -270,8 +354,9 @@ def stage_diagnostic(*, stage: Path, rust: Path, builder: Path, harness: Path, t
         files, media = pending / "input", pending / "boot"
         files.mkdir(parents=True)
         media.mkdir()
-        ordered, archive_sha, payload_sha = _verified_closure(scratch, guest)
-        _write_closure(files, ordered, guest, archive_sha=archive_sha, payload_sha=payload_sha)
+        ordered, archive_sha, payload_sha = _verified_closure(scratch, guest, staged=staged_packages)
+        _write_closure(files, ordered, guest, archive_sha=archive_sha, payload_sha=payload_sha,
+                       staged_dir=staged_packages[0] if staged_packages is not None else None)
         _boot_media(media, scratch, guest)
         shutil.copyfile(stage / "stage.json", files / "stage.json")
         shutil.copyfile(tooling / _OPENAPI, files / "contract.yaml")
@@ -305,8 +390,13 @@ def main() -> None:
         parser.add_argument(f"--{name}", type=Path, required=True)
     for name in ("source-sha", "builder-sha", "harness-sha", "tooling-sha", "release-version"):
         parser.add_argument(f"--{name}", required=True)
+    parser.add_argument("--staged-packages", nargs=2, metavar=("DIR", "CATALOG_SHA256"))
+    args = parser.parse_args()
+    if args.staged_packages is not None:
+        directory, digest = args.staged_packages
+        args.staged_packages = (Path(directory), digest)
     try:
-        stage_diagnostic(**vars(parser.parse_args()))
+        stage_diagnostic(**vars(args))
     except (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError) as error:
         parser.error(str(error))
 
