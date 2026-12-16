@@ -39,7 +39,8 @@ def test_kvm_group_must_be_numeric(monkeypatch, group):
         subject._kvm_group(SimpleNamespace(prefix=[]))
 
 
-def test_apk_guest_mounts_only_the_pinned_openapi_contract(tmp_path, monkeypatch):
+@pytest.mark.parametrize("image_failure", [None, "emulator-tools", "browser-image", "receipt-unavailable"])
+def test_apk_guest_mounts_only_the_pinned_openapi_contract(tmp_path, monkeypatch, image_failure):
     from emule_workspace import android_apk_candidate, release
 
     workspace, output = tmp_path / "workspace", tmp_path / "output"
@@ -52,7 +53,8 @@ def test_apk_guest_mounts_only_the_pinned_openapi_contract(tmp_path, monkeypatch
                              emulebb_rust_repo_root=workspace / "repos/emulebb-rust")
     payload = {"context": SimpleNamespace(apk_signer_sha256="a" * 64, apk_universal_api28=False),
                "metadata": {"apk": {"sha256": "b" * 64}, "signerSha256": "a" * 64,
-                            "versionCode": 1, "buildIdentity": {"sourceRevision": "c" * 40}},
+                            "versionCode": 1, "buildIdentity": {"sourceRevision": "c" * 40, "channel": "stable",
+                                                                "version": "0.1.0", "private": "omit-me"}},
                "payload": output / "apk-input", "peer": output / "peer-input",
                "manifestName": "apk.manifest.json", "manifestSha256": "d" * 64,
                "peerManifestSha256": "e" * 64, "soakSeconds": 60}
@@ -70,8 +72,11 @@ def test_apk_guest_mounts_only_the_pinned_openapi_contract(tmp_path, monkeypatch
     monkeypatch.setattr(linux_containers, "LinuxDocker", lambda distro: docker)
     monkeypatch.setattr(subject, "_kvm_group", lambda docker: "108")
     monkeypatch.setattr(linux_containers, "_builder_user", lambda docker: "1000:1000")
-    monkeypatch.setattr(subject, "_guest_sources", lambda layout: {})
-    monkeypatch.setattr(release, "_emulebb_rust_artifact_origin", lambda: {})
+    source = {"build": {"commit": "1" * 40}, "harness": {"commit": "2" * 40}}
+    origin = {"origin": "github-actions", "workflow": {"repository": "emulebb/emulebb-rust",
+              "runId": "3", "runAttempt": "1", "workflowSha": "c" * 40}}
+    monkeypatch.setattr(subject, "_guest_sources", lambda layout: source)
+    monkeypatch.setattr(release, "_emulebb_rust_artifact_origin", lambda: origin)
     monkeypatch.setattr(android_apk_candidate, "apk_contract",
                         lambda context: {"required_apk_cases": lambda api: ()})
     report = tmp_path / "tools.json"
@@ -81,6 +86,35 @@ def test_apk_guest_mounts_only_the_pinned_openapi_contract(tmp_path, monkeypatch
     monkeypatch.setattr(subject, "prepare_apk_emulator_toolchain", lambda *a, **k: report)
     launch = Mock(side_effect=RuntimeError("stop before emulator launch"))
     monkeypatch.setattr(linux_containers, "run_owned_container", launch)
+
+    if image_failure:
+        phase = "browser-image" if image_failure == "receipt-unavailable" else image_failure
+        failure = subject._AndroidImageBuildError("private Docker message", phase=phase, exit_code=1,
+                                                  completed_stage=6, failed_stage=8)
+        prepare = Mock(side_effect=failure)
+        monkeypatch.setattr(subject, "prepare_apk_emulator_toolchain", prepare)
+        if image_failure == "receipt-unavailable":
+            monkeypatch.setattr(Path, "replace", Mock(side_effect=OSError("private-write-error")))
+        with pytest.raises(subject._AndroidImageBuildError) as caught:
+            subject.probe_emulator_guest(layout, image="apk35", apk_payload=payload)
+        assert caught.value is failure
+        prepare.assert_called_once()
+        launch.assert_not_called()
+        if image_failure == "receipt-unavailable":
+            assert not list((output / "reports/android-emulator-boot").glob("*/validation.json"))
+            return
+        evidence, = (output / "reports/android-emulator-boot").glob("*/validation.json")
+        assert json.loads(evidence.read_bytes()) == {
+            "schema": "emulebb.android.guest-validation/1", "status": "failed",
+            "scope": "apk-emulator-image-preparation", "applicationQualification": "not-run",
+            "runtimeExecution": "not-run", "publicationEligible": False, "selectedGuest": "apk35",
+            "source": source, "apkSha256": "b" * 64, "apkManifestSha256": "d" * 64, "signerSha256": "a" * 64,
+            "versionCode": 1, "buildIdentity": {"sourceRevision": "c" * 40, "channel": "stable", "version": "0.1.0"},
+            "failureDetails": {"phase": "image-build", "imagePhase": phase, "reason": "docker-build-failed",
+                               "exitCode": 1, "lastCompletedStage": 6, "failedStage": 8},
+            **origin,
+        }
+        return
 
     with pytest.raises(RuntimeError, match="stop before emulator launch"):
         subject.probe_emulator_guest(layout, image="apk35", apk_payload=payload)

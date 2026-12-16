@@ -342,6 +342,7 @@ def test_emulator_preparation_never_fetches_or_prepares_compiler_tools(tmp_path,
     compiler.assert_not_called()
     fetch.assert_called_once_with(images=())
     assert "--progress=plain" in build.call_args.args[0]
+    assert build.call_args.kwargs == {"phase": "emulator-tools"}
 
 
 def test_android_image_build_reports_completed_stages_without_echoing_raw_output(tmp_path, capsys):
@@ -353,5 +354,35 @@ def test_android_image_build_reports_completed_stages_without_echoing_raw_output
     assert "/private/path" in log.read_text()
     assert capsys.readouterr().out.splitlines() == ["Docker stage 4 done", "Docker stage 5 cached"]
 
-    with pytest.raises(RuntimeError, match="Android APK toolchain build exited with code 7"):
+    with pytest.raises(RuntimeError, match="Android APK toolchain build exited with code 7") as compiler_failure:
         android._build_android_image([sys.executable, "-c", "raise SystemExit(7)"], log, label="Android APK toolchain")
+    assert type(compiler_failure.value) is RuntimeError
+
+
+@pytest.mark.parametrize("second_failure", ["", "#9 ERROR: also-private"])
+def test_android_image_failure_preserves_only_bounded_buildkit_facts(tmp_path, capsys, second_failure):
+    log = tmp_path / "build.log"
+    lines = ["#7 CACHED", "#6 DONE 1.2s", "#8 0.2 #99 ERROR: forged stage",
+             "#10000 ERROR: unbounded-stage", "#8 ERROR: private-value", second_failure]
+    output = "\n".join(lines)
+    command = [sys.executable, "-c", f"print({output!r}); raise SystemExit(1)"]
+    with pytest.raises(android._AndroidImageBuildError) as caught:
+        android._build_android_image(command, log, phase="browser-image")
+    expected = {"phase": "image-build", "imagePhase": "browser-image", "reason": "docker-build-failed",
+                "exitCode": 1, "lastCompletedStage": 6}
+    if not second_failure:
+        expected["failedStage"] = 8
+    assert caught.value.public_details() == expected
+    assert "private-value" in log.read_text()
+    assert capsys.readouterr().out.splitlines() == ["Docker stage 7 cached", "Docker stage 6 done"]
+
+
+def test_android_image_failure_omits_untrusted_phase_and_invalid_numeric_fields():
+    def failure(phase):
+        return android._AndroidImageBuildError("private failure message", phase=phase, exit_code=-99,
+                                              completed_stage=True, failed_stage=10000)
+
+    assert failure("private phase").public_details() == {}
+    assert failure("emulator-tools").public_details() == {
+        "phase": "image-build", "imagePhase": "emulator-tools", "reason": "docker-build-failed",
+    }

@@ -484,20 +484,56 @@ def _build_compiler_image(docker, arguments: list[str], report: Path, label: str
         docker.run("build", *arguments, timeout=local_timeout)
 
 
-def _build_android_image(command: list[str], log: Path, *, label: str = "Android emulator image") -> None:
+class _AndroidImageBuildError(RuntimeError):
+    """Keep the private failure message separate from publishable Docker facts."""
+
+    def __init__(self, message: str, *, phase: str | None, exit_code: int,
+                 completed_stage: int | None, failed_stage: int | None):
+        super().__init__(message)
+        self.phase = phase
+        self.exit_code = exit_code
+        self.completed_stage = completed_stage
+        self.failed_stage = failed_stage
+
+    def public_details(self) -> dict:
+        if self.phase not in ("emulator-tools", "browser-image"):
+            return {}
+        details = {"phase": "image-build", "imagePhase": self.phase, "reason": "docker-build-failed"}
+        for field, value, limit in (("exitCode", self.exit_code, 255),
+                                    ("lastCompletedStage", self.completed_stage, 9999),
+                                    ("failedStage", self.failed_stage, 9999)):
+            if type(value) is int and 1 <= value <= limit:
+                details[field] = value
+        return details
+
+
+def _build_android_image(command: list[str], log: Path, *, label: str = "Android emulator image",
+                         phase: str | None = None) -> None:
     """Report completed Docker stages while retaining the detailed build log locally."""
     from .process import run_logged_progress
 
+    completed_stage = None
+    failed_stages = set()
+
     def report_stage(line: str) -> None:
+        nonlocal completed_stage
         stage = re.fullmatch(r"#([0-9]{1,4}) (DONE|CACHED)(?: [0-9.]+s)?\s*", line)
         if stage:
             print(f"Docker stage {stage[1]} {stage[2].lower()}", flush=True)
+            completed_stage = int(stage[1])
+        elif phase and (failed := re.match(r"#([1-9][0-9]{0,3}) ERROR:", line)):
+            failed_stages.add(int(failed[1]))
 
     try:
         with log.open("w", encoding="utf-8", buffering=1) as stream:
             run_logged_progress(command, stream, observe=report_stage)
     except subprocess.CalledProcessError as error:
-        raise RuntimeError(f"{label} build exited with code {error.returncode}; inspect {log}") from error
+        message = f"{label} build exited with code {error.returncode}; inspect {log}"
+        if phase is None:
+            raise RuntimeError(message) from error
+        failed_stage = next(iter(failed_stages)) if len(failed_stages) == 1 else None
+        raise _AndroidImageBuildError(message, phase=phase, exit_code=error.returncode,
+                                      completed_stage=completed_stage, failed_stage=failed_stage) from error
 
 
 def prepare_emulator_toolchain(layout, *, images: tuple[str, ...] = (), wsl_distro: str = "Ubuntu") -> Path:
@@ -530,7 +566,7 @@ def prepare_emulator_toolchain(layout, *, images: tuple[str, ...] = (), wsl_dist
                    "--file", context + "/emule_workspace/release_assets/android/Dockerfile.emulator",
                    "--tag", image, context]
         print(f"Building Android emulator tools; log: {build_log}", flush=True)
-        _build_android_image(command, build_log)
+        _build_android_image(command, build_log, phase="emulator-tools")
         image_id = docker.run("image", "inspect", "--format", "{{.Id}}", image, capture=True, timeout=30).stdout.strip()
         if re.fullmatch(r"sha256:[0-9a-f]{64}", image_id) is None:
             raise RuntimeError("Android emulator image requires a content identity")
@@ -562,7 +598,7 @@ def prepare_apk_emulator_toolchain(layout, *, image: str, wsl_distro: str = "Ubu
         _build_android_image([*docker.prefix, "docker", "build", "--progress=plain", "--platform", "linux/amd64",
             "--build-arg", "EMULATOR_IMAGE=" + base["image"]["tag"],
             "--file", context + "/emule_workspace/release_assets/android/Dockerfile.apk-emulator",
-            "--tag", tag, context], directory / "build.log")
+            "--tag", tag, context], directory / "build.log", phase="browser-image")
         if docker.run("image", "inspect", "--format", "{{.Id}}", base["image"]["tag"], capture=True, timeout=30).stdout.strip() != base["image"]["id"]:
             raise RuntimeError("Selected emulator SDK image changed during browser layering")
         identity = docker.run("image", "inspect", "--format", "{{.Id}}", tag, capture=True, timeout=30).stdout.strip()
@@ -1053,8 +1089,39 @@ def probe_emulator_guest(layout, *, image: str, wsl_distro: str = "Ubuntu", tls_
         payload_identity = exported["sha256"]
         if _guest_sources(layout) != source:
             raise RuntimeError("Android TLS guest sources changed during compilation")
-    tool_report = (prepare_apk_emulator_toolchain(layout, image=image, wsl_distro=wsl_distro) if apk_role and not older_basic
-                   else prepare_emulator_toolchain(layout, images=(image,), wsl_distro=wsl_distro))
+    def new_guest_directory() -> Path:
+        directory = output / "reports/android-emulator-boot" / uuid4().hex
+        if not directory.resolve().is_relative_to(output):
+            raise RuntimeError("Android boot evidence must remain below the output root")
+        directory.mkdir(parents=True, mode=0o700)
+        return directory
+
+    try:
+        tool_report = (prepare_apk_emulator_toolchain(layout, image=image, wsl_distro=wsl_distro)
+                       if apk_role and not older_basic
+                       else prepare_emulator_toolchain(layout, images=(image,), wsl_distro=wsl_distro))
+    except _AndroidImageBuildError as error:
+        details = error.public_details()
+        if apk_payload is not None and details:
+            try:
+                metadata = apk_payload["metadata"]
+                identity = metadata["buildIdentity"]
+                value = {"schema": "emulebb.android.guest-validation/1", "status": "failed",
+                         "scope": "apk-emulator-image-preparation", "applicationQualification": "not-run",
+                         "runtimeExecution": "not-run", "publicationEligible": False,
+                         "selectedGuest": image, "source": source, "failureDetails": details,
+                         "apkSha256": metadata["apk"]["sha256"], "apkManifestSha256": apk_payload["manifestSha256"],
+                         "signerSha256": metadata["signerSha256"], "versionCode": metadata["versionCode"],
+                         "buildIdentity": {key: identity[key] for key in ("channel", "sourceRevision", "version")},
+                         **_emulebb_rust_artifact_origin()}
+                directory = new_guest_directory()
+                pending = directory / "validation.tmp"
+                pending.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+                pending.replace(directory / "validation.json")
+            except (KeyError, OSError, RuntimeError, TypeError, ValueError):
+                # WHY: a missing receipt must not mask the original build failure.
+                print("Could not retain sanitized Android image build failure evidence", flush=True)
+        raise
     tools = json.loads(tool_report.read_text(encoding="utf-8"))
     image_id = tools.get("image", {}).get("id", "")
     if (re.fullmatch(r"sha256:[0-9a-f]{64}", image_id) is None or tools.get("inputs") != inputs
@@ -1064,13 +1131,6 @@ def probe_emulator_guest(layout, *, image: str, wsl_distro: str = "Ubuntu", tls_
     image_path = emulator_layout(inputs)[role][1]
     api = int(inputs["assets"][role]["version"].split(".")[0].split("-")[0])
     page_size = 16384 if image in {"current", "apk37"} else 4096
-
-    def new_guest_directory() -> Path:
-        directory = output / "reports/android-emulator-boot" / uuid4().hex
-        if not directory.resolve().is_relative_to(output):
-            raise RuntimeError("Android boot evidence must remain below the output root")
-        directory.mkdir(parents=True, mode=0o700)
-        return directory
 
     directory = new_guest_directory()
     report = directory / "validation.json"
