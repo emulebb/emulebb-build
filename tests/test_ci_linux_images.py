@@ -163,10 +163,13 @@ def test_native_builder_uses_actual_buildx_digest_and_nonroot_probe(tmp_path, mo
         if arguments[:2] == ["docker", "version"]:
             return "amd64"
         if arguments[:3] == ["docker", "buildx", "build"]:
+            assert kwargs["timeout"] is None
+            assert "--progress=plain" in arguments
             metadata = Path(arguments[arguments.index("--metadata-file") + 1])
             metadata.write_text(json.dumps({"containerimage.digest": digest}), encoding="utf-8")
             return ""
         if arguments[:2] == ["docker", "run"]:
+            assert kwargs["timeout"] == 120
             return json.dumps({"status": "passed", "architecture": "amd64"})
         raise AssertionError(arguments)
     result = images.build_platform("amd64", tmp_path, {"sourceSha": "a" * 40}, client=client)
@@ -191,7 +194,7 @@ def test_shared_native_build_arguments_require_an_exact_cpu_and_source(tmp_path,
 
 def test_shared_recipe_arguments_bind_materials_without_selecting_publication(tmp_path):
     command = images.native_build_arguments("arm64", tmp_path / "metadata.json", "a" * 40)
-    assert command[:5] == ["docker", "buildx", "build", "--platform", "linux/arm64"]
+    assert command[:6] == ["docker", "buildx", "build", "--progress=plain", "--platform", "linux/arm64"]
     assert command[command.index("--file") + 1] == str(images.ROOT / images.RECIPE)
     assert "io.emulebb.ci.recipe-sha256=" + images.material_hashes()[images.RECIPE] in command
     for name, value in images.prepared_bases().items():
@@ -348,6 +351,7 @@ def test_producer_permissions_and_native_matrix_have_no_untrusted_publication_pa
     triggers = workflow.get("on", workflow.get(True))
     assert set(triggers) == {"workflow_dispatch", "pull_request", "push"}
     assert workflow["permissions"] == {"contents": "read"}
+    assert workflow["jobs"]["native"]["timeout-minutes"] == 360
     for name, job in workflow["jobs"].items():
         if name == "tests":
             assert "permissions" not in job
@@ -365,7 +369,7 @@ def test_producer_permissions_and_native_matrix_have_no_untrusted_publication_pa
             checkout = next(step for step in job["steps"] if step.get("uses", "").startswith("actions/checkout@"))
             assert checkout["with"]["persist-credentials"] is False
             assert checkout["with"]["ref"] == "${{ github.event.pull_request.head.sha || github.sha }}"
-            assert job["timeout-minutes"] == 35
+            assert job["timeout-minutes"] == 360
             execution = next(step for step in job["steps"] if "--docker-conformance" in step.get("run", ""))
             assert execution["env"] == {"PYTHONPATH": "${{ github.workspace }}"}
             assert "--architecture ${{ matrix.architecture }}" in execution["run"]

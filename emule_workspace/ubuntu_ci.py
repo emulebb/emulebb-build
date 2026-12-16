@@ -56,16 +56,30 @@ def ubuntu_sources(codename: str, architecture: str, keyring: Path = KEYRING,
     )
 
 
+def _install_in_image(arguments: list[str]) -> subprocess.CompletedProcess[str]:
+    """Let the owned Docker build govern installation and emit closed dpkg progress."""
+    tail = ""
+    progress = re.compile(r"^(Unpacking|Setting up|Processing triggers for) ([a-z0-9][a-z0-9+.:~-]{0,79})(?: |$)")
+    with subprocess.Popen(arguments, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          encoding="utf-8", errors="replace") as process:
+        assert process.stdout is not None
+        for line in process.stdout:
+            tail = (tail + line[-4000:])[-4000:]
+            if match := progress.match(line):
+                print(f"Ubuntu image provisioning: {match[1]} {match[2]}", flush=True)
+        return subprocess.CompletedProcess(arguments, process.wait(), stdout=tail)
+
+
 def provision_dependencies(*, profile: str, deadline_seconds: int = 300,
                            network_timeout_seconds: int = 20, attempts: int = 3,
                            runner=subprocess.run, clock=time.monotonic,
                            os_release=None, keyring: Path = KEYRING,
-                           scratch_root: Path | None = None, privileged: bool | None = None) -> dict:
-    """Run signed Ubuntu-only APT operations within a single wall-clock budget.
+                           scratch_root: Path | None = None, privileged: bool | None = None,
+                           image_build: bool = False, image_installer=_install_in_image) -> dict:
+    """Run signed Ubuntu-only APT operations with bounded attempts and network calls.
 
-    Callers own CI/image-build authorization and output selection. All original
-    sources, including unrelated vendor repositories, remain untouched. GNU
-    timeout runs with APT's privileges so its deadline also reaches root children.
+    The private root image entrypoint leaves the install lifetime to Docker.
+    Ordinary provisioning retains the overall privileged process-group deadline.
     """
     if profile not in PROFILES:
         raise ValueError("Unknown Ubuntu provisioning profile")
@@ -81,9 +95,13 @@ def provision_dependencies(*, profile: str, deadline_seconds: int = 300,
                "deadlineSeconds": deadline_seconds, "networkTimeoutSeconds": network_timeout_seconds,
                "maximumAttempts": attempts, "operations": [], "hostSourcesModified": False}
     root = (os.geteuid() == 0) if privileged is None else privileged
+    if image_build and (profile != "rust-prepared-builder" or not root):
+        raise ValueError("Image provisioning requires the prepared-builder profile and container root")
+    if image_build:
+        receipt["installDeadlineSeconds"] = None
 
-    def command(arguments: list[str], *, elevated: bool = True):
-        remaining = deadline - clock()
+    def command(arguments: list[str], *, elevated: bool = True, readback: bool = False):
+        remaining = 30 if image_build and readback else deadline - clock()
         if remaining <= 4:
             raise ProvisioningError("Ubuntu provisioning exhausted its overall deadline", receipt)
         # WHY: Python killing sudo alone can leave privileged APT children alive.
@@ -130,7 +148,12 @@ def provision_dependencies(*, profile: str, deadline_seconds: int = 300,
                         source_file.write_text(sources, encoding="utf-8")
                         receipt["sources"] = sources.splitlines()
                         receipt["sourceGroup"] = "mirror" if mirror else "official"
-                    result = command(["apt-get", *options, *tail])
+                    apt = ["apt-get", *options, *tail]
+                    if image_build and operation == "install":
+                        print(f"Ubuntu image provisioning: install attempt {attempt}/{attempts}", flush=True)
+                        result = image_installer(["env", "DEBIAN_FRONTEND=noninteractive", "LC_ALL=C", *apt])
+                    else:
+                        result = command(apt)
                     evidence = {"operation": operation, "attempt": attempt,
                                 "returncode": result.returncode,
                                 "sourceGroup": receipt["sourceGroup"], "sources": list(receipt["sources"])}
@@ -143,7 +166,7 @@ def provision_dependencies(*, profile: str, deadline_seconds: int = 300,
                         receipt["diagnostic"] = result.stdout[-4000:]
                         raise ProvisioningError(f"Required Ubuntu {operation} failed within its bounded attempts", receipt)
             versions = command(["dpkg-query", "--show", "--showformat=${Package}\t${Version}\t${Architecture}\\n",
-                                *PROFILES[profile]], elevated=False)
+                                *PROFILES[profile]], elevated=False, readback=True)
             if versions.returncode:
                 raise ProvisioningError("Cannot record installed Ubuntu dependency versions", receipt)
             receipt["installedPackages"] = versions.stdout.splitlines()
@@ -177,7 +200,7 @@ def image_build_main(argv: list[str] | None = None) -> None:
     if os.geteuid() != 0:
         parser.error("Image construction requires the build container's root user")
     try:
-        receipt = provision_dependencies(profile="rust-prepared-builder", deadline_seconds=600)
+        receipt = provision_dependencies(profile="rust-prepared-builder", deadline_seconds=600, image_build=True)
     except ProvisioningError as error:
         # WHY: failed Docker layers disappear; emit their bounded public evidence
         # before preserving the original provisioning failure and nonzero exit.

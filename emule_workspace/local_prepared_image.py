@@ -77,7 +77,8 @@ def build_local_prepared_image(output: Path, checkout: Path, source_sha: str) ->
         docker.run("buildx", "create", "--name", builder, "--driver", "docker-container",
                    "--driver-opt", f"image={BUILDKIT_IMAGE}", capture=True, timeout=60)
         try:
-            docker.run(*args, "--builder", builder, "--provenance=false", "--load", "--tag", tag, context, timeout=1800)
+            # The isolated BuildKit builder is removed on success, failure or interruption.
+            docker.run(*args, "--builder", builder, "--provenance=false", "--load", "--tag", tag, context)
             result = _read(_safe_path(report, metadata))
             recipe_digest = materials[images.RECIPE]
             identity = _buildx_identity(result, architecture)
