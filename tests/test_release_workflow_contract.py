@@ -660,6 +660,30 @@ def test_openwrt_arm64_guest_waits_for_its_producer_and_keeps_retained_replay():
     assert retained["if"] == "${{ inputs.openwrt_arm64_replay }}"
 
 
+def test_loongarch_media_and_guest_admit_the_same_signed_snapshot_host_packages():
+    root = Path(__file__).resolve().parents[1] / ".github/workflows"
+    jobs = yaml.safe_load((root / "rust-loongarch-install.yml").read_text(encoding="utf-8"))["jobs"]
+    for job in ("media", "install"):
+        steps = jobs[job]["steps"]
+        assert steps[0]["name"] == "Install the Debian x64 host tools"
+        script = steps[0]["run"]
+        source = next(line for line in script.splitlines() if "check-valid-until=no" in line)
+        assert "[arch=amd64 signed-by=/usr/share/keyrings/debian-archive-keyring.gpg check-valid-until=no]" in source
+        assert "https://snapshot.debian.org/archive/debian/20261129T103815Z/ trixie-backports main" in source
+        assert script.count("check-valid-until=no") == 1
+        assert "https://deb.debian.org/debian trixie-backports" not in script
+        assert "allow-unauthenticated" not in script and "trusted=yes" not in script
+        assert "apt-get -qq -o APT::Update::Error-Mode=any -o Acquire::Retries=3 update" in script
+        assert "version=1:11.1.3+ds-2~bpo13+1" in script
+        assert 'packages=("qemu-system-misc=$version" "qemu-utils=$version" "qemu-system-common=$version" "qemu-system-data=$version")' in script
+        simulate = 'apt-get --simulate install --no-install-recommends -t trixie-backports "${packages[@]}"'
+        install = ('apt-get install -qq --yes --no-install-recommends \\'
+                   '\n  -o Acquire::Retries=3 -t trixie-backports "${packages[@]}"')
+        assert script.index(simulate) < script.index(install) < script.index("dpkg-query -W")
+        assert "qemu-package-plan.txt" in script
+    assert jobs["media"]["steps"][0] == jobs["install"]["steps"][0]
+
+
 def test_retained_loongarch_intake_is_main_only_and_keeps_media_signature_gates():
     root = Path(__file__).resolve().parents[1] / ".github/workflows"
     intake = yaml.safe_load((root / "rust-loongarch-media-intake.yml").read_text(encoding="utf-8"))
