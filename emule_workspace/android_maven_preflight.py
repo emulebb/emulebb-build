@@ -1,6 +1,7 @@
 """Check fixed, SHA-256-pinned Maven metadata from the Gradle execution network."""
 
 import hashlib
+import json
 from pathlib import Path
 import re
 import socket
@@ -19,6 +20,18 @@ POM_LIMIT = 1024 * 1024
 
 class Unavailable(Exception):
     """The fixed repository could not supply a requested sentinel."""
+
+    def __init__(self, status: int | None = None):
+        self.status = status
+
+
+class Rejected(ValueError):
+    """A sentinel did not meet the endpoint or transport trust conditions."""
+
+    def __init__(self, category: str, status: int | None = None):
+        super().__init__(category)
+        self.category = category
+        self.status = status
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -50,14 +63,21 @@ def _read_pom(url: str) -> bytes:
             return response.read(POM_LIMIT + 1)
     except HTTPError as error:
         if error.code in UNAVAILABLE_STATUSES:
-            raise Unavailable() from None
-        raise ValueError("Unexpected Maven sentinel HTTP result") from None
+            raise Unavailable(error.code) from None
+        raise Rejected("http-rejected", error.code) from None
     except URLError as error:
         if isinstance(error.reason, (TimeoutError, ConnectionError, socket.gaierror)):
             raise Unavailable() from None
-        raise ValueError("Unexpected Maven sentinel transport result") from None
+        raise Rejected("transport-rejected") from None
     except (TimeoutError, ConnectionError):
         raise Unavailable() from None
+
+
+def _observe(endpoint: str, category: str, status: int | None = None) -> None:
+    details = {"endpoint": endpoint, "category": category}
+    if status is not None:
+        details["httpStatus"] = status
+    print(json.dumps(details, sort_keys=True), file=sys.stderr, flush=True)
 
 
 def select_endpoint(metadata: Path) -> str:
@@ -67,10 +87,16 @@ def select_endpoint(metadata: Path) -> str:
         for relative, pin in pins.items():
             try:
                 data = _read_pom(f"https://{host}/maven2/{relative}")
-            except Unavailable:
+            except Unavailable as error:
+                _observe(endpoint, "http-unavailable" if error.status is not None else "transport-unavailable",
+                         error.status)
                 unavailable = True
                 continue
+            except Rejected as error:
+                _observe(endpoint, error.category, error.status)
+                raise
             if len(data) > POM_LIMIT or hashlib.sha256(data).hexdigest() != pin:
+                _observe(endpoint, "integrity-mismatch")
                 raise ValueError("Maven sentinel integrity check failed")
         if not unavailable:
             return endpoint

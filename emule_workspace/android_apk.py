@@ -524,9 +524,10 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
                 )
 
             use_maven_mirror = False
-            if channel == "stable" and provenance["origin"] == "github-actions":
+            if (channel in {"stable", "nightly"} and provenance["origin"] == "github-actions"
+                    and not (debug or author_gradle_verification or reproducibility_input or kotlin_only or lint_only)):
                 use_maven_mirror = _maven_mirror_preflight(docker, user, image,
-                    project / "gradle/verification-metadata.xml", report_root / "maven-central-preflight.log")
+                    project / "gradle/verification-metadata.xml", report_root / "kotlin-preflight-maven-central.log")
 
             def gradle(task, label):
                 nonlocal use_maven_mirror

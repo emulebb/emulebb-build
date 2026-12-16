@@ -1,4 +1,5 @@
 import hashlib
+import json
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -59,6 +60,19 @@ def test_selector_does_not_mask_primary_integrity_failure_with_mirror(metadata, 
         subject.select_endpoint(metadata)
     assert read.call_count == 2
     assert all(subject.MAVEN_CENTRAL in args[0] for args, _ in read.call_args_list)
+
+
+def test_diagnostics_expose_only_fixed_endpoint_and_failure_categories(metadata, monkeypatch, capsys):
+    read = Mock(side_effect=[subject.Unavailable(429), b"reviewed POM", b"private changed POM"])
+    monkeypatch.setattr(subject, "_read_pom", read)
+    with pytest.raises(ValueError, match="integrity"):
+        subject.select_endpoint(metadata)
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert [json.loads(line) for line in output.err.splitlines()] == [
+        {"endpoint": "central", "category": "http-unavailable", "httpStatus": 429},
+        {"endpoint": "mirror", "category": "integrity-mismatch"},
+    ]
 
 
 def test_missing_pins_stop_before_network(metadata, monkeypatch):
