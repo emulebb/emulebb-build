@@ -433,11 +433,15 @@ def prepare_apk_toolchain(layout, *, wsl_distro: str = "Ubuntu", x86_diagnostic:
     return report
 
 
-def prepare_toolchain(layout, *, wsl_distro: str = "Ubuntu", hosted: bool = False) -> Path:
+def prepare_toolchain(layout, *, wsl_distro: str = "Ubuntu", hosted: bool = False,
+                      use_ci_image_mirrors: bool = False) -> Path:
     """Build and probe one reviewed native Android toolchain through Linux/WSL Docker."""
+    from .ci_image_sources import UPSTREAM_RUST, select_image
     from .config import resolve_required_workspace_roots
     from .linux_containers import LinuxDocker, _builder_user, run_owned_container
 
+    if use_ci_image_mirrors and not hosted:
+        raise ValueError("Android CI image mirror selection requires hosted provenance")
     output = layout.output_root.resolve()
     _workspace, inherited_output = resolve_required_workspace_roots()
     if output != inherited_output:
@@ -456,9 +460,12 @@ def prepare_toolchain(layout, *, wsl_distro: str = "Ubuntu", hosted: bool = Fals
         if user.split(":")[0] == "0":
             raise RuntimeError("Run Android validation as a non-root Linux/WSL operator")
         context = docker.path(root)
-        arguments = ["--platform", "linux/amd64", "--build-context", f"android-inputs={docker.path(cache)}",
-                   "--file", context + "/emule_workspace/release_assets/android/Dockerfile",
-                   "--tag", image, context]
+        arguments = ["--platform", "linux/amd64", "--build-context", f"android-inputs={docker.path(cache)}"]
+        if use_ci_image_mirrors:
+            base = select_image("rust-gnu", UPSTREAM_RUST["gnu"], True)
+            arguments.extend(("--build-arg", f"RUST_IMAGE={base}"))
+        arguments.extend(("--file", context + "/emule_workspace/release_assets/android/Dockerfile",
+                          "--tag", image, context))
         _build_compiler_image(docker, arguments, report, "Android native toolchain", hosted=hosted, local_timeout=1200)
         run_owned_container(docker, ["--rm", "--platform", "linux/amd64", "--user", user,
                              "--network", "none", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",

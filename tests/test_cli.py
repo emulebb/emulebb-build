@@ -497,7 +497,8 @@ def test_ci_android_validation_rejects_local_execution(monkeypatch):
     assert result.exit_code != 0 and "requires GitHub Actions" in result.output
 
 
-def test_ci_android_validation_uses_shared_checks_and_workspace_lock(tmp_path, monkeypatch):
+@pytest.mark.parametrize("use_mirror", [False, True])
+def test_ci_android_validation_uses_shared_checks_and_workspace_lock(tmp_path, monkeypatch, use_mirror):
     import os
     from emule_workspace import android_validation, release
 
@@ -521,18 +522,22 @@ def test_ci_android_validation_uses_shared_checks_and_workspace_lock(tmp_path, m
             captured.append("locked")
             return function(**kwargs)
         return invoke
-    def validate(layout, *, abis):
+    def validate(layout, *, abis, use_ci_image_mirrors):
         assert captured == ["locked"]
         assert layout.emule_workspace_root == workspace
         assert layout.output_root == output
         assert layout.emulebb_rust_repo_root == Path(os.environ["EMULEBB_RUST_REPO"])
         assert layout.tooling_repo_root == Path(os.environ["EMULEBB_TOOLING_REPO"])
         assert abis == ("x86_64",)
+        assert use_ci_image_mirrors == use_mirror
         captured.append("validated")
         return output / "validation.json"
     monkeypatch.setattr(cli, "_locked", locked)
     monkeypatch.setattr(android_validation, "validate_android", validate)
-    result = CliRunner().invoke(cli.main, ["validate-rust-android-ci", "--abi", "x86_64"])
+    args = ["validate-rust-android-ci", "--abi", "x86_64"]
+    if use_mirror:
+        args.append("--use-ci-image-mirrors")
+    result = CliRunner().invoke(cli.main, args)
     assert result.exit_code == 0, result.output
     assert captured == ["locked", "validated"]
     assert os.environ == before

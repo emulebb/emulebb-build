@@ -327,7 +327,8 @@ def _export_tls_payload(docker, base: list[str], image: str, output: Path, direc
 
 def validate_android(layout, *, abis: tuple[str, ...] = ("arm64-v8a", "x86_64"), wsl_distro: str = "Ubuntu",
                      release_version: str | None = None, channel: str = "development",
-                     expected_source_sha: str | None = None, tls_payload: bool = False) -> Path:
+                     expected_source_sha: str | None = None, tls_payload: bool = False,
+                     use_ci_image_mirrors: bool = False) -> Path:
     """Compile both Android CPUs without publishing any local build output."""
     from . import release
 
@@ -355,7 +356,8 @@ def validate_android(layout, *, abis: tuple[str, ...] = ("arm64-v8a", "x86_64"),
         release._assert_emulebb_rust_version_matches(rust, release_version)
     if expected_source_sha is not None and provenance["source"]["emulebbRust"]["commit"] != expected_source_sha:
         raise RuntimeError("Android compilation source differs from the expected source revision")
-    toolchain_report = prepare_toolchain(layout, wsl_distro=wsl_distro, hosted=provenance["origin"] == "github-actions")
+    toolchain_report = prepare_toolchain(layout, wsl_distro=wsl_distro, hosted=provenance["origin"] == "github-actions",
+                                         use_ci_image_mirrors=use_ci_image_mirrors)
     report = output / "reports/rust-android" / uuid4().hex / "validation.json"
     report.parent.mkdir(parents=True)
     value = {"schema": "emulebb.rust.android-validation/1", "status": "running", "source": provenance,

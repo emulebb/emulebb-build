@@ -282,8 +282,8 @@ def test_checks_remain_locked_offline_and_include_canonical_target_lints(tmp_pat
 
 
 @pytest.mark.parametrize("fail", [False, True])
-@pytest.mark.parametrize("hosted", [False, True])
-def test_prefetch_covers_host_dependencies_and_failures_never_report_success(tmp_path, monkeypatch, fail, hosted):
+@pytest.mark.parametrize("is_hosted", [False, True])
+def test_prefetch_covers_host_dependencies_and_failures_never_report_success(tmp_path, monkeypatch, fail, is_hosted):
     guarded = []
     monkeypatch.setattr("emule_workspace.rust_source_cache.ensure_rust_source_cache",
                         lambda layout, **kwargs: guarded.append(kwargs))
@@ -293,15 +293,16 @@ def test_prefetch_covers_host_dependencies_and_failures_never_report_success(tmp
     output.mkdir()
     layout = SimpleNamespace(output_root=output, emulebb_rust_repo_root=tmp_path / "rust")
     provenance = {"source": {"emulebbRust": {"commit": "a" * 40}},
-                  "origin": "github-actions" if hosted else "local-development"}
+                  "origin": "github-actions" if is_hosted else "local-development"}
     monkeypatch.setattr(release, "_emulebb_rust_package_provenance", lambda *args: provenance)
     monkeypatch.setattr(release, "_assert_emulebb_rust_package_provenance", lambda *args: None)
     monkeypatch.setattr(release, "_emulebb_rust_workspace_version", lambda *args: "0.1.0-beta.2")
     monkeypatch.setattr(release, "_emulebb_rust_native_source_roots", lambda *args: (tmp_path / "nat1", tmp_path / "nat2"))
     monkeypatch.setattr(android, "resolve_required_workspace_roots", lambda: (tmp_path, output))
     monkeypatch.setattr(android, "resolve_required_cargo_target_dir", lambda *args: output)
-    def prepare_toolchain(_layout, *, wsl_distro, hosted):
-        assert wsl_distro == "Ubuntu" and hosted == (provenance["origin"] == "github-actions")
+    def prepare_toolchain(_layout, *, wsl_distro, hosted, use_ci_image_mirrors):
+        assert use_ci_image_mirrors == is_hosted
+        assert wsl_distro == "Ubuntu" and hosted == is_hosted
         return output / "toolchain.json"
     monkeypatch.setattr(android, "prepare_toolchain", prepare_toolchain)
     monkeypatch.setattr(android, "_builder_user", lambda *args: "1000:1000")
@@ -328,9 +329,9 @@ def test_prefetch_covers_host_dependencies_and_failures_never_report_success(tmp
     monkeypatch.setattr(android, "run_owned_container", execute)
     if fail:
         with pytest.raises(RuntimeError, match="prefetch failed"):
-            android.validate_android(layout)
+            android.validate_android(layout, use_ci_image_mirrors=is_hosted)
     else:
-        android.validate_android(layout)
+        android.validate_android(layout, use_ci_image_mirrors=is_hosted)
     assert commands[0][-3:] == ["cargo", "fetch", "--locked"]
     assert "--target" not in commands[0]
     assert len(guarded) == (0 if fail else 1)

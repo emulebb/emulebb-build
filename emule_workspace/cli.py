@@ -684,14 +684,16 @@ def validate_rust_android(*, abis: tuple[str, ...], wsl_distro: str, workspace_o
 @main.command("validate-rust-android-ci")
 @click.option("--abi", "abis", type=click.Choice(["arm64-v8a", "x86_64"]), multiple=True,
               default=("arm64-v8a", "x86_64"), show_default=True)
-def validate_rust_android_ci(*, abis: tuple[str, ...]) -> None:
+@click.option("--use-ci-image-mirrors", is_flag=True, help="Read the exact Rust base digest from the public CI mirror.")
+def validate_rust_android_ci(*, abis: tuple[str, ...], use_ci_image_mirrors: bool) -> None:
     """Run the local Android validator on explicit, minimal GitHub checkouts."""
     from .android_validation import validate_android
 
     options, layout = _android_ci_layout()
 
     def validate(**kwargs: Any) -> None:
-        print(f"Android Rust target validation passed: {validate_android(kwargs['layout'], abis=abis)}")
+        report = validate_android(kwargs["layout"], abis=abis, use_ci_image_mirrors=use_ci_image_mirrors)
+        print(f"Android Rust target validation passed: {report}")
 
     _locked("validate-rust-android-ci", validate)(workspace_options=options, layout=layout)
 

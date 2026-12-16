@@ -268,9 +268,10 @@ def test_apk_image_is_probed_after_registration_as_nonroot_and_readonly(tmp_path
         assert docker.run.call_args.kwargs == {"timeout": 1800}
 
 
-@pytest.mark.parametrize("hosted", [False, True])
-def test_native_image_build_uses_hosted_budget_only_with_explicit_hosted_provenance(tmp_path, monkeypatch, hosted):
-    from emule_workspace import linux_containers
+@pytest.mark.parametrize(("hosted", "use_mirror"), [(False, False), (True, False), (True, True)])
+def test_native_image_build_uses_hosted_budget_only_with_explicit_hosted_provenance(
+        tmp_path, monkeypatch, hosted, use_mirror):
+    from emule_workspace import ci_image_sources, linux_containers
     monkeypatch.setenv("GITHUB_ACTIONS", "true")
     monkeypatch.setattr(config, "resolve_required_workspace_roots", lambda: (tmp_path, tmp_path))
     fetch = Mock(return_value=tmp_path / "verified-inputs.json")
@@ -292,7 +293,8 @@ def test_native_image_build_uses_hosted_budget_only_with_explicit_hosted_provena
         log.write_text(json.dumps({"schema": "emulebb.android-toolchain-probe/1", "inputs": android.tool_inputs()}))
 
     monkeypatch.setattr(linux_containers, "run_owned_container", execute)
-    report = android.prepare_toolchain(SimpleNamespace(output_root=tmp_path), hosted=hosted)
+    report = android.prepare_toolchain(SimpleNamespace(output_root=tmp_path), hosted=hosted,
+                                       use_ci_image_mirrors=use_mirror)
     assert json.loads(report.read_text())["schema"] == "emulebb.android-toolchain-probe/1"
     fetch.assert_called_once_with()
     if hosted:
@@ -301,9 +303,27 @@ def test_native_image_build_uses_hosted_budget_only_with_explicit_hosted_provena
         assert command[:3] == ["docker", "build", "--progress=plain"]
         assert command[command.index("--file") + 1].endswith("/Dockerfile")
         assert log == report.with_name("build.log")
+        if use_mirror:
+            upstream = ci_image_sources.UPSTREAM_RUST["gnu"]
+            digest = upstream.rsplit("@", 1)[1]
+            assert command[command.index("--build-arg") + 1] == (
+                f"RUST_IMAGE=ghcr.io/emulebb/emulebb-build-ci/rust-gnu@{digest}")
+            assert upstream not in command
+        else:
+            assert "--build-arg" not in command
     else:
         build.assert_not_called()
         assert docker.run.call_args.kwargs == {"timeout": 1200}
+        assert "--build-arg" not in docker.run.call_args.args
+
+
+def test_native_android_image_default_pin_and_local_mirror_rejection():
+    from emule_workspace.ci_image_sources import UPSTREAM_RUST
+    dockerfile = Path(android.__file__).parent / "release_assets/android/Dockerfile"
+    assert dockerfile.read_text(encoding="utf-8").splitlines()[:2] == [
+        "ARG RUST_IMAGE=" + UPSTREAM_RUST["gnu"], "FROM ${RUST_IMAGE}"]
+    with pytest.raises(ValueError, match="requires hosted provenance"):
+        android.prepare_toolchain(None, use_ci_image_mirrors=True)
 
 
 def test_emulator_preparation_never_fetches_or_prepares_compiler_tools(tmp_path, monkeypatch):
