@@ -8,6 +8,7 @@ import runpy
 import tempfile
 
 from .android_apk import APK_PACKAGE_SCHEMA, APPLICATION_ID, MIN_SDK, TARGET_SDK, UNIVERSAL_API28_ABIS, public_names
+from .android_apk_fresh_guest import validate_recovery
 from .android_apk_notices import APACHE_SHA, KOTLIN_NOTICES, audit_packaged_notices, spdx_components
 from .android_inputs import emulator_inputs, emulator_subset, tool_inputs
 from .android_validation import MIN_API, TARGETS, SYSTEM_LIBRARIES, audit_android_elf, needed_libraries
@@ -151,6 +152,7 @@ def validate_guest_execution(receipt: dict, *, identity: dict, apk_sha256: str, 
         raise RuntimeError("APK guest receipt requires its actual prepared image identity")
     _same(receipt.get("guest"), {"sdk": api, "codename": "REL", "machine": "x86_64",
           "pageSize": 16384 if api == 37 else 4096, "emulator": True}, "APK actual guest facts")
+    validate_recovery(receipt, api=api, universal_api28=universal_api28)
     validate_runtime(_object(receipt.get("apk"), "APK guest execution"), api=api, identity=identity,
         apk_sha256=apk_sha256, expected_cert_sha256=signer_sha256, version_code=version_code, contract=contract,
         universal_api28=universal_api28)
