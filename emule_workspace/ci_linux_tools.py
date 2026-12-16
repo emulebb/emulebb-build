@@ -33,15 +33,16 @@ def install(destination: Path, *, downloader=download_verified, runner=subproces
     npm = destination / "npm.tgz"
     downloader(inputs["npm"]["url"], npm, inputs["npm"]["sha256"])
     environment = {**os.environ, "PYYAML_FORCE_LIBYAML": "0"}
-    commands = (
-        ([sys.executable, "-m", "pip", "install", "--require-hashes", "--no-cache-dir",
-          "--disable-pip-version-check", "--timeout", "20", "--retries", "2", "-r", str(REQUIREMENTS)], 600),
-        (["npm", "install", "--global", "--ignore-scripts", "--offline", str(npm)], 120),
-    )
-    for command, budget in commands:
-        # Use the same privileged GNU timeout model as signed APT provisioning.
-        runner(["timeout", "--signal=TERM", "--kill-after=3s", f"{budget - 3}s", *command],
-               env=environment, check=True, timeout=budget)
+    # The owned Docker build governs installation. Network calls retain pip's
+    # scoped timeouts and retry count, and npm only sees the verified local archive.
+    print("Prepared Linux tools: install hash-locked Python requirements", flush=True)
+    runner([sys.executable, "-m", "pip", "install", "--require-hashes", "--no-cache-dir",
+            "--disable-pip-version-check", "--timeout", "20", "--retries", "2", "-r", str(REQUIREMENTS)],
+           env=environment, check=True)
+    print("Prepared Linux tools: install npm from the verified offline archive", flush=True)
+    runner(["npm", "install", "--global", "--ignore-scripts", "--offline",
+            "--no-audit", "--no-fund", "--timing", str(npm)], env=environment, check=True)
+    print("Prepared Linux tools: npm installation complete", flush=True)
     npm.unlink()
     appimage = destination / "appimagetool"
     info = inputs["appimagetool"]

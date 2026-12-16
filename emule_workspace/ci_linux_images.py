@@ -37,8 +37,11 @@ ACCEPT = ", ".join(("application/vnd.oci.image.index.v1+json", "application/vnd.
                     "application/vnd.docker.distribution.manifest.v2+json"))
 
 
-def execute(arguments: list[str], *, timeout: int | None = 600, raw: bool = False):
+def execute(arguments: list[str], *, timeout: int | None = 600, raw: bool = False, stream: bool = False):
     """Use installed pinned registry/Docker clients without shell interpolation."""
+    if stream:
+        subprocess.run(arguments, check=True, timeout=timeout)
+        return ""
     result = subprocess.check_output(arguments, timeout=timeout)
     return result if raw else result.decode("utf-8").strip()
 
@@ -103,7 +106,9 @@ def replicate_sources(*, client=execute, progress=None) -> list[dict]:
         reference = target + ":upstream-" + digest.replace(":", "-")
         # WHY: --force-recursive repairs an incomplete transfer even if the top
         # index exists; no platform filter or label rewrite may alter upstream bytes.
-        client(["regctl", "image", "copy", "--force-recursive", source, reference], timeout=1800)
+        print(f"Replicating the pinned {role} image index", flush=True)
+        client(["regctl", "image", "copy", "--force-recursive", source, reference, "--verbosity", "info"],
+               timeout=None, stream=True)
         actual = client(["regctl", "image", "digest", reference])
         if actual != digest:
             raise RuntimeError("Replicated index differs from upstream")
@@ -238,11 +243,14 @@ def build_platform(arch: str, report_dir: Path, identity: dict, *, client=execut
     digest = json.loads(metadata.read_text(encoding="utf-8"))["containerimage.digest"]
     if not DIGEST.fullmatch(digest):
         raise RuntimeError("Buildx did not produce an actual prepared-image digest")
-    probe = json.loads(client(["docker", "run", "--rm", "--platform", "linux/" + arch,
+    reference = PREPARED + "@" + digest
+    print(f"Pulling the prepared {arch} image by digest for its offline probe", flush=True)
+    client(["docker", "pull", "--platform", "linux/" + arch, reference], timeout=None, stream=True)
+    probe = json.loads(client(["docker", "run", "--rm", "--pull=never", "--platform", "linux/" + arch,
                               "--network", "none", "--read-only", "--cap-drop", "ALL",
                               "--security-opt", "no-new-privileges", "--user", "10000:10000",
                               "--tmpfs", "/tmp:rw,exec,nosuid,nodev,size=1g,mode=1777",
-                              "--env", "HOME=/tmp", "--env", "NPM_CONFIG_CACHE=/tmp/npm", PREPARED + "@" + digest,
+                              "--env", "HOME=/tmp", "--env", "NPM_CONFIG_CACHE=/tmp/npm", reference,
                               "python3", "-B", "-m", "emule_workspace.ci_linux_image_probe"], timeout=120))
     if probe.get("status") != "passed" or probe.get("architecture") != arch:
         raise RuntimeError("Prepared compiler native probe did not pass")
