@@ -867,7 +867,7 @@ def test_gnu_readiness_dispatch_keeps_media_and_package_independent():
     preflight = yaml.safe_load((root / "rust-distribution-candidates.yml").read_text(encoding="utf-8"))
     assert preflight["permissions"] == {"actions": "read", "contents": "read"}
     assert preflight[True]["workflow_dispatch"]["inputs"]["gnu_port_preflight"]["options"] == [
-        "none", "ibm-z", "loongarch64",
+        "none", "ibm-z", "loongarch64", "riscv64",
     ]
     for job in ("ibm-z-diagnostic", "loongarch-install", "arch-arm-musl", "qualify"):
         assert "inputs.gnu_port_preflight == 'none'" in preflight["jobs"][job]["if"]
@@ -887,6 +887,25 @@ def test_gnu_readiness_dispatch_keeps_media_and_package_independent():
     restore = next(step for step in ibm_z["guest"]["steps"] if step.get("name") == "Restore verified IBM Z media")
     assert restore["with"]["artifact-ids"] == "${{ needs.media.outputs.artifact_id }}"
     assert restore["with"]["digest-mismatch"] == "error"
+
+
+def test_riscv64_readiness_has_no_candidate_source_or_publish_path():
+    root = Path(__file__).resolve().parents[1] / ".github/workflows"
+    jobs = yaml.safe_load((root / "rust-distribution-candidates.yml").read_bytes())["jobs"]
+    lane = jobs["riscv64-readiness"]
+    assert lane["if"] == "inputs.gnu_port_preflight == 'riscv64'"
+    assert lane["permissions"] == {"contents": "read"}
+    assert "needs" not in lane
+    admission, checkout, install, verify, retain = lane["steps"]
+    assert 'test "$GITHUB_EVENT_NAME" = workflow_dispatch' in admission["run"]
+    assert 'test "$GITHUB_REF_NAME" != "$DEFAULT_BRANCH"' in admission["run"]
+    assert '.release_version == "unused"' in admission["run"]
+    assert checkout["with"] == {"ref": "${{ github.sha }}", "persist-credentials": False}
+    assert "/etc/apt/sources.list.d/ubuntu.sources" in install["run"]
+    assert "-m emule_workspace.riscv64_media" in verify["run"]
+    assert retain["with"]["path"].endswith("/riscv64-media-preflight.json")
+    for name in ("freebsd-upgrade-baseline", "freebsd-arm64-diagnostic"):
+        assert "inputs.gnu_port_preflight != 'riscv64'" in jobs[name]["if"]
 
 
 def test_manual_chocolatey_qualification_reuses_one_catalog_on_both_native_runners():

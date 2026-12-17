@@ -5,10 +5,10 @@ on:
       gnu_port_preflight:
         description: Verify one port's media and host tools without packaging or booting a guest
         type: choice
-        options: [none, ibm-z, loongarch64]
+        options: [none, ibm-z, loongarch64, riscv64]
         default: none
       release_version:
-        description: Exact release version for package diagnostics. Use unused for NetBSD release-sized scratch probes.
+        description: Exact release version for package diagnostics. Use unused for NetBSD scratch or RISC-V media preflight.
         required: true
         type: string
       nas_image:
@@ -242,7 +242,8 @@ jobs:
   freebsd-upgrade-baseline:
     if: github.ref_type == 'branch' && github.ref != 'refs/heads/main' &&
       github.ref_name != github.event.repository.default_branch &&
-      inputs.openbsd_harness_sha == '' && inputs.freebsd_diagnostic_architecture == 'x64-upgrade-rebuild'
+      inputs.gnu_port_preflight != 'riscv64' && inputs.openbsd_harness_sha == '' &&
+      inputs.freebsd_diagnostic_architecture == 'x64-upgrade-rebuild'
     uses: ./.github/workflows/rust-freebsd-arm64-diagnostic.yml
     with:
       architecture: x64
@@ -262,7 +263,7 @@ jobs:
   freebsd-arm64-diagnostic:
     needs: freebsd-upgrade-baseline
     if: ${{ !cancelled() && github.ref_type == 'branch' && github.ref != 'refs/heads/main' &&
-      github.ref_name != github.event.repository.default_branch &&
+      github.ref_name != github.event.repository.default_branch && inputs.gnu_port_preflight != 'riscv64' &&
       inputs.openbsd_harness_sha == '' && !startsWith(inputs.freebsd_diagnostic_architecture, 'netbsd-') &&
       !startsWith(inputs.freebsd_diagnostic_architecture, 'bsd-') &&
       inputs.freebsd_diagnostic_architecture != 'dragonfly-x64' &&
@@ -311,6 +312,52 @@ jobs:
       media_artifact_digest: ${{ inputs.loongarch_media_artifact_digest }}
       exclusive: true
       preflight_only: true
+
+  riscv64-readiness:
+    if: inputs.gnu_port_preflight == 'riscv64'
+    name: Verify signed Debian RISC-V64 boot media without running a guest
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Admit only the source-free media check
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = emulebb/emulebb-build
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          test "$GITHUB_REF_TYPE" = branch
+          test "$GITHUB_REF_NAME" != main
+          test "$GITHUB_REF_NAME" != "$DEFAULT_BRANCH"
+          jq -e '.inputs |
+            .release_version == "unused" and (.freebsd_diagnostic_architecture // "arm64") == "arm64"
+            and all(to_entries[];
+              .key == "gnu_port_preflight" or .key == "release_version" or .key == "freebsd_diagnostic_architecture"
+              or .value == "" or .value == "false" or .value == false)' "$GITHUB_EVENT_PATH" > /dev/null ||
+            { echo '::error::Use release_version=unused and leave all other diagnostics at their defaults.'; exit 1; }
+      - name: Checkout the exact Builder
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Install QEMU from the signed Ubuntu package repositories
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -s /etc/apt/sources.list.d/ubuntu.sources
+          sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources \
+            -o Dir::Etc::sourceparts=- -o APT::Update::Error-Mode=any update
+          sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources \
+            -o Dir::Etc::sourceparts=- install -y --no-install-recommends gpgv qemu-system-misc
+      - name: Verify the Debian trust chain, kernel and OpenSBI firmware
+        run: python3 -B -m emule_workspace.riscv64_media --output "$RUNNER_TEMP/riscv64-readiness"
+      - name: Retain only the nonpublication RISC-V media receipt
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: riscv64-media-preflight-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/riscv64-readiness/riscv64-media-preflight.json
+          if-no-files-found: error
 
   loongarch-install:
     if: inputs.openbsd_harness_sha == '' && inputs.gnu_port_preflight == 'none' &&
