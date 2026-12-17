@@ -1,6 +1,8 @@
 """Prepare source-bound peers and compose the existing APK guest qualification owner."""
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -8,6 +10,7 @@ import shutil
 import stat
 import subprocess
 import tarfile
+import tomllib
 from uuid import uuid4
 import zipfile
 
@@ -18,6 +21,13 @@ from .android_inputs import APK_IMAGES, tool_inputs
 from .android_validation import MIN_API, TARGETS
 from .image_security import _material_commits
 from .release_candidate import ApkSourceContext, CandidateContext, _checked_checkout, _fields, _hosted, _read, _same
+
+
+REPLAY_PROFILE_FILES = (
+    "crates/emulebb-metadata/src/schema.sql",
+    "crates/emulebb-metadata/src/schema.rs",
+    "crates/emulebb-settings/tests/fixtures/default-settings.json",
+)
 
 
 PROFILE_BASELINE = {
@@ -223,10 +233,53 @@ def _github_json(endpoint: str) -> dict:
     return value
 
 
-def _original_pins(rust: Path) -> dict:
+def _producer_tree(repository: str, source_sha: str) -> dict[str, dict]:
+    commit = _github_json(f"repos/{repository}/git/commits/{source_sha}")
+    tree_sha = commit.get("tree", {}).get("sha", "")
+    if commit.get("sha") != source_sha or re.fullmatch(r"[0-9a-f]{40}", tree_sha) is None:
+        raise RuntimeError("Diagnostic producer Git commit does not bind a valid tree")
+    tree = _github_json(f"repos/{repository}/git/trees/{tree_sha}?recursive=1")
+    if tree.get("sha") != tree_sha or tree.get("truncated") is not False or not isinstance(tree.get("tree"), list):
+        raise RuntimeError("Diagnostic producer requires a complete Git tree")
+    entries = {entry["path"]: entry for entry in tree["tree"]}
+    if len(entries) != len(tree["tree"]):
+        raise RuntimeError("Diagnostic producer Git tree contains duplicate paths")
+    return entries
+
+
+def _producer_blob(repository: str, tree: dict[str, dict], path: str) -> bytes:
+    entry = tree.get(path, {})
+    sha = entry.get("sha", "")
+    size = entry.get("size")
+    if (entry.get("type") != "blob" or entry.get("mode") != "100644"
+            or type(size) is not int or not 0 < size <= 1024**2
+            or re.fullmatch(r"[0-9a-f]{40}", sha) is None):
+        raise RuntimeError(f"Diagnostic producer requires a bounded regular Git blob at {path}")
+    blob = _github_json(f"repos/{repository}/git/blobs/{sha}")
+    if (blob.get("sha") != sha or blob.get("size") != size or blob.get("encoding") != "base64"
+            or not isinstance(blob.get("content"), str)):
+        raise RuntimeError(f"Diagnostic producer Git blob identity differs at {path}")
+    content = base64.b64decode("".join(blob["content"].splitlines()), validate=True)
+    # Git object identity binds the API payload to the verified tree entry.
+    header = f"blob {size}\0".encode("ascii")
+    if len(content) != size or hashlib.sha1(header + content, usedforsecurity=False).hexdigest() != sha:
+        raise RuntimeError(f"Diagnostic producer Git blob bytes differ at {path}")
+    return content
+
+
+def _check_replay_checkouts(layout, materials: dict[str, str], harness_ref: str) -> None:
+    miniupnp, pcpnatpmp = release._emulebb_rust_native_source_roots(layout)
+    for key, path in (("emulebbBuild", Path(__file__).resolve().parents[1]),
+                      ("emulebbTooling", layout.tooling_repo_root), ("emulebbMiniupnp", miniupnp),
+                      ("emulebbLibpcpnatpmp", pcpnatpmp), ("emulebbBuildTests", layout.tests_repo_root)):
+        revision = harness_ref if key == "emulebbBuildTests" else materials[key]
+        _checked_checkout(path, revision, f"Diagnostic executor {key}")
+
+
+def _original_pins(workflow: bytes) -> dict:
     """Read immutable source-owned pins with the Builder's pinned YAML parser."""
     import yaml
-    value = yaml.safe_load((rust / ".github/workflows/release.yml").read_text(encoding="utf-8"))
+    value = yaml.safe_load(workflow)
     keys = {"emulebbBuild": "EMULEBB_BUILD_REF", "emulebbBuildTests": "EMULEBB_APK_BUILD_TESTS_REF",
         "apkBuild": "EMULEBB_APK_BUILD_REF", "emulebbTooling": "EMULEBB_TOOLING_REF",
         "emulebbMiniupnp": "MINIUPNP_REF", "emulebbLibpcpnatpmp": "PCPNATPMP_REF"}
@@ -290,21 +343,22 @@ def diagnose(layout, *, producer_run_id: str, producer_source_sha: str, manifest
     repository = "emulebb/emulebb-rust"
     if current["origin"] != "github-actions" or current["workflow"]["repository"] != repository:
         raise RuntimeError("Diagnostic replay requires the actual same-repository GitHub caller")
-    rust = _checked_checkout(layout.emulebb_rust_repo_root, producer_source_sha, "Diagnostic original Rust source")
-    _checked_checkout(Path(__file__).resolve().parents[1], build_ref, "Diagnostic executor Build")
-    _checked_checkout(layout.tests_repo_root, harness_ref, "Diagnostic executor Harness")
-    pins = _original_pins(rust)
-    provenance = release._emulebb_rust_package_provenance(layout, rust)
-    materials = _material_commits(provenance["source"])
-    for name in ("emulebbTooling", "emulebbMiniupnp", "emulebbLibpcpnatpmp"):
-        if materials[name] != pins[name]:
-            raise RuntimeError("Diagnostic support checkout differs from the original source-owned pin")
     run = _github_json(f"repos/{repository}/actions/runs/{producer_run_id}")
-    if (run.get("head_sha") != producer_source_sha or run.get("repository", {}).get("full_name") != repository
+    if (str(run.get("id")) != producer_run_id or run.get("head_sha") != producer_source_sha
+            or run.get("repository", {}).get("full_name") != repository
             or run.get("head_repository", {}).get("full_name") != repository
             or run.get("path") != ".github/workflows/nightly.yml" or run.get("status") != "completed"
             or type(run.get("run_attempt")) is not int or run["run_attempt"] <= 0):
         raise RuntimeError("Diagnostic producer must be a completed exact-source official Nightly run")
+    tree = _producer_tree(repository, producer_source_sha)
+    pins = _original_pins(_producer_blob(repository, tree, ".github/workflows/release.yml"))
+    manifest = tomllib.loads(_producer_blob(repository, tree, "Cargo.toml").decode("utf-8"))
+    base_version = manifest.get("workspace", {}).get("package", {}).get("version")
+    if not isinstance(base_version, str) or not base_version:
+        raise RuntimeError("Diagnostic original Rust workspace version is missing")
+    materials = {key: pins[key] for key in ("emulebbTooling", "emulebbMiniupnp", "emulebbLibpcpnatpmp")}
+    materials.update(emulebbRust=producer_source_sha, emulebbBuild=build_ref)
+    _check_replay_checkouts(layout, materials, harness_ref)
     selected = {}
     for name in ("emulebb-rust-android-apk-payload", "emulebb-rust-android-developer-payload-x86_64"):
         listing = _github_json(f"repos/{repository}/actions/runs/{producer_run_id}/artifacts?name={name}&per_page=100")
@@ -364,7 +418,7 @@ def diagnose(layout, *, producer_run_id: str, producer_source_sha: str, manifest
     # authority below remain independent of every declaration inside that file.
     version = metadata.get("buildIdentity", {}).get("version", "")
     android_package.identity(version, "nightly", producer_source_sha)
-    if not release.matches_rust_nightly(version, base=release._emulebb_rust_workspace_version(rust)):
+    if not release.matches_rust_nightly(version, base=base_version):
         raise RuntimeError("Diagnostic APK version differs from its exact Cargo source")
     names = public_names(version)
     if {item.name for item in payload.iterdir()} != {names["apk"], names["manifest"], names["sbom"]}:
@@ -386,9 +440,21 @@ def diagnose(layout, *, producer_run_id: str, producer_source_sha: str, manifest
     peer = prepare_peer(layout, artifacts=native, abi="x86_64", version=version,
         source_sha=producer_source_sha, peer_build_ref=pins["emulebbBuild"], producer_context=original,
         legacy_metadata=legacy_metadata)
-    executor = qualification_context(layout, version=version, source_sha=producer_source_sha,
-        signer_sha256=signer_sha256, version_code=metadata["versionCode"], build_ref=build_ref,
-        harness_ref=harness_ref, universal_api28=universal_api28)
+    executor = CandidateContext(version, "nightly", {**materials, "emulebbBuildTests": harness_ref},
+        current["workflow"], apk_sources=ApkSourceContext(build_ref, harness_ref), apk_signer_sha256=signer_sha256,
+        release_validator_build_sha=build_ref, apk_harness_root=layout.tests_repo_root.resolve(),
+        apk_version_code=metadata["versionCode"], apk_universal_api28=universal_api28).checked()
+    # The pinned Harness needs producer schema data to seed the native peer.
+    # Project only those files, never the producer source tree.
+    profile_root = root / "producer-profile"
+    profile_hashes = {}
+    for name in REPLAY_PROFILE_FILES:
+        content = _producer_blob(repository, tree, name)
+        path = profile_root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("xb") as stream:
+            stream.write(content)
+        profile_hashes[name] = hashlib.sha256(content).hexdigest()
     return probe_emulator_guest(layout, image=image, apk_payload={"context": executor, "producerContext": original,
         "legacyPackageMetadata": legacy_metadata,
         "diagnosticReplay": {"producerWorkflow": original_workflow, "producerSources": original.apk_materials,
@@ -397,7 +463,7 @@ def diagnose(layout, *, producer_run_id: str, producer_source_sha: str, manifest
             "exerciseApk36Recovery": exercise_recovery, "apk34RollbackPreflight": rollback_preflight}, "metadata": metadata,
         "payload": payload.resolve(), "manifestName": names["manifest"], "manifestSha256": manifest_sha256,
         "peer": peer, "peerManifestSha256": release._sha256(peer / "manifest.json"), "soakSeconds": 0,
-        "provenance": provenance})
+        "replayProfile": profile_root, "replayProfileHashes": profile_hashes})
 
 
 def recheck_prepared_peer(directory: Path, manifest_sha256: str) -> None:
