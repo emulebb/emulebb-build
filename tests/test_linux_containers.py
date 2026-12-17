@@ -17,6 +17,25 @@ from emule_workspace import linux_containers
 from emule_workspace import linux_port_preflight
 
 
+@pytest.mark.parametrize(("node", "npm", "error"), [
+    ("v26.15.0", "12.2.3", None),
+    ("v26.13.0", "12.2.3", "node 26.15.0, found v26.13.0"),
+    ("v26.15.0", "12.2.2", "npm 12.2.3, found 12.2.2"),
+])
+def test_linux_package_webui_tool_versions_match_checkout(tmp_path, monkeypatch, node, npm, error):
+    (tmp_path / "tools").mkdir()
+    (tmp_path / "tools/ci-toolchain.json").write_text('{"node":"26.15.0","npm":"12.2.3"}')
+    monkeypatch.setattr(linux_containers.shutil, "which", lambda tool: tool)
+    versions = {"node": node, "npm": npm}
+    monkeypatch.setattr(linux_containers.subprocess, "check_output",
+                        lambda command, **kwargs: versions[command[0]] + "\n")
+    if error:
+        with pytest.raises(RuntimeError, match=error):
+            linux_containers.verify_linux_package_webui_tools(tmp_path)
+    else:
+        linux_containers.verify_linux_package_webui_tools(tmp_path)
+
+
 @pytest.mark.parametrize(("target", "suite", "debian_arch"), [
     ("i686-unknown-linux-gnu", "bookworm", "i386"),
     ("loongarch64-unknown-linux-gnu", "forky", "loong64"),

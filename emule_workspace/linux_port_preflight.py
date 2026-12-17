@@ -15,7 +15,10 @@ from uuid import uuid4
 
 from . import release
 from .git import git_output
-from .linux_containers import LinuxDocker, _builder_user, _linux_release_channel, run_owned_container
+from .linux_containers import (
+    LinuxDocker, _builder_user, _linux_release_channel, report_linux_cargo_progress,
+    run_owned_container, verify_linux_package_webui_tools,
+)
 from .release import _emulebb_rust_native_source_roots, _sha256
 from .workstreams import _safe_path
 
@@ -255,6 +258,7 @@ def package_linux_port(layout, *, target: str, version: str, expected_source_sha
     if source != expected_source_sha:
         raise RuntimeError("Linux port packaging requires the independently selected Rust revision")
     channel = _linux_release_channel(libc="gnu", version=version, source=source, requested=None)
+    verify_linux_package_webui_tools(rust)
 
     run_id = uuid4().hex
     report = _safe_path(output, output / "reports/rust-linux-port" / target / run_id)
@@ -302,7 +306,9 @@ def package_linux_port(layout, *, target: str, version: str, expected_source_sha
                 docker, ["--network", "none", *command, *cargo, "build", "--offline", "--locked",
                          "--release", "--target", target, "--target-dir", "/port/target", "--jobs", "2",
                          "-p", "emulebb-daemon", "--bin", "emulebb-rust", "--bin", "emulebb-profile-init"],
-                report / "cargo-build.log", timeout=7200,
+                # WHY: Active cross compilation can outlive the old wall-clock limit.
+                report / "cargo-build.log", timeout=None,
+                observe=lambda line: report_linux_cargo_progress(line, f"GNU {port.asset_arch}"),
             )
             minimum_glibc = {}
             for executable in ("emulebb-rust", "emulebb-profile-init"):

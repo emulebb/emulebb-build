@@ -219,6 +219,22 @@ def _run_linux_cargo_stage(docker, arguments: list[str], log: Path, *, hosted_mu
         run_owned_container(docker, arguments, log, timeout=local_timeout)
 
 
+def verify_linux_package_webui_tools(rust: Path) -> None:
+    """Check the selected Rust checkout's host WebUI tools before native compilation."""
+    pins = json.loads((rust / "tools/ci-toolchain.json").read_text(encoding="utf-8"))
+    for name, prefix in (("node", "v"), ("npm", "")):
+        version = pins.get(name)
+        if not isinstance(version, str) or not re.fullmatch(r"\d+\.\d+\.\d+", version):
+            raise RuntimeError(f"Linux packaging requires an exact {name} version in the Rust toolchain pins")
+        executable = shutil.which(name)
+        if executable is None:
+            raise RuntimeError(f"Linux packaging requires {name} {version} on PATH")
+        actual = subprocess.check_output([executable, "--version"], text=True, timeout=30).strip()
+        if actual != prefix + version:
+            raise RuntimeError(f"Linux packaging requires {name} {version}, found {actual}")
+        print(f"Linux package WebUI tool {name} {version} verified", flush=True)
+
+
 def _report_persistence_progress(line: str) -> None:
     """Expose selected campaign counters without forwarding the workload log."""
     if len(line) > 2048:
@@ -1339,6 +1355,8 @@ def _build_linux_artifacts(layout, docker: LinuxDocker, *, libc: str, architectu
     base, build_arch, cross = build_configuration(libc, architecture, engine_arch, use_ci_image_mirrors=use_ci_image_mirrors)
     if cross:
         docker.require_arm64_execution()
+    if webui_dist is None:
+        verify_linux_package_webui_tools(rust)
     test_plan = linux_test_plan(test_scope, cross=cross, rust_root=rust)
     if persistence_qualification:
         test_plan.append(("persistence-qualification-tests", [
