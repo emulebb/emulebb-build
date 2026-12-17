@@ -359,7 +359,7 @@ def test_controlled_smoke_uses_reusable_core_offline_and_lan_suite() -> None:
     text = _read_app_workflow("controlled-smoke.yml")
 
     assert "workflow_dispatch:" in text
-    assert 'cron: "47 5 * * *"' in text
+    assert "schedule:" not in text
     assert "uses: emulebb/emulebb-build/.github/workflows/reusable-workspace-command.yml@main" in text
     assert "runs_on: ${{ matrix.runner.label }}" in text
     assert "label: windows-2022" in text
@@ -416,10 +416,10 @@ def test_controlled_smoke_gates_expensive_lanes_behind_wsl_preflight() -> None:
     assert "reports/ed2k-server-readiness-smoke/**" in text
     gate = (
         "if: ${{ needs.ed2k_wsl_preflight.result == 'success' && "
-        "(github.event_name == 'schedule' || inputs.scope == 'full') }}"
+        "inputs.scope == 'full' }}"
     )
     assert text.count(gate) == 2
-    assert "if: ${{ github.event_name == 'schedule' || inputs.scope == 'full' }}" in text
+    assert "if: ${{ inputs.scope == 'full' }}" in text
     assert "PREFLIGHT_RESULT: ${{ needs.ed2k_wsl_preflight.result }}" in text
 
 
