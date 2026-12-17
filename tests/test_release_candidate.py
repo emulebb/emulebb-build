@@ -351,12 +351,22 @@ def test_optional_distributions_publish_only_independently_qualified_lanes(
         expected_lanes.add("nas")
     else:
         assert "proof" in selection["nas"]
-    path = candidate.write_candidate(**options)
+    index = add_candidate_index(options)
+    path = candidate.write_candidate(**options, indexed=True)
     saved = candidate.verify_candidate(**options)
     assert set(saved["optionalDistributions"]) == expected_lanes
     assert (f"{STEM}-nas-compose.zip" in {record["name"] for record in saved["artifacts"]}) == (failure is None)
     candidate.verify_public_candidate(release_dir=release_dir, context=context, verified_candidate_sha256=_sha256(path))
-    assert f"  {STEM}-scoop.json\n" in (release_dir / "SHA256SUMS").read_text()
+    sums = (release_dir / "SHA256SUMS").read_text()
+    indexed = index.read_text(encoding="utf-8")
+    assert f"  {STEM}-scoop.json\n" in sums
+    assert f"[{STEM}-scoop.json]" in indexed
+    assert f"[{STEM}-windows-x64.zip]" in indexed
+    if failed_fedora:
+        _, inputs, _ = candidate._distribution_files(context, failed_fedora)
+        for _, package in inputs.values():
+            assert package not in indexed
+            assert f"  {package}\n" not in sums
 
     (release_dir / f"{STEM}-scoop.json").write_text("changed after admission", encoding="utf-8")
     with pytest.raises(RuntimeError, match="scoop/x64 proof"):
@@ -648,8 +658,7 @@ def test_nightly_changelog_is_required_for_new_candidates_and_bound_in_saved_inv
     assert changelog in candidate.public_names(context, sealed={"artifacts": [{"name": changelog}]})
 
 
-def test_package_index_binds_exact_assets_without_a_self_digest(evidence):
-    options = args(evidence)
+def add_candidate_index(options):
     context, root = options["context"], options["release_dir"]
     data = candidate.candidate_manifest(**options)
     output = candidate.candidate_path(root, context)
@@ -659,13 +668,27 @@ def test_package_index_binds_exact_assets_without_a_self_digest(evidence):
     members.remove("SHA256SUMS")
     sums = root / "SHA256SUMS"
     sums.write_bytes(candidate._sha256sums_text(root, tuple(root / name for name in sorted(members))).encode("ascii"))
-    candidate.write_candidate(**options, indexed=True)
+    return index
+
+
+def test_package_index_binds_exact_assets_without_a_self_digest(evidence):
+    options = args(evidence)
+    root, context = options["release_dir"], options["context"]
+    index = add_candidate_index(options)
+    output = candidate.write_candidate(**options, indexed=True)
     saved = candidate.verify_candidate(**options)
     assert saved["packageIndex"] == index.name
     assert index.name not in index.read_text(encoding="utf-8")
-    assert f"{_sha256(index)}  {index.name}" in sums.read_text(encoding="ascii")
+    assert f"{_sha256(index)}  {index.name}" in (root / "SHA256SUMS").read_text(encoding="ascii")
     assert candidate.verify_public_candidate(release_dir=root, context=context,
                                              verified_candidate_sha256=_sha256(output)) == saved
+    index.write_bytes(b"## stale index\n")
+    members = tuple(root / name for name in sorted(
+        item["name"] for item in saved["artifacts"] if item["name"] != "SHA256SUMS"
+    ))
+    (root / "SHA256SUMS").write_bytes(_sha256sums_text(root, members).encode("ascii"))
+    with pytest.raises(RuntimeError, match="Package index does not match"):
+        candidate.verify_candidate(**options)
     index.unlink()
     with pytest.raises(RuntimeError, match="exactly the allowed flat public files"):
         candidate.verify_candidate(**options)
