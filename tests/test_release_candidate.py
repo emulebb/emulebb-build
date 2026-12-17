@@ -648,6 +648,43 @@ def test_nightly_changelog_is_required_for_new_candidates_and_bound_in_saved_inv
     assert changelog in candidate.public_names(context, sealed={"artifacts": [{"name": changelog}]})
 
 
+def test_package_index_binds_exact_assets_without_a_self_digest(evidence):
+    options = args(evidence)
+    context, root = options["context"], options["release_dir"]
+    data = candidate.candidate_manifest(**options)
+    output = candidate.candidate_path(root, context)
+    index = root / candidate.package_index_name(context.version)
+    index.write_bytes(candidate.render_package_index(data, output.name).encode("utf-8"))
+    members = {item["name"] for item in data["artifacts"]} | {index.name}
+    members.remove("SHA256SUMS")
+    sums = root / "SHA256SUMS"
+    sums.write_bytes(candidate._sha256sums_text(root, tuple(root / name for name in sorted(members))).encode("ascii"))
+    candidate.write_candidate(**options, indexed=True)
+    saved = candidate.verify_candidate(**options)
+    assert saved["packageIndex"] == index.name
+    assert index.name not in index.read_text(encoding="utf-8")
+    assert f"{_sha256(index)}  {index.name}" in sums.read_text(encoding="ascii")
+    assert candidate.verify_public_candidate(release_dir=root, context=context,
+                                             verified_candidate_sha256=_sha256(output)) == saved
+    index.unlink()
+    with pytest.raises(RuntimeError, match="exactly the allowed flat public files"):
+        candidate.verify_candidate(**options)
+
+
+def test_release_asset_limits_check_count_and_strict_size_boundary(tmp_path, monkeypatch):
+    candidate.check_release_asset_limits(1000)
+    with pytest.raises(RuntimeError, match="1001 assets"):
+        candidate.check_release_asset_limits(1001)
+    name = "package"
+    path_stat = type(tmp_path).stat
+    monkeypatch.setattr(type(tmp_path), "stat", lambda path, **kwargs: (
+        type("LargeAsset", (), {"st_size": candidate.GITHUB_RELEASE_ASSET_SIZE_LIMIT})()
+        if path == tmp_path / name else path_stat(path, **kwargs)
+    ))
+    with pytest.raises(RuntimeError, match="smaller than 2 GiB"):
+        candidate._check_release_inventory_limits(tmp_path, {name}, unsealed=True)
+
+
 @pytest.mark.parametrize("evidence", ["1.0.0"], indirect=True)
 def test_stable_fedora_binds_the_observed_runtime_source(evidence, tmp_path):
     root = evidence["release_dir"]

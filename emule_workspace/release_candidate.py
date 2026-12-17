@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import shutil
 from tempfile import NamedTemporaryFile, TemporaryDirectory
+from urllib.parse import quote
 from zipfile import BadZipFile
 
 from .image_security import TRIVY_IMAGE, _material_commits, _verify_spdx_architecture
@@ -29,6 +30,8 @@ from .release_support import HASH as HASH, SHA as SHA, _fields as _fields, _obje
 
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 CANDIDATE_FORMAT_VERSION = 5
+GITHUB_RELEASE_MAX_ASSETS = 1000
+GITHUB_RELEASE_ASSET_SIZE_LIMIT = 2 * 1024 ** 3
 SOURCE_NAMES = frozenset({
     "emulebbRust", "emulebbBuild", "emulebbBuildTests", "emulebbTooling",
     "emulebbMiniupnp", "emulebbLibpcpnatpmp",
@@ -490,6 +493,51 @@ def _record(path: Path) -> dict:
 
 def _records(root: Path, names: set[str]) -> list[dict]:
     return [_record(root / name) for name in sorted(names)]
+
+
+def package_index_name(version: str) -> str:
+    return f"RELEASE-{version}-PACKAGE-INDEX.md"
+
+
+def check_release_asset_limits(count: int) -> None:
+    if count > GITHUB_RELEASE_MAX_ASSETS:
+        raise RuntimeError(f"GitHub release would require {count} assets, above the {GITHUB_RELEASE_MAX_ASSETS} limit")
+
+
+def _check_release_inventory_limits(root: Path, names: set[str], *, unsealed: bool) -> None:
+    check_release_asset_limits(len(names) + int(unsealed))
+    for name in sorted(names):
+        if (root / name).stat().st_size >= GITHUB_RELEASE_ASSET_SIZE_LIMIT:
+            raise RuntimeError(f"GitHub release asset {name} must be smaller than 2 GiB")
+
+
+def render_package_index(data: dict, candidate_name: str) -> str:
+    """List every verified candidate asset with a stable link and its byte identity."""
+    version = data["releaseVersion"]
+    repository = data["workflow"]["repository"]
+    if re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository) is None:
+        raise RuntimeError("Package index requires a valid repository")
+    base = f"https://github.com/{repository}/releases/download/rust-v{quote(version, safe='')}"
+    excluded = {"SHA256SUMS", package_index_name(version)}
+    lines = [f"# eMuleBB Rust {version} package index", "",
+             f"[SHA256SUMS]({base}/SHA256SUMS) · [Candidate manifest]({base}/{quote(candidate_name, safe='')})", "",
+             "| Asset | Bytes | SHA-256 |", "| --- | ---: | --- |"]
+    for item in sorted(data["artifacts"], key=lambda artifact: artifact["name"]):
+        name = item["name"]
+        if name in excluded:
+            continue
+        if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.+-]*", name) is None:
+            raise RuntimeError("Package index requires flat public asset names")
+        lines.append(f"| [{name}]({base}/{quote(name, safe='')}) | {item['sizeBytes']} | `{item['sha256']}` |")
+    return "\n".join((*lines, ""))
+
+
+def _check_package_index(root: Path, saved: dict, manifest_name: str) -> None:
+    index = package_index_name(saved["releaseVersion"])
+    if saved.get("packageIndex") != index or (root / index).read_bytes() != render_package_index(
+        saved, manifest_name,
+    ).encode("utf-8"):
+        raise RuntimeError("Package index does not match the exact release inventory")
 
 
 def _sums(root: Path, name: str, members: set[str]) -> None:
@@ -1607,7 +1655,8 @@ def admit_native_bsd(release_dir: Path, downloads: Path, context: CandidateConte
 
 
 def candidate_manifest(*, release_dir: Path, archives_dir: Path, context: CandidateContext,
-                       archive_identity: ArchiveIdentity, sealed: dict | None = None) -> dict:
+                       archive_identity: ArchiveIdentity, sealed: dict | None = None,
+                       indexed: bool = False) -> dict:
     """Validate all public evidence and actual OCI bytes against caller identities."""
     from .bsd_candidate import verify_native_bsd
 
@@ -1617,7 +1666,13 @@ def candidate_manifest(*, release_dir: Path, archives_dir: Path, context: Candid
     native_bsd, bsd_names = verify_native_bsd(release_dir, context)
     manifest = candidate_path(release_dir, context)
     names = public_names(context, sealed=sealed) | optional_names | bsd_names
-    _inventory(release_dir, names | ({manifest.name} if sealed is not None else set()))
+    indexed = indexed or (sealed is not None and "packageIndex" in sealed)
+    index = package_index_name(context.version)
+    if indexed:
+        names.add(index)
+    inventory = names | ({manifest.name} if sealed is not None else set())
+    _inventory(release_dir, inventory)
+    _check_release_inventory_limits(release_dir, inventory, unsealed=sealed is None)
     packages = _packages(release_dir, context)
     smoke = _package_smoke(release_dir, context, packages)
     images = _images(release_dir, archives_dir, context, packages, archive_identity)
@@ -1641,17 +1696,23 @@ def candidate_manifest(*, release_dir: Path, archives_dir: Path, context: Candid
     if context.apk_sources is not None:
         from .android_apk_candidate import verify_apk
         result["androidApk"] = verify_apk(release_dir, context)
+    if indexed:
+        result["packageIndex"] = index
+        _check_package_index(release_dir, result, manifest.name)
     return result
 
 
 def write_candidate(*, release_dir: Path, archives_dir: Path, context: CandidateContext,
-                    archive_identity: ArchiveIdentity) -> Path:
+                    archive_identity: ArchiveIdentity, indexed: bool = False) -> Path:
     """Write a new candidate only after every required producer has passed."""
     data = candidate_manifest(release_dir=release_dir, archives_dir=archives_dir, context=context,
-                              archive_identity=archive_identity)
+                              archive_identity=archive_identity, indexed=indexed)
     output = candidate_path(release_dir, context)
+    content = json.dumps(data, indent=2, sort_keys=True) + "\n"
+    if len(content.encode("utf-8")) >= GITHUB_RELEASE_ASSET_SIZE_LIMIT:
+        raise RuntimeError("GitHub release candidate manifest must be smaller than 2 GiB")
     with output.open("x", encoding="utf-8", newline="\n") as destination:
-        destination.write(json.dumps(data, indent=2, sort_keys=True) + "\n")
+        destination.write(content)
     return output
 
 
@@ -1712,7 +1773,12 @@ def verify_public_candidate(*, release_dir: Path, context: CandidateContext,
     if native_bsd:
         _same(saved.get("nativeBsdPackages"), native_bsd, "Public native BSD packages")
     names = public_names(original, sealed=saved) | optional_names | bsd_names
+    if "packageIndex" in saved:
+        names.add(package_index_name(original.version))
     _inventory(release_dir, names | {path.name})
+    _check_release_inventory_limits(release_dir, names | {path.name}, unsealed=False)
     _same(saved.get("artifacts"), _records(release_dir, names), "Public candidate artifact bytes")
     _sums(release_dir, "SHA256SUMS", names - {"SHA256SUMS"})
+    if "packageIndex" in saved:
+        _check_package_index(release_dir, saved, path.name)
     return saved
