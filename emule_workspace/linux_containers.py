@@ -1,6 +1,7 @@
 """Shared native-Linux and Windows-to-WSL Docker execution for Rust packaging."""
 from __future__ import annotations
 
+import errno
 import json
 import hashlib
 import importlib
@@ -1116,7 +1117,7 @@ def run_library_resource_campaign(layout, *, archive: Path, library_files: int =
             mounts = ["--mount", f"type=bind,source={docker.path(output)},target=/output",
                       "--mount", f"type=volume,source={volume},target={native}"]
             if resource_profile == "regression-256":
-                mounts.extend(("--tmpfs", "/emulebb-low-disk:rw,noexec,nosuid,nodev,size=4m,mode=1777"))
+                mounts.extend(("--tmpfs", "/emulebb-low-disk:rw,noexec,nosuid,nodev,size=4m,nr_inodes=64,mode=1777"))
             # WHY: WSL can expand nested shell variables before Docker receives
             # them. The persisted initializer uses Python argv and filesystem APIs.
             initialization = "\n".join((
@@ -1184,12 +1185,21 @@ def run_library_resource_campaign(layout, *, archive: Path, library_files: int =
                             or not result.get("rest", {}).get("getCount")
                             or result.get("kernelResourceBudget", {}).get("ok") is not True):
                         raise RuntimeError("Small library campaign did not prove the full workload")
+                    disk = result.get("boundedFilesystem", {})
+                    failure, recovered = disk.get("daemonFailure", {}), disk.get("delivery", {})
                     if report["gate"] and (
                         transfer.get("watcherDuringPayload", {}).get("watcherRemovalVerified") is not True
                         or transfer.get("libraryPaging", {}).get("completedTraversals", 0) <= 0
-                        or result.get("boundedFilesystem", {}).get("recovered") is not True
+                        or disk.get("schema") != "emulebb.rust-low-disk-delivery.v1"
+                        or disk.get("recovered") is not True or failure.get("errno") != errno.ENOSPC
+                        or failure.get("code") != "DELIVERY_FAILED" or failure.get("payloadVerified") is not True
+                        or recovered.get("reusedJob") is not True or not recovered.get("sha256")
+                        or not failure.get("jobId") or failure.get("jobId") != recovered.get("jobId")
+                        or not failure.get("hash") or failure.get("hash") != recovered.get("hash")
+                        or disk.get("expectedSha256") != recovered.get("sha256")
+                        or result.get("retainedAfterLowDisk", {}).get("ok") is not True
                     ):
-                        raise RuntimeError("Regression profile did not prove watch/paging overlap and bounded recovery")
+                        raise RuntimeError("Regression profile did not prove watch/paging overlap and daemon disk recovery")
                 elif (resource_profile != "advisory-128" or result.get("status") != "advisoryFailed"
                       or not result.get("firstBlocker")):
                     raise RuntimeError("Small library campaign acceptance was not proved")

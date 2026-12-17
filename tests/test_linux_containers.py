@@ -1596,6 +1596,8 @@ def test_small_library_profile_distinguishes_gate_and_advisory(
             return
         assert kwargs["timeout"] is None and kwargs["inspect_state"] is True
         assert ("--tmpfs" in arguments) is gate
+        if gate:
+            assert "size=4m,nr_inodes=64" in arguments[arguments.index("--tmpfs") + 1]
         assert "--library-files" not in arguments and "--rm" not in arguments
         for option, value in (("--resource-profile", profile), ("--memory", str(memory_bytes)),
                               ("--memory-swap", str(memory_bytes)), ("--cpus", "1"), ("--cgroupns", "private")):
@@ -1613,7 +1615,13 @@ def test_small_library_profile_distinguishes_gate_and_advisory(
             "transfer": {"delivery": {"verifiedSha256": "b" * 64}, "partialAfterRestart": {"verifiedBytes": 1},
                          "watcherDuringPayload": {"watcherRemovalVerified": True},
                          "libraryPaging": {"completedTraversals": 1}},
-            "boundedFilesystem": {"recovered": True},
+            "retainedAfterLowDisk": {"ok": True},
+            "boundedFilesystem": {
+                "schema": "emulebb.rust-low-disk-delivery.v1", "recovered": True, "expectedSha256": "c" * 64,
+                "daemonFailure": {"errno": 28, "code": "DELIVERY_FAILED", "payloadVerified": True,
+                                  "jobId": "1001", "hash": "d" * 32},
+                "delivery": {"reusedJob": True, "jobId": "1001", "hash": "d" * 32, "sha256": "c" * 64},
+            },
         }))
 
     monkeypatch.setattr(linux_containers, "run_owned_container", owned)
