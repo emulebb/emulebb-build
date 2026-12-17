@@ -283,6 +283,16 @@ def build_ed2k_server(
 ED2K_SERVER_LINUX_TARGET = "x86_64-unknown-linux-gnu"
 ED2K_SERVER_MANAGED_BUILD = "emulebb.ed2k-server-managed-build/1"
 ED2K_SERVER_BINARY = "bin/ed2k-server"
+_ED2K_SERVER_FORK_ADDITIONS = frozenset({
+    ".editorconfig",
+    ".gitattributes",
+    ".github/dependabot.yml",
+    ".github/workflows/ci.yml",
+    ".github/workflows/dependency-review.yml",
+    ".gitignore",
+    "AGENTS.md",
+    "tools/package_ci_artifact.py",
+})
 
 
 def _remote_head(repo: Path, remote: str, expected_url: str) -> str:
@@ -297,8 +307,21 @@ def _remote_head(repo: Path, remote: str, expected_url: str) -> str:
     return revision
 
 
+def verify_ed2k_server_upstream_tree(repo: Path, *, fork_revision: str, upstream_tip: str) -> None:
+    """Admit only fork-owned CI and metadata additions to the upstream source tree."""
+    fields = git_output(repo, "diff", "--name-status", "--no-renames", "-z", upstream_tip, fork_revision, "--")
+    changes = fields.removesuffix("\0").split("\0") if fields else []
+    for status, path in zip(changes[::2], changes[1::2], strict=True):
+        if status != "A" or path not in _ED2K_SERVER_FORK_ADDITIONS:
+            raise RuntimeError(f"The ed2k-server fork diverges from official upstream at {path!r} ({status}).")
+        if path == ".gitattributes":
+            # WHY: archive attributes can otherwise change the source staged for Cargo.
+            if git_output(repo, "show", f"{fork_revision}:.gitattributes") != "* text=auto eol=lf\n":
+                raise RuntimeError("The ed2k-server fork adds unsupported archive attributes.")
+
+
 def resolve_current_ed2k_server(layout: WorkspaceLayout) -> tuple[str, str]:
-    """Resolve the published fork and official default HEAD and require their ancestry."""
+    """Resolve both published heads and verify that the fork preserves upstream source."""
     repo = layout.ed2k_server_repo_root
     upstream_tip = _remote_head(repo, "upstream", ED2K_SERVER_UPSTREAM_URL)
     fork_revision = _remote_head(repo, "origin", ED2K_SERVER_FORK_URL)
@@ -307,6 +330,7 @@ def resolve_current_ed2k_server(layout: WorkspaceLayout) -> tuple[str, str]:
             f"The published ed2k-server fork at {fork_revision} does not contain official upstream "
             f"{upstream_tip}. Integrate the upstream update before current-source qualification."
         )
+    verify_ed2k_server_upstream_tree(repo, fork_revision=fork_revision, upstream_tip=upstream_tip)
     return fork_revision, upstream_tip
 
 
@@ -1126,13 +1150,17 @@ def fetch_current_amule_revision(repo: Path) -> str:
         raise RuntimeError("aMule origin must point to the official amule-org/amule repository.")
     advertised = git_output(repo, "ls-remote", "--symref", "origin", "HEAD")
     match = re.search(r"^ref: refs/heads/(.+)\tHEAD$", advertised, re.MULTILINE)
-    if match is None:
-        raise RuntimeError("Official aMule upstream did not advertise a default branch.")
-    branch = match.group(1)
-    tracking_ref = f"refs/remotes/origin/{branch}"
-    git_output(repo, "fetch", "--no-tags", "origin", f"+refs/heads/{branch}:{tracking_ref}")
+    head = re.search(r"^([0-9a-f]{40})\tHEAD$", advertised, re.MULTILINE)
+    if match is None or head is None:
+        raise RuntimeError("Official aMule upstream did not advertise a default branch and commit.")
+    revision = head.group(1)
+    tracking_ref = f"refs/remotes/origin/{match.group(1)}"
+    # WHY: the branch may advance between discovery and fetch. Qualify the exact advertised commit.
+    git_output(repo, "fetch", "--no-tags", "origin", f"+{revision}:{tracking_ref}")
+    if git_output(repo, "rev-parse", "--verify", f"{tracking_ref}^{{commit}}").strip() != revision:
+        raise RuntimeError("The fetched aMule commit differs from the advertised upstream commit.")
     git_output(repo, "symbolic-ref", "refs/remotes/origin/HEAD", tracking_ref)
-    return git_output(repo, "rev-parse", "--verify", f"{tracking_ref}^{{commit}}").strip()
+    return revision
 
 
 def build_amule_client(session: BuildSession, *, clean: bool) -> None:
@@ -1157,6 +1185,7 @@ def build_amule_client(session: BuildSession, *, clean: bool) -> None:
     started_at = time.monotonic()
     try:
         prepare_amule_build_worktree(session.layout, revision=revision)
+        _verify_amule_build_source(source_root, revision)
         script_path = source_root / "packaging" / "windows" / "build.sh"
         if not script_path.is_file():
             raise RuntimeError(f"aMule Windows build script was not found at {revision}: {script_path}")
@@ -1343,11 +1372,17 @@ def remove_amule_build_worktree(layout: WorkspaceLayout) -> None:
     )
 
 
+def _verify_amule_build_source(source_root: Path, revision: str) -> None:
+    if git_output(source_root, "rev-parse", "HEAD").strip() != revision:
+        raise RuntimeError("aMule build worktree does not match the selected upstream revision.")
+    if git_output(source_root, "diff", "--name-only", "HEAD", "--").strip():
+        raise RuntimeError("Tracked aMule source differs from the selected upstream revision.")
+
+
 def stage_amule_runtime(layout: WorkspaceLayout, *, source_root: Path, revision: str) -> None:
     """Stages the portable runtime and stamps the executable digests after copying."""
 
-    if git_output(source_root, "rev-parse", "HEAD").strip() != revision:
-        raise RuntimeError("aMule build worktree does not match the selected upstream revision.")
+    _verify_amule_build_source(source_root, revision)
     portable_root = find_amule_portable_root(layout, source_root=source_root)
     target_root = staged_amule_root(layout)
     remove_tree_if_present(target_root)

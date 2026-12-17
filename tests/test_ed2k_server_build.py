@@ -32,6 +32,9 @@ def test_current_server_rejects_published_fork_without_current_upstream(
         if command == "fetch":
             fetched.append(arguments[-2:])
             return ""
+        if command == "diff":
+            assert arguments == ("--name-status", "--no-renames", "-z", UPSTREAM_REVISION, FORK_REVISION, "--")
+            return "A\0.github/workflows/ci.yml\0"
         assert (command, *arguments) == ("merge-base", FORK_REVISION, UPSTREAM_REVISION)
         return ancestor
 
@@ -43,6 +46,36 @@ def test_current_server_rejects_published_fork_without_current_upstream(
 
     ancestor = UPSTREAM_REVISION
     assert build.resolve_current_ed2k_server(layout) == (FORK_REVISION, UPSTREAM_REVISION)
+
+
+@pytest.mark.parametrize(("changes", "attributes", "error"), [
+    ("", "", None),
+    ("A\0.github/workflows/ci.yml\0A\0.gitattributes\0", "* text=auto eol=lf\n", None),
+    ("M\0Cargo.lock\0", "", "Cargo.lock"),
+    ("A\0src/fork.rs\0", "", "src/fork.rs"),
+    ("M\0.github/workflows/ci.yml\0", "", "ci.yml"),
+    ("D\0src/main.rs\0A\0tools/package_ci_artifact.py\0", "", "src/main.rs"),
+    ("A\0.gitattributes\0", "src export-ignore\n", "archive attributes"),
+])
+def test_server_tree_only_allows_inert_fork_additions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, changes: str, attributes: str, error: str | None,
+) -> None:
+    def git_output(repo: Path, command: str, *arguments: str) -> str:
+        assert repo == tmp_path
+        if command == "show":
+            assert arguments == (f"{FORK_REVISION}:.gitattributes",)
+            return attributes
+        assert command == "diff"
+        assert arguments == ("--name-status", "--no-renames", "-z", UPSTREAM_REVISION, FORK_REVISION, "--")
+        return changes
+
+    monkeypatch.setattr(build, "git_output", git_output)
+    pins = {"fork_revision": FORK_REVISION, "upstream_tip": UPSTREAM_REVISION}
+    if error is None:
+        build.verify_ed2k_server_upstream_tree(tmp_path, **pins)
+    else:
+        with pytest.raises(RuntimeError, match=error):
+            build.verify_ed2k_server_upstream_tree(tmp_path, **pins)
 
 
 def test_current_server_binary_requires_matching_sources_and_digest(tmp_path: Path) -> None:

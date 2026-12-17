@@ -1872,6 +1872,24 @@ def build_ed2k_server(
     )(workspace_options=workspace_options, layout=layout)
 
 
+@main.command("check-ed2k-server")
+@_common_options
+@click.option("--server-exe", required=True, type=click.Path(path_type=Path, exists=True, dir_okay=False))
+def check_ed2k_server(*, server_exe: Path, workspace_options: WorkspaceOptions, layout) -> None:
+    """Verify a staged server against the current published fork and official source."""
+    from .build import resolve_current_ed2k_server, verify_managed_ed2k_server
+
+    server = server_exe.resolve()
+    if not server.is_relative_to(layout.output_root.resolve()):
+        raise click.ClickException("The staged eD2K server must be under the workspace output root.")
+    try:
+        # This check is also called by the Harness inside a locked Builder command.
+        fork_revision, upstream_tip = resolve_current_ed2k_server(layout)
+        verify_managed_ed2k_server(server, fork_revision=fork_revision, upstream_tip=upstream_tip)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+        raise click.ClickException(str(error)) from error
+
+
 @build.command("all")
 @_common_options
 @click.option("--clean", is_flag=True, help="Clean selected build outputs before building.")
