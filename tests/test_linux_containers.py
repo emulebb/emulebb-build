@@ -797,6 +797,30 @@ def test_owned_campaign_container_reads_only_safe_state_before_cleanup(tmp_path,
     assert "private Docker text" not in log.read_text()
 
 
+def test_owned_containers_expose_each_retained_progress_line_while_running(tmp_path, monkeypatch):
+    from emule_workspace import process
+
+    log = tmp_path / "campaign.log"
+    lines = ["regression-256: startup\n", "regression-256: transfer-resume\n"]
+
+    def progress(command, stream, *, observe, env):
+        assert "run" in command and env is None
+        for index, line in enumerate(lines):
+            stream.write(line)
+            observe(line)
+            assert log.read_text(encoding="utf-8") == "".join(lines[:index + 1])
+
+    def cleanup(command, **kwargs):
+        assert "rm" in command
+        return SimpleNamespace(stdout="")
+
+    monkeypatch.setattr(process, "run_logged_progress", progress)
+    monkeypatch.setattr(linux_containers.subprocess, "run", cleanup)
+    observed = []
+    run_owned_container(SimpleNamespace(prefix=[]), ["image", "workload"], log, timeout=None, observe=observed.append)
+    assert observed == lines
+
+
 def test_hosted_persistence_progress_preserves_private_log_and_filters_console(tmp_path, capsys):
     from emule_workspace.process import run_logged_progress
 

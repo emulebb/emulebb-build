@@ -159,7 +159,7 @@ def run_owned_container(docker, arguments: list[str], log: Path, *, timeout: int
     if inspect_state and (ownership is None or "--rm" in arguments):
         raise ValueError("Docker state readback requires a retained container and an ownership receipt")
     try:
-        with log.open("a" if append else "w", encoding="utf-8") as stream:
+        with log.open("a" if append else "w", encoding="utf-8", buffering=1 if observe is not None else -1) as stream:
             if observe is not None:
                 from .process import run_logged_progress
 
