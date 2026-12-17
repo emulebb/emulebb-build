@@ -9,9 +9,8 @@ from emule_workspace.release import _sha256
 from emule_workspace.release_candidate import CandidateContext, public_names
 
 
-@pytest.mark.parametrize("fault", [None, "missing", "package", "harness", "before", "restore", "producer-job"])
-def test_stable_requires_both_exact_upgrade_receipts(tmp_path, fault):
-    context = CandidateContext("0.1.0", "stable", {"emulebbRust": "a" * 40, "emulebbBuildTests": "b" * 40},
+def _write_migration_receipts(tmp_path, fault=None, *, version="0.1.0"):
+    context = CandidateContext(version, "stable", {"emulebbRust": "a" * 40, "emulebbBuildTests": "b" * 40},
                                {"repository": "emulebb/emulebb-rust", "runId": "123", "runAttempt": "1",
                                 "workflowSha": "a" * 40})
     for system, (name, suffix, platform, _, baseline_digest) in _ROUTES.items():
@@ -60,8 +59,90 @@ def test_stable_requires_both_exact_upgrade_receipts(tmp_path, fault):
         report["results"] = [result]
         (tmp_path / name).write_text(json.dumps(report), encoding="utf-8")
         assert name in public_names(context)
+    return context
+
+
+@pytest.mark.parametrize("fault", [None, "missing", "package", "harness", "before", "restore", "producer-job"])
+def test_stable_requires_both_exact_upgrade_receipts(tmp_path, fault):
+    context = _write_migration_receipts(tmp_path, fault)
     if fault:
         with pytest.raises(RuntimeError, match="linux-amd64-partial-upgrade"):
             verify_portable_upgrades(tmp_path, context)
     else:
         assert set(verify_portable_upgrades(tmp_path, context)) == {"windows-x64", "linux-x64-musl"}
+
+
+@pytest.fixture
+def stable_continuity(tmp_path):
+    context = _write_migration_receipts(tmp_path, version="0.1.1")
+    for system, (name, *_rest) in _ROUTES.items():
+        path = tmp_path / name
+        report = json.loads(path.read_bytes())
+        report["schema"] = f"emulebb.rust.{system}-profile-continuity/1"
+        result = report["results"][0]
+        proof = result.pop("upgrade")
+        result["continuity"] = proof
+        proof.pop("backupBeforeMigration")
+        proof.pop("manualRestore")
+        proof["migrationBackupAbsent"] = True
+        proof["baseline"] = {
+            "version": "0.1.0",
+            "build": "release",
+            "platform": "x64",
+            "channel": "stable",
+            "sourceRevision": "9604c770b010a95cebc90a3b7a083ab62f69fb23",
+            "assetSha256": {
+                "windows": "22389c04ef2c783fd601595a2a3df55540d2002172c409a0390a6bc527661fd2",
+                "linux": "1cfd7e5571d0f36a54a401604e7d57ade06369ec683ffdea7faba367dafe0ecc",
+            }[system],
+            "schema": 150,
+        }
+        path.write_text(json.dumps(report), encoding="utf-8")
+    return context
+
+
+def test_stable_011_seals_same_schema_continuity_against_both_published_packages(tmp_path, stable_continuity):
+    sealed = verify_portable_upgrades(tmp_path, stable_continuity)
+    assert set(sealed) == {"windows-x64", "linux-x64-musl"}
+    for witness in sealed.values():
+        path = tmp_path / witness["receipt"]
+        report = json.loads(path.read_bytes())
+        assert witness["receiptSha256"] == _sha256(path)
+        assert witness["targetSchema"] == 150
+        assert witness["baselineSha256"] == report["results"][0]["continuity"]["baseline"]["assetSha256"]
+
+
+@pytest.mark.parametrize(("section", "field", "value"), [
+    ("report", "schema", "emulebb.rust.linux-profile-upgrade/1"),
+    ("report", "sourceSha", "c" * 40),
+    ("report", "harnessSha", "c" * 40),
+    ("result", "assetSha256", "d" * 64),
+    ("result", "upgrade", {}),
+    ("proof", "manualRestore", False),
+    ("proof", "backupBeforeMigration", True),
+    ("proof", "migrationBackupAbsent", False),
+    ("proof", "targetSchema", 151),
+    ("baseline", "schema", 147),
+    ("baseline", "channel", "nightly"),
+    ("baseline", "sourceRevision", "c" * 40),
+    ("baseline", "assetSha256", "d" * 64),
+    ("baseline", "assetSha256", "22389c04ef2c783fd601595a2a3df55540d2002172c409a0390a6bc527661fd2"),
+    ("delivery", "deliveredSha256", None),
+])
+def test_stable_011_rejects_mismatched_continuity_receipts(tmp_path, stable_continuity, section, field, value):
+    receipt = tmp_path / "linux-amd64-partial-upgrade.json"
+    report = json.loads(receipt.read_bytes())
+    result = report["results"][0]
+    proof = result["continuity"]
+    sections = {"report": report, "result": result, "proof": proof, "baseline": proof["baseline"],
+                "delivery": proof["partialDownload"]["delivery"]}
+    sections[section][field] = value
+    receipt.write_text(json.dumps(report), encoding="utf-8")
+    with pytest.raises(RuntimeError, match=receipt.name):
+        verify_portable_upgrades(tmp_path, stable_continuity)
+
+
+def test_stable_011_rejects_legacy_migration_report(tmp_path):
+    context = _write_migration_receipts(tmp_path, version="0.1.1")
+    with pytest.raises(RuntimeError, match="windows-x64-partial-upgrade"):
+        verify_portable_upgrades(tmp_path, context)

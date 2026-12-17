@@ -8,6 +8,13 @@ from .release_candidate import CandidateContext, HASH, _fields, _hosted, _object
 
 _BASELINE_SOURCE = "808e0c0191e73ca32bcb9abedbdd37c747152968"
 _BASELINE_VERSION = "0.1.0-beta.2.nightly.20261210.g808e0c01"
+_CONTINUITY_BASELINE_SOURCE = "9604c770b010a95cebc90a3b7a083ab62f69fb23"
+_CONTINUITY_BASELINE_VERSION = "0.1.0"
+_CONTINUITY_SCHEMA = 150
+_CONTINUITY_BASELINE_DIGESTS = {
+    "windows": "22389c04ef2c783fd601595a2a3df55540d2002172c409a0390a6bc527661fd2",
+    "linux": "1cfd7e5571d0f36a54a401604e7d57ade06369ec683ffdea7faba367dafe0ecc",
+}
 _ROUTES = {
     "windows": ("windows-x64-partial-upgrade.json", "windows-x64.zip", "windows-x64", "native-package-smoke",
                 "6f18e29887bf850e260698fdddba3da4c7c01977f119ed95e37490b0ae234b8c"),
@@ -24,26 +31,45 @@ def verify_profile_upgrade(upgrade: dict, label: str, *,
     _fields(baseline, {
         "version": baseline_version, "sourceRevision": baseline_source, "assetSha256": baseline_digest, "schema": 147,
     }, label)
-    _fields(upgrade, {name: True for name in (
-        "sameProfile", "backupBeforeMigration", "bootstrapBytesPreserved", "savedOverridesPreserved",
-        "manualRestore", "gracefulShutdown",
+    _fields(upgrade, {"backupBeforeMigration": True, "manualRestore": True}, label)
+    target_schema = _positive(upgrade.get("targetSchema"), label)
+    if target_schema <= baseline["schema"]:
+        raise RuntimeError(f"{label} did not advance the baseline schema")
+    _verify_profile_preservation(upgrade, label)
+    return target_schema
+
+
+def _verify_stable_continuity(continuity: dict, label: str, *, baseline_digest: str) -> int:
+    """Require the exact numbered baseline and unchanged schema, with no migration claims."""
+    _fields(_object(continuity.get("baseline"), label), {
+        "version": _CONTINUITY_BASELINE_VERSION, "sourceRevision": _CONTINUITY_BASELINE_SOURCE,
+        "assetSha256": baseline_digest, "schema": _CONTINUITY_SCHEMA,
+        "build": "release", "platform": "x64", "channel": "stable",
+    }, label)
+    _fields(continuity, {"migrationBackupAbsent": True, "targetSchema": _CONTINUITY_SCHEMA}, label)
+    if "backupBeforeMigration" in continuity or "manualRestore" in continuity:
+        raise RuntimeError(f"{label} mixes continuity and migration evidence")
+    _verify_profile_preservation(continuity, label)
+    return _CONTINUITY_SCHEMA
+
+
+def _verify_profile_preservation(proof: dict, label: str) -> None:
+    _fields(proof, {name: True for name in (
+        "sameProfile", "bootstrapBytesPreserved", "savedOverridesPreserved", "gracefulShutdown",
     )}, label)
-    _same(upgrade.get("targetDefaults"),
+    _same(proof.get("targetDefaults"),
           ["transfers.maxConcurrentDownloads", "transfers.maxSourcesPerFile"], label)
-    concurrency = _object(upgrade.get("automaticConcurrency"), label)
+    concurrency = _object(proof.get("automaticConcurrency"), label)
     _fields(concurrency, {"mode": "automatic", "configuredLimit": None}, label)
     _positive(concurrency.get("target"), label)
-    ownership = upgrade.get("profileOwnership")
+    ownership = proof.get("profileOwnership")
     if (not isinstance(ownership, list) or len(ownership) != 4
             or any(not isinstance(probe, dict) or probe.get("profileBusy") is not True
                    or type(probe.get("exitCode")) is not int or probe["exitCode"] == 0 for probe in ownership)):
         raise RuntimeError(f"{label} lacks successful exclusive profile ownership checks")
-    _fields(_object(upgrade.get("completedHistory"), label),
+    _fields(_object(proof.get("completedHistory"), label),
             {"state": "completed", "sharedFileRegistered": True}, label)
-    target_schema = _positive(upgrade.get("targetSchema"), label)
-    if target_schema <= baseline["schema"]:
-        raise RuntimeError(f"{label} did not advance the baseline schema")
-    partial = _object(upgrade.get("partialDownload"), label)
+    partial = _object(proof.get("partialDownload"), label)
     _fields(partial, {"payloadBytesPreserved": True}, label)
     before = _object(partial.get("before"), label)
     _same(partial.get("after"), before, label)
@@ -56,18 +82,19 @@ def verify_profile_upgrade(upgrade: dict, label: str, *,
             label)
     if partial_bytes >= final_bytes or not isinstance(digest, str) or HASH.fullmatch(digest) is None:
         raise RuntimeError(f"{label} lacks a verified partial download and its completed payload digest")
-    return target_schema
 
 
 def verify_portable_upgrades(root: Path, context: CandidateContext) -> dict:
     """Verify each retained witness against its workflow, old package and selected release asset."""
+    continuity = context.channel == "stable" and context.version == "0.1.1"
+    proof_type = "continuity" if continuity else "upgrade"
     verified = {}
     for system, (report_name, suffix, platform, job, old_digest) in _ROUTES.items():
         receipt = _regular_artifact(root, report_name)
         report = _read(receipt)
         _hosted(report, context, report_name)
         _fields(report, {
-            "schema": f"emulebb.rust.{system}-profile-upgrade/1", "status": "passed",
+            "schema": f"emulebb.rust.{system}-profile-{proof_type}/1", "status": "passed",
             "sourceSha": context.source["emulebbRust"], "harnessSha": context.source["emulebbBuildTests"],
             "runtimeExecution": "native", "platform": platform, "guestClass": f"{system}-x64", "job": job,
         }, report_name)
@@ -80,11 +107,17 @@ def verify_portable_upgrades(root: Path, context: CandidateContext) -> dict:
         _fields(result, {"asset": asset, "assetSha256": _sha256(package), "sourceSha": context.source["emulebbRust"],
                          "appVersion": context.version, "appChannel": context.channel,
                          "appSourceRevision": context.source["emulebbRust"], "status": "passed"}, report_name)
-        upgrade = _object(result.get("upgrade"), report_name)
-        target_schema = verify_profile_upgrade(
-            upgrade, report_name, baseline_source=_BASELINE_SOURCE, baseline_version=_BASELINE_VERSION,
-            baseline_digest=old_digest,
-        )
+        proof = _object(result.get(proof_type), report_name)
+        if continuity:
+            if "upgrade" in result:
+                raise RuntimeError(f"{report_name} mixes continuity and migration evidence")
+            old_digest = _CONTINUITY_BASELINE_DIGESTS[system]
+            target_schema = _verify_stable_continuity(proof, report_name, baseline_digest=old_digest)
+        else:
+            target_schema = verify_profile_upgrade(
+                proof, report_name, baseline_source=_BASELINE_SOURCE, baseline_version=_BASELINE_VERSION,
+                baseline_digest=old_digest,
+            )
         verified[platform] = {"asset": asset, "assetSha256": result["assetSha256"],
                               "receipt": report_name, "receiptSha256": _sha256(receipt),
                               "baselineSha256": old_digest, "targetSchema": target_schema}
