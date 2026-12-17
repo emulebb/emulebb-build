@@ -867,7 +867,7 @@ def test_gnu_readiness_dispatch_keeps_media_and_package_independent():
     preflight = yaml.safe_load((root / "rust-distribution-candidates.yml").read_text(encoding="utf-8"))
     assert preflight["permissions"] == {"actions": "read", "contents": "read"}
     assert preflight[True]["workflow_dispatch"]["inputs"]["gnu_port_preflight"]["options"] == [
-        "none", "ibm-z", "loongarch64", "riscv64",
+        "none", "ibm-z", "loongarch64", "riscv64", "armv7",
     ]
     for job in ("ibm-z-diagnostic", "loongarch-install", "arch-arm-musl", "qualify"):
         assert "inputs.gnu_port_preflight == 'none'" in preflight["jobs"][job]["if"]
@@ -889,12 +889,14 @@ def test_gnu_readiness_dispatch_keeps_media_and_package_independent():
     assert restore["with"]["digest-mismatch"] == "error"
 
 
-def test_riscv64_readiness_has_no_candidate_source_or_publish_path():
+@pytest.mark.parametrize(("target", "package"), [("riscv64", "qemu-system-misc"), ("armv7", "qemu-system-arm")])
+def test_small_port_readiness_has_no_candidate_source_or_publish_path(target, package):
     root = Path(__file__).resolve().parents[1] / ".github/workflows"
     jobs = yaml.safe_load((root / "rust-distribution-candidates.yml").read_bytes())["jobs"]
-    lane = jobs["riscv64-readiness"]
-    assert lane["if"] == "inputs.gnu_port_preflight == 'riscv64'"
+    lane = jobs[f"{target}-readiness"]
+    assert lane["if"] == f"inputs.gnu_port_preflight == '{target}'"
     assert lane["permissions"] == {"contents": "read"}
+    assert lane["env"] == {"GNU_MEDIA_TARGET": target}
     assert "needs" not in lane
     admission, checkout, install, verify, retain = lane["steps"]
     assert 'test "$GITHUB_EVENT_NAME" = workflow_dispatch' in admission["run"]
@@ -902,10 +904,11 @@ def test_riscv64_readiness_has_no_candidate_source_or_publish_path():
     assert '.release_version == "unused"' in admission["run"]
     assert checkout["with"] == {"ref": "${{ github.sha }}", "persist-credentials": False}
     assert "/etc/apt/sources.list.d/ubuntu.sources" in install["run"]
-    assert "-m emule_workspace.riscv64_media" in verify["run"]
-    assert retain["with"]["path"].endswith("/riscv64-media-preflight.json")
+    assert f"{target}) package={package} ;;" in install["run"]
+    assert '-m "emule_workspace.${GNU_MEDIA_TARGET}_media"' in verify["run"]
+    assert retain["with"]["path"].endswith("/${{ env.GNU_MEDIA_TARGET }}-media-preflight.json")
     for name in ("freebsd-upgrade-baseline", "freebsd-arm64-diagnostic"):
-        assert "inputs.gnu_port_preflight != 'riscv64'" in jobs[name]["if"]
+        assert f"inputs.gnu_port_preflight != '{target}'" in jobs[name]["if"]
 
 
 def test_manual_chocolatey_qualification_reuses_one_catalog_on_both_native_runners():

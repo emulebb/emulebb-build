@@ -5,10 +5,10 @@ on:
       gnu_port_preflight:
         description: Verify one port's media and host tools without packaging or booting a guest
         type: choice
-        options: [none, ibm-z, loongarch64, riscv64]
+        options: [none, ibm-z, loongarch64, riscv64, armv7]
         default: none
       release_version:
-        description: Exact release version for package diagnostics. Use unused for NetBSD scratch or RISC-V media preflight.
+        description: Exact release version for package diagnostics. Use unused for NetBSD scratch or source-free GNU media preflight.
         required: true
         type: string
       nas_image:
@@ -242,7 +242,7 @@ jobs:
   freebsd-upgrade-baseline:
     if: github.ref_type == 'branch' && github.ref != 'refs/heads/main' &&
       github.ref_name != github.event.repository.default_branch &&
-      inputs.gnu_port_preflight != 'riscv64' && inputs.openbsd_harness_sha == '' &&
+      inputs.gnu_port_preflight != 'riscv64' && inputs.gnu_port_preflight != 'armv7' && inputs.openbsd_harness_sha == '' &&
       inputs.freebsd_diagnostic_architecture == 'x64-upgrade-rebuild'
     uses: ./.github/workflows/rust-freebsd-arm64-diagnostic.yml
     with:
@@ -263,7 +263,8 @@ jobs:
   freebsd-arm64-diagnostic:
     needs: freebsd-upgrade-baseline
     if: ${{ !cancelled() && github.ref_type == 'branch' && github.ref != 'refs/heads/main' &&
-      github.ref_name != github.event.repository.default_branch && inputs.gnu_port_preflight != 'riscv64' &&
+      github.ref_name != github.event.repository.default_branch &&
+      inputs.gnu_port_preflight != 'riscv64' && inputs.gnu_port_preflight != 'armv7' &&
       inputs.openbsd_harness_sha == '' && !startsWith(inputs.freebsd_diagnostic_architecture, 'netbsd-') &&
       !startsWith(inputs.freebsd_diagnostic_architecture, 'bsd-') &&
       inputs.freebsd_diagnostic_architecture != 'dragonfly-x64' &&
@@ -317,9 +318,11 @@ jobs:
     if: inputs.gnu_port_preflight == 'riscv64'
     name: Verify signed Debian RISC-V64 boot media without running a guest
     runs-on: ubuntu-24.04
-    permissions:
+    permissions: &small-port-readiness-permissions
       contents: read
-    steps:
+    env:
+      GNU_MEDIA_TARGET: riscv64
+    steps: &small-port-readiness-steps
       - name: Admit only the source-free media check
         env:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
@@ -346,18 +349,32 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test -s /etc/apt/sources.list.d/ubuntu.sources
+          case "$GNU_MEDIA_TARGET" in
+            riscv64) package=qemu-system-misc ;;
+            armv7) package=qemu-system-arm ;;
+            *) exit 1 ;;
+          esac
           sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources \
             -o Dir::Etc::sourceparts=- -o APT::Update::Error-Mode=any update
           sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources \
-            -o Dir::Etc::sourceparts=- install -y --no-install-recommends gpgv qemu-system-misc
-      - name: Verify the Debian trust chain, kernel and OpenSBI firmware
-        run: python3 -B -m emule_workspace.riscv64_media --output "$RUNNER_TEMP/riscv64-readiness"
-      - name: Retain only the nonpublication RISC-V media receipt
+            -o Dir::Etc::sourceparts=- install -y --no-install-recommends gpgv "$package"
+      - name: Verify the Debian trust chain and signed boot inputs
+        run: python3 -B -m "emule_workspace.${GNU_MEDIA_TARGET}_media" --output "$RUNNER_TEMP/gnu-media-readiness"
+      - name: Retain only the nonpublication media receipt
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: riscv64-media-preflight-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/riscv64-readiness/riscv64-media-preflight.json
+          name: ${{ env.GNU_MEDIA_TARGET }}-media-preflight-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/gnu-media-readiness/${{ env.GNU_MEDIA_TARGET }}-media-preflight.json
           if-no-files-found: error
+
+  armv7-readiness:
+    if: inputs.gnu_port_preflight == 'armv7'
+    name: Verify signed Debian ARMv7 hard-float boot media without running a guest
+    runs-on: ubuntu-24.04
+    permissions: *small-port-readiness-permissions
+    env:
+      GNU_MEDIA_TARGET: armv7
+    steps: *small-port-readiness-steps
 
   loongarch-install:
     if: inputs.openbsd_harness_sha == '' && inputs.gnu_port_preflight == 'none' &&

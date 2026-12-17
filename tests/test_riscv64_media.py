@@ -5,6 +5,7 @@ import tarfile
 import pytest
 
 from emule_workspace import riscv64_media as media
+from emule_workspace import debian_guest_media as shared
 
 
 @pytest.mark.parametrize("fault", [None, "duplicate", "wrong-kernel-list", "wrong-index-size", "outside-section"])
@@ -23,9 +24,9 @@ def test_verified_release_binds_unique_sha256_rows(fault):
     release = "Suite: stable\nSHA256:\n" + rows[kernel_list] + rows[index]
     if fault:
         with pytest.raises(RuntimeError, match="signed release"):
-            media._verify_release(release)
+            shared._verify_release(release, media._INDEX, media._CHECKSUMS)
     else:
-        media._verify_release(release)
+        shared._verify_release(release, media._INDEX, media._CHECKSUMS)
 
 
 @pytest.mark.parametrize("fault", [None, "different-firmware", "missing-firmware", "duplicate-keyring"])
@@ -57,10 +58,10 @@ def test_kernel_must_appear_under_the_signed_installer_path(tmp_path, path):
     checksums = tmp_path / "SHA256SUMS"
     checksums.write_text(f"{media._KERNEL[1]}  {path}\n", encoding="ascii")
     if path == "./cdrom/vmlinux":
-        media._verify_kernel(checksums)
+        shared._verify_installer_member(checksums, "./cdrom/vmlinux", media._KERNEL[1])
     else:
         with pytest.raises(RuntimeError, match="signed installer list"):
-            media._verify_kernel(checksums)
+            shared._verify_installer_member(checksums, "./cdrom/vmlinux", media._KERNEL[1])
 
 
 @pytest.mark.parametrize("symbolic_link", [False, True])
@@ -75,9 +76,9 @@ def test_deb_member_requires_a_regular_file(monkeypatch, tmp_path, symbolic_link
         else:
             entry.size = 2
             archive.addfile(entry, io.BytesIO(b"fw"))
-    monkeypatch.setattr(media.subprocess, "check_output", lambda *_args, **_kwargs: tar.getvalue())
+    monkeypatch.setattr(shared.subprocess, "check_output", lambda *_args, **_kwargs: tar.getvalue())
     if symbolic_link:
         with pytest.raises(RuntimeError, match="one regular"):
-            media._deb_member(tmp_path / "test.deb", "firmware", limit=2)
+            shared._deb_member(tmp_path / "test.deb", "firmware", limit=2)
     else:
-        assert media._deb_member(tmp_path / "test.deb", "firmware", limit=2) == b"fw"
+        assert shared._deb_member(tmp_path / "test.deb", "firmware", limit=2) == b"fw"
