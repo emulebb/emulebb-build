@@ -16,7 +16,7 @@ from uuid import uuid4
 from . import release
 from .git import git_output
 from .linux_containers import (
-    LinuxDocker, _builder_user, _linux_release_channel, report_linux_cargo_progress,
+    LinuxDocker, _builder_user, _linux_release_channel, run_linux_cargo_stage,
     run_owned_container, verify_linux_package_webui_tools,
 )
 from .release import _emulebb_rust_native_source_roots, _sha256
@@ -302,13 +302,11 @@ def package_linux_port(layout, *, target: str, version: str, expected_source_sha
             # AMD64 host cache here so the cross build can stay offline.
             run_owned_container(docker, [*command, *cargo, *_locked_cargo_fetch(target)],
                                 report / "cargo-fetch.log", timeout=900)
-            run_owned_container(
+            run_linux_cargo_stage(
                 docker, ["--network", "none", *command, *cargo, "build", "--offline", "--locked",
                          "--release", "--target", target, "--target-dir", "/port/target", "--jobs", "2",
                          "-p", "emulebb-daemon", "--bin", "emulebb-rust", "--bin", "emulebb-profile-init"],
-                # WHY: Active cross compilation can outlive the old wall-clock limit.
-                report / "cargo-build.log", timeout=None,
-                observe=lambda line: report_linux_cargo_progress(line, f"GNU {port.asset_arch}"),
+                report / "cargo-build.log", lane=f"GNU {port.asset_arch}",
             )
             minimum_glibc = {}
             for executable in ("emulebb-rust", "emulebb-profile-init"):

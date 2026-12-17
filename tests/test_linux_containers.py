@@ -683,8 +683,7 @@ def diagnostics_step():
         linux_quality_plan(tmp_path, target)
 
 
-@pytest.mark.parametrize("hosted_musl", [False, True])
-def test_linux_cargo_stage_lets_actions_own_hosted_musl_deadline(tmp_path, monkeypatch, capsys, hosted_musl):
+def test_linux_cargo_stage_reports_progress_without_cutting_off_cargo(tmp_path, monkeypatch, capsys):
     log = tmp_path / "workspace-tests.log"
     command = ["--rm", "image", "cargo", "test"]
     docker = object()
@@ -692,24 +691,22 @@ def test_linux_cargo_stage_lets_actions_own_hosted_musl_deadline(tmp_path, monke
 
     def run(engine, arguments, path, *, timeout, observe=None):
         assert (engine, arguments, path) == (docker, command, log)
-        assert timeout == (None if hosted_musl else 3600)
-        assert (observe is not None) == hosted_musl
+        assert timeout is None
         lines = ["   Compiling project-core v0.1.0 (/workspace/private)\n",
                  "    Checking dependency v1.0.0\n",
                  "test result: ok. 18 passed; 0 failed; 2 ignored\n", private_output]
         log.write_text("".join(lines))
-        if observe:
-            for line in lines:
-                observe(line)
+        for line in lines:
+            observe(line)
 
     monkeypatch.setattr(linux_containers, "run_owned_container", run)
-    linux_containers._run_linux_cargo_stage(docker, command, log, hosted_musl=hosted_musl, local_timeout=3600)
+    linux_containers.run_linux_cargo_stage(docker, command, log, lane="Linux amd64/musl")
     assert private_output.strip() in log.read_text()
-    assert capsys.readouterr().out.splitlines() == ([
-        "Hosted musl workspace-tests compiling project-core",
-        "Hosted musl workspace-tests checking dependency",
-        "Hosted musl workspace-tests test suite ok: 18 passed, 0 failed",
-    ] if hosted_musl else [])
+    assert capsys.readouterr().out.splitlines() == [
+        "Linux amd64/musl workspace-tests compiling project-core",
+        "Linux amd64/musl workspace-tests checking dependency",
+        "Linux amd64/musl workspace-tests test suite ok: 18 passed, 0 failed",
+    ]
 
 
 @pytest.mark.parametrize("outcome", ["success", "failed", "timeout", "remaining"])

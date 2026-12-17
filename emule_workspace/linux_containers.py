@@ -210,13 +210,11 @@ def report_linux_cargo_progress(line: str, label: str) -> None:
         print(f"{label} test suite {result[1].lower()}: {result[2]} passed, {result[3]} failed", flush=True)
 
 
-def _run_linux_cargo_stage(docker, arguments: list[str], log: Path, *, hosted_musl: bool, local_timeout: int) -> None:
-    if hosted_musl:
-        # Actions owns the hosted build lifetime. Keep the detailed log for artifact readback.
-        run_owned_container(docker, arguments, log, timeout=None,
-                            observe=lambda line: report_linux_cargo_progress(line, f"Hosted musl {log.stem}"))
-    else:
-        run_owned_container(docker, arguments, log, timeout=local_timeout)
+def run_linux_cargo_stage(docker, arguments: list[str], log: Path, *, lane: str) -> None:
+    """Expose Cargo progress and let the caller manage cancellation."""
+    # WHY: Cold Cargo stages can still make progress beyond a fixed wall-clock limit.
+    run_owned_container(docker, arguments, log, timeout=None,
+                        observe=lambda line: report_linux_cargo_progress(line, f"{lane} {log.stem}"))
 
 
 def verify_linux_package_webui_tools(rust: Path) -> None:
@@ -1409,8 +1407,6 @@ def _build_linux_artifacts(layout, docker: LinuxDocker, *, libc: str, architectu
     environment = [*hosted_environment, "--env", f"CARGO_TARGET_DIR={target_root}", "--env", "MINIUPNP_ROOT=/native/miniupnp",
                    "--env", "PCPNATPMP_ROOT=/native/pcpnatpmp", "--env", f"CARGO_BUILD_JOBS={cargo_jobs}",
                    "--env", "HOME=/output/" + home.relative_to(output).as_posix()]
-    hosted = os.environ.get("GITHUB_ACTIONS") == "true"
-    hosted_musl = hosted and libc == "musl"
     environment.extend(["--env", f"EMULEBB_RELEASE_VERSION={version}",
                         "--env", f"EMULEBB_SOURCE_REVISION={source_revision}",
                         "--env", f"EMULEBB_RELEASE_CHANNEL={channel}"])
@@ -1447,10 +1443,10 @@ def _build_linux_artifacts(layout, docker: LinuxDocker, *, libc: str, architectu
                                                           capture=True, timeout=30).stdout.strip())
         return _prove_profile_test_scratch(docker, test_cargo, target, target_root,
                                           profile_test_scratch, user, log_root, profile_scratch_proof)
+    lane = f"Linux {architecture}/{libc}"
     for label, arguments in quality_plan:
         print(f"Checking Linux {architecture}/{libc}: {label}; log: {log_root / (label + '.log')}", flush=True)
-        _run_linux_cargo_stage(docker, [*cargo, *arguments], log_root / f"{label}.log",
-                               hosted_musl=hosted_musl, local_timeout=3600)
+        run_linux_cargo_stage(docker, [*cargo, *arguments], log_root / f"{label}.log", lane=lane)
     if quality_diagnostics_only:
         path = log_root / "diagnostic-collection.json"
         path.write_text(json.dumps({
@@ -1469,12 +1465,11 @@ def _build_linux_artifacts(layout, docker: LinuxDocker, *, libc: str, architectu
         command.extend(("--features", "persistence-qualification"))
     log = log_root / "build.log"
     print(f"Building Linux {architecture}/{libc}; log: {log}", flush=True)
-    _run_linux_cargo_stage(docker, command[1:], log, hosted_musl=hosted_musl, local_timeout=7200)
+    run_linux_cargo_stage(docker, command[1:], log, lane=lane)
     tests = ["run", *test_cargo, "test", "--locked", "--target", target]
     for label, arguments in test_plan:
         print(f"Checking Linux {architecture}/{libc}: {label}; log: {log_root / (label + '.log')}", flush=True)
-        _run_linux_cargo_stage(docker, [*tests[1:], *arguments], log_root / f"{label}.log",
-                               hosted_musl=hosted_musl, local_timeout=3600)
+        run_linux_cargo_stage(docker, [*tests[1:], *arguments], log_root / f"{label}.log", lane=lane)
     binary = target_directory / target / "release" / "emulebb-rust"
     audit = docker.run("run", "--rm", "--network", "none", "--platform", f"linux/{build_arch}", *mounts,
                        *user_options, *environment, builder, "readelf", "-h", "-l", "-d", f"{target_root}/{target}/release/emulebb-rust", capture=True).stdout
