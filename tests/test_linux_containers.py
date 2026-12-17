@@ -1585,7 +1585,11 @@ def test_small_library_profile_distinguishes_gate_and_advisory(
     gate = profile == "regression-256"
     dead_controller = status.startswith("controllerOom")
     monkeypatch.setattr(linux_containers, "_inspect_library_volume", lambda *args: None)
-    monkeypatch.setattr(linux_containers, "_library_runtime", lambda *args: ("runtime", "sha256:image"))
+    def runtime(*args, stream_build):
+        assert stream_build is True
+        return "runtime", "sha256:image"
+
+    monkeypatch.setattr(linux_containers, "_library_runtime", runtime)
     monkeypatch.setattr(linux_containers, "_runtime_source_snapshot", lambda *a, **k: layout.tests_repo_root)
 
     class Docker:
@@ -1673,6 +1677,59 @@ def test_small_library_profile_distinguishes_gate_and_advisory(
             assert report["campaignReceipt"] == "unavailable"
     else:
         assert report["campaign"]["firstBlocker"] == (None if status == "passed" else "startup")
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_low_resource_runtime_image_retains_live_log_and_reports_only_phases(tmp_path, monkeypatch, capsys, fail):
+    from emule_workspace import process
+
+    lines = [
+        "#1 [internal] load metadata for upstream\n",
+        "#2 [2/2] RUN install packages\n",
+        "#2 344.4 Setting up a-package\n",
+        "builder details stay in the log\n",
+        "#3 exporting to image\n",
+    ]
+    log = tmp_path / "image.log"
+    inspections = []
+
+    class Docker:
+        prefix = ["wsl", "--exec"]
+
+        def path(self, value):
+            return value.as_posix()
+
+        def run(self, *options, **kwargs):
+            inspections.append((options, kwargs))
+            return SimpleNamespace(stdout="sha256:runtime\n")
+
+    def progress(command, stream, *, observe):
+        assert command[:5] == ["wsl", "--exec", "docker", "build", "--progress=plain"]
+        assert "--platform" in command and "linux/amd64" in command
+        for index, line in enumerate(lines):
+            stream.write(line)
+            observe(line)
+            assert log.read_text(encoding="utf-8") == "".join(lines[:index + 1])
+        if fail:
+            raise subprocess.CalledProcessError(1, command)
+
+    monkeypatch.setattr(process, "run_logged_progress", progress)
+    if fail:
+        with pytest.raises(RuntimeError, match="runtime image build failed"):
+            linux_containers._library_runtime(Docker(), tmp_path, stream_build=True)
+        assert inspections == []
+    else:
+        assert linux_containers._library_runtime(Docker(), tmp_path, stream_build=True) == (
+            "local/emulebb-rust-runtime:gnu-amd64", "sha256:runtime",
+        )
+        assert inspections[0][0][:2] == ("image", "inspect")
+        assert inspections[0][1]["timeout"] == 30
+    assert log.read_text(encoding="utf-8") == "".join(lines)
+    assert capsys.readouterr().out.splitlines() == [
+        "Linux library runtime image: loading image inputs",
+        "Linux library runtime image: installing runtime packages",
+        "Linux library runtime image: exporting the runtime image",
+    ]
 
 
 @pytest.mark.parametrize("fault", ["none", "cleanup", "claims-qualification", "attached"])

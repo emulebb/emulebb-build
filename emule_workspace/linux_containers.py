@@ -1022,14 +1022,43 @@ def _library_inputs(layout, archive: Path, *, persistence_qualification: bool = 
     return output, archive, sources, revisions, version, archive_sha
 
 
-def _library_runtime(docker, reports: Path, *, heap_profile: bool = False):
+def _library_runtime(docker, reports: Path, *, heap_profile: bool = False, stream_build: bool = False):
     context = Path(__file__).parent / "release_assets/rust_linux"
     runtime = "local/emulebb-rust-runtime:gnu-amd64" + ("-heaptrack" if heap_profile else "")
     extra = ["--build-arg", "HEAP_PROFILE=1"] if heap_profile else []
-    image = docker.run("build", "--platform", "linux/amd64", "--build-arg", f"BASE_IMAGE={RUNTIME_IMAGES['gnu']}",
-                       *extra, "--file", docker.path(context) + "/Dockerfile.runtime", "--tag", runtime,
-                       docker.path(context), capture=True, timeout=600)
-    (reports / "image.log").write_text((image.stdout or "") + (image.stderr or ""), encoding="utf-8")
+    arguments = ["--platform", "linux/amd64", "--build-arg", f"BASE_IMAGE={RUNTIME_IMAGES['gnu']}",
+                 *extra, "--file", docker.path(context) + "/Dockerfile.runtime", "--tag", runtime, docker.path(context)]
+    log = reports / "image.log"
+    if stream_build:
+        from .process import run_logged_progress
+
+        phase = None
+
+        def observe(line: str) -> None:
+            nonlocal phase
+            if re.match(r"^#\d+ \[internal\] load (?:build definition|metadata|build context)", line):
+                observed = "loading image inputs"
+            elif re.match(r"^#\d+ (?:\[[^\]]+\] RUN |\d+(?:\.\d+)? (?:Get:|Unpacking |Setting up ))", line):
+                observed = "installing runtime packages"
+            elif re.match(r"^#\d+ exporting ", line):
+                observed = "exporting the runtime image"
+            else:
+                return
+            if observed != phase:
+                print(f"Linux library runtime image: {observed}", flush=True)
+                phase = observed
+
+        # BuildKit may productively install packages for longer than a fixed
+        # deadline on a cold worker. Keep every line accessible while it runs.
+        with log.open("w", encoding="utf-8", buffering=1) as stream:
+            try:
+                run_logged_progress([*docker.prefix, "docker", "build", "--progress=plain", *arguments],
+                                    stream, observe=observe)
+            except subprocess.CalledProcessError as error:
+                raise RuntimeError(f"Linux library runtime image build failed; inspect {log}") from error
+    else:
+        image = docker.run("build", *arguments, capture=True, timeout=600)
+        log.write_text((image.stdout or "") + (image.stderr or ""), encoding="utf-8")
     identity = docker.run("image", "inspect", runtime, "--format", "{{.Id}}", capture=True, timeout=30).stdout.strip()
     return runtime, identity
 
@@ -1137,7 +1166,7 @@ def run_library_resource_campaign(layout, *, archive: Path, library_files: int =
         with LinuxDocker(wsl_distro) as docker:
             if docker.run("version", "--format", "{{.Server.Arch}}", capture=True, timeout=30).stdout.strip() != "amd64":
                 raise RuntimeError("Library resource qualification requires native GNU/AMD64 Docker")
-            runtime, image_id = _library_runtime(docker, reports)
+            runtime, image_id = _library_runtime(docker, reports, stream_build=resource_profile is not None)
             report.update(runtimeBase=RUNTIME_IMAGES["gnu"], runtimeImageId=image_id)
             source_mounts = [
                 "--mount", f"type=bind,source={docker.path(harness)},target=/workspace/repos/emulebb-build-tests,readonly",
