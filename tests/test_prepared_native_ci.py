@@ -477,8 +477,8 @@ def docker_conformance(architecture: str, report: Path) -> None:
                 raise RuntimeError("Docker version metadata exceeds its bound")
             server = json.loads(raw_version)
             value["docker"] = {key: prepared._identity_text(server.get(key)) for key in ("Version", "Arch", "Os")}
-            if server.get("Version") != "29.6.1" or server.get("Arch") != architecture or server.get("Os") != "linux":
-                raise RuntimeError("Docker conformance requires pinned 29.6.1 on the matching Linux CPU")
+            if server.get("Version") != "29.10.2" or server.get("Arch") != architecture or server.get("Os") != "linux":
+                raise RuntimeError("Docker conformance requires pinned 29.10.2 on the matching Linux CPU")
             docker.run("pull", "--platform", "linux/" + architecture, execution_image, timeout=budget(180))
             raw = docker.run("image", "inspect", "--platform", "linux/" + architecture, execution_image,
                              "--format", "{{json .}}", capture=True, timeout=budget(30)).stdout
@@ -519,7 +519,7 @@ def conformance_host(host, monkeypatch):
     native_image = image.rsplit("@", 1)[0] + "@" + host.descriptor["digest"]
     inspected = copy.deepcopy(host.inspected)
     inspected.update(Id=host.descriptor["digest"], Descriptor=dict(host.descriptor), RepoDigests=[native_image])
-    server = {"Version": "29.6.1", "Arch": "amd64", "Os": "linux"}
+    server = {"Version": "29.10.2", "Arch": "amd64", "Os": "linux"}
     calls = []
     class Docker:
         def __enter__(self):

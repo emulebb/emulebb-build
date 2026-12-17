@@ -41,10 +41,10 @@ def test_local_prepared_image_uses_the_real_recipe_and_exact_loaded_id(tmp_path,
         def run(self, *args, **kwargs):
             calls.append(args)
             if args[0] == "version":
-                result = {"Version": "29.6.1", "Arch": "arm64" if fault == "wrong-cpu" else "amd64", "Os": "linux"}
+                result = {"Version": "29.10.2", "Arch": "arm64" if fault == "wrong-cpu" else "amd64", "Os": "linux"}
                 return SimpleNamespace(stdout=json.dumps(result))
             if args[:2] == ("buildx", "version"):
-                return SimpleNamespace(stdout="github.com/docker/buildx v0.35.0 1234")
+                return SimpleNamespace(stdout="github.com/docker/buildx v0.39.1 1234")
             if args[:2] == ("buildx", "build"):
                 assert kwargs.get("timeout") is None
                 assert "--progress=plain" in args

@@ -103,8 +103,8 @@ def docker_conformance(architecture: str, report: Path) -> None:
         with LinuxDocker() as docker:
             server = json.loads(docker.run("version", "--format", "{{json .Server}}", capture=True, timeout=30).stdout)
             value["docker"] = {name: server.get(name) for name in ("Version", "Arch", "Os")}
-            if value["docker"] != {"Version": "29.6.1", "Arch": architecture, "Os": "linux"}:
-                raise RuntimeError("Prepared AppImage conformance requires pinned native Linux Docker 29.6.1")
+            if value["docker"] != {"Version": "29.10.2", "Arch": architecture, "Os": "linux"}:
+                raise RuntimeError("Prepared AppImage conformance requires pinned native Linux Docker 29.10.2")
             arguments = images.native_build_arguments(architecture, report.with_suffix(".buildx.json"), source_sha)
             # Local loading is a recipe conformance proof, never a producer or
             # attestation. Only the trusted-main publisher selects registry output.
@@ -150,7 +150,7 @@ def test_hosted_conformance_loads_local_recipe_and_requires_actual_nonroot_probe
             pass
         def run(self, *arguments, **options):
             calls.append((arguments, options))
-            return SimpleNamespace(stdout=json.dumps({"Version": "29.6.1", "Arch": "amd64", "Os": "linux"}))
+            return SimpleNamespace(stdout=json.dumps({"Version": "29.10.2", "Arch": "amd64", "Os": "linux"}))
     def probe(docker, arguments, log, **options):
         calls.append((arguments, options))
         return json.dumps({"status": "passed", "architecture": "amd64",

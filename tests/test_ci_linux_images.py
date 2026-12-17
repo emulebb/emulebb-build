@@ -410,7 +410,7 @@ def test_producer_permissions_and_native_matrix_have_no_untrusted_publication_pa
     for name in ("native", "verify", "docker-conformance"):
         docker = next(step for step in workflow["jobs"][name]["steps"]
                       if step.get("uses", "").startswith("docker/setup-docker-action@"))
-        assert docker["with"]["version"] == "v29.6.1"
+        assert docker["with"]["version"] == "v29.10.2"
         assert json.loads(docker["with"]["daemon-config"])["features"]["containerd-snapshotter"] is True
     from emule_workspace.rust_images import BUILDKIT_IMAGE
     buildx = next(step for step in native["steps"] if step.get("uses", "").startswith("docker/setup-buildx-action@"))
