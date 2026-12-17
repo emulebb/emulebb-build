@@ -1,17 +1,17 @@
 {
   "node": {
-    "version": "26.13.0",
-    "image": "docker.io/library/node:26.13.0-bookworm-slim@sha256:add5c17c14752c54d2f3d519ec46a3815684d41c33f198bcb09fb998f7dcbf68"
+    "version": "26.15.0",
+    "image": "docker.io/library/node:26.15.0-bookworm-slim@sha256:4a5807762790d6e489c993634938788d597859e636be4c5219f4f3690119ba2f"
   },
   "npm": {
-    "version": "11.20.0",
-    "url": "https://registry.npmjs.org/npm/-/npm-11.20.0.tgz",
-    "sha256": "d1a92f40e6c407b84c3a00c3cf978a10b24fd42f153c527e2016cef7bb34a483"
+    "version": "12.2.3",
+    "url": "https://registry.npmjs.org/npm/-/npm-12.2.3.tgz",
+    "sha256": "fa0711dd513fa1386bbad3962a292cb813461cb57dedf07d6eb7efe76dffe897"
   },
   "pythonPackages": {
-    "click": "8.4.1",
-    "pydantic": "2.14.3",
-    "PyYAML": "6.0.4",
+    "click": "8.5.1",
+    "pydantic": "2.14.4",
+    "PyYAML": "6.0.5",
     "jsonschema": "4.26.0"
   },
   "appimagetool": {

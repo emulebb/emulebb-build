@@ -66,7 +66,7 @@ runs:
         persist-credentials: false
     - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
       with:
-        node-version: '26.13.0'
+        node-version: '26.15.0'
         package-manager-cache: false
     - name: Freeze the exact sources, WebUI and Cargo dependencies
       shell: bash
@@ -82,8 +82,8 @@ runs:
         set -euo pipefail
         root="$EMULEBB_WORKSPACE_OUTPUT_ROOT"
         test "$(git rev-parse HEAD)" = "$BUILDER_SHA"
-        python -m pip install click==8.4.1 pydantic==2.14.3
-        npm install --global npm@11.20.0
+        python -m pip install click==8.5.1 pydantic==2.14.4
+        npm install --global npm@12.2.3
         rustup toolchain install 1.98.1 --profile minimal
         python -B -m emule_workspace.bsd_native_source prepare --version "$RELEASE_VERSION" --channel "$RELEASE_CHANNEL" \
           --repository emulebbRust=../rust --material-sha "emulebbRust=$SOURCE_SHA" \

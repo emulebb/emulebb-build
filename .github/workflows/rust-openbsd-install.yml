@@ -167,7 +167,7 @@ jobs:
       - name: Set up pinned Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: '3.15.2'
+          python-version: '3.15.3'
       - name: Install QEMU from the signed Ubuntu package repositories
         run: |
           set -euo pipefail
@@ -186,7 +186,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$BUILDER_SHA"
-          python -m pip install click==8.4.1 pydantic==2.14.3
+          python -m pip install click==8.5.1 pydantic==2.14.4
           python -B -m emule_workspace.openbsd_native_inputs --platform "$OPENBSD_ARCH" \
             --signify "$(command -v signify-openbsd)" --output-root "$EMULEBB_WORKSPACE_OUTPUT_ROOT" \
             --destination "$EMULEBB_WORKSPACE_OUTPUT_ROOT/toolchain" --with-build-dependencies

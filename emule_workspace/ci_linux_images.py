@@ -25,7 +25,7 @@ from .ci_linux_tools import tool_inputs
 ROOT = Path(__file__).resolve().parents[1]
 PREPARED = NAMESPACE + "/ubuntu-rust"
 UBUNTU_BUILDER = "docker.io/library/ubuntu:24.04@sha256:fe81560990fae86dc4743202b2cb4d3df98d0bcf949173cecef15ce1127ef852"
-PYTHON_IMAGE = "docker.io/library/python:3.15.2-slim-bookworm@sha256:96599df822d0e1c6bb700014a05c7f3c8cabc6e0f7ff3c4f9f69cee033b4b5d9"
+PYTHON_IMAGE = "docker.io/library/python:3.15.3-slim-bookworm@sha256:703fe652e2a2e47adbeaad9e7513221004a80f013c7c2e01a5ddccf2854c43cc"
 SOURCES = {"rust-gnu": UPSTREAM_RUST["gnu"], "rust-musl": UPSTREAM_RUST["musl"],
            "ubuntu-runtime": UPSTREAM_RUNTIME["gnu"], "alpine-runtime": UPSTREAM_ALPINE,
            "ubuntu-builder-base": UBUNTU_BUILDER, "python-toolchain": PYTHON_IMAGE,
@@ -62,7 +62,7 @@ def context() -> dict:
     if any(not re.fullmatch(r"[1-9][0-9]*", os.environ.get(name, "")) for name in ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT")):
         raise RuntimeError("CI image receipts require actual positive run identities")
     from .python_runtime import python_version
-    if python_version() != "3.15.2":
+    if python_version() != "3.15.3":
         raise RuntimeError("Update the prepared Python image with the workspace interpreter pin")
     return {"repository": "emulebb/emulebb-build", "sourceSha": sha,
             "workflowSha": sha, "workflow": ".github/workflows/ci-linux-images.yml",
@@ -276,7 +276,7 @@ def assemble_platforms(records: list[dict], identity: dict, *, client=execute) -
                 or not DIGEST.fullmatch(record.get("digest", ""))
                 or probe.get("status") != "passed" or probe.get("architecture") != record["architecture"]
                 or type(probe.get("uid")) is not int or probe["uid"] <= 0
-                or probe.get("python") != "3.15.2" or not probe.get("rustc", "").startswith("rustc 1.98.1 ")):
+                or probe.get("python") != "3.15.3" or not probe.get("rustc", "").startswith("rustc 1.98.1 ")):
             raise RuntimeError("Prepared platform receipt differs from this exact producer")
     tag = "run-" + identity["runId"] + "-attempt-" + identity["runAttempt"]
     if tag in client(["regctl", "tag", "ls", PREPARED]).splitlines():

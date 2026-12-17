@@ -102,7 +102,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
-          python-version: '3.15.2'
+          python-version: '3.15.3'
       - name: Install the IBM Z host emulator and image tool
         run: |
           set -euo pipefail
@@ -175,7 +175,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
-          python-version: '3.15.2'
+          python-version: '3.15.3'
       - name: Install and identify the host tools
         run: |
           set -euo pipefail
@@ -310,11 +310,11 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
-          python-version: '3.15.2'
+          python-version: '3.15.3'
       - name: Install the pinned Builder validation dependencies
         env:
           PIP_DISABLE_PIP_VERSION_CHECK: '1'
-        run: python -m pip install PyYAML==6.0.4 click==8.4.1 pydantic==2.14.3
+        run: python -m pip install PyYAML==6.0.5 click==8.5.1 pydantic==2.14.4
       - name: Verify the package and reconstruct the retained guest console
         id: verify
         working-directory: builder

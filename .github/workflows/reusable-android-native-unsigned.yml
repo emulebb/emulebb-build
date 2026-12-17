@@ -72,7 +72,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: '3.15.2'
+          python-version: '3.15.3'
       - name: Read pinned tools and companions from the exact Rust checkout
         id: source
         working-directory: repos/emulebb-rust
@@ -156,7 +156,7 @@ jobs:
           NPM_VERSION: ${{ steps.source.outputs.npm }}
         run: |
           set -euo pipefail
-          python -m pip install click==8.4.1 pydantic==2.14.3
+          python -m pip install click==8.5.1 pydantic==2.14.4
           npm install --global "npm@$NPM_VERSION"
       - name: Fetch the pinned native build tools
         if: matrix.producer == 'native'
@@ -172,7 +172,7 @@ jobs:
           python -B -c 'from emule_workspace.android_toolchain import fetch_tool_inputs; fetch_tool_inputs()'
       - name: Install the F-Droid recipe YAML dependency
         if: inputs.fdroid_recipe == 'true' || inputs.fdroid_recipe == 'debian'
-        run: PYYAML_FORCE_LIBYAML=0 python -m pip install PyYAML==6.0.4
+        run: PYYAML_FORCE_LIBYAML=0 python -m pip install PyYAML==6.0.5
       - name: Install the pinned SDK for direct native assembly
         if: matrix.producer == 'native' && (inputs.fdroid_recipe == 'false' || inputs.fdroid_recipe == 'compare')
         working-directory: repos/emulebb-build

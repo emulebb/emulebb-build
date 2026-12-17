@@ -120,7 +120,7 @@ def test_trusted_context_binds_clean_main_workflow_source(monkeypatch, event):
         "GITHUB_SHA": sha, "GITHUB_WORKFLOW_SHA": sha, "GITHUB_RUN_ID": "42", "GITHUB_RUN_ATTEMPT": "1",
     }.items():
         monkeypatch.setenv(name, value)
-    monkeypatch.setattr(python_runtime, "python_version", lambda: "3.15.2")
+    monkeypatch.setattr(python_runtime, "python_version", lambda: "3.15.3")
     monkeypatch.setattr(images.subprocess, "check_output", lambda command, **_: sha if command[-1] == "HEAD" else "")
     assert images.context()["sourceSha"] == sha
     monkeypatch.setenv("GITHUB_WORKFLOW_SHA", "b" * 40)
@@ -226,7 +226,7 @@ def test_mixed_or_unproven_native_receipt_refuses_index_publication(mutation):
     records = [{**identity, "status": "passed", "architecture": arch, "image": images.PREPARED,
                 "digest": "sha256:" + "b" * 64, "materials": images.material_hashes(), "bases": images.prepared_bases(),
                 "probe": {"status": "passed", "architecture": arch, "uid": 10000,
-                          "python": "3.15.2", "rustc": "rustc 1.98.1 (synthetic)"}}
+                          "python": "3.15.3", "rustc": "rustc 1.98.1 (synthetic)"}}
                for arch in ("amd64", "arm64")]
     if mutation == "source":
         records[0]["sourceSha"] = "c" * 40
@@ -262,7 +262,7 @@ class PreparedRegistry:
                                  "image": images.PREPARED, "digest": native_index,
                                  "materials": images.material_hashes(), "bases": images.prepared_bases(),
                                  "probe": {"status": "passed", "architecture": arch, "uid": 10000,
-                                           "python": "3.15.2", "rustc": "rustc 1.98.1 (synthetic)"}})
+                                           "python": "3.15.3", "rustc": "rustc 1.98.1 (synthetic)"}})
         if extra_cpu:
             descriptors.append({"digest": "sha256:" + "c" * 64,
                                 "platform": {"os": "linux", "architecture": "ppc64le"}})

@@ -85,7 +85,7 @@ def material_repositories(tmp_path):
         repo.mkdir()
         if name == "emulebbRust":
             files[name]["tools/ci-toolchain.json"] = json.dumps({
-                "python": "3.15.2", "node": "26.13.0", "npm": "11.20.0",
+                "python": "3.15.3", "node": "26.15.0", "npm": "12.2.3",
                 "inputs": {tool: shas[material] for material, tool in source.COMPANION_PINS.items()},
             })
         for file, content in files[name].items():
@@ -119,13 +119,13 @@ def source_bundle(tmp_path, material_repositories, monkeypatch):
 
     def output(command, **kwargs):
         if command[0] == "node-fixture":
-            return "v26.13.0\n"
+            return "v26.15.0\n"
         if command[0] == "npm-fixture":
-            return "11.20.0\n"
+            return "12.2.3\n"
         return real_output(command, **kwargs)
 
     monkeypatch.setattr(source, "_run", run)
-    monkeypatch.setattr(source.platform, "python_version", lambda: "3.15.2")
+    monkeypatch.setattr(source.platform, "python_version", lambda: "3.15.3")
     monkeypatch.setattr(source.shutil, "which", lambda name: f"{name}-fixture")
     monkeypatch.setattr(source.subprocess, "check_output", output)
     return source.prepare_bsd_source_bundle(

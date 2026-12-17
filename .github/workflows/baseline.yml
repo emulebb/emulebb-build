@@ -43,7 +43,7 @@ jobs:
           python-version-file: .python-version
       - name: Install portable test dependencies
         # Match uv.lock without installing Windows/VM or documentation extras.
-        run: python -B -m pip install click==8.4.1 pydantic==2.14.3 pytest==9.1.1 PyYAML==6.0.4 jsonschema==4.26.0
+        run: python -B -m pip install click==8.5.1 pydantic==2.14.4 pytest==9.2.0 PyYAML==6.0.5 jsonschema==4.26.0
       - name: Exercise OS guards and real Git fixtures
         run: >-
           python -B -m pytest

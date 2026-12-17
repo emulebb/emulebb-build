@@ -44,7 +44,7 @@ def test_android_diagnostics_agree_on_source_bound_nightly_version(tmp_path, mon
     (tmp_path / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.98.1"\n', encoding="utf-8")
     (tmp_path / "tools").mkdir()
     (tmp_path / "tools/ci-toolchain.json").write_text(json.dumps({
-        "python": python_version(), "node": "26.13.0", "npm": "11.20.0",
+        "python": python_version(), "node": "26.15.0", "npm": "12.2.3",
         "inputs": {"emulebb-miniupnp": "1" * 40, "emulebb-libpcpnatpmp": "2" * 40},
     }), encoding="utf-8")
     monkeypatch.setattr(subprocess, "check_output", lambda args, **_: {
@@ -174,7 +174,7 @@ def recipe(tmp_path, monkeypatch):
     (source / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.98.1"\n', encoding="utf-8")
     pins = {"emulebbRust": "a" * 40, "emulebbBuild": "b" * 40, "emulebbMiniupnp": "c" * 40,
             "emulebbLibpcpnatpmp": "d" * 40}
-    tools = {"python": "3.15.2", "node": "26.13.0", "npm": "11.20.0"}
+    tools = {"python": "3.15.3", "node": "26.15.0", "npm": "12.2.3"}
     settings = {**tools, "inputs": {"emulebb-miniupnp": pins["emulebbMiniupnp"],
                                    "emulebb-libpcpnatpmp": pins["emulebbLibpcpnatpmp"]}}
     (source / "tools/ci-toolchain.json").write_text(json.dumps(settings), encoding="utf-8")

@@ -21,7 +21,7 @@ def installation(tmp_path, monkeypatch):
     builder.mkdir(parents=True)
     output = tmp_path / "output"
     output.mkdir()
-    for name, text in ((".python-version", "3.15.2\n"), ("pyproject.toml", "[project]\nname='fixture'\n"),
+    for name, text in ((".python-version", "3.15.3\n"), ("pyproject.toml", "[project]\nname='fixture'\n"),
                        ("uv.lock", "version=1\n"), ("emule_workspace/release_assets/python/uv.json", "{}\n")):
         path = builder / name
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -220,7 +220,7 @@ def test_bootstrap_does_not_change_system_paths_or_install_global_launchers(inst
     environment.mkdir(parents=True)
     monkeypatch.setattr(runtime.subprocess, "run", lambda command, **kwargs: commands.append((command, kwargs)))
     monkeypatch.setattr(runtime.subprocess, "check_output", lambda *args, **kwargs: json.dumps(
-        {"version": "3.15.2", "implementation": "CPython", "prefix": str(environment)}))
+        {"version": "3.15.3", "implementation": "CPython", "prefix": str(environment)}))
     inherited = dict(runtime.os.environ)
     runtime.bootstrap()
     assert dict(runtime.os.environ) == inherited
@@ -256,7 +256,7 @@ def test_bootstrap_recomputes_the_environment_after_updating_the_lock(installati
 
     monkeypatch.setattr(runtime.subprocess, "run", run)
     monkeypatch.setattr(runtime.subprocess, "check_output", lambda *args, **kwargs: json.dumps(
-        {"version": "3.15.2", "implementation": "CPython", "prefix": str(synchronized[0])}))
+        {"version": "3.15.3", "implementation": "CPython", "prefix": str(synchronized[0])}))
     executable = runtime.bootstrap(update_lock=True)
     after = runtime.environment_root(output)
     assert synchronized == [after] and after != before
@@ -272,10 +272,10 @@ def test_child_python_uses_the_active_interpreter_without_resolving_venv_links(m
 
 def test_hosted_interpreter_mismatch_fails_before_loading_the_cli(monkeypatch):
     monkeypatch.setenv("GITHUB_ACTIONS", "true")
-    monkeypatch.setattr(runtime, "python_version", lambda: "3.15.2")
+    monkeypatch.setattr(runtime, "python_version", lambda: "3.15.3")
     monkeypatch.setattr(runtime.platform, "python_version", lambda: "3.13.12")
     monkeypatch.setattr(runtime.sys, "argv", ["emule_workspace", "--help"])
-    with pytest.raises(RuntimeError, match="GitHub must select workspace Python 3.15.2"):
+    with pytest.raises(RuntimeError, match="GitHub must select workspace Python 3.15.3"):
         runtime.main()
 
 
@@ -326,7 +326,7 @@ def test_hosted_python_pins_match_the_workspace_runtime():
     _assert_hosted_python_pins(Path(__file__).resolve().parents[1])
 
 
-def _python_pin_workflow(builder, inputs, default="3.15.2"):
+def _python_pin_workflow(builder, inputs, default="3.15.3"):
     import yaml
 
     path = builder / ".github/workflows/pin.yml"
@@ -338,7 +338,7 @@ def _python_pin_workflow(builder, inputs, default="3.15.2"):
 
 
 @pytest.mark.parametrize("inputs", [
-    {"python-version": "3.15.2"},
+    {"python-version": "3.15.3"},
     {"python-version-file": ".python-version"},
     {"python-version": "${{ inputs.python_version }}"},
 ])
@@ -350,8 +350,8 @@ def test_hosted_pin_scanner_accepts_only_bound_supported_forms(installation, inp
 
 @pytest.mark.parametrize("inputs", [
     {},
-    {"version": "3.15.2"},
-    {"python-version": "3.15.2", "python-version-file": ".python-version"},
+    {"version": "3.15.3"},
+    {"python-version": "3.15.3", "python-version-file": ".python-version"},
     {"python-version-file": "../.python-version"},
     {"python-version-file": "${{ env.PYTHON_PIN }}"},
     {"python-version": "3.13.12"},

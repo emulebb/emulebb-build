@@ -328,7 +328,7 @@ def package(*, image: str, release_version: str, target_platform: str) -> Path:
     product_tools = json.loads((roots["rust"] / "tools/ci-toolchain.json").read_text(encoding="utf-8"))
     rust_channel = tomllib.loads((roots["rust"] / "rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"]
     if (any(product_tools.get(name) != inputs[name]["version"] for name in ("node", "npm"))
-            or product_tools.get("python") != "3.15.2" or rust_channel != "1.98.1"):
+            or product_tools.get("python") != "3.15.3" or rust_channel != "1.98.1"):
         raise RuntimeError("Prepared frontend pins differ from the selected Rust toolchain")
     producer = verify_attestation(image, sources["build"], timeout=budget(180))
     descriptor, manifest, configuration = native_image_graph(image, architecture, deadline=deadline - 90)
