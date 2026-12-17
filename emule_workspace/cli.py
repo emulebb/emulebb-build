@@ -842,8 +842,8 @@ def _apk_evidence_arguments(values):
         "universal_api28": values["universal_api28"], "channel": values["channel"]}
 
 
-def _apk_evidence_layout():
-    options, layout = _android_ci_layout()
+def _apk_evidence_layout(*, requires_rust: bool = True):
+    options, layout = _android_ci_layout(requires_rust=requires_rust)
     value = os.environ.get("EMULEBB_TESTS_REPO", "")
     harness = Path(value).resolve()
     if not value or not harness.is_dir() or not harness.is_relative_to(layout.emule_workspace_root):
@@ -915,7 +915,7 @@ def qualify_rust_android_apk_local(*, workspace_options: WorkspaceOptions, layou
 def diagnose_rust_android_apk_ci(**values) -> None:
     """Replay admitted original bytes for diagnostics, never release qualification."""
     from .android_apk_qualification import diagnose
-    options, layout = _apk_evidence_layout()
+    options, layout = _apk_evidence_layout(requires_rust=False)
     def probe(**kwargs):
         report = diagnose(kwargs["layout"], producer_run_id=values["producer_run_id"],
             producer_source_sha=values["producer_source_sha"], manifest_sha256=values["apk_manifest_sha256"],
@@ -1316,7 +1316,7 @@ def _assert_debug_apk_replay_provenance(receipt: Path, output: Path, package: di
         raise click.ClickException("Debug APK replay does not match the original package workflow")
 
 
-def _android_ci_layout():
+def _android_ci_layout(*, requires_rust: bool = True):
     """Share the validated minimal hosted checkout boundary for Android owners."""
     from .release import _emulebb_rust_artifact_origin
 
@@ -1324,7 +1324,8 @@ def _android_ci_layout():
         raise click.ClickException("CI Android validation requires GitHub Actions; use validate-rust-android locally")
     workspace, output = resolve_required_workspace_roots()
     paths = {}
-    for name in ("EMULEBB_RUST_REPO", "EMULEBB_TOOLING_REPO", "MINIUPNP_ROOT", "PCPNATPMP_ROOT"):
+    for name in ((("EMULEBB_RUST_REPO",) if requires_rust else ())
+                 + ("EMULEBB_TOOLING_REPO", "MINIUPNP_ROOT", "PCPNATPMP_ROOT")):
         value = os.environ.get(name, "").strip()
         if not value:
             raise click.ClickException(f"CI Android validation requires inherited {name}")
@@ -1333,7 +1334,7 @@ def _android_ci_layout():
             raise click.ClickException(f"{name} must name an existing checkout below the workspace root")
         paths[name] = path
     layout = replace(build_ci_layout(output_root=output), emule_workspace_root=workspace,
-                     emulebb_rust_repo_root=paths["EMULEBB_RUST_REPO"],
+                     emulebb_rust_repo_root=paths.get("EMULEBB_RUST_REPO"),
                      tooling_repo_root=paths["EMULEBB_TOOLING_REPO"])
     options = WorkspaceOptions(workspace_root=workspace, output_root=output, workspace_name="ci")
 

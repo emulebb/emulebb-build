@@ -1032,7 +1032,8 @@ def probe_emulator_guest(layout, *, image: str, wsl_distro: str = "Ubuntu", tls_
         raise RuntimeError("Android guest boot requires the shared harness below the workspace root")
     openapi_contract = None
     if has_apk and not older_basic:
-        rust_root = layout.emulebb_rust_repo_root
+        rust_root = (apk_payload["replayProfile"] if apk_payload is not None and "diagnosticReplay" in apk_payload
+                     else layout.emulebb_rust_repo_root)
         if local_apk_payload is None:
             tooling = layout.tooling_repo_root.resolve()
         contract = tooling / "docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml"
@@ -1326,7 +1327,13 @@ def probe_emulator_guest(layout, *, image: str, wsl_distro: str = "Ubuntu", tls_
             admitted_apk(apk_payload["payload"], manifest_name=apk_payload["manifestName"],
                 manifest_sha256=apk_payload["manifestSha256"], context=apk_payload.get("producerContext", apk_payload["context"]),
                 legacy_metadata=apk_payload.get("legacyPackageMetadata", False))
-            _assert_emulebb_rust_package_provenance(layout, layout.emulebb_rust_repo_root, apk_payload["provenance"])
+            if "diagnosticReplay" in apk_payload:
+                from .android_apk_qualification import _check_replay_checkouts
+                _check_replay_checkouts(layout, apk_payload["context"].source, source["harness"]["commit"])
+                if any(sha256(rust_root / name) != digest for name, digest in apk_payload["replayProfileHashes"].items()):
+                    raise RuntimeError("Diagnostic producer profile data changed during guest replay")
+            else:
+                _assert_emulebb_rust_package_provenance(layout, layout.emulebb_rust_repo_root, apk_payload["provenance"])
         if tls_startup:
             from .release import _assert_emulebb_rust_package_provenance, _sha256
 
