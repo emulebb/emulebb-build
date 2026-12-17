@@ -256,11 +256,22 @@ def test_signed_apk_preflight_checks_the_three_independent_revisions(fault):
             check()
 
 
-def test_download_renderer_exercises_the_pinned_format(monkeypatch):
+def _project_test_downloads(versions, *, legacy=False):
+    data = {}
+    for channel, version in versions.items():
+        stem = f"emulebb-rust-v{version}"
+        names = ["test.zip", f"{stem}-android-universal.apk", f"{stem}-android-arm64-v8a.tar.zst",
+                 f"{stem}-android-x86_64.tar.zst", "SHA256SUMS"]
+        if not legacy or channel == "stable":
+            names.append(f"RELEASE-{version}-CHANGELOG.md")
+        data[channel] = {"names": names, "layout": {"windows-x64": ["test.zip"]}, "nativeBsdPackages": {}}
+    return data
+
+
+def test_download_renderer_exercises_the_pinned_format(monkeypatch, tmp_path):
     files = {
         "emule_workspace/release_candidate.py": b'def candidate_manifest():\n    return {"formatVersion": 4}\n',
         "Cargo.toml": b'[workspace.package]\nversion = "0.1.0-beta.2"\n',
-        "emule_workspace/platform_profiles.py": b'def package_layout(version):\n    return {"windows-x64": ("test.zip",)}\n',
         "tools/release_publish.py": b'''
 def release_download_guidance(data, layout, name):
     if data["formatVersion"] != 5:
@@ -274,39 +285,68 @@ def release_download_guidance(data, layout, name):
         return files[path]
 
     monkeypatch.setattr(local, "_git", git_show)
-    with pytest.raises(RuntimeError, match="pinned validator's format 4"):
-        local._check_download_renderer(Path("rust"), "a" * 40, Path("builder"), "b" * 40)
+    monkeypatch.setattr(local, "_project_download_inventories", lambda *args: _project_test_downloads(args[-1]))
+    with pytest.raises(RuntimeError, match="pinned validator .* format 4"):
+        local._check_download_renderer(Path("rust"), "a" * 40, Path("builder"), "b" * 40, output=tmp_path)
 
 
-def test_download_renderer_checks_numbered_stable_guides(monkeypatch):
+@pytest.mark.parametrize(("legacy", "fault", "error"), [
+    (False, None, None),
+    (False, "package", "omitted the exact package link"),
+    (False, "wrong-release", "omitted the exact package link"),
+    (False, "changelog", "omitted the exact changelog link"),
+    (False, "validator-changelog", "omitted the exact changelog link"),
+    (True, None, None),
+    (True, "checksum", "legacy downloads omitted the checksum"),
+    (True, "stable-guide", "Stable legacy downloads omitted the profile import"),
+])
+def test_download_renderer_checks_exact_public_links_and_previous_renderers(monkeypatch, tmp_path, legacy, fault, error):
     files = {
         "emule_workspace/release_candidate.py": b'def candidate_manifest():\n    return {"formatVersion": 5}\n',
         "Cargo.toml": b'[workspace.package]\nversion = "0.1.0-beta.2"\n',
-        "emule_workspace/platform_profiles.py": b'def package_layout(version):\n    return {"windows-x64": ("test.zip",)}\n',
     }
     rendered = []
 
     def render(data, _layout, _name):
         rendered.append((data["channel"], data["releaseVersion"], data["apkUniversalApi28"]))
-        assets = "\n".join("/" + item["name"] + ")" for item in data["artifacts"])
-        guides = "/GUIDE-PROFILE-IMPORT/)\n/GUIDE-GETTING-STARTED/#shutdown-updates-and-rollback)"
-        return f"{assets}\n/actions/runs/1#artifacts)\n{guides}"
+        version = data["releaseVersion"]
+        base = f"https://github.com/emulebb/emulebb-rust/releases/download/rust-v{version}"
+        lines = ["<!-- emulebb-release-downloads:start -->"] if legacy else []
+        for item in data["artifacts"]:
+            name = item["name"]
+            if name == "SHA256SUMS" and (not legacy or fault == "checksum"):
+                continue
+            if name.endswith("-CHANGELOG.md") and (legacy or fault == "changelog"):
+                continue
+            if name == "test.zip" and fault == "package":
+                continue
+            release = base + "-wrong" if name == "test.zip" and fault == "wrong-release" else base
+            lines.append(f"[{name}]({release}/{name})")
+        if legacy:
+            lines.append("[artifacts](https://github.com/emulebb/emulebb-rust/actions/runs/1#artifacts)")
+            if fault != "stable-guide":
+                lines.append("[import](/GUIDE-PROFILE-IMPORT/)")
+            lines.append("[upgrade](/GUIDE-GETTING-STARTED/#shutdown-updates-and-rollback)")
+        if fault == "validator-changelog":
+            # A renderer cannot make a missing producer asset available by linking to it.
+            lines.append(f"[Full changelog]({base}/RELEASE-{version}-CHANGELOG.md)")
+        return "\n".join(lines)
 
     monkeypatch.setattr(local, "_git", lambda repo, command, path: files[path.split(":", 1)[1]])
+    monkeypatch.setattr(local, "_project_download_inventories", lambda *args: _project_test_downloads(
+        args[-1], legacy=legacy or fault == "validator-changelog",
+    ))
     monkeypatch.setattr(local, "_release_renderer", lambda *args: render)
     pins = (Path("rust"), "a" * 40, Path("builder"), "b" * 40)
-    assert local._check_download_renderer(*pins, stable=True) == 5
-    assert rendered == [
-        ("nightly", "0.1.0-beta.2.nightly.20000101.gaaaaaaaa", True),
-        ("stable", "0.1.0", True),
-    ]
-
-    monkeypatch.setattr(local, "_release_renderer", lambda *args: (
-        lambda *args: render(*args).replace("GUIDE-PROFILE-IMPORT/", "other/")
-    ))
-    assert local._check_download_renderer(*pins) == 5
-    with pytest.raises(RuntimeError, match="Stable downloads omitted the profile import or upgrade and recovery guide"):
-        local._check_download_renderer(*pins, stable=True)
+    if error is None:
+        assert local._check_download_renderer(*pins, output=tmp_path, stable=True) == 5
+        assert rendered == [
+            ("nightly", "0.1.0-beta.2.nightly.20000101.gaaaaaaaa", True),
+            ("stable", "0.1.0", True),
+        ]
+    else:
+        with pytest.raises(RuntimeError, match=error):
+            local._check_download_renderer(*pins, output=tmp_path, stable=True)
 
 
 @pytest.mark.parametrize("error, status", [

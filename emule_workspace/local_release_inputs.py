@@ -94,7 +94,50 @@ def _release_renderer(rust: Path, rust_sha: str) -> Callable[..., str]:
     return namespace["release_download_guidance"]
 
 
-def _check_download_renderer(rust: Path, rust_sha: str, builder: Path, validator_sha: str, *, stable: bool = False) -> int:
+def _project_download_inventories(builder: Path, validator_sha: str, output: Path, versions: dict[str, str]) -> dict:
+    """Project the candidate names from the pinned validator without probing a real package."""
+    script = """
+import json
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path.cwd()))
+from emule_workspace import release_candidate as owner
+
+projected = {}
+for channel, version in json.loads(sys.argv[1]).items():
+    context = owner.CandidateContext(version, channel, {}, {}, apk_sources=owner.ApkSourceContext("b" * 40, "c" * 40))
+    names = owner.public_names(context)
+    bsd = {}
+    if channel == "stable":
+        from emule_workspace import bsd_candidate
+        packages = {}
+        for lane, (_, _, _, suffix) in bsd_candidate.native_bsd_release_lanes(version).items():
+            name = f"{context.stem}-{lane}.{suffix}"
+            packages[lane] = {"asset": {"name": name}}
+            names.add(name)
+        bsd = {"packages": packages, "deferred": bsd_candidate.native_bsd_deferred(version)}
+    projected[channel] = {"names": sorted(names), "layout": owner.package_layout(context), "nativeBsdPackages": bsd}
+print(json.dumps(projected))
+"""
+    scratch = output / "tmp"
+    scratch.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=scratch, prefix="local-release-downloads-") as temporary:
+        validator = Path(temporary) / "validator"
+        _checkout(builder, validator_sha, validator)
+        result = subprocess.run(
+            [sys.executable, "-I", "-B", "-c", script, json.dumps(versions)], cwd=validator,
+            env=git_environment(), capture_output=True, text=True, timeout=30,
+        )
+    if result.returncode:
+        detail = result.stderr.strip().splitlines()
+        raise RuntimeError(f"Pinned validator {validator_sha} could not project downloads: "
+                           f"{detail[-1] if detail else 'no inventory'}")
+    return json.loads(result.stdout)
+
+
+def _check_download_renderer(rust: Path, rust_sha: str, builder: Path, validator_sha: str, *,
+                             output: Path, stable: bool = False) -> int:
     validator_path = "emule_workspace/release_candidate.py"
     tree = ast.parse(_git(builder, "show", f"{validator_sha}:{validator_path}"))
     constants = {
@@ -120,18 +163,23 @@ def _check_download_renderer(rust: Path, rust_sha: str, builder: Path, validator
         # This renderer fixture also works before the operator selects the real Stable version.
         versions["stable"] = cargo_version.split("-", 1)[0]
 
-    layout_scope = {}
-    layout_path = "emule_workspace/platform_profiles.py"
-    exec(compile(_git(builder, "show", f"{validator_sha}:{layout_path}"), layout_path, "exec"), layout_scope)
+    inventory = _project_download_inventories(builder, validator_sha, output, versions)
     renderer = _release_renderer(rust, rust_sha)
     # Use the proposed renderer itself. This is an inventory contract fixture;
     # archive, signature and publication checks still require real artifacts.
     for channel, version in versions.items():
-        layout = layout_scope["package_layout"](version)
+        projected = inventory[channel]
+        layout = projected["layout"]
+        bsd = projected["nativeBsdPackages"]
         stem = f"emulebb-rust-v{version}"
-        names = {name for assets in layout.values() for name in assets}
-        names.update((f"{stem}-android-universal.apk", f"{stem}-android-arm64-v8a.tar.zst",
-                      f"{stem}-android-x86_64.tar.zst", "SHA256SUMS"))
+        packages = {name for assets in layout.values() for name in assets}
+        packages.update((f"{stem}-android-universal.apk", f"{stem}-android-arm64-v8a.tar.zst",
+                         f"{stem}-android-x86_64.tar.zst"))
+        packages.update(row["asset"]["name"] for row in bsd.get("packages", {}).values())
+        changelog = f"RELEASE-{version}-CHANGELOG.md"
+        names = set(projected["names"])
+        if missing := packages - names:
+            raise RuntimeError(f"{channel} pinned validator omitted package assets: {', '.join(sorted(missing))}")
         fixture = {
             "formatVersion": manifest_format,
             "releaseVersion": version,
@@ -140,18 +188,27 @@ def _check_download_renderer(rust: Path, rust_sha: str, builder: Path, validator
             "workflow": {"repository": "emulebb/emulebb-rust", "runId": 1, "runAttempt": 1},
             "channel": channel,
             "apkUniversalApi28": stable,
+            "nativeBsdPackages": bsd,
         }
         try:
             rendered = renderer(fixture, layout, f"{stem}-candidate-manifest.json")
         except (KeyError, RuntimeError, ValueError) as error:
-            raise RuntimeError(f"{channel} downloads rejected the pinned validator's format "
+            raise RuntimeError(f"{channel} downloads rejected pinned validator {validator_sha} format "
                                f"{manifest_format}: {error}") from error
-        if any(f"/{quote(name, safe='')})" not in rendered for name in names) or "/actions/runs/1#artifacts)" not in rendered:
-            raise RuntimeError(f"{channel} downloads omitted a package or the same-run artifact link")
-        if channel == "stable" and (
-                "GUIDE-PROFILE-IMPORT/)" not in rendered
-                or "GUIDE-GETTING-STARTED/#shutdown-updates-and-rollback)" not in rendered):
-            raise RuntimeError("Stable downloads omitted the profile import or upgrade and recovery guide")
+        base = f"https://github.com/emulebb/emulebb-rust/releases/download/rust-v{quote(version, safe='')}"
+        for name in sorted(packages):
+            if f"]({base}/{quote(name, safe='')})" not in rendered:
+                raise RuntimeError(f"{channel} downloads omitted the exact package link for {name}")
+        if rendered.startswith("<!-- emulebb-release-downloads:start -->"):
+            # Previous renderers put verification and guidance in this block.
+            if f"]({base}/SHA256SUMS)" not in rendered or "/actions/runs/1#artifacts)" not in rendered:
+                raise RuntimeError(f"{channel} legacy downloads omitted the checksum or same-run artifact link")
+            if channel == "stable" and (
+                    "GUIDE-PROFILE-IMPORT/)" not in rendered
+                    or "GUIDE-GETTING-STARTED/#shutdown-updates-and-rollback)" not in rendered):
+                raise RuntimeError("Stable legacy downloads omitted the profile import or upgrade and recovery guide")
+        elif changelog not in names or f"]({base}/{quote(changelog, safe='')})" not in rendered:
+            raise RuntimeError(f"{channel} downloads omitted the exact changelog link for {changelog}")
     return manifest_format
 
 
@@ -276,8 +333,9 @@ def _check_inputs(workspace: Path, output: Path, rust_sha: str, *, local_image: 
 
     manifest_format = None
     try:
-        manifest_format = _check_download_renderer(rust, rust_sha, builder, validator_sha, stable=stable_rehearsal)
-    except RuntimeError as error:
+        manifest_format = _check_download_renderer(rust, rust_sha, builder, validator_sha,
+                                                   output=output, stable=stable_rehearsal)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
         failures.append(str(error))
     if failures:
         raise RuntimeError("\n".join(failures))
