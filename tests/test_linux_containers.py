@@ -1571,6 +1571,10 @@ def test_library_campaign_requires_full_workload_budget_cleanup_and_frozen_sourc
 @pytest.mark.parametrize(("profile", "status", "qualified"), [
     ("regression-256", "passed", True), ("regression-256", "advisoryFailed", False),
     ("advisory-128", "passed", False), ("advisory-128", "advisoryFailed", False),
+    ("advisory-128", "controllerOom", False), ("regression-256", "controllerOom", False),
+    ("advisory-128", "controllerOomWrongSource", False), ("advisory-128", "controllerOomNoAdmission", False),
+    ("advisory-128", "controllerOomUnconfirmed", False), ("advisory-128", "controllerOomCleanupFailed", False),
+    ("advisory-128", "controllerOomFinalExists", False),
 ])
 def test_small_library_profile_distinguishes_gate_and_advisory(
     library_container_inputs, monkeypatch, profile, status, qualified,
@@ -1579,6 +1583,7 @@ def test_small_library_profile_distinguishes_gate_and_advisory(
     memory, files, unfinished, seconds = linux_containers.LOW_LIBRARY_PROFILES[profile]
     memory_bytes = memory * 1024 ** 2
     gate = profile == "regression-256"
+    dead_controller = status.startswith("controllerOom")
     monkeypatch.setattr(linux_containers, "_inspect_library_volume", lambda *args: None)
     monkeypatch.setattr(linux_containers, "_library_runtime", lambda *args: ("runtime", "sha256:image"))
     monkeypatch.setattr(linux_containers, "_runtime_source_snapshot", lambda *a, **k: layout.tests_repo_root)
@@ -1604,13 +1609,33 @@ def test_small_library_profile_distinguishes_gate_and_advisory(
             assert arguments[arguments.index(option) + 1] == value
         root = arguments[arguments.index("--report-root") + 1]
         receipt = layout.output_root / root.removeprefix("/output/") / "container-result.json"
+        capacity = {"libraryFiles": files, "retainedJobs": files, "incompleteJobs": unfinished,
+                    "memoryBytes": memory_bytes, "observationSeconds": seconds}
+        if dead_controller:
+            kwargs["observe"](f"{profile}: startup\n")
+            kwargs["ownership"].update(
+                absent=status != "controllerOomCleanupFailed",
+                state={"Status": "exited", "Running": False, "Dead": False, "ExitCode": 137,
+                       "OOMKilled": status != "controllerOomUnconfirmed"},
+            )
+            if status != "controllerOomNoAdmission":
+                receipt.with_name("container-admission.json").write_text(json.dumps({
+                    "schema": "emulebb.rust-low-resource-admission.v1", "profile": profile,
+                    "capacityTarget": capacity, "archiveSha256": digest,
+                    "sourceSha": "b" * 40 if status == "controllerOomWrongSource" else "a" * 40,
+                    "kernelBudget": {"scope": "campaign-process-tree", "scopeIdentity": [1, 2],
+                                     "memoryMaxBytes": memory_bytes, "swapMaxBytes": 0,
+                                     "cpuPeriodMicros": 100000, "cpuQuotaMicros": 100000},
+                }))
+            if status == "controllerOomFinalExists":
+                receipt.write_text(json.dumps({"status": "failed", "firstBlocker": "archive"}))
+            raise RuntimeError("container failure") from subprocess.CalledProcessError(137, "fake docker")
         passed = status == "passed"
         receipt.write_text(json.dumps({
             "profile": profile, "gate": gate, "status": status, "sourceSha": "a" * 40,
             "archiveSha256": digest, "firstBlocker": None if passed else "startup",
             "qualificationScope": {"containerLimitsEnforced": True}, "acceptance": {"ok": passed},
-            "capacityTarget": {"libraryFiles": files, "retainedJobs": files, "incompleteJobs": unfinished,
-                               "memoryBytes": memory_bytes, "observationSeconds": seconds},
+            "capacityTarget": capacity,
             "observationSeconds": seconds, "rest": {"getCount": 12}, "kernelResourceBudget": {"ok": True},
             "transfer": {"delivery": {"verifiedSha256": "b" * 64}, "partialAfterRestart": {"verifiedBytes": 1},
                          "watcherDuringPayload": {"watcherRemovalVerified": True},
@@ -1625,15 +1650,29 @@ def test_small_library_profile_distinguishes_gate_and_advisory(
         }))
 
     monkeypatch.setattr(linux_containers, "run_owned_container", owned)
-    if gate and status != "passed":
-        with pytest.raises(RuntimeError, match="acceptance was not proved"):
+    recovered_oom = profile == "advisory-128" and status == "controllerOom"
+    if (gate and status != "passed") or (dead_controller and not recovered_oom):
+        with pytest.raises(RuntimeError, match="container failure" if dead_controller else "acceptance was not proved"):
             linux_containers.run_library_resource_campaign(layout, archive=archive, resource_profile=profile)
         receipt = next((layout.output_root / "reports/linux-containers/library").glob("*/report.json"))
     else:
         receipt = linux_containers.run_library_resource_campaign(layout, archive=archive, resource_profile=profile)
     report = json.loads(receipt.read_text())
     assert report["workloadQualified"] is qualified
-    assert report["campaign"]["firstBlocker"] == (None if status == "passed" else "startup")
+    if recovered_oom:
+        evidence = report["campaign"]
+        assert report["status"] == "advisoryFailed" and report["container"]["state"]["OOMKilled"] is True
+        assert evidence["firstBlocker"] == "startup" and evidence["failureKind"] == "controller-cgroup-oom"
+        assert evidence["kernelResourceBudget"]["after"] is None
+        assert evidence["qualificationScope"]["containerLimitsEnforced"] is False
+    elif dead_controller:
+        assert report["status"] == "failed"
+        if status == "controllerOomFinalExists":
+            assert report["campaign"]["firstBlocker"] == "archive"
+        else:
+            assert report["campaignReceipt"] == "unavailable"
+    else:
+        assert report["campaign"]["firstBlocker"] == (None if status == "passed" else "startup")
 
 
 @pytest.mark.parametrize("fault", ["none", "cleanup", "claims-qualification", "attached"])

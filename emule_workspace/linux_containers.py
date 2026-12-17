@@ -1034,6 +1034,54 @@ def _library_runtime(docker, reports: Path, *, heap_profile: bool = False):
     return runtime, identity
 
 
+def _library_controller_oom(
+    reports: Path, report: dict, error: RuntimeError,
+) -> dict | None:
+    """Recover only an admitted advisory lane with Engine-confirmed controller OOM."""
+    ownership = report["container"]
+    state = ownership.get("state", {})
+    failure = error.__cause__
+    final = reports / "container-result.json"
+    if (report.get("profile") != "advisory-128" or final.exists() or final.is_symlink()
+            or not isinstance(failure, subprocess.CalledProcessError) or failure.returncode != 137
+            or ownership.get("absent") is not True or state.get("ExitCode") != 137
+            or state.get("Status") != "exited" or state.get("Running") is not False
+            or state.get("Dead") is not False or state.get("OOMKilled") is not True):
+        return None
+    path = reports / "container-admission.json"
+    if path.is_symlink() or not path.is_file():
+        return None
+    try:
+        admitted = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(admitted, dict):
+        return None
+    budget = admitted.get("kernelBudget")
+    capacity = report["capacityTarget"]
+    source_sha, archive_sha = report["sourceRevisions"]["rust"], report["archiveSha256"]
+    if (admitted.get("schema") != "emulebb.rust-low-resource-admission.v1"
+            or admitted.get("profile") != "advisory-128" or admitted.get("capacityTarget") != capacity
+            or admitted.get("sourceSha") != source_sha or admitted.get("archiveSha256") != archive_sha
+            or not isinstance(budget, dict) or budget.get("scope") != "campaign-process-tree"
+            or budget.get("memoryMaxBytes") != capacity["memoryBytes"] or budget.get("swapMaxBytes") != 0):
+        return None
+    period = budget.get("cpuPeriodMicros")
+    scope = budget.get("scopeIdentity")
+    if (type(period) is not int or period <= 0 or budget.get("cpuQuotaMicros") != period
+            or not isinstance(scope, list) or len(scope) != 2 or any(type(value) is not int for value in scope)):
+        return None
+    return {
+        "schema": "emulebb.rust-container-campaign.v1", "status": "advisoryFailed", "gate": False,
+        "profile": "advisory-128", "capacityTarget": capacity, "sourceSha": source_sha, "archiveSha256": archive_sha,
+        "firstBlocker": report.get("lastObservedPhase", "after-admission"), "failureKind": "controller-cgroup-oom",
+        "qualificationScope": {"containerLimitsEnforced": False, "containerLimitsObservedAtAdmission": True},
+        "kernelResourceBudget": {"before": budget, "after": None, "ok": False,
+                                 "afterUnavailableReason": "controller-cgroup-oom"},
+        "acceptance": {"ok": False},
+    }
+
+
 def run_library_resource_campaign(layout, *, archive: Path, library_files: int = 100_000,
                                   wsl_distro: str = "Ubuntu", persistence_policy: str | None = None,
                                   larger_host: bool = False, hosted: bool = False,
@@ -1158,20 +1206,32 @@ def run_library_resource_campaign(layout, *, archive: Path, library_files: int =
                 command.append("--hosted-disk-preflight")
             # The Actions job governs the hosted persistence campaign's lifetime.
             def observe_low_resource(line: str) -> None:
-                if line.startswith(f"{resource_profile}:"):
+                prefix = f"{resource_profile}: "
+                if line.startswith(prefix):
                     print(line.rstrip(), flush=True)
+                    phase = line.removeprefix(prefix).strip()
+                    if re.fullmatch(r"[a-z]+(?:-[a-z]+)*", phase):
+                        report["lastObservedPhase"] = phase
 
-            run_owned_container(
-                docker, command, reports / "campaign.log",
-                timeout=None if hosted or resource_profile else 4 * 60 * 60, ownership=report["container"],
-                inspect_state=persistence_policy is not None or resource_profile is not None,
-                observe=_report_persistence_progress if hosted else observe_low_resource if resource_profile else None,
-            )
-            result = json.loads((reports / "container-result.json").read_text(encoding="utf-8"))
+            controller_oom = False
+            try:
+                run_owned_container(
+                    docker, command, reports / "campaign.log",
+                    timeout=None if hosted or resource_profile else 4 * 60 * 60, ownership=report["container"],
+                    inspect_state=persistence_policy is not None or resource_profile is not None,
+                    observe=_report_persistence_progress if hosted else observe_low_resource if resource_profile else None,
+                )
+            except RuntimeError as error:
+                result = _library_controller_oom(reports, report, error)
+                if result is None:
+                    raise
+                controller_oom = True
+            else:
+                result = json.loads((reports / "container-result.json").read_text(encoding="utf-8"))
             report["campaign"] = result
             if hosted and result.get("hostedDiskPreflight", {}).get("admitted") is not True:
                 raise RuntimeError("Hosted campaign did not prove disk admission")
-            if resource_profile is not None:
+            if resource_profile is not None and not controller_oom:
                 if (result.get("profile") != resource_profile or result.get("gate") != report["gate"]
                         or result.get("capacityTarget") != capacity or result.get("sourceSha") != revisions["rust"]
                         or result.get("archiveSha256") != archive_sha or report["container"].get("absent") is not True
@@ -1203,7 +1263,7 @@ def run_library_resource_campaign(layout, *, archive: Path, library_files: int =
                 elif (resource_profile != "advisory-128" or result.get("status") != "advisoryFailed"
                       or not result.get("firstBlocker")):
                     raise RuntimeError("Small library campaign acceptance was not proved")
-            else:
+            elif resource_profile is None:
                 _verify_full_library_campaign(
                     output, reports, report_root, result, report, capacity, library_files,
                     revisions, archive_sha, persistence_policy,
