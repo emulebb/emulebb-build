@@ -1141,6 +1141,11 @@ AMULE_MSYS2_PACKAGE_SNAPSHOT = (
 )
 
 AMULE_BUILD_TARGET = "x86_64-pc-windows-gnu"
+AMULE_EXPERIMENTAL_CMAKE_FLAGS = (
+    "-DENABLE_ALL_EXPERIMENTAL=ON",
+    "-DBUILD_FILEVIEW=ON",
+    "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
+)
 
 
 def fetch_current_amule_revision(repo: Path) -> str:
@@ -1209,7 +1214,8 @@ def build_amule_client(session: BuildSession, *, clean: bool) -> None:
             )
         if completed.returncode != 0:
             raise RuntimeError(f"aMule Windows build failed with exit code {completed.returncode}. See {log_path}")
-        stage_amule_runtime(session.layout, source_root=source_root, revision=revision)
+        build_flags = verify_amule_experimental_build(source_root)
+        stage_amule_runtime(session.layout, source_root=source_root, revision=revision, build_flags=build_flags)
         session.add_step(
             name="CLIENT aMule",
             succeeded=True,
@@ -1272,6 +1278,7 @@ def build_amule_msys2_command(repo_root: Path) -> str:
 
     package_snapshot = " ".join(shlex.quote(package) for package in AMULE_MSYS2_PACKAGE_SNAPSHOT)
     repo = shlex.quote(windows_path_to_msys(repo_root))
+    cmake_flags = " ".join(shlex.quote(flag) for flag in AMULE_EXPERIMENTAL_CMAKE_FLAGS)
     return (
         "set -euo pipefail; "
         "echo '==> MSYS2 probe'; "
@@ -1284,6 +1291,10 @@ def build_amule_msys2_command(repo_root: Path) -> str:
         # WHY: the upstream recipe kills every aMule process before installing
         # over an existing portable tree. This worktree has a fresh install root.
         "taskkill() { return 0; }; export -f taskkill; "
+        # WHY: the upstream packaging script has no configure-argument hook.
+        # Its configure call starts with -B; build and install use separate commands.
+        f'cmake() {{ if [[ "${{1:-}}" == -B ]]; then command cmake "$@" {cmake_flags}; '
+        'else command cmake "$@"; fi; }; export -f cmake; '
         "./packaging/windows/build.sh"
     )
 
@@ -1379,7 +1390,32 @@ def _verify_amule_build_source(source_root: Path, revision: str) -> None:
         raise RuntimeError("Tracked aMule source differs from the selected upstream revision.")
 
 
-def stage_amule_runtime(layout: WorkspaceLayout, *, source_root: Path, revision: str) -> None:
+def verify_amule_experimental_build(source_root: Path) -> dict[str, str]:
+    """Check that the upstream build used the requested options and compiled its experiments."""
+    build_root = source_root / "build-windows-x64"
+    options = (build_root / "CMakeCache.txt").read_text(encoding="utf-8")
+    required = ("ENABLE_ALL_EXPERIMENTAL", "BUILD_FILEVIEW", "ENABLE_UTP", "ENABLE_QUIC",
+                "ENABLE_NAT_TRAVERSAL", "ENABLE_IPV6")
+    verified = {}
+    for flag in required:
+        enabled = re.search(rf"^{flag}:BOOL=(ON|YES)$", options, re.MULTILINE)
+        if not enabled:
+            raise RuntimeError(f"aMule did not enable the requested CMake option {flag}.")
+        verified[flag] = enabled.group(1)
+    source_options = (source_root / "cmake/options.cmake").read_text(encoding="utf-8")
+    declared = re.search(r"(?m)^set\s*\(\s*AMULE_EXPERIMENTAL_OPTIONS\s+([^)]*)\)", source_options)
+    if not declared or not (experiments := declared.group(1).split()):
+        raise RuntimeError("Cannot identify the aMule upstream experimental option list.")
+    commands = (build_root / "compile_commands.json").read_text(encoding="utf-8")
+    for flag in experiments:
+        if re.fullmatch(r"[A-Z0-9_]+", flag) is None or re.search(rf"-D{flag}(?=[\s=])", commands) is None:
+            raise RuntimeError(f"aMule experimental definition {flag} is missing from the compiled targets.")
+        verified[flag] = "ON"
+    return verified
+
+
+def stage_amule_runtime(layout: WorkspaceLayout, *, source_root: Path, revision: str,
+                        build_flags: dict[str, str] | None = None) -> None:
     """Stages the portable runtime and stamps the executable digests after copying."""
 
     _verify_amule_build_source(source_root, revision)
@@ -1395,13 +1431,16 @@ def stage_amule_runtime(layout: WorkspaceLayout, *, source_root: Path, revision:
             continue
         with executable.open("rb") as stream:
             binaries[name] = hashlib.file_digest(stream, "sha256").hexdigest()
-    write_json(bin_root / "amule-build.json", {
+    receipt = {
         "schema": "emulebb.amule-build/1",
         "source_url": AMULE_UPSTREAM_URL,
         "revision": revision,
         "target": AMULE_BUILD_TARGET,
         "binaries": binaries,
-    })
+    }
+    if build_flags is not None:
+        receipt["cmake_options"] = build_flags
+    write_json(bin_root / "amule-build.json", receipt)
 
 
 def find_amule_portable_root(layout: WorkspaceLayout, *, source_root: Path) -> Path:

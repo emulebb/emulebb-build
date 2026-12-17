@@ -61,7 +61,30 @@ def test_build_amule_msys2_command_enters_repo_and_runs_windows_recipe(tmp_path:
     assert "pacman -Q" in command
     assert "mingw-w64-clang-x86_64-wxwidgets3.3-msw" in command
     assert "./packaging/windows/build.sh" in command
+    assert "-DENABLE_ALL_EXPERIMENTAL=ON" in command
+    assert "-DBUILD_FILEVIEW=ON" in command
     assert build.windows_path_to_msys(repo) in command
+
+
+def test_verify_amule_experimental_build_requires_effective_compile_definitions(tmp_path: Path) -> None:
+    build_root = tmp_path / "build-windows-x64"
+    build_root.mkdir()
+    (tmp_path / "cmake").mkdir()
+    (tmp_path / "cmake/options.cmake").write_text(
+        "set (AMULE_EXPERIMENTAL_OPTIONS\n ENABLE_KAD_NODE_PROTECTION\n)\n", encoding="utf-8",
+    )
+    (build_root / "CMakeCache.txt").write_text(
+        "\n".join(f"{flag}:BOOL=ON" for flag in (
+            "ENABLE_ALL_EXPERIMENTAL", "BUILD_FILEVIEW", "ENABLE_UTP", "ENABLE_QUIC",
+            "ENABLE_NAT_TRAVERSAL", "ENABLE_IPV6",
+        )), encoding="utf-8",
+    )
+    commands = build_root / "compile_commands.json"
+    commands.write_text('[{"command":"clang++ -c test.cpp"}]\n', encoding="utf-8")
+    with pytest.raises(RuntimeError, match="ENABLE_KAD_NODE_PROTECTION is missing"):
+        build.verify_amule_experimental_build(tmp_path)
+    commands.write_text('[{"command":"clang++ -DENABLE_KAD_NODE_PROTECTION -c test.cpp"}]\n', encoding="utf-8")
+    assert build.verify_amule_experimental_build(tmp_path)["ENABLE_KAD_NODE_PROTECTION"] == "ON"
 
 
 @pytest.mark.parametrize("matches", [True, False])
