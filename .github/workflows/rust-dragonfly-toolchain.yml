@@ -220,7 +220,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: dragonfly-x64-native-toolchain-${{ github.run_attempt }}
+          name: dragonfly-x64-native-toolchain${{ inputs.schema147_baseline && '-baseline' || '' }}-${{ github.run_attempt }}
           path: |
             ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/native/validation.json
             ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/native/failure.json
@@ -248,7 +248,7 @@ jobs:
         if: inputs.source_sha != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: dragonfly-x64-native-package-${{ github.run_attempt }}
+          name: dragonfly-x64-native-package${{ inputs.schema147_baseline && '-baseline' || '' }}-${{ github.run_attempt }}
           path: |
             ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/native/emulebb-rust-v*-dragonfly-x64.pkg
             ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/native/emulebb-rust-v*-dragonfly-x64.pkg.manifest.json

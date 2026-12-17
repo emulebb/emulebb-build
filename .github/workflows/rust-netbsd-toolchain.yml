@@ -362,7 +362,7 @@ jobs:
         if: ${{ !cancelled() && steps.native-guest.outputs.kvm_no_serial == 'true' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: netbsd-${{ inputs.architecture }}-kvm-no-serial-${{ github.run_attempt }}
+          name: netbsd-${{ inputs.architecture }}-kvm-no-serial${{ inputs.schema147_baseline && '-baseline' || '' }}-${{ github.run_attempt }}
           path: ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/native-kvm/failure.json
           if-no-files-found: error
           retention-days: 7
@@ -385,7 +385,7 @@ jobs:
       - if: ${{ !inputs.scratch_only && !inputs.scratch_toolchain }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: netbsd-${{ inputs.architecture }}-native-toolchain-${{ github.run_attempt }}
+          name: netbsd-${{ inputs.architecture }}-native-toolchain${{ inputs.schema147_baseline && '-baseline' || '' }}-${{ github.run_attempt }}
           path: ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/native/validation.json
           if-no-files-found: error
           retention-days: 7
@@ -411,7 +411,7 @@ jobs:
         if: inputs.source_sha != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: netbsd-${{ inputs.architecture }}-native-package-${{ github.run_attempt }}
+          name: netbsd-${{ inputs.architecture }}-native-package${{ inputs.schema147_baseline && '-baseline' || '' }}-${{ github.run_attempt }}
           path: |
             ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/native/emulebb-rust-v*-netbsd-${{ inputs.architecture }}.tgz
             ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/native/emulebb-rust-v*-netbsd-${{ inputs.architecture }}.tgz.manifest.json
@@ -427,7 +427,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: netbsd-${{ inputs.architecture }}-failure-${{ github.run_attempt }}
+          name: netbsd-${{ inputs.architecture }}-failure${{ inputs.schema147_baseline && '-baseline' || '' }}-${{ github.run_attempt }}
           path: ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/native/failure.json
           if-no-files-found: ignore
           retention-days: 7

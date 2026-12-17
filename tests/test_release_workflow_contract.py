@@ -42,6 +42,62 @@ def test_native_bsd_workflow_limits_openbsd_arm64_deferral_to_010():
     assert set(lanes) - set(native_bsd_release_lanes("0.1.0")) == {"openbsd-arm64"}
 
 
+@pytest.mark.parametrize(("platform", "workflow", "job", "artifacts"), [
+    ("openbsd", "rust-openbsd-install.yml", "install",
+     {"installed-guest", "native-toolchain", "guest-failure", "native-package"}),
+    ("netbsd", "rust-netbsd-toolchain.yml", "native",
+     {"kvm-no-serial", "native-toolchain", "native-package", "failure"}),
+    ("dragonfly", "rust-dragonfly-toolchain.yml", "native", {"native-toolchain", "native-package"}),
+])
+def test_native_bsd_baseline_artifacts_preserve_both_numeric_ids(platform, workflow, job, artifacts):
+    root = Path(__file__).resolve().parents[1] / ".github/workflows"
+    calls = yaml.safe_load((root / "rust-bsd-stable-candidates.yml").read_bytes())["jobs"]
+    worker = yaml.safe_load((root / workflow).read_bytes())
+    lane = f"{platform}-x64"
+    baseline = calls[f"{lane}-baseline"]
+    selected = calls[lane]
+    assert baseline["uses"] == selected["uses"] == f"./.github/workflows/{workflow}"
+    assert baseline["with"]["schema147_baseline"] is True
+    assert "schema147_baseline" not in selected["with"]
+    assert selected["with"]["baseline_artifact_id"] == (
+        "${{ needs." + lane + "-baseline.outputs.package_artifact_id }}")
+    assert worker[True]["workflow_call"]["outputs"]["package_artifact_id"]["value"] == (
+        "${{ jobs." + job + ".outputs.package_artifact_id }}")
+    assert worker["jobs"][job]["outputs"]["package_artifact_id"] == "${{ steps.native-artifact.outputs.artifact-id }}"
+
+    role = "${{ inputs.schema147_baseline && '-baseline' || '' }}"
+    attempt = "${{ github.run_attempt }}"
+    names = set()
+    for step in worker["jobs"][job]["steps"]:
+        if not step.get("uses", "").startswith("actions/upload-artifact@"):
+            continue
+        name = step["with"]["name"].replace("${{ inputs.architecture }}", "x64")
+        if name.startswith("netbsd-arm64-build-scratch"):
+            assert role not in name
+            continue
+        names.add(name)
+    assert names == {f"{lane}-{artifact}{role}-{attempt}" for artifact in artifacts}
+
+    def latest_ids(entries):
+        # download-artifact's ID path lists latest: true before matching IDs.
+        # The toolkit deduplicates by name after sorting descending numeric ID.
+        latest = {}
+        for identifier, name in sorted(entries, reverse=True):
+            latest.setdefault(name, identifier)
+        return set(latest.values())
+
+    selected_id, baseline_id = 17055224593, 17055278997
+    common = next(name for name in names if "-native-package" in name).replace(attempt, "1")
+    selected_name = common.replace(role, "")
+    baseline_name = common.replace(role, "-baseline")
+    legacy = [(selected_id, selected_name), (baseline_id, selected_name)]
+    repaired = [(selected_id, selected_name), (baseline_id, baseline_name)]
+    for entries in (legacy, list(reversed(legacy))):
+        assert latest_ids(entries) == {baseline_id}
+    for entries in (repaired, list(reversed(repaired))):
+        assert latest_ids(entries) == {selected_id, baseline_id}
+
+
 def test_openbsd_compiler_preparation_checks_the_pinned_builder_checkout():
     workflow = Path(__file__).resolve().parents[1] / ".github/workflows/rust-openbsd-install.yml"
     steps = yaml.safe_load(workflow.read_bytes())["jobs"]["install"]["steps"]
@@ -202,7 +258,7 @@ def test_netbsd_scratch_toolchain_diagnostic_admits_only_tcg_native_toolchain_pr
     assert proof["if"] == "${{ inputs.scratch_toolchain }}"
     assert proof["with"]["name"] == "netbsd-arm64-build-scratch-toolchain-${{ github.run_attempt }}"
     assert proof["with"]["path"].endswith("/native/validation.json")
-    ordinary = next(step for step in steps if "-native-toolchain-" in step.get("with", {}).get("name", ""))
+    ordinary = next(step for step in steps if "-native-toolchain" in step.get("with", {}).get("name", ""))
     assert ordinary["if"] == "${{ !inputs.scratch_only && !inputs.scratch_toolchain }}"
 
 

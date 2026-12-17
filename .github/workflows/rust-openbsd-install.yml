@@ -273,7 +273,7 @@ jobs:
         if: ${{ !cancelled() && steps.guest.outputs.installed == 'true' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: openbsd-${{ inputs.architecture }}-installed-guest-${{ github.run_attempt }}
+          name: openbsd-${{ inputs.architecture }}-installed-guest${{ inputs.schema147_baseline && '-baseline' || '' }}-${{ github.run_attempt }}
           path: |
             ${{ env.EMULEBB_MECHANICAL_VOLUME_ROOT }}/bsd-installed/openbsd-80-${{ inputs.architecture }}.qcow2
             ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/media-admission.json
@@ -285,7 +285,7 @@ jobs:
       - name: Retain native compiler and first-boot evidence
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: openbsd-${{ inputs.architecture }}-native-toolchain-${{ github.run_attempt }}
+          name: openbsd-${{ inputs.architecture }}-native-toolchain${{ inputs.schema147_baseline && '-baseline' || '' }}-${{ github.run_attempt }}
           path: |
             ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/first-boot/validation.json
             ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/toolchain-media.json
@@ -296,7 +296,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: openbsd-${{ inputs.architecture }}-guest-failure-${{ github.run_attempt }}
+          name: openbsd-${{ inputs.architecture }}-guest-failure${{ inputs.schema147_baseline && '-baseline' || '' }}-${{ github.run_attempt }}
           path: ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/*/failure.json
           if-no-files-found: ignore
           retention-days: 7
@@ -322,7 +322,7 @@ jobs:
         if: inputs.source_sha != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: openbsd-${{ inputs.architecture }}-native-package-${{ github.run_attempt }}
+          name: openbsd-${{ inputs.architecture }}-native-package${{ inputs.schema147_baseline && '-baseline' || '' }}-${{ github.run_attempt }}
           path: |
             ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/first-boot/emulebb-rust-v*-openbsd-${{ inputs.architecture }}.tgz
             ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/first-boot/emulebb-rust-v*-openbsd-${{ inputs.architecture }}.tgz.manifest.json
