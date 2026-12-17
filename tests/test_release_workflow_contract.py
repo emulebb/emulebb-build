@@ -2,6 +2,8 @@ from copy import deepcopy
 from pathlib import Path
 import re
 import shlex
+import subprocess
+import sys
 
 import pytest
 import yaml
@@ -9,6 +11,7 @@ import yaml
 from emule_workspace.release_candidate import _DISTRIBUTION_HARNESS
 from emule_workspace.bsd_candidate import native_bsd_release_lanes
 from emule_workspace.qnap_native import QDK_REVISION
+from emule_workspace.rust_release_version import matches_rust_nightly
 from emule_workspace.release_workflow_contract import (
     APK_PREFLIGHT_ARGUMENTS, APK_PREFLIGHT_CHECKOUTS, CHECKOUTS, RELEASE_PREFLIGHT_CHECKOUTS, RELEASE_PREFLIGHT_COMMAND,
     RELEASE_BASE_INPUTS, RELEASE_READBACK_JOB, REQUIRED_DEPENDENCIES,
@@ -152,10 +155,15 @@ def test_bsd_source_admission_is_a_read_only_dependency_for_source_diagnostics()
     assert "uses" not in step
     assert step["env"]["SOURCE_SHA"] == "${{ inputs.freebsd_arm64_source_sha }}"
     run = step["run"]
-    assert run.count("gh api --method GET") == 2
+    assert run.count("gh api --method GET") == 3
     assert '"$repository/git/ref/heads/$branch"' in run
     assert '"$repository/compare/$SOURCE_SHA...$tip?per_page=1"' in run
     assert ".behind_by == 0" in run and ".merge_base_commit.sha == $source" in run
+    assert run.index(".merge_base_commit.sha == $source") < run.index(
+        'if [[ "$OPENBSD_DIAGNOSTIC" == true ]]'
+    ) < run.index('"$repository/contents/Cargo.toml?ref=$SOURCE_SHA"')
+    assert step["env"]["OPENBSD_DIAGNOSTIC"] == "${{ inputs.openbsd_harness_sha != '' }}"
+    assert step["env"]["RELEASE_VERSION"] == "${{ inputs.release_version }}"
     assert {name for name, job in jobs.items() if job.get("needs") == "bsd-source-admission"} == {
         "openbsd-install", "netbsd-toolchain",
     }
@@ -166,6 +174,29 @@ def test_bsd_source_admission_is_a_read_only_dependency_for_source_diagnostics()
         assert "inputs.freebsd_arm64_source_sha == '' || needs.bsd-source-admission.result == 'success'" in condition
     assert "inputs.freebsd_diagnostic_architecture == 'netbsd-arm64-scratch' ||" in jobs["netbsd-toolchain"]["if"]
     assert "inputs.freebsd_diagnostic_architecture == 'netbsd-arm64-scratch-toolchain' ||" in jobs["netbsd-toolchain"]["if"]
+
+
+@pytest.mark.parametrize(("cargo_version", "version", "accepted"), [
+    ("0.1.0", "0.1.0-nightly.20261217.g12345678", True),
+    ("0.1.0-beta.2", "0.1.0-beta.2.nightly.20261217.g12345678", True),
+    ("0.1.0", "0.1.0-beta.2.nightly.20261217.g12345678", False),
+    ("0.1.0-beta.2", "0.1.0-nightly.20261217.g12345678", False),
+    ("0.1.0", "0.1.0.nightly.20261217.g12345678", False),
+    ("0.1.0", "0.1.0-nightly.20261217.g12345679", False),
+    ("0.1.0", "0.1.0-nightly.202612.g12345678", False),
+    ("0.1.0", "0.1.0", False),
+])
+def test_openbsd_diagnostic_preflight_checks_the_exact_cargo_nightly_identity(
+    tmp_path, cargo_version, version, accepted,
+):
+    workflow = Path(__file__).resolve().parents[1] / ".github/workflows/rust-distribution-candidates.yml"
+    run = yaml.safe_load(workflow.read_bytes())["jobs"]["bsd-source-admission"]["steps"][0]["run"]
+    script = run.split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+    cargo = tmp_path / "Cargo.toml"
+    cargo.write_text(f'[workspace.package]\nversion = "{cargo_version}"\n', encoding="utf-8")
+    source = "12345678" + "0" * 32
+    result = subprocess.run([sys.executable, "-c", script, str(cargo), source, version], capture_output=True)
+    assert (result.returncode == 0) == accepted == matches_rust_nightly(version, base=cargo_version, source=source)
 
 
 def test_netbsd_release_sized_scratch_probe_is_only_available_on_nondefault_diagnostics():

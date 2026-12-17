@@ -121,8 +121,6 @@ jobs:
           fi
           if [[ "$RELEASE_CHANNEL" = nightly && -n "$SOURCE_SHA" ]]; then
             [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
-            [[ "$RELEASE_VERSION" =~ ^0\.1\.0-beta\.2\.nightly\.[0-9]{8}\.g[0-9a-f]{8}$ ]]
-            [[ "$RELEASE_VERSION" == *".g${SOURCE_SHA:0:8}" ]]
           fi
           printf 'HARNESS_SHA=%s\n' "$harness_sha" >> "$GITHUB_ENV"
           printf 'sha=%s\n' "$harness_sha" >> "$GITHUB_OUTPUT"
@@ -142,6 +140,22 @@ jobs:
           ref: ${{ env.BUILDER_SHA }}
           path: builder
           persist-credentials: false
+      - name: Validate the Nightly identity using the pinned Builder
+        if: inputs.release_channel == 'nightly' && inputs.source_sha != ''
+        working-directory: builder
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$BUILDER_SHA"
+          python3 - <<'PY'
+          import os
+
+          from emule_workspace.rust_release_version import matches_rust_nightly
+
+          source = os.environ["SOURCE_SHA"]
+          version = os.environ["RELEASE_VERSION"]
+          if not version.endswith(f".g{source[:8]}") or not matches_rust_nightly(version, source=source):
+              raise SystemExit("The Nightly package version must identify the exact Rust revision.")
+          PY
       - name: Verify the Harness revision belongs to the topic branch
         working-directory: harness
         run: |
