@@ -2,14 +2,14 @@
 from types import MappingProxyType
 
 NAMESPACE = "ghcr.io/emulebb/emulebb-build-ci"
-UPSTREAM_ALPINE = "docker.io/library/alpine:3.24@sha256:3f4d6b32e26703c6082839234f43769d5046b3ac7c910033911d1e71d8cd630a"
+UPSTREAM_ALPINE = "docker.io/library/alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf"
 UPSTREAM_RUST = MappingProxyType({
     "gnu": "docker.io/library/rust:1.98.1-bookworm@sha256:93ce27a88655056a51dbdd8f5f2d7ddc071c7b0070fb288a37b5a285fc83971e",
     "musl": "docker.io/library/rust:1.98.1-alpine3.24@sha256:7cc1c22d77d9432f7fe012a70e6d3e555af54c2a6832700ed7d553f1769ae89f",
 })
 UPSTREAM_RUNTIME = MappingProxyType({
     "musl": UPSTREAM_ALPINE,
-    "gnu": "docker.io/library/ubuntu:26.04@sha256:6a06111c3b0a8600feadb270aec771dc239bf407b25625f93f44ab00e11f4d3c",
+    "gnu": "docker.io/library/ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd",
 })
 
 

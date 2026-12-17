@@ -24,7 +24,7 @@ from .ci_linux_tools import tool_inputs
 
 ROOT = Path(__file__).resolve().parents[1]
 PREPARED = NAMESPACE + "/ubuntu-rust"
-UBUNTU_BUILDER = "docker.io/library/ubuntu:24.04@sha256:fe81560990fae86dc4743202b2cb4d3df98d0bcf949173cecef15ce1127ef852"
+UBUNTU_BUILDER = "docker.io/library/ubuntu:24.04@sha256:b70dd3c4c01054b2d52f59986b17a9b070612a0a8eee1bc8a8dde885bd120e18"
 PYTHON_IMAGE = "docker.io/library/python:3.15.3-slim-bookworm@sha256:703fe652e2a2e47adbeaad9e7513221004a80f013c7c2e01a5ddccf2854c43cc"
 SOURCES = {"rust-gnu": UPSTREAM_RUST["gnu"], "rust-musl": UPSTREAM_RUST["musl"],
            "ubuntu-runtime": UPSTREAM_RUNTIME["gnu"], "alpine-runtime": UPSTREAM_ALPINE,
