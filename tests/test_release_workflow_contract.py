@@ -719,6 +719,10 @@ def test_retained_distributions_are_manual_and_arch_replay_is_a_single_guest():
         "Cache the verified Arch Linux ARM rootfs",
     ))
     assert steps.index(restore) < steps.index(verify) < steps.index(save)
+    restore_action, restore_ref = restore["uses"].split("@")
+    save_action, save_ref = save["uses"].split("@")
+    assert (restore_action, save_action) == ("actions/cache/restore", "actions/cache/save")
+    assert restore_ref == save_ref and re.fullmatch(r"[0-9a-f]{40}", restore_ref)
     assert restore["with"] == save["with"]
     assert "ARCH_ARM_ROOTFS_SHA256" in restore["with"]["key"]
     assert "sha256sum --check --strict" in verify["run"] and "verify-rootfs" in verify["run"]
