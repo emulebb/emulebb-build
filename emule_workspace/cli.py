@@ -3105,6 +3105,49 @@ def _freebsd_native_input_options(function: F) -> F:
     return function
 
 
+def _local_openbsd_options(function: F) -> F:
+    function = click.option("--toolchain-iso", type=click.Path(path_type=Path, dir_okay=False), required=True)(function)
+    function = click.option("--prepared-dir", type=click.Path(path_type=Path, file_okay=False), required=True)(function)
+    for name in ("builder-sha", "rust-sha", "harness-sha"):
+        function = click.option(f"--{name}", required=True)(function)
+    return _common_options(function)
+
+
+_PINNED_OPENBSD_FILE = (click.Path(path_type=Path, dir_okay=False, exists=True), str)
+
+
+@main.command("prepare-rust-openbsd-arm64-local")
+@_local_openbsd_options
+@click.option("--tooling-repo", type=click.Path(path_type=Path, file_okay=False, exists=True), required=True)
+@click.option("--toolchain-inputs", type=_PINNED_OPENBSD_FILE, required=True)
+def prepare_rust_openbsd_arm64_local(*, workspace_options: WorkspaceOptions, layout, **arguments: Any) -> None:
+    """Stage exact source and sealed OpenBSD ARM64 media without starting a guest."""
+    from .openbsd_local import prepare_local_openbsd
+
+    _locked("prepare local OpenBSD ARM64", lambda **_: prepare_local_openbsd(layout, **arguments))(
+        workspace_options=workspace_options, layout=layout,
+    )
+
+
+@main.command("qualify-rust-openbsd-arm64-local")
+@_local_openbsd_options
+@click.option("--prepared-sha", required=True)
+@click.option("--installed", type=_PINNED_OPENBSD_FILE, required=True)
+@click.option("--qemu", type=_PINNED_OPENBSD_FILE, required=True)
+@click.option("--qemu-img", type=_PINNED_OPENBSD_FILE, required=True)
+@click.option("--firmware-code", type=_PINNED_OPENBSD_FILE, required=True)
+@click.option("--firmware-vars", type=_PINNED_OPENBSD_FILE, required=True)
+@click.option("--package-cpus", type=click.IntRange(3, 8), required=True)
+@click.option("--report-dir", type=click.Path(path_type=Path, file_okay=False), required=True)
+def qualify_rust_openbsd_arm64_local(*, workspace_options: WorkspaceOptions, layout, **arguments: Any) -> None:
+    """Qualify the prepared source in an installed OpenBSD ARM64 guest locally."""
+    from .openbsd_local import qualify_local_openbsd
+
+    _locked("qualify local OpenBSD ARM64", lambda **_: qualify_local_openbsd(layout, **arguments))(
+        workspace_options=workspace_options, layout=layout,
+    )
+
+
 def _run_freebsd_native_operation(name: str, operation: Callable[..., Path], **arguments: Any) -> None:
     try:
         root, output = resolve_required_workspace_roots()
