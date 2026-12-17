@@ -1,5 +1,6 @@
 from copy import deepcopy
 from pathlib import Path
+import re
 import shlex
 
 import pytest
@@ -33,13 +34,20 @@ def test_release_guest_setup_uses_only_the_signed_ubuntu_sources(workflow):
         assert "Dir::Etc::sourceparts=-" in command
 
 
-def test_native_bsd_workflow_limits_openbsd_arm64_deferral_to_010():
+def test_native_bsd_workflow_matches_explicit_openbsd_arm64_deferrals():
     workflow = Path(__file__).resolve().parents[1] / ".github/workflows/rust-bsd-stable-candidates.yml"
     jobs = yaml.safe_load(workflow.read_bytes())["jobs"]
-    lanes = native_bsd_release_lanes("0.1.1")
+    lanes = native_bsd_release_lanes("0.1.2")
     assert {lane for lane in lanes if "if" in jobs[lane]} == {"openbsd-arm64"}
-    assert jobs["openbsd-arm64"]["if"] == "inputs.release_version != '0.1.0'"
-    assert set(lanes) - set(native_bsd_release_lanes("0.1.0")) == {"openbsd-arm64"}
+    clauses = jobs["openbsd-arm64"]["if"].split(" && ")
+    versions = []
+    for clause in clauses:
+        match = re.fullmatch(r"inputs\.release_version != '([0-9]+\.[0-9]+\.[0-9]+)'", clause)
+        assert match is not None
+        versions.append(match[1])
+    assert versions == ["0.1.0", "0.1.1"]
+    for version in versions:
+        assert set(lanes) - set(native_bsd_release_lanes(version)) == {"openbsd-arm64"}
 
 
 @pytest.mark.parametrize(("platform", "workflow", "job", "artifacts"), [
