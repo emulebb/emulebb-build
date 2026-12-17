@@ -7,7 +7,46 @@ import pytest
 
 from emule_workspace import materialize
 from emule_workspace.setup_commands import ComparePreset
-from emule_workspace.topology import AppRepo, ManagedRepo, WorkspaceTopology
+from emule_workspace.topology import AppRepo, ManagedRepo, WorkspaceTopology, canonical_topology
+
+
+def test_rust_only_setup_does_not_clone_mfc_or_prepare_its_worktrees(tmp_path, monkeypatch):
+    cloned = []
+    for name in ("ensure_required_tools", "ensure_root_layout", "overlay_seed_artifacts", "write_workspace_props",
+                 "write_workspace_manifest", "write_repo_role_manifest", "write_compare_launchers",
+                 "install_workspace_hooks", "log_line"):
+        monkeypatch.setattr(materialize, name, lambda *args: None)
+    monkeypatch.setattr(materialize, "ensure_repo_clone", lambda _root, repo: cloned.append(repo.name))
+    monkeypatch.setattr(materialize, "ensure_app_worktrees", lambda *args: pytest.fail("MFC worktree created"))
+    monkeypatch.setattr(materialize, "remove_legacy_app_dependency_links", lambda *args: pytest.fail("MFC worktree touched"))
+    materialize._sync_workspace_unlocked(root=tmp_path, topology=canonical_topology(profiles=("rust-only",)),
+                                         workspace_name="workspace", artifacts_seed_root=None,
+                                         include_worktrees=True, persist_environment=False)
+    assert set(cloned) == {"emulebb-rust", "emulebb-build", "emulebb-build-tests", "emulebb-tooling", "amule",
+                           "ed2k-server", "emule-stock", "emulebb-miniupnp", "emulebb-libpcpnatpmp"}
+
+
+def test_sync_retains_rust_only_until_mfc_harness_is_requested(tmp_path):
+    manifest_dir = tmp_path / "workspaces" / "workspace"
+    manifest_dir.mkdir(parents=True)
+    topology = canonical_topology(profiles=("rust-only",))
+    materialize.write_workspace_manifest(tmp_path, topology, "workspace")
+
+    assert materialize._sync_topology(tmp_path, "workspace", ()).profiles == ("core", "rust-only")
+    assert materialize._sync_topology(tmp_path, "workspace", ("public-presence",)).profiles == (
+        "core", "public-presence", "rust-only",
+    )
+    restored = materialize._sync_topology(tmp_path, "workspace", ("mfc-harness",))
+    assert restored.includes_mfc
+    assert {entry.name for entry in restored.app_repo.worktrees} == {"main", "community"}
+    assert {entry.name for entry in restored.third_party_repos} == {
+        entry.name for entry in canonical_topology().third_party_repos
+    }
+
+
+def test_rust_only_and_mfc_harness_are_mutually_exclusive():
+    with pytest.raises(ValueError, match="Select either rust-only or mfc-harness"):
+        canonical_topology(profiles=("rust-only", "mfc-harness"))
 
 
 def optional_setup_fixture(tmp_path, monkeypatch):

@@ -1106,7 +1106,8 @@ def test_materialize_help_exposes_bootstrap_options() -> None:
 
     assert result.exit_code == 0
     assert "--artifacts-seed-root" in result.output
-    assert "--profile [public-presence]" in result.output
+    assert "--profile" in result.output
+    assert "public-presence|rust-only|mfc-harness" in result.output
     assert "--include-analysis" not in result.output
 
 
@@ -1117,7 +1118,8 @@ def test_sync_help_exposes_bootstrap_options() -> None:
 
     assert result.exit_code == 0
     assert "--artifacts-seed-root" in result.output
-    assert "--profile [public-presence]" in result.output
+    assert "--profile" in result.output
+    assert "public-presence|rust-only|mfc-harness" in result.output
     assert "--include-analysis" not in result.output
     assert "--workspace-root" not in result.output
 

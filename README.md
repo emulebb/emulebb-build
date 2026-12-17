@@ -65,6 +65,16 @@ setup. The optional `public-presence` profile adds only the root
 organization Pages site and organization profile repositories. The retired Go
 server is not managed or materialized by any profile.
 
+For Rust development, use `python -m emule_workspace materialize --profile rust-only`
+on a fresh workspace. This selects the Rust sources and shared test tools,
+including MiniUPnP and PCP/NAT-PMP. It omits the MFC worktrees and the six
+MFC-only dependency forks. An ordinary `sync` retains the selected source
+profile. Use `python -m emule_workspace sync --profile mfc-harness` when you
+need the MFC builds, harness scenarios, or the full mixed-workspace audit.
+Existing checkouts remain available on disk when switching profiles. Setup
+without an explicit source profile keeps the legacy mixed default for
+existing workflow callers.
+
 `repos\emulebb` is not a normal development checkout. Python materialization owns
 it as the canonical app anchor, and it is expected to stay detached at
 `origin/main`. Active app development belongs in the managed worktrees under
