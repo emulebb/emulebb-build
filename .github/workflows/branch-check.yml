@@ -6,7 +6,7 @@ permissions:
   contents: read
 jobs:
   check:
-    uses: emulebb/emulebb-tooling/.github/workflows/branch-check.yml@856e0499d12e281697618cc81a0b09805e96f59e
+    uses: emulebb/emulebb-tooling/.github/workflows/branch-check.yml@85831c8d6c310fc5a739dd528baaba995bfa1147
     with:
       repo_kind: emulebb-build
-      tooling_ref: 856e0499d12e281697618cc81a0b09805e96f59e
+      tooling_ref: 85831c8d6c310fc5a739dd528baaba995bfa1147

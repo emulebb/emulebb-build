@@ -14,7 +14,7 @@ permissions:
 
 jobs:
   baseline:
-    uses: emulebb/emulebb-tooling/.github/workflows/reusable-baseline.yml@856e0499d12e281697618cc81a0b09805e96f59e
+    uses: emulebb/emulebb-tooling/.github/workflows/reusable-baseline.yml@85831c8d6c310fc5a739dd528baaba995bfa1147
     with:
       policy_path: manifests/privacy-guard/policy.v1.json
       repo_kind: emulebb-build
@@ -23,7 +23,7 @@ jobs:
         python -m pytest tests/test_ci_workflows.py tests/test_workstreams.py tests/test_local_checks.py tests/test_python_runtime.py tests/test_cli.py tests/test_linux_containers.py tests/test_layout.py tests/test_materialize.py tests/test_public_presence_checks.py
         python -m pytest tests -o "python_files=test_platform_profiles.py test_release_candidate.py test_release.py test_android_package.py test_rust_runtime_stage.py test_runtime_stage_activation.py test_rust_rest_openapi.py test_rust_source_symlinks.py test_rust_release_package.py"
         python -m pytest tests/test_scoop_distribution.py tests/test_nas_distribution.py tests/test_rust_distribution.py
-      tooling_ref: 856e0499d12e281697618cc81a0b09805e96f59e
+      tooling_ref: 85831c8d6c310fc5a739dd528baaba995bfa1147
 
   lifecycle-linux:
     name: Portable workstream lifecycle (Linux)
