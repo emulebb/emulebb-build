@@ -40,7 +40,8 @@ def test_linux_package_webui_tool_versions_match_checkout(tmp_path, monkeypatch,
     ("i686-unknown-linux-gnu", "bookworm", "i386"),
     ("loongarch64-unknown-linux-gnu", "forky", "loong64"),
 ])
-def test_gnu_toolchain_pins_base_suite_and_target(tmp_path, monkeypatch, target, suite, debian_arch):
+@pytest.mark.parametrize("want_metadata", [False, True])
+def test_gnu_toolchain_pins_base_suite_and_target(tmp_path, monkeypatch, target, suite, debian_arch, want_metadata):
     docker = SimpleNamespace(prefix=[], path=lambda path: path.as_posix(),
                              run=lambda *args, **kwargs: SimpleNamespace(
                                  stdout="amd64" if args[0] == "version" else "sha256:image"))
@@ -48,16 +49,152 @@ def test_gnu_toolchain_pins_base_suite_and_target(tmp_path, monkeypatch, target,
     monkeypatch.setattr(linux_port_preflight.subprocess, "run",
                         lambda command, **kwargs: commands.append(command))
     port = linux_port_preflight.PORTS[target]
+    metadata = tmp_path / "image.json" if want_metadata else None
     assert linux_port_preflight._build_toolchain(
-        docker, target, port, "owned-port", tmp_path / "docker.log") == "sha256:image"
+        docker, target, port, "owned-port", tmp_path / "docker.log", metadata=metadata) == "sha256:image"
     command, = commands
     assert f"BASE_IMAGE={linux_port_preflight.TOOLCHAIN_BASES[suite]}" in command
     assert {f"DEBIAN_SUITE={suite}", f"DEBIAN_ARCH={debian_arch}", f"RUST_TARGET={target}"} <= set(command)
+    assert ("--metadata-file" in command) is want_metadata
+    if want_metadata:
+        assert command[command.index("--metadata-file") + 1] == metadata.as_posix()
     if suite == "forky":
         assert "TOOLCHAIN_STAGE=with-pinned-rust" in command
         assert f"RUST_IMAGE={linux_port_preflight.TOOLCHAIN_BASES['trixie']}" in command
     else:
         assert not any(argument.startswith("TOOLCHAIN_STAGE=") for argument in command)
+
+
+def test_gnu_port_cache_uses_runtime_image_config_and_isolates_port_and_owner(tmp_path, monkeypatch):
+    module = linux_port_preflight
+    report = tmp_path / "report"
+    report.mkdir()
+    layout = SimpleNamespace(output_root=tmp_path)
+    docker = SimpleNamespace(path=lambda path: path.as_posix())
+    metadata = report / "toolchain-build.json"
+    miniupnp, pcp = tmp_path / "miniupnp", tmp_path / "pcp"
+    calls = []
+
+    def guard(layout_arg, **fields):
+        assert layout_arg == layout and fields["native_roots"] == (miniupnp, pcp)
+        assert fields["execution_source"] == "/source"
+        assert fields["runner"](["metadata", "--offline"]) == "metadata"
+        calls.append(fields)
+
+    def owned(_docker, command, _log, **fields):
+        assert command[:2] == ["--network", "none"] and fields["capture"]
+        assert f"CARGO_TARGET_DIR={module.PORT_CACHE_TARGET}" in command
+        assert command[-4:] == ["cargo", "+1.98.1", "metadata", "--offline"]
+        return "metadata"
+
+    monkeypatch.setattr(module, "ensure_rust_source_cache", guard)
+    monkeypatch.setattr(module, "run_owned_container", owned)
+
+    def select(index, config="f", owner="1000:1000", arch="i686-unknown-linux-gnu", *, inspected=None):
+        image_id = "sha256:" + index * 64
+        metadata.write_text(json.dumps({"containerimage.config.digest": "sha256:" + config * 64,
+                                        "containerimage.digest": image_id}))
+        return module._guarded_port_target(layout, docker, module.PORTS[arch], owner, inspected or image_id,
+                                           "owned-toolchain", [], report, miniupnp, pcp, {"target": arch})
+
+    first, options = select("1")
+    assert first.parent == tmp_path / "builds/rust"
+    assert first == select("2")[0]
+    assert first != select("2", config="e")[0]
+    assert first != select("2", owner="1000:1001")[0]
+    assert first != select("2", arch="powerpc64le-unknown-linux-gnu")[0]
+    assert any(f"source={first.as_posix()},target={module.PORT_CACHE_TARGET}" in opt for opt in options)
+    assert calls[0]["execution_target"] == module.PORT_CACHE_TARGET
+    assert calls[0]["execution_identity"]["toolchainConfig"] == "sha256:" + "f" * 64
+    with pytest.raises(ValueError, match="does not identify"):
+        select("2", inspected="sha256:" + "b" * 64)
+    assert len(calls) == 5
+
+
+@pytest.mark.parametrize(("origin", "reuse", "reject_cache"), [
+    ("local-development", True, False), ("local-development", True, True),
+    ("local-development", False, False), ("github-actions", False, False),
+    ("github-actions", True, False),
+])
+def test_gnu_port_packages_with_guarded_local_or_fresh_target(tmp_path, monkeypatch, origin, reuse, reject_cache):
+    from contextlib import nullcontext
+    from pathlib import Path
+
+    module = linux_port_preflight
+    source, target = "f" * 40, "i686-unknown-linux-gnu"
+    workspace, output = tmp_path / "workspace", tmp_path / "output"
+    rust = workspace / "rust"
+    rust.mkdir(parents=True)
+    output.mkdir()
+    (rust / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.98.1"\n')
+    (rust / "Cargo.lock").write_text("example lock")
+    layout = SimpleNamespace(emulebb_rust_repo_root=rust, emule_workspace_root=workspace, output_root=output)
+    provenance = {"origin": origin, "source": {"emulebbRust": {"commit": source}}}
+    docker = SimpleNamespace(prefix=[], path=lambda path: path.as_posix())
+    calls = []
+    monkeypatch.setattr(module, "LinuxDocker", lambda: nullcontext(docker))
+    monkeypatch.setattr(module, "_builder_user", lambda _docker: "1000:1000")
+    monkeypatch.setattr(module, "_emulebb_rust_native_source_roots", lambda _layout: (workspace / "mini", workspace / "pcp"))
+    monkeypatch.setattr(module, "_linux_release_channel", lambda **_fields: "development")
+    monkeypatch.setattr(module, "verify_linux_package_webui_tools", lambda _rust: None)
+    monkeypatch.setattr(module, "resolve_required_cargo_target_dir", lambda root: calls.append(("inherited", root)))
+    monkeypatch.setattr(module.release, "_assert_emulebb_rust_version_matches", lambda *_args: None)
+    monkeypatch.setattr(module.release, "_emulebb_rust_package_provenance", lambda *_args: provenance)
+    monkeypatch.setattr(module.release, "_emulebb_rust_workspace_version", lambda _rust: "0.1.1")
+    monkeypatch.setattr(module.release, "_assert_emulebb_rust_package_provenance",
+                        lambda *_args: calls.append(("provenance", _args[-1])))
+    monkeypatch.setattr(module.subprocess, "run", lambda *_args, **_fields: None)
+
+    def toolchain(_docker, _target, _port, _image, _log, *, metadata):
+        calls.append(("buildkit", metadata is not None))
+        return "sha256:" + "a" * 64
+
+    def guard(*_args):
+        calls.append(("guard", target))
+        if reject_cache:
+            raise ValueError("metadata could not identify the image")
+        return output / "builds/rust/cached", ["--mount", "persistent"]
+
+    def stage(**fields):
+        calls.append(("asset", fields["executable"]))
+        fields["stage"].mkdir(parents=True)
+        (fields["stage"] / "SBOM.spdx.json").write_bytes(b"SBOM")
+
+    monkeypatch.setattr(module, "_build_toolchain", toolchain)
+    monkeypatch.setattr(module, "_guarded_port_target", guard)
+    monkeypatch.setattr(module, "run_owned_container",
+                        lambda _docker, command, _log, **_fields: calls.append(("container", command)) or "evidence")
+    monkeypatch.setattr(module, "run_linux_cargo_stage",
+                        lambda _docker, command, _log, **_fields: calls.append(("cargo", command)))
+    monkeypatch.setattr(module, "_audit_probe", lambda audit, _port: "2.36" if audit == "evidence" else None)
+    monkeypatch.setattr(module.release, "_stage_emulebb_rust_linux_portable", lambda _layout, **fields: stage(**fields))
+    monkeypatch.setattr(module.release, "_write_emulebb_rust_linux_sbom", lambda **_fields: None)
+    monkeypatch.setattr(module.release, "_write_emulebb_rust_portable_archive",
+                        lambda _stage, asset: asset.write_bytes(b"PACKAGE"))
+
+    if origin == "github-actions" and reuse:
+        with pytest.raises(ValueError, match="local-development only"):
+            module.package_linux_port(layout, target=target, version="0.1.1", expected_source_sha=source,
+                                      reuse_cargo_target=reuse)
+        assert calls == []
+        return
+    asset = module.package_linux_port(layout, target=target, version="0.1.1", expected_source_sha=source,
+                                      reuse_cargo_target=reuse)
+    warm = reuse and not reject_cache
+    assert asset.is_file() and ("buildkit", reuse) in calls
+    assert (("guard", target) in calls) is reuse
+    directory = module.PORT_CACHE_TARGET if warm else "/port/target"
+    command, = [row for name, row in calls if name == "cargo"]
+    assert command[:2] == ["--network", "none"]
+    assert command[command.index("--target-dir") + 1] == directory and ("persistent" in command) is warm
+    audits = [row[-1] for name, row in calls if name == "container" and "readelf" in row]
+    assert audits == [f"{directory}/{target}/release/emulebb-rust", f"{directory}/{target}/release/emulebb-profile-init"]
+    selected = next(Path(path) for name, path in calls if name == "asset")
+    assert selected.is_relative_to(output / ("builds/rust/cached" if warm else "tmp/rust-linux-port"))
+    manifest = json.loads(asset.with_name(asset.name + ".manifest.json").read_bytes())
+    assert manifest["minimumGlibc"] == {"emulebb-rust": "2.36", "emulebb-profile-init": "2.36"}
+    assert manifest["toolchainImageId"] == "sha256:" + "a" * 64
+    assert calls[-1] == ("provenance", provenance)
 
 
 @pytest.mark.parametrize("minimum", ["2.34", "2.38"])

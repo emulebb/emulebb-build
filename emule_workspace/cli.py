@@ -2986,7 +2986,8 @@ def preflight_rust_linux_port(*, target: str, check_dependencies: bool, build_de
 @click.option("--target", type=click.Choice(tuple(GNU_LINUX_PACKAGE_PORTS)), required=True)
 @click.option("--release-version", required=True)
 @click.option("--expected-source-sha", required=True, help="Independently selected full Rust source commit.")
-def package_rust_linux_port(*, target: str, release_version: str, expected_source_sha: str,
+@click.option("--reuse-cargo-target", is_flag=True, help="Reuse the guarded local target for this port and toolchain.")
+def package_rust_linux_port(*, target: str, release_version: str, expected_source_sha: str, reuse_cargo_target: bool,
                            workspace_options: WorkspaceOptions, layout) -> None:
     """Build an exact GNU portable archive for the selected Linux port."""
     from .linux_port_preflight import package_linux_port
@@ -2994,6 +2995,7 @@ def package_rust_linux_port(*, target: str, release_version: str, expected_sourc
     try:
         path = _locked("package Rust Linux port", lambda **kwargs: package_linux_port(
             kwargs["layout"], target=target, version=release_version, expected_source_sha=expected_source_sha,
+            reuse_cargo_target=reuse_cargo_target,
         ))(workspace_options=workspace_options, layout=layout)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         raise click.ClickException(str(error)) from error

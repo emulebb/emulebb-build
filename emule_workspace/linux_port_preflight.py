@@ -14,12 +14,14 @@ import tomllib
 from uuid import uuid4
 
 from . import release
+from .config import resolve_required_cargo_target_dir
 from .git import git_output
 from .linux_containers import (
     LinuxDocker, _builder_user, _linux_release_channel, run_linux_cargo_stage,
     run_owned_container, verify_linux_package_webui_tools,
 )
 from .release import _emulebb_rust_native_source_roots, _sha256
+from .rust_source_cache import ensure_rust_source_cache
 from .workstreams import _safe_path
 
 
@@ -64,6 +66,7 @@ TOOLCHAIN_BASES = {
 }
 DEBIAN_RELEASES = {"bookworm": "Debian 12", "trixie": "Debian 13", "forky": "Debian Forky (testing)"}
 RECIPE = Path(__file__).parent / "release_assets/linux-ports/Dockerfile"
+PORT_CACHE_TARGET = "/port-target"
 C_PROBE = """\
 #define _FILE_OFFSET_BITS 64
 #include <sys/types.h>
@@ -119,7 +122,8 @@ def _audit_probe(audit: str, port: LinuxPort) -> str:
     return minimum
 
 
-def _build_toolchain(docker: LinuxDocker, target: str, port: LinuxPort, image: str, log: Path) -> str:
+def _build_toolchain(docker: LinuxDocker, target: str, port: LinuxPort, image: str, log: Path,
+                     *, metadata: Path | None = None) -> str:
     if docker.run("version", "--format", "{{.Server.Arch}}", capture=True, timeout=30).stdout.strip() != "amd64":
         raise RuntimeError("The Linux port toolchain requires a native AMD64 Docker host")
     command = [*docker.prefix, "docker", "build", "--platform", "linux/amd64", "--tag", image,
@@ -131,6 +135,8 @@ def _build_toolchain(docker: LinuxDocker, target: str, port: LinuxPort, image: s
         # together from one signed snapshot into a host without preloaded headers.
         command.extend(("--build-arg", f"RUST_IMAGE={TOOLCHAIN_BASES['trixie']}",
                         "--build-arg", "TOOLCHAIN_STAGE=with-pinned-rust"))
+    if metadata is not None:
+        command.extend(("--metadata-file", docker.path(metadata)))
     command.append(docker.path(RECIPE.parent))
     with log.open("w", encoding="utf-8") as stream:
         subprocess.run(command, stdout=stream, stderr=subprocess.STDOUT, check=True, timeout=1200)
@@ -147,6 +153,52 @@ def _cargo_registry_mount(docker: LinuxDocker, output: Path, user: str) -> str:
     registry = _safe_path(output, output / "cache/cargo-linux-registry" / user.replace(":", "-"))
     registry.mkdir(parents=True, exist_ok=True)
     return f"type=bind,source={docker.path(registry)},target=/usr/local/cargo/registry"
+
+
+def _toolchain_config(metadata: Path, image_id: str) -> str:
+    """Bind the native runtime config to the image just loaded by BuildKit."""
+    with metadata.open("rb") as stream:
+        raw = stream.read(1024 * 1024 + 1)
+    if len(raw) > 1024 * 1024:
+        raise ValueError("BuildKit image metadata exceeds its size limit")
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        raise ValueError("BuildKit image metadata must be a JSON object")
+    config, result = data.get("containerimage.config.digest"), data.get("containerimage.digest")
+    if (any(re.fullmatch(r"sha256:[a-f0-9]{64}", str(item)) is None for item in (config, result))
+            or image_id not in (config, result)):
+        raise ValueError("BuildKit metadata does not identify the loaded toolchain")
+    # WHY: Attestations change the index ID even when the AMD64 config and
+    # its ordered root-filesystem layer digests are unchanged.
+    return config
+
+
+def _guarded_port_target(layout, docker: LinuxDocker, port: LinuxPort, user: str, image_id: str, image: str,
+                         command: list[str], report: Path, miniupnp: Path, pcpnatpmp: Path,
+                         execution: dict[str, str]) -> tuple[Path, list[str]]:
+    output = layout.output_root.resolve()
+    config = _toolchain_config(report / "toolchain-build.json", image_id)
+    uid, gid = user.split(":")
+    role = f"target-linux-port-{port.asset_arch}-uid-{uid}-gid-{gid}-image-{config.removeprefix('sha256:')}"
+    directory = _safe_path(output, output / "builds/rust" / role)
+    directory.mkdir(parents=True, exist_ok=True)
+    options = ["--mount", f"type=bind,source={docker.path(directory)},target={PORT_CACHE_TARGET}",
+               "--env", f"CARGO_TARGET_DIR={PORT_CACHE_TARGET}"]
+    cache_invocation = 0
+
+    def cache_cargo(arguments: list[str]) -> str:
+        nonlocal cache_invocation
+        cache_invocation += 1
+        return run_owned_container(
+            docker, ["--network", "none", *command, *options, image, "cargo", "+1.98.1", *arguments],
+            report / f"source-cache-{cache_invocation}.log", timeout=120, capture=True,
+        )
+
+    ensure_rust_source_cache(
+        layout, target=directory, runner=cache_cargo, execution_source="/source", execution_target=PORT_CACHE_TARGET,
+        native_roots=(miniupnp, pcpnatpmp), execution_identity={**execution, "toolchainConfig": config},
+    )
+    return directory, options
 
 
 def preflight_linux_port(layout, *, target: str, build_dependencies: bool, check_dependencies: bool = False) -> Path:
@@ -240,7 +292,7 @@ def preflight_linux_port(layout, *, target: str, build_dependencies: bool, check
 
 
 def package_linux_port(layout, *, target: str, version: str, expected_source_sha: str,
-                       destination: Path | None = None) -> Path:
+                       destination: Path | None = None, reuse_cargo_target: bool = False) -> Path:
     """Build the exact GNU port and produce a standard package manifest and SPDX SBOM."""
     port = PORTS[target]
     rust = layout.emulebb_rust_repo_root.resolve()
@@ -254,6 +306,10 @@ def package_linux_port(layout, *, target: str, version: str, expected_source_sha
         if tomllib.load(stream)["toolchain"]["channel"] != "1.98.1":
             raise RuntimeError("The pinned Linux port image and Rust toolchain must match")
     provenance = release._emulebb_rust_package_provenance(layout, rust)
+    if reuse_cargo_target:
+        if provenance["origin"] != "local-development":
+            raise ValueError("GNU port target reuse is local-development only")
+        resolve_required_cargo_target_dir(output)
     source = provenance["source"]["emulebbRust"]["commit"]
     if source != expected_source_sha:
         raise RuntimeError("Linux port packaging requires the independently selected Rust revision")
@@ -294,7 +350,8 @@ def package_linux_port(layout, *, target: str, version: str, expected_source_sha
             "--env", f"EMULEBB_RELEASE_CHANNEL={channel}",
         ]
         try:
-            image_id = _build_toolchain(docker, target, port, image, report / "toolchain.log")
+            image_id = _build_toolchain(docker, target, port, image, report / "toolchain.log",
+                                        metadata=report / "toolchain-build.json" if reuse_cargo_target else None)
             # The image installs this exact toolchain. Select it explicitly so offline Cargo
             # does not try to download the source checkout's optional lint or format components.
             cargo = [image, "cargo", "+1.98.1"]
@@ -302,9 +359,23 @@ def package_linux_port(layout, *, target: str, version: str, expected_source_sha
             # AMD64 host cache here so the cross build can stay offline.
             run_owned_container(docker, [*command, *cargo, *_locked_cargo_fetch(target)],
                                 report / "cargo-fetch.log", timeout=900)
+            target_directory, container_target = scratch / "target", "/port/target"
+            if reuse_cargo_target:
+                try:
+                    target_directory, options = _guarded_port_target(
+                        layout, docker, port, user, image_id, image, command, report, miniupnp, pcpnatpmp,
+                        {"target": target, "source": source, "version": version, "channel": channel,
+                         "recipeSha256": _sha256(RECIPE)},
+                    )
+                except (OSError, RuntimeError, ValueError) as error:
+                    print(f"GNU {port.asset_arch} Cargo target could not be reused. Using fresh scratch. {error}",
+                          flush=True)
+                else:
+                    command.extend(options)
+                    container_target = PORT_CACHE_TARGET
             run_linux_cargo_stage(
                 docker, ["--network", "none", *command, *cargo, "build", "--offline", "--locked",
-                         "--release", "--target", target, "--target-dir", "/port/target", "--jobs", "2",
+                         "--release", "--target", target, "--target-dir", container_target, "--jobs", "2",
                          "-p", "emulebb-daemon", "--bin", "emulebb-rust", "--bin", "emulebb-profile-init"],
                 report / "cargo-build.log", lane=f"GNU {port.asset_arch}",
             )
@@ -313,7 +384,7 @@ def package_linux_port(layout, *, target: str, version: str, expected_source_sha
                 audit = run_owned_container(
                     docker, ["--network", "none", *command, image, "readelf", "--wide", "--file-header",
                              "--program-headers", "--dynamic", "--version-info",
-                             f"/port/target/{target}/release/{executable}"],
+                             f"{container_target}/{target}/release/{executable}"],
                     report / f"{executable}.elf.txt", timeout=60, capture=True,
                 )
                 minimum_glibc[executable] = _audit_probe(audit, port)
@@ -331,7 +402,7 @@ def package_linux_port(layout, *, target: str, version: str, expected_source_sha
                            stdout=log, stderr=subprocess.STDOUT, check=True, timeout=900)
         stage = scratch / "staging" / "emulebb-rust"
         release._stage_emulebb_rust_linux_portable(
-            layout, rust_root=rust, stage=stage, executable=scratch / "target" / target / "release" / "emulebb-rust",
+            layout, rust_root=rust, stage=stage, executable=target_directory / target / "release" / "emulebb-rust",
             webui=webui, version=version, architecture=port.asset_arch, libc="gnu",
         )
         bundle = scratch / "package"
