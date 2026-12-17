@@ -67,6 +67,7 @@ def enabled_from_env_value(value: str) -> bool:
 def build_libs(layout: WorkspaceLayout, options: WorkspaceOptions, *, clean: bool) -> None:
     """Builds the workspace-owned third-party dependency set."""
 
+    layout.require_mfc_harness()
     session = BuildSession(layout=layout, options=options, command_name="build libs", clean=clean)
     try:
         third_party = layout.resolve_workspace_path("repos/third_party")
@@ -1417,6 +1418,7 @@ def selected_app_variants(layout: WorkspaceLayout, names: tuple[str, ...]):
 def assert_app_layout(layout: WorkspaceLayout) -> None:
     """Checks that app worktrees exist and match branch policy."""
 
+    layout.require_mfc_harness()
     missing = [variant.path for variant in layout.app_variants if not variant.path.exists()]
     if missing:
         raise RuntimeError("Missing app worktrees:\n" + "\n".join(str(path) for path in missing))

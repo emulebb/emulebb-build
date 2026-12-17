@@ -72,11 +72,12 @@ def write_workspace_repo_status(layout: WorkspaceLayout) -> None:
 def collect_workspace_repo_status(layout: WorkspaceLayout) -> list[RepoStatus]:
     """Returns Git state for every clone managed by the canonical topology."""
 
-    topology = canonical_topology()
+    topology = canonical_topology(profiles=layout.profiles)
     statuses: list[RepoStatus] = []
-    statuses.append(
-        _repo_status("app-seed", topology.app_repo.name, layout.emule_workspace_root / topology.app_repo.relative_path)
-    )
+    if topology.includes_mfc:
+        statuses.append(
+            _repo_status("app-seed", topology.app_repo.name, layout.emule_workspace_root / topology.app_repo.relative_path)
+        )
     for worktree in topology.app_repo.worktrees:
         if worktree.active:
             statuses.append(

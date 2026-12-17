@@ -14,7 +14,7 @@ from .config import (
     resolve_required_cargo_target_dir,
     resolve_required_workspace_roots,
 )
-from .topology import AMULE_REPO_PATH, BUILD_MANIFEST_NAME, WORKSPACE_MANIFEST_NAME, load_json
+from .topology import AMULE_REPO_PATH, BUILD_MANIFEST_NAME, RUST_ONLY_PROFILE, WORKSPACE_MANIFEST_NAME, load_json
 
 
 @dataclass(frozen=True)
@@ -70,6 +70,13 @@ class WorkspaceLayout:
     p2p_overlord_be_repo_root: Path | None = None
     p2p_overlord_tooling_repo_root: Path | None = None
     output_root: Path | None = None
+    profiles: tuple[str, ...] = ()
+
+    def require_mfc_harness(self) -> None:
+        """Fail before accessing historical app inputs in a Rust-only workspace."""
+        if RUST_ONLY_PROFILE in self.profiles:
+            raise RuntimeError("MFC harness sources are unavailable in a Rust-only workspace. "
+                               "Run python -m emule_workspace sync --profile mfc-harness first.")
 
     def resolve_workspace_path(self, relative_path: str) -> Path:
         """Resolves a root-relative workspace path."""
@@ -79,6 +86,7 @@ class WorkspaceLayout:
     def get_app_variant(self, name: str) -> AppVariant:
         """Returns one configured app variant by name."""
 
+        self.require_mfc_harness()
         for variant in self.app_variants:
             if variant.name == name:
                 return variant
@@ -309,6 +317,7 @@ def load_layout(emule_workspace_root: Path, workspace_name: str | None = None, *
         p2p_overlord_be_repo_root=_optional_workspace_manifest_path(workspace_root, repos, "p2p_overlord_be"),
         p2p_overlord_tooling_repo_root=_optional_workspace_manifest_path(workspace_root, repos, "p2p_overlord_tooling"),
         output_root=output_root.resolve() if output_root is not None else None,
+        profiles=tuple(workspace_topology.get("profiles", ())),
         seed_repo_path=_resolve_workspace_manifest_path(workspace_root, seed_repo["path"]),
         seed_repo_branch=str(seed_repo["branch"]),
         dependencies=dependencies,

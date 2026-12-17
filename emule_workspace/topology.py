@@ -18,7 +18,11 @@ DEFAULT_WORKSPACE_NAME = "workspace"
 CORE_WORKSPACE_PROFILE = "core"
 PUBLIC_PRESENCE_PROFILE = "public-presence"
 OPTIONAL_WORKSPACE_PROFILES = (PUBLIC_PRESENCE_PROFILE,)
-WORKSPACE_PROFILES = (CORE_WORKSPACE_PROFILE, *OPTIONAL_WORKSPACE_PROFILES)
+RUST_ONLY_PROFILE = "rust-only"
+MFC_HARNESS_PROFILE = "mfc-harness"
+SETUP_WORKSPACE_PROFILES = (*OPTIONAL_WORKSPACE_PROFILES, RUST_ONLY_PROFILE, MFC_HARNESS_PROFILE)
+WORKSPACE_PROFILES = (CORE_WORKSPACE_PROFILE, *SETUP_WORKSPACE_PROFILES)
+RUST_NETWORK_DEPENDENCIES = frozenset({"emulebb-miniupnp", "emulebb-libpcpnatpmp"})
 WORKSPACE_PROPS_FILE_NAME = "workspace.props"
 AMULE_UPSTREAM_URL = "https://github.com/amule-org/amule.git"
 AMULE_REPO_PATH = r"repos\amule"
@@ -135,10 +139,15 @@ class WorkspaceTopology(BaseModel):
     analysis_repos: tuple[ManagedRepo, ...]
     third_party_repos: tuple[ManagedRepo, ...]
 
+    @property
+    def includes_mfc(self) -> bool:
+        return RUST_ONLY_PROFILE not in self.profiles
+
     def all_repos(self) -> tuple[ManagedRepo, ...]:
         """Returns every clone maintained directly by materialization."""
 
-        return (*self.repos, *self.analysis_repos, *self.third_party_repos, self.app_repo)
+        app_repo = (self.app_repo,) if self.includes_mfc else ()
+        return (*self.repos, *self.analysis_repos, *self.third_party_repos, *app_repo)
 
 
 class WorkspaceManifestSeedRepo(BaseModel):
@@ -381,7 +390,7 @@ def canonical_topology(*, profiles: Iterable[str] = ()) -> WorkspaceTopology:
     """Returns the canonical eMuleBB workspace topology."""
 
     selected_profiles = _resolve_workspace_profiles(profiles)
-    return WorkspaceTopology(
+    topology = WorkspaceTopology(
         profiles=selected_profiles,
         root_directories=(
             "archives",
@@ -583,6 +592,15 @@ def canonical_topology(*, profiles: Iterable[str] = ()) -> WorkspaceTopology:
             ),
         ),
     )
+    if topology.includes_mfc:
+        return topology
+    # Retain the seed path in the manifest for existing readers, but advertise
+    # no selectable MFC worktrees or MFC-only dependency repositories.
+    return topology.model_copy(update={
+        "app_repo": topology.app_repo.model_copy(update={"worktrees": ()}),
+        "third_party_repos": tuple(repo for repo in topology.third_party_repos
+                                   if repo.name in RUST_NETWORK_DEPENDENCIES),
+    })
 
 
 def _resolve_workspace_profiles(profiles: Iterable[str]) -> tuple[str, ...]:
@@ -590,6 +608,8 @@ def _resolve_workspace_profiles(profiles: Iterable[str]) -> tuple[str, ...]:
     unknown = requested.difference(WORKSPACE_PROFILES)
     if unknown:
         raise ValueError(f"Unknown workspace profiles: {', '.join(sorted(unknown))}")
+    if {RUST_ONLY_PROFILE, MFC_HARNESS_PROFILE}.issubset(requested):
+        raise ValueError("Select either rust-only or mfc-harness for workspace setup")
     return tuple(profile for profile in WORKSPACE_PROFILES if profile == CORE_WORKSPACE_PROFILE or profile in requested)
 
 
