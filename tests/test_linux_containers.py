@@ -781,6 +781,35 @@ def test_owned_campaign_container_reads_only_safe_state_before_cleanup(tmp_path,
     assert "private Docker text" not in log.read_text()
 
 
+def test_hosted_persistence_progress_preserves_private_log_and_filters_console(tmp_path, capsys):
+    from emule_workspace.process import run_logged_progress
+
+    lines = [
+        'coupledTransfer: {"presentBytes":128,"verifiedBytes":64,"activeHashCount":true,"preparing":2,'
+        '"path":"/private/transfer","residentMemory":{"usedBytes":12}}',
+        'fixtureMemory: {"phase":"writing","preparedFiles":1000,"counters":{"memory.current":42,'
+        '"memory.peak":99,"memory.events":{"oom":0,"oom_kill":1,"other":77},"path":"/private/memory"}}',
+        'bestEffortInitial: scanned=1000 hashed=100 active=2 readBytes=4096',
+        'path=/private/scan: scanned=1000 hashed=100 active=2 readBytes=4096',
+        'fixtureMemory: {"phase":"/private/phase","preparedFiles":2000}',
+        'coupledTransfer: {"presentBytes":-1,"verifiedBytes":"64","active":18446744073709551616}',
+        'coupledTransfer: ' + 'a' * 2048,
+        "private raw line",
+    ]
+    log = tmp_path / "campaign.log"
+    command = [sys.executable, "-c", f"print('\\n'.join({lines!r})); raise SystemExit(137)"]
+    with log.open("w", encoding="utf-8") as stream, pytest.raises(subprocess.CalledProcessError) as error:
+        run_logged_progress(command, stream, observe=linux_containers._report_persistence_progress)
+    assert error.value.returncode == 137
+    assert log.read_text(encoding="utf-8").splitlines() == lines
+    assert capsys.readouterr().out.splitlines() == [
+        'Persistence coupledTransfer {"preparing":2,"presentBytes":128,"verifiedBytes":64}',
+        'Persistence fixtureMemory writing {"memoryCurrentBytes":42,"memoryPeakBytes":99,"oomEvents":0,'
+        '"oomKills":1,"preparedFiles":1000}',
+        'Persistence bestEffortInitial {"active":2,"hashed":100,"readBytes":4096,"scanned":1000}',
+    ]
+
+
 @pytest.mark.parametrize("counts", [(0, 0, 0), (1, 0, 0), (2, 0, 0), (1, 1, 0), (1, 0, 1)])
 def test_profile_scratch_proof_runs_exact_fixed_library_cases_and_rejects_wrong_counts(tmp_path, monkeypatch, counts):
     scratch, logs = tmp_path / "scratch", tmp_path / "logs"
@@ -1402,18 +1431,20 @@ def test_hosted_library_requires_its_workflow_and_companion_pins(library_contain
         linux_containers._library_inputs(layout, archive, persistence_qualification=True, hosted=True)
 
 
-@pytest.mark.parametrize(("fault", "library_files", "policy", "larger_host"), [
-    (fault, files, None, False)
+@pytest.mark.parametrize(("fault", "library_files", "policy", "larger_host", "hosted"), [
+    (fault, files, None, False, False)
     for files in (50_000, 100_000)
     for fault in ("none", "kernel", "cleanup", "partial-campaign", "source-drift", "wrong-tier", "wrong-files", "wrong-jobs")
 ] + [
-    ("none", 50_000, "fixed", False),
-    ("none", 100_000, "candidate-eight", True),
-    ("wrong-policy", 100_000, "scaled-bytes", True),
-    ("missing-usage", 100_000, "adaptive", True),
+    ("none", 50_000, "fixed", False, False),
+    ("none", 100_000, "candidate-eight", True, False),
+    ("wrong-policy", 100_000, "scaled-bytes", True, False),
+    ("missing-usage", 100_000, "adaptive", True, False),
+    ("none", 50_000, "fixed", False, True),
+    ("none", 100_000, "adaptive", False, True),
 ])
 def test_library_campaign_requires_full_workload_budget_cleanup_and_frozen_source(
-    library_container_inputs, monkeypatch, fault, library_files, policy, larger_host,
+    library_container_inputs, monkeypatch, request, fault, library_files, policy, larger_host, hosted,
 ):
     layout, archive, digest = library_container_inputs
     if policy is not None:
@@ -1422,6 +1453,12 @@ def test_library_campaign_requires_full_workload_budget_cleanup_and_frozen_sourc
         manifest_path = archive.with_name(archive.name + ".manifest.json")
         manifest = json.loads(manifest_path.read_text())
         manifest["schema"] = linux_containers.PERSISTENCE_ARCHIVE_SCHEMA
+        if hosted:
+            from emule_workspace import release
+
+            request.getfixturevalue("hosted_context")
+            manifest.update(**release._emulebb_rust_artifact_origin())
+            manifest["source"].update(emulebbBuild={"commit": "a" * 40}, emulebbTooling={"commit": "a" * 40})
         manifest_path.write_text(json.dumps(manifest))
         with pytest.raises(RuntimeError, match="Archive qualification flavor"):
             linux_containers._library_inputs(layout, archive)
@@ -1457,6 +1494,9 @@ def test_library_campaign_requires_full_workload_budget_cleanup_and_frozen_sourc
         assert kwargs.get("inspect_state", False) is (not initialization and policy is not None)
         assert ("--rm" in arguments) is (initialization or policy is None)
         if initialization: return ""
+        assert kwargs["timeout"] == (None if hosted else 4 * 60 * 60)
+        assert kwargs["observe"] is (linux_containers._report_persistence_progress if hosted else None)
+        assert ("--hosted-disk-preflight" in arguments) is hosted
         root = arguments[arguments.index("--report-root") + 1]
         host = layout.output_root / root.removeprefix("/output/")
         campaign = host / "campaign/full.json"
@@ -1470,6 +1510,8 @@ def test_library_campaign_requires_full_workload_budget_cleanup_and_frozen_sourc
         result = {"status": "passed", "capacityTarget": capacity, "sourceSha": "a" * 40,
             "archiveSha256": digest, "acceptance": {"ok": True}, "campaignReport": root + "/campaign/full.json",
             "qualificationScope": {"containerLimitsEnforced": fault != "kernel"}}
+        if hosted:
+            result["hostedDiskPreflight"] = {"admitted": True}
         if policy is not None:
             result["persistencePolicy"] = {"requested": policy, "verified": True,
                                            "observed": {"policy": "adaptive" if fault == "wrong-policy" else policy}}
@@ -1479,7 +1521,7 @@ def test_library_campaign_requires_full_workload_budget_cleanup_and_frozen_sourc
         return ""
     monkeypatch.setattr(linux_containers, "run_owned_container", owned)
     options = {"archive": archive, "library_files": library_files,
-               "persistence_policy": policy, "larger_host": larger_host}
+               "persistence_policy": policy, "larger_host": larger_host, "hosted": hosted}
     if fault == "none":
         receipt = linux_containers.run_library_resource_campaign(layout, **options)
     else:

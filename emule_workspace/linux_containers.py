@@ -219,6 +219,51 @@ def _run_linux_cargo_stage(docker, arguments: list[str], log: Path, *, hosted_mu
         run_owned_container(docker, arguments, log, timeout=local_timeout)
 
 
+def _report_persistence_progress(line: str) -> None:
+    """Expose selected campaign counters without forwarding the workload log."""
+    if len(line) > 2048:
+        return
+    line = line.strip()
+    scan = re.fullmatch(
+        r"(bestEffortInitial|noChangeReload|onePercentMutation|emptyLibraryPreflight): "
+        r"scanned=([0-9]{1,19}) hashed=([0-9]{1,19}) active=([0-9]{1,19}) readBytes=([0-9]{1,19})",
+        line,
+    )
+    if scan is not None:
+        label = scan[1]
+        counters = dict(zip(("scanned", "hashed", "active", "readBytes"), map(int, scan.groups()[1:]), strict=True))
+    else:
+        label, separator, payload = line.partition(": ")
+        if not separator or label not in {"coupledTransfer", "fixtureMemory"}:
+            return
+        try:
+            record = json.loads(payload)
+        except (json.JSONDecodeError, RecursionError):
+            return
+        if not isinstance(record, dict):
+            return
+        if label == "coupledTransfer":
+            counters = {key: record.get(key) for key in ("presentBytes", "verifiedBytes", "activeHashCount", "active",
+                                                        "preparing")}
+        else:
+            phase = record.get("phase")
+            if phase not in ("writing", "before-campaign"):
+                return
+            label = f"fixtureMemory {phase}"
+            counters = {"preparedFiles": record.get("preparedFiles")}
+            memory = record.get("counters")
+            if isinstance(memory, dict):
+                counters.update({"memoryCurrentBytes": memory.get("memory.current"),
+                                 "memoryPeakBytes": memory.get("memory.peak")})
+                events = memory.get("memory.events")
+                if isinstance(events, dict):
+                    counters.update({"oomEvents": events.get("oom"), "oomKills": events.get("oom_kill"),
+                                     "oomGroupKills": events.get("oom_group_kill")})
+    verified = {key: value for key, value in counters.items() if type(value) is int and 0 <= value < 2**64}
+    if verified:
+        print(f"Persistence {label} " + json.dumps(verified, sort_keys=True, separators=(",", ":")), flush=True)
+
+
 class LinuxDocker:
     """@brief Execute Docker on Linux or inside the explicitly selected WSL distro."""
 
@@ -1075,8 +1120,10 @@ def run_library_resource_campaign(layout, *, archive: Path, library_files: int =
                 command.append("--larger-host")
             if hosted:
                 command.append("--hosted-disk-preflight")
-            run_owned_container(docker, command, reports / "campaign.log", timeout=4 * 60 * 60,
-                                ownership=report["container"], inspect_state=persistence_policy is not None)
+            # The Actions job governs the hosted persistence campaign's lifetime.
+            run_owned_container(docker, command, reports / "campaign.log", timeout=None if hosted else 4 * 60 * 60,
+                                ownership=report["container"], inspect_state=persistence_policy is not None,
+                                observe=_report_persistence_progress if hosted else None)
             result = json.loads((reports / "container-result.json").read_text(encoding="utf-8"))
             report["campaign"] = result
             if hosted and result.get("hostedDiskPreflight", {}).get("admitted") is not True:
