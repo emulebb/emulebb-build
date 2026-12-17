@@ -728,6 +728,59 @@ def test_owned_container_removes_only_its_invocation_and_retains_log(tmp_path, m
         assert retained == "retained container output\n"
 
 
+@pytest.mark.parametrize(("outcome", "inspect_output"), [
+    ("success", "exited false false false 0"),
+    ("oom", "exited false true false 137"),
+    ("timeout", "running true false false 0"),
+    ("oom", "private Docker text"),
+    ("oom", None),
+])
+def test_owned_campaign_container_reads_only_safe_state_before_cleanup(tmp_path, monkeypatch, outcome, inspect_output):
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append(command)
+        if "--name" in command:
+            if outcome == "timeout":
+                raise subprocess.TimeoutExpired(command, 1)
+            if outcome == "oom":
+                raise subprocess.CalledProcessError(137, command)
+        if "inspect" in command:
+            assert "--type=container" in command
+            assert "State.Error" not in command[command.index("--format") + 1]
+            if inspect_output is None:
+                raise subprocess.TimeoutExpired(command, 30)
+            return SimpleNamespace(stdout=inspect_output, returncode=0)
+        return SimpleNamespace(stdout="")
+
+    monkeypatch.setattr(linux_containers.subprocess, "run", run)
+    ownership = {}
+    log = tmp_path / "campaign.log"
+    options = {"timeout": 1, "ownership": ownership, "inspect_state": True}
+    if outcome == "success":
+        run_owned_container(LinuxDocker(), ["image", "workload"], log, **options)
+    else:
+        with pytest.raises(RuntimeError, match="Linux container check failed") as failure:
+            run_owned_container(LinuxDocker(), ["image", "workload"], log, **options)
+        if outcome == "oom":
+            assert failure.value.__cause__.returncode == 137
+        else:
+            assert isinstance(failure.value.__cause__, subprocess.TimeoutExpired)
+    name = calls[0][calls[0].index("--name") + 1]
+    assert "--rm" not in calls[0]
+    assert calls[1][-1] == name and "inspect" in calls[1]
+    assert calls[2][-3:] == ["rm", "--force", name]
+    assert ownership["absent"] is True and ownership["name"] == name
+    if inspect_output and inspect_output.startswith(("exited ", "running ")):
+        assert ownership["state"] == {"Status": "running" if outcome == "timeout" else "exited",
+                                     "Running": outcome == "timeout", "OOMKilled": outcome == "oom",
+                                     "Dead": False, "ExitCode": 137 if outcome == "oom" else 0}
+    else:
+        assert ownership["stateReadback"] == "unavailable"
+        assert "state" not in ownership
+    assert "private Docker text" not in log.read_text()
+
+
 @pytest.mark.parametrize("counts", [(0, 0, 0), (1, 0, 0), (2, 0, 0), (1, 1, 0), (1, 0, 1)])
 def test_profile_scratch_proof_runs_exact_fixed_library_cases_and_rejects_wrong_counts(tmp_path, monkeypatch, counts):
     scratch, logs = tmp_path / "scratch", tmp_path / "logs"
@@ -1401,6 +1454,8 @@ def test_library_campaign_requires_full_workload_budget_cleanup_and_frozen_sourc
         commands.append(arguments)
         initialization = "container-run" not in arguments
         kwargs["ownership"].update(absent=initialization or fault != "cleanup")
+        assert kwargs.get("inspect_state", False) is (not initialization and policy is not None)
+        assert ("--rm" in arguments) is (initialization or policy is None)
         if initialization: return ""
         root = arguments[arguments.index("--report-root") + 1]
         host = layout.output_root / root.removeprefix("/output/")

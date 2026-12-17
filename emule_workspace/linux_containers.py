@@ -126,14 +126,37 @@ def _builder_user(docker) -> str:
     return ":".join(values)
 
 
+def _read_owned_container_state(docker, name: str) -> dict | None:
+    """Read only Docker's safe terminal fields for this exact owned container."""
+    fields = "{{.State.Status}} {{.State.Running}} {{.State.OOMKilled}} {{.State.Dead}} {{.State.ExitCode}}"
+    try:
+        result = subprocess.run([*docker.prefix, "docker", "inspect", "--type=container", "--format", fields, name],
+                                capture_output=True, encoding="ascii", errors="replace", timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode:
+        return None
+    state = re.fullmatch(
+        r"(created|running|paused|restarting|removing|exited|dead) (true|false) (true|false) (true|false) ([0-9]{1,3})",
+        result.stdout.strip(),
+    )
+    if state is None or int(state[5]) > 255:
+        return None
+    return {"Status": state[1], "Running": state[2] == "true", "OOMKilled": state[3] == "true",
+            "Dead": state[4] == "true", "ExitCode": int(state[5])}
+
+
 def run_owned_container(docker, arguments: list[str], log: Path, *, timeout: int | float | None, append: bool = False,
                         capture: bool = False, ownership: dict | None = None,
+                        inspect_state: bool = False,
                         environment: dict[str, str] | None = None, observe: Callable[[str], None] | None = None) -> str:
     """@brief Retain failure output and stop only this invocation's container on interruption."""
     name = f"emulebb-linux-{uuid4().hex}"
     command = [*docker.prefix, "docker", "run", "--name", name, *arguments]
     if observe is not None and (capture or timeout is not None):
         raise ValueError("Observed containers use the caller's job deadline and a retained log")
+    if inspect_state and (ownership is None or "--rm" in arguments):
+        raise ValueError("Docker state readback requires a retained container and an ownership receipt")
     try:
         with log.open("a" if append else "w", encoding="utf-8") as stream:
             if observe is not None:
@@ -158,14 +181,22 @@ def run_owned_container(docker, arguments: list[str], log: Path, *, timeout: int
             stream.write("\ncontainerFailure: " + json.dumps(failure, sort_keys=True) + "\n")
         raise RuntimeError(f"Linux container check failed; inspect {log}") from exc
     finally:
-        # WHY: terminating wsl.exe does not reliably terminate its Docker job.
-        subprocess.run([*docker.prefix, "docker", "rm", "--force", name], capture_output=True, timeout=60)
-        if ownership is not None:
-            remaining = subprocess.run([*docker.prefix, "docker", "ps", "--all", "--filter", f"name={name}",
-                                        "--format", "{{.Names}}"], check=True, capture_output=True, text=True, timeout=30)
-            ownership.update(name=name, absent=not remaining.stdout.strip())
-            if not ownership["absent"]:
-                raise RuntimeError("Owned proof container survived cleanup")
+        try:
+            if inspect_state:
+                state = _read_owned_container_state(docker, name)
+                if state is None:
+                    ownership["stateReadback"] = "unavailable"
+                else:
+                    ownership["state"] = state
+        finally:
+            # WHY: terminating wsl.exe does not reliably terminate its Docker job.
+            subprocess.run([*docker.prefix, "docker", "rm", "--force", name], capture_output=True, timeout=60)
+            if ownership is not None:
+                remaining = subprocess.run([*docker.prefix, "docker", "ps", "--all", "--filter", f"name={name}",
+                                            "--format", "{{.Names}}"], check=True, capture_output=True, text=True, timeout=30)
+                ownership.update(name=name, absent=not remaining.stdout.strip())
+                if not ownership["absent"]:
+                    raise RuntimeError("Owned proof container survived cleanup")
 
 
 def report_linux_cargo_progress(line: str, label: str) -> None:
@@ -1022,7 +1053,7 @@ def run_library_resource_campaign(layout, *, archive: Path, library_files: int =
                 native, report_root], reports / "initialize.log", timeout=60,
                 ownership=report["initializationContainer"])
             mounts.extend(source_mounts)
-            command = ["--rm", "--platform", "linux/amd64", "--user", "65534:65534", "--cap-drop", "ALL",
+            command = ["--platform", "linux/amd64", "--user", "65534:65534", "--cap-drop", "ALL",
                        "--security-opt", "no-new-privileges", "--network", "none", "--cgroupns", "private",
                        "--memory", str(memory_bytes), "--memory-swap", str(memory_bytes), "--cpus", str(cpus), *mounts,
                        "--env", "EMULEBB_WORKSPACE_ROOT=/workspace", "--env", "EMULEBB_WORKSPACE_OUTPUT_ROOT=/output",
@@ -1038,12 +1069,14 @@ def run_library_resource_campaign(layout, *, archive: Path, library_files: int =
                        "--library-files", str(library_files)]
             if persistence_policy is not None:
                 command.extend(("--persistence-policy", persistence_policy))
+            else:
+                command.insert(0, "--rm")
             if larger_host:
                 command.append("--larger-host")
             if hosted:
                 command.append("--hosted-disk-preflight")
             run_owned_container(docker, command, reports / "campaign.log", timeout=4 * 60 * 60,
-                                ownership=report["container"])
+                                ownership=report["container"], inspect_state=persistence_policy is not None)
             result = json.loads((reports / "container-result.json").read_text(encoding="utf-8"))
             report["campaign"] = result
             if hosted and result.get("hostedDiskPreflight", {}).get("admitted") is not True:
