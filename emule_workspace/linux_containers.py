@@ -1166,7 +1166,10 @@ def run_library_resource_campaign(layout, *, archive: Path, library_files: int =
         with LinuxDocker(wsl_distro) as docker:
             if docker.run("version", "--format", "{{.Server.Arch}}", capture=True, timeout=30).stdout.strip() != "amd64":
                 raise RuntimeError("Library resource qualification requires native GNU/AMD64 Docker")
-            runtime, image_id = _library_runtime(docker, reports, stream_build=resource_profile is not None)
+            runtime, image_id = _library_runtime(
+                docker, reports,
+                stream_build=resource_profile is not None or (persistence_policy is not None and not hosted),
+            )
             report.update(runtimeBase=RUNTIME_IMAGES["gnu"], runtimeImageId=image_id)
             source_mounts = [
                 "--mount", f"type=bind,source={docker.path(harness)},target=/workspace/repos/emulebb-build-tests,readonly",
@@ -1233,7 +1236,7 @@ def run_library_resource_campaign(layout, *, archive: Path, library_files: int =
                 command.append("--larger-host")
             if hosted:
                 command.append("--hosted-disk-preflight")
-            # The Actions job governs the hosted persistence campaign's lifetime.
+
             def observe_low_resource(line: str) -> None:
                 prefix = f"{resource_profile}: "
                 if line.startswith(prefix):
@@ -1242,13 +1245,20 @@ def run_library_resource_campaign(layout, *, archive: Path, library_files: int =
                     if re.fullmatch(r"[a-z]+(?:-[a-z]+)*", phase):
                         report["lastObservedPhase"] = phase
 
+            observe = None
+            if persistence_policy is not None:
+                observe = _report_persistence_progress
+            elif resource_profile is not None:
+                observe = observe_low_resource
+
+            # Harness governs local persistence workloads. Actions also governs hosted jobs.
             controller_oom = False
             try:
                 run_owned_container(
                     docker, command, reports / "campaign.log",
-                    timeout=None if hosted or resource_profile else 4 * 60 * 60, ownership=report["container"],
+                    timeout=None if observe is not None else 4 * 60 * 60, ownership=report["container"],
                     inspect_state=persistence_policy is not None or resource_profile is not None,
-                    observe=_report_persistence_progress if hosted else observe_low_resource if resource_profile else None,
+                    observe=observe,
                 )
             except RuntimeError as error:
                 result = _library_controller_oom(reports, report, error)

@@ -1477,6 +1477,8 @@ def test_hosted_library_requires_its_workflow_and_companion_pins(library_contain
     for fault in ("none", "kernel", "cleanup", "partial-campaign", "source-drift", "wrong-tier", "wrong-files", "wrong-jobs")
 ] + [
     ("none", 50_000, "fixed", False, False),
+    ("none", 50_000, "adaptive", False, False),
+    ("none", 100_000, "adaptive", False, False),
     ("none", 100_000, "candidate-eight", True, False),
     ("wrong-policy", 100_000, "scaled-bytes", True, False),
     ("missing-usage", 100_000, "adaptive", True, False),
@@ -1527,6 +1529,13 @@ def test_library_campaign_requires_full_workload_budget_cleanup_and_frozen_sourc
             else: value = "amd64" if args[0] == "version" else ""
             return SimpleNamespace(stdout=value, stderr="")
     monkeypatch.setattr(linux_containers, "LinuxDocker", lambda *_args: Docker())
+
+    def runtime(_docker, _reports, *, stream_build):
+        assert stream_build is (policy is not None and not hosted)
+        return "fixture-runtime", "fixture-image"
+
+    monkeypatch.setattr(linux_containers, "_library_runtime", runtime)
+
     def owned(_docker, arguments, _log, **kwargs):
         commands.append(arguments)
         initialization = "container-run" not in arguments
@@ -1534,8 +1543,8 @@ def test_library_campaign_requires_full_workload_budget_cleanup_and_frozen_sourc
         assert kwargs.get("inspect_state", False) is (not initialization and policy is not None)
         assert ("--rm" in arguments) is (initialization or policy is None)
         if initialization: return ""
-        assert kwargs["timeout"] == (None if hosted else 4 * 60 * 60)
-        assert kwargs["observe"] is (linux_containers._report_persistence_progress if hosted else None)
+        assert kwargs["timeout"] == (None if policy is not None else 4 * 60 * 60)
+        assert kwargs["observe"] is (linux_containers._report_persistence_progress if policy is not None else None)
         assert ("--hosted-disk-preflight" in arguments) is hosted
         root = arguments[arguments.index("--report-root") + 1]
         host = layout.output_root / root.removeprefix("/output/")
