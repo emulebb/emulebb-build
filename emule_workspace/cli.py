@@ -3291,19 +3291,22 @@ def linux_containers(*, wsl_distro: str, setup_arm64: bool, resource_budget: boo
 @test.command("rust-library-container")
 @_common_options
 @click.option("--archive", type=click.Path(path_type=Path), required=True)
-@click.option("--library-files", type=click.Choice(["50000", "100000"]), default="100000", show_default=True)
+@click.option("--library-files", type=click.Choice(["50000", "100000"]), help="Default without a profile is 100000.")
+@click.option("--resource-profile", type=click.Choice(["regression-256", "advisory-128"]))
 @click.option("--wsl-distro", default="Ubuntu", show_default=True)
 @click.option("--persistence-policy", type=click.Choice(["adaptive", "fixed", "scaled-bytes", "candidate-eight"]))
 @click.option("--larger-host", is_flag=True, help="Use 4 GiB and eight CPUs for a persistence comparison.")
-def test_rust_library_container(*, archive: Path, library_files: str, wsl_distro: str,
+def test_rust_library_container(*, archive: Path, library_files: str | None, resource_profile: str | None, wsl_distro: str,
                                persistence_policy: str | None, larger_host: bool,
                                workspace_options: WorkspaceOptions, layout) -> None:
-    """Qualify 50k files/512 MiB or 100k files/1 GiB, each with 100k retained jobs."""
+    """Qualify a full library tier or run a small local resource profile."""
     from .linux_containers import run_library_resource_campaign
 
+    if resource_profile is not None and (library_files is not None or persistence_policy is not None or larger_host):
+        raise click.ClickException("--resource-profile selects its own capacity and cannot use a persistence override.")
     _locked("test Rust library container", lambda **kwargs: run_library_resource_campaign(
-        kwargs["layout"], archive=archive, library_files=int(library_files), wsl_distro=wsl_distro,
-        persistence_policy=persistence_policy, larger_host=larger_host))(
+        kwargs["layout"], archive=archive, library_files=int(library_files or "100000"), wsl_distro=wsl_distro,
+        persistence_policy=persistence_policy, larger_host=larger_host, resource_profile=resource_profile))(
             workspace_options=workspace_options, layout=layout)
 
 

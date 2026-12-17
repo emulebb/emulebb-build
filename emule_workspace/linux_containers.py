@@ -969,6 +969,10 @@ def smoke_linux_archive(layout, *, archive: Path, libc: str, architecture: str, 
 
 LIBRARY_CONTAINER_SCHEMA = "emulebb.rust-container-library-io.v1"
 PERSISTENCE_ARCHIVE_SCHEMA = "emulebb.rust-persistence-qualification-package.v1"
+LOW_LIBRARY_PROFILES = {
+    "regression-256": (256, 1000, 20, 1800),
+    "advisory-128": (128, 100, 2, 600),
+}
 
 
 def _inspect_library_volume(docker, volume: str, labels: dict[str, str]) -> None:
@@ -1031,7 +1035,8 @@ def _library_runtime(docker, reports: Path, *, heap_profile: bool = False):
 
 def run_library_resource_campaign(layout, *, archive: Path, library_files: int = 100_000,
                                   wsl_distro: str = "Ubuntu", persistence_policy: str | None = None,
-                                  larger_host: bool = False, hosted: bool = False) -> Path:
+                                  larger_host: bool = False, hosted: bool = False,
+                                  resource_profile: str | None = None) -> Path:
     """Run an approved physical-library/history tier in its measured native budget."""
     if library_files not in (50_000, 100_000):
         raise ValueError("library capacity must be 50000 or 100000 files")
@@ -1047,6 +1052,15 @@ def run_library_resource_campaign(layout, *, archive: Path, library_files: int =
         memory_bytes = 4 * 1024 * 1024 * 1024
         cpus = 8
     capacity = {"libraryFiles": library_files, "memoryBytes": memory_bytes, "retainedJobs": 100_000}
+    if resource_profile is not None:
+        if resource_profile not in LOW_LIBRARY_PROFILES:
+            raise ValueError("Unknown low-resource library profile")
+        if hosted or larger_host or persistence_policy is not None or library_files != 100_000:
+            raise ValueError("Low-resource profiles have a fixed workload and require a local standard package")
+        memory_mib, files, unfinished, seconds = LOW_LIBRARY_PROFILES[resource_profile]
+        memory_bytes = memory_mib * 1024 * 1024
+        capacity = {"libraryFiles": files, "memoryBytes": memory_bytes, "retainedJobs": files,
+                    "incompleteJobs": unfinished, "observationSeconds": seconds}
     output, archive, sources, revisions, version, archive_sha = _library_inputs(
         layout, archive, persistence_qualification=persistence_policy is not None,
         **({"hosted": True} if hosted else {}))
@@ -1062,6 +1076,8 @@ def run_library_resource_campaign(layout, *, archive: Path, library_files: int =
               "sourceRevisions": revisions, "archiveSha256": archive_sha,
               "volume": {"name": volume, "labels": labels, "retained": False},
               "container": {}, "initializationContainer": {}, "inputCheckContainer": {}, "workloadQualified": False}
+    if resource_profile is not None:
+        report.update(profile=resource_profile, gate=resource_profile == "regression-256")
     if persistence_policy is not None:
         report["persistencePolicy"] = persistence_policy
         report["cpuBudget"] = cpus
@@ -1099,6 +1115,8 @@ def run_library_resource_campaign(layout, *, archive: Path, library_files: int =
             native = report_root + "/native"
             mounts = ["--mount", f"type=bind,source={docker.path(output)},target=/output",
                       "--mount", f"type=volume,source={volume},target={native}"]
+            if resource_profile == "regression-256":
+                mounts.extend(("--tmpfs", "/emulebb-low-disk:rw,noexec,nosuid,nodev,size=4m,mode=1777"))
             # WHY: WSL can expand nested shell variables before Docker receives
             # them. The persisted initializer uses Python argv and filesystem APIs.
             initialization = "\n".join((
@@ -1124,66 +1142,116 @@ def run_library_resource_campaign(layout, *, archive: Path, library_files: int =
                        "scripts/rust-shared-library-io.py", "--rust-repo", "/workspace/repos/emulebb-rust",
                        "container-run", "--archive", "/output/" + archive.relative_to(output).as_posix(),
                        "--source-sha", revisions["rust"], "--version", version,
-                       "--native-root", native, "--report-root", report_root,
-                       "--library-files", str(library_files)]
+                       "--native-root", native, "--report-root", report_root]
+            if resource_profile is None:
+                command.extend(("--library-files", str(library_files)))
+            else:
+                command.extend(("--resource-profile", resource_profile))
             if persistence_policy is not None:
                 command.extend(("--persistence-policy", persistence_policy))
-            else:
+            elif resource_profile is None:
                 command.insert(0, "--rm")
             if larger_host:
                 command.append("--larger-host")
             if hosted:
                 command.append("--hosted-disk-preflight")
             # The Actions job governs the hosted persistence campaign's lifetime.
-            run_owned_container(docker, command, reports / "campaign.log", timeout=None if hosted else 4 * 60 * 60,
-                                ownership=report["container"], inspect_state=persistence_policy is not None,
-                                observe=_report_persistence_progress if hosted else None)
+            def observe_low_resource(line: str) -> None:
+                if line.startswith(f"{resource_profile}:"):
+                    print(line.rstrip(), flush=True)
+
+            run_owned_container(
+                docker, command, reports / "campaign.log",
+                timeout=None if hosted or resource_profile else 4 * 60 * 60, ownership=report["container"],
+                inspect_state=persistence_policy is not None or resource_profile is not None,
+                observe=_report_persistence_progress if hosted else observe_low_resource if resource_profile else None,
+            )
             result = json.loads((reports / "container-result.json").read_text(encoding="utf-8"))
             report["campaign"] = result
             if hosted and result.get("hostedDiskPreflight", {}).get("admitted") is not True:
                 raise RuntimeError("Hosted campaign did not prove disk admission")
-            campaign_path = result.get("campaignReport")
-            if not isinstance(campaign_path, str) or not campaign_path.startswith(report_root + "/campaign/"):
-                raise RuntimeError("Library campaign report escaped its managed report directory")
-            campaign_host = (output / campaign_path.removeprefix("/output/")).resolve()
-            if not campaign_host.is_relative_to(reports / "campaign"):
-                raise RuntimeError("Library campaign report escaped its managed report directory")
-            campaign = json.loads(campaign_host.read_text(encoding="utf-8"))
-            scope = campaign.get("qualificationScope", {})
-            if (campaign.get("schema") != "emulebb.rust-shared-library-io.v8"
-                    or campaign.get("capacityTarget") != capacity
-                    or result.get("capacityTarget") != capacity
-                    or campaign.get("fixture", {}).get("fileCount") != library_files
-                    or campaign.get("retainedDownloadFixture", {}).get("downloadJobs") != 100_000
-                    or campaign.get("status") != "passed" or campaign.get("acceptance", {}).get("ok") is not True
-                    or any(scope.get(key) is not True for key in
-                           ("fullCampaign", "physicalLibrary", "initialPayloadHashing", "containerLimitsEnforced"))
-                    or scope.get("downloadHistory") != "metadata-only"):
-                raise RuntimeError("Full physical-library/history campaign acceptance was not proved")
-            if (result.get("status") != "passed" or result.get("sourceSha") != revisions["rust"]
-                    or result.get("archiveSha256") != archive_sha or result.get("acceptance", {}).get("ok") is not True
-                    or result.get("qualificationScope", {}).get("containerLimitsEnforced") is not True
-                    or report["container"].get("absent") is not True):
-                raise RuntimeError("Library workload, kernel budget or owned container cleanup was not proved")
-            if persistence_policy is not None:
-                selection = result.get("persistencePolicy", {})
-                observed = selection.get("observed", {})
-                if (selection.get("requested") != persistence_policy or selection.get("verified") is not True
-                        or observed.get("policy") != persistence_policy
-                        or not isinstance(selection.get("usage"), dict)):
-                    raise RuntimeError("The receiver did not prove the selected persistence policy and usage")
+            if resource_profile is not None:
+                if (result.get("profile") != resource_profile or result.get("gate") != report["gate"]
+                        or result.get("capacityTarget") != capacity or result.get("sourceSha") != revisions["rust"]
+                        or result.get("archiveSha256") != archive_sha or report["container"].get("absent") is not True
+                        or result.get("qualificationScope", {}).get("containerLimitsEnforced") is not True):
+                    raise RuntimeError("Small library campaign provenance, budget or cleanup was not proved")
+                if result.get("status") == "passed" and result.get("acceptance", {}).get("ok") is True:
+                    transfer = result.get("transfer", {})
+                    if (result.get("observationSeconds", 0) < capacity["observationSeconds"]
+                            or not transfer.get("delivery", {}).get("verifiedSha256")
+                            or not transfer.get("partialAfterRestart")
+                            or not result.get("rest", {}).get("getCount")
+                            or result.get("kernelResourceBudget", {}).get("ok") is not True):
+                        raise RuntimeError("Small library campaign did not prove the full workload")
+                    if report["gate"] and (
+                        transfer.get("watcherDuringPayload", {}).get("watcherRemovalVerified") is not True
+                        or transfer.get("libraryPaging", {}).get("completedTraversals", 0) <= 0
+                        or result.get("boundedFilesystem", {}).get("recovered") is not True
+                    ):
+                        raise RuntimeError("Regression profile did not prove watch/paging overlap and bounded recovery")
+                elif (resource_profile != "advisory-128" or result.get("status") != "advisoryFailed"
+                      or not result.get("firstBlocker")):
+                    raise RuntimeError("Small library campaign acceptance was not proved")
+            else:
+                _verify_full_library_campaign(
+                    output, reports, report_root, result, report, capacity, library_files,
+                    revisions, archive_sha, persistence_policy,
+                )
         for name, source in sources.items():
             if (git_output(source, "rev-parse", "HEAD").strip() != revisions[name]
                     or git_output(source, "status", "--porcelain").strip()):
                 raise RuntimeError(f"Library campaign {name} source changed during execution")
-        report.update(status="passed", workloadQualified=True)
+        report.update(status=result["status"], workloadQualified=resource_profile != "advisory-128")
     except BaseException as error:
         report.update(status="failed", error=type(error).__name__)
+        if resource_profile is not None:
+            try:
+                report["campaign"] = json.loads((reports / "container-result.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                report["campaignReceipt"] = "unavailable"
         raise
     finally:
         receipt.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-    print(f"Constrained library campaign passed; native volume retained: {receipt}")
+    print(f"Constrained library campaign {report['status']}; native volume retained: {receipt}")
     return receipt
+
+
+def _verify_full_library_campaign(
+    output: Path, reports: Path, report_root: str, result: dict, report: dict, capacity: dict,
+    library_files: int, revisions: dict, archive_sha: str, persistence_policy: str | None,
+) -> None:
+    """Validate the full library campaign with the established acceptance contract."""
+    campaign_path = result.get("campaignReport")
+    if not isinstance(campaign_path, str) or not campaign_path.startswith(report_root + "/campaign/"):
+        raise RuntimeError("Library campaign report escaped its managed report directory")
+    campaign_host = (output / campaign_path.removeprefix("/output/")).resolve()
+    if not campaign_host.is_relative_to(reports / "campaign"):
+        raise RuntimeError("Library campaign report escaped its managed report directory")
+    campaign = json.loads(campaign_host.read_text(encoding="utf-8"))
+    scope = campaign.get("qualificationScope", {})
+    if (campaign.get("schema") != "emulebb.rust-shared-library-io.v8"
+            or campaign.get("capacityTarget") != capacity
+            or result.get("capacityTarget") != capacity
+            or campaign.get("fixture", {}).get("fileCount") != library_files
+            or campaign.get("retainedDownloadFixture", {}).get("downloadJobs") != 100_000
+            or campaign.get("status") != "passed" or campaign.get("acceptance", {}).get("ok") is not True
+            or any(scope.get(key) is not True for key in
+                   ("fullCampaign", "physicalLibrary", "initialPayloadHashing", "containerLimitsEnforced"))
+            or scope.get("downloadHistory") != "metadata-only"):
+        raise RuntimeError("Full physical-library/history campaign acceptance was not proved")
+    if (result.get("status") != "passed" or result.get("sourceSha") != revisions["rust"]
+            or result.get("archiveSha256") != archive_sha or result.get("acceptance", {}).get("ok") is not True
+            or result.get("qualificationScope", {}).get("containerLimitsEnforced") is not True
+            or report["container"].get("absent") is not True):
+        raise RuntimeError("Library workload, kernel budget or owned container cleanup was not proved")
+    if persistence_policy is not None:
+        selection = result.get("persistencePolicy", {})
+        observed = selection.get("observed", {})
+        if (selection.get("requested") != persistence_policy or selection.get("verified") is not True
+                or observed.get("policy") != persistence_policy
+                or not isinstance(selection.get("usage"), dict)):
+            raise RuntimeError("The receiver did not prove the selected persistence policy and usage")
 
 
 def _library_volume_receipt(output: Path, receipt: Path):
@@ -1194,7 +1262,8 @@ def _library_volume_receipt(output: Path, receipt: Path):
         raise RuntimeError("Campaign volume cleanup requires its managed receipt")
     report = json.loads(receipt.read_text(encoding="utf-8"))
     run_id = report.get("runId")
-    if (report.get("schema") != LIBRARY_CONTAINER_SCHEMA or report.get("status") not in {"running", "passed", "failed"}
+    if (report.get("schema") != LIBRARY_CONTAINER_SCHEMA
+            or report.get("status") not in {"running", "passed", "failed", "advisoryFailed"}
             or not isinstance(run_id, str) or re.fullmatch(r"[0-9a-f]{32}", run_id) is None
             or receipt.parent.name != run_id or report.get("volume", {}).get("retained") is not True):
         raise RuntimeError("Campaign volume receipt is not an owned allocation")

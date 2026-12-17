@@ -1568,6 +1568,66 @@ def test_library_campaign_requires_full_workload_budget_cleanup_and_frozen_sourc
     assert sum("readonly" in value for value in arguments) == 3
 
 
+@pytest.mark.parametrize(("profile", "status", "qualified"), [
+    ("regression-256", "passed", True), ("regression-256", "advisoryFailed", False),
+    ("advisory-128", "passed", False), ("advisory-128", "advisoryFailed", False),
+])
+def test_small_library_profile_distinguishes_gate_and_advisory(
+    library_container_inputs, monkeypatch, profile, status, qualified,
+):
+    layout, archive, digest = library_container_inputs
+    memory, files, unfinished, seconds = linux_containers.LOW_LIBRARY_PROFILES[profile]
+    memory_bytes = memory * 1024 ** 2
+    gate = profile == "regression-256"
+    monkeypatch.setattr(linux_containers, "_inspect_library_volume", lambda *args: None)
+    monkeypatch.setattr(linux_containers, "_library_runtime", lambda *args: ("runtime", "sha256:image"))
+    monkeypatch.setattr(linux_containers, "_runtime_source_snapshot", lambda *a, **k: layout.tests_repo_root)
+
+    class Docker:
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+        def path(self, value): return value.as_posix()
+        def run(self, *args, **kwargs): return SimpleNamespace(stdout="amd64")
+
+    monkeypatch.setattr(linux_containers, "LinuxDocker", lambda *_args: Docker())
+    def owned(_docker, arguments, _log, **kwargs):
+        kwargs["ownership"].update(absent=True)
+        if "container-run" not in arguments:
+            return
+        assert kwargs["timeout"] is None and kwargs["inspect_state"] is True
+        assert ("--tmpfs" in arguments) is gate
+        assert "--library-files" not in arguments and "--rm" not in arguments
+        for option, value in (("--resource-profile", profile), ("--memory", str(memory_bytes)),
+                              ("--memory-swap", str(memory_bytes)), ("--cpus", "1"), ("--cgroupns", "private")):
+            assert arguments[arguments.index(option) + 1] == value
+        root = arguments[arguments.index("--report-root") + 1]
+        receipt = layout.output_root / root.removeprefix("/output/") / "container-result.json"
+        passed = status == "passed"
+        receipt.write_text(json.dumps({
+            "profile": profile, "gate": gate, "status": status, "sourceSha": "a" * 40,
+            "archiveSha256": digest, "firstBlocker": None if passed else "startup",
+            "qualificationScope": {"containerLimitsEnforced": True}, "acceptance": {"ok": passed},
+            "capacityTarget": {"libraryFiles": files, "retainedJobs": files, "incompleteJobs": unfinished,
+                               "memoryBytes": memory_bytes, "observationSeconds": seconds},
+            "observationSeconds": seconds, "rest": {"getCount": 12}, "kernelResourceBudget": {"ok": True},
+            "transfer": {"delivery": {"verifiedSha256": "b" * 64}, "partialAfterRestart": {"verifiedBytes": 1},
+                         "watcherDuringPayload": {"watcherRemovalVerified": True},
+                         "libraryPaging": {"completedTraversals": 1}},
+            "boundedFilesystem": {"recovered": True},
+        }))
+
+    monkeypatch.setattr(linux_containers, "run_owned_container", owned)
+    if gate and status != "passed":
+        with pytest.raises(RuntimeError, match="acceptance was not proved"):
+            linux_containers.run_library_resource_campaign(layout, archive=archive, resource_profile=profile)
+        receipt = next((layout.output_root / "reports/linux-containers/library").glob("*/report.json"))
+    else:
+        receipt = linux_containers.run_library_resource_campaign(layout, archive=archive, resource_profile=profile)
+    report = json.loads(receipt.read_text())
+    assert report["workloadQualified"] is qualified
+    assert report["campaign"]["firstBlocker"] == (None if status == "passed" else "startup")
+
+
 @pytest.mark.parametrize("fault", ["none", "cleanup", "claims-qualification", "attached"])
 def test_heap_replay_preserves_source_authority_and_never_qualifies(library_container_inputs, monkeypatch, fault):
     layout, archive, digest = library_container_inputs
