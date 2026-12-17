@@ -29,7 +29,7 @@ def test_rust_unit_package_flags_select_one_locked_run(tmp_path, monkeypatch, pa
     assert lock_calls == ["test rust-unit"]
     assert calls == [(layout, {
         "packages": packages, "library_only": True, "test_target": None, "test_filter": "route_fixture",
-        "affected_since": None, "refresh_workspace_lock": False, "features": (), "nocapture": False,
+        "affected_since": None, "refresh_workspace_lock": False, "features": (), "nocapture": False, "ignored_only": False,
     })]
 
     if packages:
@@ -69,6 +69,33 @@ def test_rust_unit_exact_target_uses_workspace_lock(tmp_path, monkeypatch):
     assert result.exit_code == 0, result.output
     assert lock_calls == ["test rust-unit"]
     assert calls == [(layout, ("emulebb-core",), "kad_swarm")]
+
+
+def test_rust_unit_ignored_requires_named_target_and_exact_filter_before_lock(tmp_path, monkeypatch):
+    monkeypatch.setattr(cli, "resolve_workspace_options", lambda **_: cli.WorkspaceOptions(workspace_root=tmp_path))
+    monkeypatch.setattr(cli, "load_layout", lambda *_args, **_kwargs: object())
+    locks = []
+    calls = []
+
+    def lock(name, operation):
+        locks.append(name)
+        return operation
+
+    monkeypatch.setattr(cli, "_locked", lock)
+    monkeypatch.setattr(cli, "invoke_rust_unit_tests", lambda *_args, **kwargs: calls.append(kwargs))
+    runner = CliRunner()
+    base = ["test", "rust-unit", "--package", "emulebb-core", "--ignored"]
+    target = ["--test-target", "kad_swarm"]
+    filter_name = ["--filter", "diagnose_overlapping_kad_downloads_from_one_seeder"]
+    for options in ([], target, filter_name, [*target, "--filter", "  "]):
+        result = runner.invoke(cli.main, base + options)
+        assert result.exit_code == 2
+        assert "requires --test-target and a non-empty exact --filter" in result.output
+    assert not locks and not calls
+    result = runner.invoke(cli.main, base + target + filter_name)
+    assert result.exit_code == 0, result.output
+    assert locks == ["test rust-unit"]
+    assert calls[0]["ignored_only"] is True and calls[0]["test_filter"] == filter_name[-1]
 
 
 def test_local_check_stage_dispatch_keeps_fast_hooks_outside_heavy_lock(tmp_path, monkeypatch):

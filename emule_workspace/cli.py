@@ -2466,17 +2466,19 @@ def test_rust_release_package(*, release_dir, release_version, target_os, linux_
 @click.option("--features", multiple=True, help="Enable Cargo features in this test run. Repeat as needed.")
 @click.option("--filter", "test_filter", default=None,
               help="Substring filter for diagnostic runs. Fails if no test matches.")
+@click.option("--ignored", "ignored_only", is_flag=True, help="Run one ignored test by its exact --filter name and --test-target.")
 @click.option("--nocapture", is_flag=True, help="Show Rust test output during diagnostics.")
 @click.option("--refresh-workspace-lock", is_flag=True,
               help="Authoring only: resolve workspace lock changes, including new dependencies, before locked tests.")
 def test_rust_unit(*, packages: tuple[str, ...], library_only: bool, test_target: str | None,
                    affected_since: str | None, refresh_workspace_lock: bool,
-                   features: tuple[str, ...], test_filter: str | None, nocapture: bool,
+                   features: tuple[str, ...], test_filter: str | None, nocapture: bool, ignored_only: bool,
                    workspace_options: WorkspaceOptions, layout) -> None:
     """Run Rust tests through workspace orchestration."""
 
     try:
-        validate_rust_test_target(test_target, packages, library_only=library_only, affected_since=affected_since)
+        validate_rust_test_target(test_target, packages, library_only=library_only, affected_since=affected_since,
+                                  ignored_only=ignored_only, test_filter=test_filter)
     except ValueError as error:
         raise click.UsageError(str(error)) from error
     if affected_since is not None and (packages or refresh_workspace_lock):
@@ -2485,7 +2487,8 @@ def test_rust_unit(*, packages: tuple[str, ...], library_only: bool, test_target
         "test rust-unit",
         lambda **kwargs: invoke_rust_unit_tests(
             kwargs["layout"], packages=packages, library_only=library_only, test_target=test_target,
-            refresh_workspace_lock=refresh_workspace_lock, features=features, test_filter=test_filter, nocapture=nocapture, affected_since=affected_since,
+            refresh_workspace_lock=refresh_workspace_lock, features=features, test_filter=test_filter, nocapture=nocapture,
+            affected_since=affected_since, ignored_only=ignored_only,
         ),
     )(workspace_options=workspace_options, layout=layout)
 
