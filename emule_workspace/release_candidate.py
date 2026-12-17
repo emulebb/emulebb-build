@@ -295,10 +295,14 @@ def image_public_names(context: CandidateContext, variant: str) -> set[str]:
     }
 
 
-def public_names(context: CandidateContext) -> set[str]:
+def public_names(context: CandidateContext, *, sealed: dict | None = None) -> set[str]:
     names = {"SHA256SUMS", f"RELEASE-{context.version}-NOTES.md"}
-    if context.channel != "nightly":
-        names.add(f"RELEASE-{context.version}-CHANGELOG.md")
+    changelog = f"RELEASE-{context.version}-CHANGELOG.md"
+    # Older sealed Nightlies have no changelog asset. New candidates must include one.
+    if context.channel != "nightly" or sealed is None or any(
+        isinstance(asset, dict) and asset.get("name") == changelog for asset in sealed.get("artifacts", ())
+    ):
+        names.add(changelog)
     for platform, assets in package_layout(context).items():
         names.add(f"{context.stem}-package-smoke-{platform}.json")
         for asset in assets:
@@ -1603,7 +1607,7 @@ def admit_native_bsd(release_dir: Path, downloads: Path, context: CandidateConte
 
 
 def candidate_manifest(*, release_dir: Path, archives_dir: Path, context: CandidateContext,
-                       archive_identity: ArchiveIdentity, existing_manifest: bool = False) -> dict:
+                       archive_identity: ArchiveIdentity, sealed: dict | None = None) -> dict:
     """Validate all public evidence and actual OCI bytes against caller identities."""
     from .bsd_candidate import verify_native_bsd
 
@@ -1611,9 +1615,9 @@ def candidate_manifest(*, release_dir: Path, archives_dir: Path, context: Candid
     _checked_reader(context)
     optional, optional_names = _included_distributions(release_dir, context)
     native_bsd, bsd_names = verify_native_bsd(release_dir, context)
-    names = public_names(context) | optional_names | bsd_names
     manifest = candidate_path(release_dir, context)
-    _inventory(release_dir, names | ({manifest.name} if existing_manifest else set()))
+    names = public_names(context, sealed=sealed) | optional_names | bsd_names
+    _inventory(release_dir, names | ({manifest.name} if sealed is not None else set()))
     packages = _packages(release_dir, context)
     smoke = _package_smoke(release_dir, context, packages)
     images = _images(release_dir, archives_dir, context, packages, archive_identity)
@@ -1675,7 +1679,7 @@ def verify_candidate(*, release_dir: Path, archives_dir: Path, context: Candidat
     saved = _read(path)
     original = _original_context(saved, context)
     expected = candidate_manifest(release_dir=release_dir, archives_dir=archives_dir, context=original,
-                                  archive_identity=archive_identity, existing_manifest=True)
+                                  archive_identity=archive_identity, sealed=saved)
     _same(saved, expected, "Saved candidate")
     return saved
 
@@ -1707,7 +1711,7 @@ def verify_public_candidate(*, release_dir: Path, context: CandidateContext,
     native_bsd, bsd_names = verify_native_bsd(release_dir, original, required=original.channel == "stable")
     if native_bsd:
         _same(saved.get("nativeBsdPackages"), native_bsd, "Public native BSD packages")
-    names = public_names(original) | optional_names | bsd_names
+    names = public_names(original, sealed=saved) | optional_names | bsd_names
     _inventory(release_dir, names | {path.name})
     _same(saved.get("artifacts"), _records(release_dir, names), "Public candidate artifact bytes")
     _sums(release_dir, "SHA256SUMS", names - {"SHA256SUMS"})

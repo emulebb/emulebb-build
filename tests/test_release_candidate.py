@@ -640,6 +640,14 @@ def test_complete_candidate_covers_all_native_and_musl_cpus_and_both_images(evid
     ) == saved
 
 
+def test_nightly_changelog_is_required_for_new_candidates_and_bound_in_saved_inventory(evidence):
+    context = replace(evidence["context"], channel="nightly")
+    changelog = f"RELEASE-{context.version}-CHANGELOG.md"
+    assert changelog in candidate.public_names(context)
+    assert changelog not in candidate.public_names(context, sealed={"artifacts": []})
+    assert changelog in candidate.public_names(context, sealed={"artifacts": [{"name": changelog}]})
+
+
 @pytest.mark.parametrize("evidence", ["1.0.0"], indirect=True)
 def test_stable_fedora_binds_the_observed_runtime_source(evidence, tmp_path):
     root = evidence["release_dir"]
