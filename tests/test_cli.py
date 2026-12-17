@@ -28,7 +28,7 @@ def test_rust_unit_package_flags_select_one_locked_run(tmp_path, monkeypatch, pa
     assert result.exit_code == 0, result.output
     assert lock_calls == ["test rust-unit"]
     assert calls == [(layout, {
-        "packages": packages, "library_only": True, "test_filter": "route_fixture",
+        "packages": packages, "library_only": True, "test_target": None, "test_filter": "route_fixture",
         "affected_since": None, "refresh_workspace_lock": False, "features": (), "nocapture": False,
     })]
 
@@ -37,6 +37,38 @@ def test_rust_unit_package_flags_select_one_locked_run(tmp_path, monkeypatch, pa
         assert result.exit_code == 2
         assert "--affected-since cannot be combined with --package or --refresh-workspace-lock" in result.output
         assert lock_calls == ["test rust-unit"]
+
+
+def test_rust_unit_exact_target_uses_workspace_lock(tmp_path, monkeypatch):
+    layout = object()
+    monkeypatch.setattr(cli, "resolve_workspace_options", lambda **_: cli.WorkspaceOptions(workspace_root=tmp_path))
+    monkeypatch.setattr(cli, "load_layout", lambda *_args, **_kwargs: layout)
+    lock_calls = []
+    calls = []
+    def lock(name, operation):
+        lock_calls.append(name)
+        return operation
+    monkeypatch.setattr(cli, "_locked", lock)
+    monkeypatch.setattr(cli, "invoke_rust_unit_tests",
+                        lambda selected, **kwargs: calls.append((selected, kwargs["packages"], kwargs["test_target"])))
+    base = ["test", "rust-unit", "--test-target", "kad_swarm"]
+    package = ["--package", "emulebb-core"]
+    runner = CliRunner()
+    for flags, reason in (
+        ([], "requires exactly one explicit --package"),
+        (package + ["--package", "emulebb-rest"], "requires exactly one explicit --package"),
+        (["--package", "emulebb-*"], "requires exactly one explicit --package"),
+        (package + ["--lib"], "cannot be combined with --lib or --affected-since"),
+        (package + ["--affected-since", "HEAD"], "cannot be combined with --lib or --affected-since"),
+    ):
+        result = runner.invoke(cli.main, base + flags)
+        assert result.exit_code == 2
+        assert reason in result.output
+    assert not lock_calls
+    result = runner.invoke(cli.main, base + package)
+    assert result.exit_code == 0, result.output
+    assert lock_calls == ["test rust-unit"]
+    assert calls == [(layout, ("emulebb-core",), "kad_swarm")]
 
 
 def test_local_check_stage_dispatch_keeps_fast_hooks_outside_heavy_lock(tmp_path, monkeypatch):

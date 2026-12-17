@@ -85,6 +85,7 @@ from .test_runs import (
     invoke_rust_shared_library_io,
     invoke_rust_release_package,
     invoke_rust_unit_tests,
+    validate_rust_test_target,
     invoke_rust_webui_tests,
     invoke_rust_wire_identity,
     invoke_live_diff_runs,
@@ -2459,6 +2460,7 @@ def test_rust_release_package(*, release_dir, release_version, target_os, linux_
 @click.option("--package", "packages", multiple=True,
               help="Limit to selected Rust workspace packages. Repeat to test them together.")
 @click.option("--lib", "library_only", is_flag=True, help="Run only library unit tests for fast developer feedback.")
+@click.option("--test-target", metavar="NAME", help="Run one Cargo integration test target. Requires one --package.")
 @click.option("--affected-since", metavar="REF",
               help="Partial developer feedback for Rust packages affected since this Git ref.")
 @click.option("--features", multiple=True, help="Enable Cargo features in this test run. Repeat as needed.")
@@ -2467,18 +2469,23 @@ def test_rust_release_package(*, release_dir, release_version, target_os, linux_
 @click.option("--nocapture", is_flag=True, help="Show Rust test output during diagnostics.")
 @click.option("--refresh-workspace-lock", is_flag=True,
               help="Authoring only: resolve workspace lock changes, including new dependencies, before locked tests.")
-def test_rust_unit(*, packages: tuple[str, ...], library_only: bool, affected_since: str | None, refresh_workspace_lock: bool,
+def test_rust_unit(*, packages: tuple[str, ...], library_only: bool, test_target: str | None,
+                   affected_since: str | None, refresh_workspace_lock: bool,
                    features: tuple[str, ...], test_filter: str | None, nocapture: bool,
                    workspace_options: WorkspaceOptions, layout) -> None:
     """Run Rust tests through workspace orchestration."""
 
+    try:
+        validate_rust_test_target(test_target, packages, library_only=library_only, affected_since=affected_since)
+    except ValueError as error:
+        raise click.UsageError(str(error)) from error
     if affected_since is not None and (packages or refresh_workspace_lock):
         raise click.UsageError("--affected-since cannot be combined with --package or --refresh-workspace-lock.")
     _locked(
         "test rust-unit",
         lambda **kwargs: invoke_rust_unit_tests(
-            kwargs["layout"], packages=packages, library_only=library_only, refresh_workspace_lock=refresh_workspace_lock,
-            features=features, test_filter=test_filter, nocapture=nocapture, affected_since=affected_since,
+            kwargs["layout"], packages=packages, library_only=library_only, test_target=test_target,
+            refresh_workspace_lock=refresh_workspace_lock, features=features, test_filter=test_filter, nocapture=nocapture, affected_since=affected_since,
         ),
     )(workspace_options=workspace_options, layout=layout)
 
