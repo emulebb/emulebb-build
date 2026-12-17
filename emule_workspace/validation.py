@@ -248,6 +248,9 @@ def validate_workspace(
 ) -> None:
     """Runs the first Python-native workspace validation pass."""
 
+    # The full workspace audit also validates the MFC project files, dependency
+    # pins, branch anchor, and release localization. Keep its existing scope.
+    layout.require_mfc_harness()
     env_check(layout)
     assert_required_workspace_paths(layout)
     assert_generated_workspace_manifest(layout)

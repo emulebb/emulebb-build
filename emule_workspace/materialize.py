@@ -27,6 +27,8 @@ from .topology import (
     WorkspaceTopology,
     WorkspaceManifestContract,
     OPTIONAL_WORKSPACE_PROFILES,
+    MFC_HARNESS_PROFILE,
+    RUST_ONLY_PROFILE,
     load_json,
     REPO_ROLE_MANIFEST_NAME,
     build_workspace_manifest,
@@ -154,17 +156,27 @@ def sync_workspace(
     """Synchronizes setup-owned workspace state."""
 
     root = resolve_setup_workspace_root(workspace_root)
-    topology = canonical_topology(profiles=profiles)
-    resolved_workspace_name = workspace_name or topology.default_workspace_name
+    resolved_workspace_name = workspace_name or canonical_topology().default_workspace_name
     with _setup_guard(root, resolved_workspace_name, "sync"):
         if optional_only:
             if artifacts_seed_root or persist_environment:
                 raise ValueError("Optional-only sync cannot overlay artifacts or persist environment")
             _sync_optional_only(root, resolved_workspace_name, profiles)
         else:
+            topology = _sync_topology(root, resolved_workspace_name, profiles)
             _sync_workspace_unlocked(root=root, topology=topology, workspace_name=resolved_workspace_name,
                                      artifacts_seed_root=artifacts_seed_root, include_worktrees=include_worktrees,
                                      persist_environment=persist_environment)
+
+
+def _sync_topology(root: Path, workspace_name: str, profiles: tuple[str, ...]) -> WorkspaceTopology:
+    """Retain the source profile on ordinary sync unless the caller changes it."""
+    manifest_path = root / "workspaces" / workspace_name / WORKSPACE_MANIFEST_NAME
+    source_profiles = {RUST_ONLY_PROFILE, MFC_HARNESS_PROFILE}
+    if manifest_path.is_file() and not source_profiles.intersection(profiles):
+        contract = WorkspaceManifestContract.model_validate(load_json(manifest_path))
+        profiles = (*profiles, *(name for name in contract.workspace.profiles if name in source_profiles))
+    return canonical_topology(profiles=profiles)
 
 
 @contextmanager
@@ -208,7 +220,7 @@ def _sync_workspace_unlocked(*, root: Path, topology: WorkspaceTopology, workspa
     write_workspace_props(root)
     write_workspace_manifest(root, topology, resolved_workspace_name)
     write_repo_role_manifest(root, topology, resolved_workspace_name)
-    if include_worktrees:
+    if include_worktrees and topology.includes_mfc:
         ensure_app_worktrees(root, topology)
         remove_legacy_app_dependency_links(root, topology)
     write_compare_launchers(root, topology)

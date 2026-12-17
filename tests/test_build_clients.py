@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -160,6 +161,15 @@ def test_build_clients_defaults_to_emulebb_rust(tmp_path: Path, monkeypatch: pyt
     build.build_clients(layout, options, BuildClientsOptions())
 
     assert calls == [(False, False)]
+
+
+def test_mfc_build_fails_before_touching_outputs_in_rust_only_workspace(tmp_path: Path) -> None:
+    layout = replace(make_layout(tmp_path), profiles=("core", "rust-only"), app_variants=())
+    options = WorkspaceOptions(workspace_root=layout.emule_workspace_root)
+    with pytest.raises(RuntimeError, match="sync --profile mfc-harness"):
+        layout.get_app_variant("main")
+    with pytest.raises(RuntimeError, match="sync --profile mfc-harness"):
+        build.build_libs(layout, options, clean=False)
 
 
 def test_build_clients_builds_emulebb_rust_target(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

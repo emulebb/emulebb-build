@@ -93,7 +93,7 @@ from .test_runs import (
     invoke_protocol_parity,
     invoke_test_runs,
 )
-from .topology import OPTIONAL_WORKSPACE_PROFILES
+from .topology import SETUP_WORKSPACE_PROFILES
 from .workstreams import REPOSITORY_FIELDS, OPTIONAL_REPOSITORY_FIELDS
 from .validation import validate_workspace
 from .windows_vm_lab import (
@@ -1413,8 +1413,8 @@ def rust_runtime_stage(*, action, rust_repo, target, flavor, workspace_options, 
     "--profile",
     "profiles",
     multiple=True,
-    type=click.Choice(OPTIONAL_WORKSPACE_PROFILES),
-    help="Add an optional repository profile. The core profile is always materialized.",
+    type=click.Choice(SETUP_WORKSPACE_PROFILES),
+    help="Select Rust-only sources, the MFC harness, or the public presence repositories.",
 )
 def materialize(*, workspace_name: str | None, artifacts_seed_root: str | None, profiles: tuple[str, ...]) -> None:
     """Materialize a new canonical workspace around this emulebb-build clone."""
@@ -1438,8 +1438,8 @@ def materialize(*, workspace_name: str | None, artifacts_seed_root: str | None, 
     "--profile",
     "profiles",
     multiple=True,
-    type=click.Choice(OPTIONAL_WORKSPACE_PROFILES),
-    help="Add an optional repository profile. The core profile is always synchronized.",
+    type=click.Choice(SETUP_WORKSPACE_PROFILES),
+    help="Select a source profile. Ordinary sync retains the current source profile.",
 )
 @click.option("--optional-only", is_flag=True,
               help="Admit only explicit optional profiles in an existing workspace; leave core sources unchanged.")
