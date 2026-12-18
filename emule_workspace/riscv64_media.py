@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 import argparse
-import lzma
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from .debian_guest_media import (
     _KEYRING, _deb_member, _fetch, _probe_qemu, _read_signed_release, _stage_installer_media,
-    _verify_release, _write_receipt,
+    _verify_package_index, _verify_release, _write_receipt,
 )
 from .python_runtime import sha256
 
@@ -24,21 +23,10 @@ _FIRMWARE_SHA256 = "8f34d231fde9554e1a3c511bb1efac489da310ab0462504c512994601e12
 
 
 def _verify_packages(index: Path) -> None:
-    expected = {"debian-archive-keyring": ("2025.1", _KEYRING), "opensbi": ("1.6-1", _OPENSBI)}
-    counts = dict.fromkeys(expected, 0)
-    with lzma.open(index, "rt", encoding="utf-8") as stream:
-        for stanza in stream.read().split("\n\n"):
-            fields = dict(line.split(": ", 1) for line in stanza.splitlines() if ": " in line and not line[0].isspace())
-            name = fields.get("Package")
-            if name not in expected:
-                continue
-            version, (path, digest, size) = expected[name]
-            identity = tuple(fields.get(key) for key in ("Version", "Architecture", "Filename", "SHA256", "Size"))
-            if identity != (version, "all", path, digest, str(size)):
-                raise RuntimeError(f"RISC-V signed index does not bind {name}")
-            counts[name] += 1
-    if any(count != 1 for count in counts.values()):
-        raise RuntimeError("RISC-V signed index lacks one exact record per package")
+    _verify_package_index(index, {
+        "debian-archive-keyring": ("2025.1", "all", *_KEYRING),
+        "opensbi": ("1.6-1", "all", *_OPENSBI),
+    }, label="RISC-V")
 
 
 def prepare_media(output: Path) -> None:

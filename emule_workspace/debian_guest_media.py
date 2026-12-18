@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import io
 import json
+import lzma
+from itertools import chain
 from pathlib import Path, PurePosixPath
 import re
 import shutil
@@ -25,7 +27,10 @@ _KEYRING_SHA256 = "506b815cbb32d9b6066b4a2aa524071e071761e7e7f68c3ac74f3061ba852
 def _fetch(pin: tuple[str, str, int], destination: Path, *, under_suite: bool = False) -> None:
     path, digest, size = pin
     prefix = "dists/trixie/" if under_suite else ""
-    download_verified(_SNAPSHOT + prefix + path, destination, digest, progress_label=f"Debian {destination.name}".replace(".", " "))
+    # WHY: Debian filenames contain underscores and version punctuation, while
+    # the downloader's progress label accepts only short plain-text names.
+    progress = re.sub(r"[^A-Za-z0-9 -]", " ", f"Debian {destination.name}")[:48]
+    download_verified(_SNAPSHOT + prefix + path, destination, digest, progress_label=progress)
     if destination.stat().st_size != size:
         raise RuntimeError(f"Debian snapshot has a mismatched {destination.name} size")
 
@@ -52,6 +57,34 @@ def _verify_release(release: str, *pins: tuple[str, str, int]) -> None:
         selected = [row for row in rows if len(row) == 3 and row[-1] == path]
         if selected != [[digest, str(size), path]]:
             raise RuntimeError(f"Debian signed release does not bind {path}")
+
+
+def _verify_package_index(index: Path, packages: dict[str, tuple[str, str, str, str, int]], *, label: str) -> None:
+    """Check one signed index stanza per pinned name, version, CPU, and asset."""
+    pending = set(packages)
+    identity = ("Version", "Architecture", "Filename", "SHA256", "Size")
+    stanza: dict[str, str] = {}
+    with lzma.open(index, "rt", encoding="utf-8") as stream:
+        for line in chain(stream, ("\n",)):
+            if line.strip():
+                if not line[0].isspace() and ": " in line:
+                    key, _, value = line.rstrip("\n").partition(": ")
+                    if key == "Package" or key in identity:
+                        if key in stanza:
+                            raise RuntimeError(f"{label} signed index has a duplicate package field")
+                        stanza[key] = value
+                continue
+            name = stanza.get("Package")
+            if name in packages:
+                version, architecture, path, digest, size = packages[name]
+                if name not in pending or tuple(stanza.get(key) for key in identity) != (
+                    version, architecture, path, digest, str(size),
+                ):
+                    raise RuntimeError(f"{label} signed index does not bind {name}")
+                pending.remove(name)
+            stanza = {}
+    if pending:
+        raise RuntimeError(f"{label} signed index lacks one exact record per package")
 
 
 def _verify_installer_member(checksums: Path, path: str, digest: str) -> None:
@@ -107,10 +140,10 @@ def _read_signed_release(stage: Path) -> str:
     return (stage / "Release").read_text(encoding="utf-8")
 
 
-def _write_receipt(output: Path, target: str, evidence: dict) -> None:
-    receipt = {**evidence, "schema": f"emulebb.{target}.media-preflight/1", "status": "passed", "snapshot": _SNAPSHOT,
+def _write_receipt(output: Path, target: str, evidence: dict, *, kind: str = "media-preflight") -> None:
+    receipt = {**evidence, "schema": f"emulebb.{target}.{kind}/1", "status": "passed", "snapshot": _SNAPSHOT,
                "signer": _STABLE_SIGNER, "inReleaseSha256": _INRELEASE[1], "archiveKeyringSha256": _KEYRING_SHA256,
                "runtimeExecuted": False, "publicationEligible": False, **_emulebb_rust_artifact_origin()}
-    with (output / f"{target}-media-preflight.json").open("x", encoding="utf-8", newline="\n") as stream:
+    with (output / f"{target}-{kind}.json").open("x", encoding="utf-8", newline="\n") as stream:
         json.dump(receipt, stream, indent=2, sort_keys=True)
         stream.write("\n")
