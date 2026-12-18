@@ -3521,14 +3521,21 @@ def scan_emulebb_rust_image_child(*, archive: Path, image: str, architecture: st
 @click.option("--architecture", "architectures", type=click.Choice(["amd64", "arm64"]), multiple=True,
               default=("amd64", "arm64"), show_default=True)
 @click.option("--wsl-distro", default="Ubuntu", show_default=True)
+@click.option("--require-daemon-shutdown-completion", is_flag=True,
+              help="Require daemon SIGTERM, completed teardown and exit zero in the image smoke receipt.")
+@click.option("--expected-channel", type=click.Choice(["development", "candidate", "beta", "nightly", "stable"]),
+              help="Verify the channel and exact source revision reported by the running daemon.")
 def smoke_emulebb_rust_image(*, archive: Path, image: str, architectures: tuple[str, ...], wsl_distro: str,
+                             require_daemon_shutdown_completion: bool, expected_channel: str | None,
                              workspace_options: WorkspaceOptions, layout) -> None:
     """Validate a source-verified OCI archive through Linux/WSL Docker."""
     from .rust_images import smoke_image
 
     def smoke(**kwargs: Any) -> None:
         report = smoke_image(kwargs["layout"], archive=archive, image=image,
-                             architectures=architectures, wsl_distro=wsl_distro)
+                             architectures=architectures, wsl_distro=wsl_distro,
+                             expected_channel=expected_channel,
+                             require_daemon_shutdown_completion=require_daemon_shutdown_completion)
         print(f"Image smoke passed: {report}")
 
     _locked("smoke emulebb-rust image", smoke)(workspace_options=workspace_options, layout=layout)

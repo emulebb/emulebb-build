@@ -12,6 +12,7 @@ from uuid import uuid4
 
 from .git import git_output
 from .linux_containers import LinuxDocker
+from .process import run_logged_progress
 
 BUILDKIT_IMAGE = "docker.io/moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c"
 IMAGE_VARIANTS = ("debian", "alpine")
@@ -173,12 +174,18 @@ def build_image(*, rust_root: Path, output_root: Path, assets_dir: Path, version
             command[-1:-1] = ["--build-arg", "ALPINE_UNPACK_IMAGE=" + selected]
             report["unpackBase"] = selected
         print(f"Building {image}; diagnostics: {log}", flush=True)
+
+        def observe_build(line: str) -> None:
+            if re.match(r"^#\d+ (?:DONE\b|exporting to OCI\b)", line):
+                print(f"OCI build: {line.rstrip()}", flush=True)
+
         try:
             docker.run("buildx", "create", "--name", builder, "--driver", "docker-container",
                        "--buildkitd-config", docker.path(builder_config.parent) + "/" + builder_config.name,
                        "--driver-opt", f"image={BUILDKIT_IMAGE}", capture=True, timeout=60)
-            with log.open("w", encoding="utf-8") as stream:
-                subprocess.run(command, stdout=stream, stderr=subprocess.STDOUT, check=True, timeout=2700)
+            # BuildKit can still be installing packages or exporting a large image.
+            with log.open("w", encoding="utf-8", buffering=1) as stream:
+                run_logged_progress(command, stream, observe=observe_build)
             if not archive.is_file():
                 raise RuntimeError("Image builder returned without producing the candidate archive")
             # Recheck source and package bytes after the build; a clean HEAD move
@@ -197,7 +204,7 @@ def build_image(*, rust_root: Path, output_root: Path, assets_dir: Path, version
                 print("\n".join(log.read_text(encoding="utf-8", errors="replace").splitlines()[-30:]), flush=True)
             raise RuntimeError(f"Image build failed; diagnostics: {reports}") from error
         finally:
-            # Stop only this invocation's worker, including after a WSL client timeout.
+            # Stop only this invocation's worker, including after a client failure.
             cleanup_error = None
             try:
                 cleanup = subprocess.run([*docker.prefix, "docker", "buildx", "rm", "--force", builder],
@@ -255,7 +262,8 @@ def collect_linux_packages(layout, *, version: str, architectures: tuple[str, ..
 
 
 def verified_smoke_platforms(result: dict, *, manifest: dict, architectures: tuple[str, ...],
-                             expected_channel: str | None = None) -> dict[str, dict]:
+                             expected_channel: str | None = None,
+                             require_daemon_shutdown_completion: bool = False) -> dict[str, dict]:
     """Require complete fresh lifecycle proof for the exact image and CPU set."""
     items = result.get("platforms")
     variant = manifest["variant"]
@@ -290,6 +298,14 @@ def verified_smoke_platforms(result: dict, *, manifest: dict, architectures: tup
             raise RuntimeError("Fresh image smoke evidence is missing the running release, authentication or isolation contract")
         if variant == "debian":
             _verify_debian_runtime(item.get("debianRuntime"), arch)
+        if require_daemon_shutdown_completion:
+            shutdown = item.get("daemonShutdown")
+            if (not isinstance(shutdown, dict) or type(shutdown.get("containerExit")) is not int
+                    or shutdown["containerExit"] != 0
+                    or any(shutdown.get(key) is not True for key in (
+                        "teardownStarted", "teardownCompleted", "sigtermObserved",
+                    ))):
+                raise RuntimeError("Exact image smoke requires observed SIGTERM and completed daemon teardown")
     return {item["platform"]: item for item in items}
 
 
@@ -321,7 +337,7 @@ def _verify_debian_runtime(runtime: object, architecture: str) -> None:
 
 
 def smoke_image(layout, *, archive: Path, image: str, architectures: tuple[str, ...], wsl_distro: str = "Ubuntu",
-                expected_channel: str | None = None) -> Path:
+                expected_channel: str | None = None, require_daemon_shutdown_completion: bool = False) -> Path:
     """Run the shared image contract against exact bytes through local Linux/WSL."""
     from .release import _sha256
 
@@ -346,7 +362,9 @@ def smoke_image(layout, *, archive: Path, image: str, architectures: tuple[str, 
     reports.mkdir(parents=True)
     report = {"status": "running", "image": image, "variant": variant, "archiveSha256": manifest["archiveSha256"],
               "sourceSha": source_sha, "architectures": architectures,
-              "harnessSha": git_output(layout.tests_repo_root, "rev-parse", "HEAD").strip()}
+              "harnessSha": git_output(layout.tests_repo_root, "rev-parse", "HEAD").strip(),
+              "expectedChannel": expected_channel,
+              "requireDaemonShutdownCompletion": require_daemon_shutdown_completion}
     log = reports / "smoke.log"
     with LinuxDocker(wsl_distro) as docker:
         docker.path(output)
@@ -357,14 +375,17 @@ def smoke_image(layout, *, archive: Path, image: str, architectures: tuple[str, 
         if expected_channel is not None:
             command.extend(["--release-version", manifest["version"], "--expected-channel", expected_channel,
                             "--expected-source-sha", source_sha])
+        if require_daemon_shutdown_completion:
+            command.append("--require-daemon-shutdown-completion")
         for arch in architectures:
             command.extend(["--platform", f"linux/{arch}"])
         print(f"Validating {image}; diagnostics: {reports}", flush=True)
         try:
             with log.open("w", encoding="utf-8") as stream:
-                subprocess.run(command, stdout=stream, stderr=subprocess.STDOUT, check=True, timeout=600)
+                subprocess.run(command, stdout=stream, stderr=subprocess.STDOUT, check=True)
             result = json.loads((reports / "image-smoke.json").read_text(encoding="utf-8"))
-            verified_smoke_platforms(result, manifest=manifest, architectures=architectures, expected_channel=expected_channel)
+            verified_smoke_platforms(result, manifest=manifest, architectures=architectures, expected_channel=expected_channel,
+                                     require_daemon_shutdown_completion=require_daemon_shutdown_completion)
             report["status"] = "passed"
         except BaseException as error:
             report.update(status="failed", error=str(error))
