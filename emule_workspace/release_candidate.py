@@ -1704,7 +1704,10 @@ def candidate_manifest(*, release_dir: Path, archives_dir: Path, context: Candid
 
 def write_candidate(*, release_dir: Path, archives_dir: Path, context: CandidateContext,
                     archive_identity: ArchiveIdentity, indexed: bool = False) -> Path:
-    """Write a new candidate only after every required producer has passed."""
+    """Seal verified inputs, including a changelog for each new Nightly.
+
+    Callers opting into the package index must stage it and include it in SHA256SUMS.
+    """
     data = candidate_manifest(release_dir=release_dir, archives_dir=archives_dir, context=context,
                               archive_identity=archive_identity, indexed=indexed)
     output = candidate_path(release_dir, context)

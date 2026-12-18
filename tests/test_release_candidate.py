@@ -635,6 +635,7 @@ def test_complete_candidate_covers_all_native_and_musl_cpus_and_both_images(evid
     path = candidate.write_candidate(**args(evidence))
     saved = candidate.verify_candidate(**args(evidence))
     assert len(saved["artifacts"]) == 73
+    assert "packageIndex" not in saved
     assert saved["formatVersion"] == 5
     assert saved["platformProfile"] == "full"
     assert saved["ociBuilder"] == "8" * 40
@@ -650,11 +651,26 @@ def test_complete_candidate_covers_all_native_and_musl_cpus_and_both_images(evid
     ) == saved
 
 
-def test_nightly_changelog_is_required_for_new_candidates_and_bound_in_saved_inventory(evidence):
+def test_nightly_writes_require_changelog_and_legacy_public_readback_still_passes(evidence):
+    options = args(evidence)
+    original = candidate.candidate_manifest(**options)
+    root = options["release_dir"]
     context = replace(evidence["context"], channel="nightly")
     changelog = f"RELEASE-{context.version}-CHANGELOG.md"
-    assert changelog in candidate.public_names(context)
-    assert changelog not in candidate.public_names(context, sealed={"artifacts": []})
+    old_names = candidate.public_names(context) - {changelog}
+    for name in sorted(old_names - {path.name for path in root.iterdir()}):
+        (root / name).write_text("Synthetic historical Nightly member\n", encoding="ascii")
+    (root / changelog).unlink()
+    members = tuple(root / name for name in sorted(old_names - {"SHA256SUMS"}))
+    (root / "SHA256SUMS").write_text(_sha256sums_text(root, members), encoding="ascii", newline="\n")
+    with pytest.raises(RuntimeError, match="exactly the allowed flat public files"):
+        candidate.write_candidate(**{**options, "context": context})
+
+    older = {**original, "channel": "nightly", "artifacts": candidate._records(root, old_names)}
+    manifest = candidate.candidate_path(root, context)
+    manifest.write_text(json.dumps(older), encoding="utf-8")
+    assert candidate.verify_public_candidate(release_dir=root, context=context,
+                                             verified_candidate_sha256=_sha256(manifest)) == older
     assert changelog in candidate.public_names(context, sealed={"artifacts": [{"name": changelog}]})
 
 
