@@ -65,6 +65,44 @@ def test_gnu_toolchain_pins_base_suite_and_target(tmp_path, monkeypatch, target,
         assert not any(argument.startswith("TOOLCHAIN_STAGE=") for argument in command)
 
 
+def test_gnu_toolchain_maps_existing_wsl_directory_for_new_metadata(tmp_path, monkeypatch):
+    module = linux_port_preflight
+    target = "armv7-unknown-linux-gnueabihf"
+    port = module.PORTS[target]
+    report = tmp_path / "managed-volume" / "report"
+    report.mkdir(parents=True)
+    metadata = report / "toolchain-build.json"
+    docker = LinuxDocker()
+    docker.prefix = ["wsl.exe", "-d", "Ubuntu", "--"]
+    monkeypatch.setattr(docker, "run", lambda *args, **_kwargs: SimpleNamespace(
+        stdout="amd64" if args[0] == "version" else "sha256:image"))
+    translated = []
+    commands = []
+
+    def translate(command, **_kwargs):
+        host_path = command[-1]
+        assert host_path in {report.resolve().as_posix(), module.RECIPE.parent.resolve().as_posix()}
+        translated.append(host_path)
+        return "/mnt/c/report" if host_path == report.resolve().as_posix() else "/mnt/c/recipe"
+
+    def run(command, **_kwargs):
+        commands.append(command)
+        return SimpleNamespace(returncode=int(command[-2:] == ["-d", "/mnt/c/report"]))
+
+    monkeypatch.setattr(module.subprocess, "check_output", translate)
+    monkeypatch.setattr(module.subprocess, "run", run)
+    with docker:
+        image_id = module._build_toolchain(docker, target, port, "owned-port", report / "docker.log",
+                                           metadata=metadata)
+    assert image_id == "sha256:image" and not metadata.exists()
+    assert translated == [report.resolve().as_posix(), module.RECIPE.parent.resolve().as_posix()]
+    mount, = [command for command in commands if command[6:7] == ["mount"]]
+    build, = [command for command in commands if "docker" in command]
+    assert mount[-2] == report.resolve().as_posix()
+    assert build[build.index("--metadata-file") + 1] == f"{mount[-1]}/{metadata.name}"
+    assert any(command[6:] == ["umount", mount[-1]] for command in commands)
+
+
 def test_gnu_port_cache_uses_runtime_image_config_and_isolates_port_and_owner(tmp_path, monkeypatch):
     module = linux_port_preflight
     report = tmp_path / "report"

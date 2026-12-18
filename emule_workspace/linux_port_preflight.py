@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shutil
 import subprocess
@@ -136,7 +136,9 @@ def _build_toolchain(docker: LinuxDocker, target: str, port: LinuxPort, image: s
         command.extend(("--build-arg", f"RUST_IMAGE={TOOLCHAIN_BASES['trixie']}",
                         "--build-arg", "TOOLCHAIN_STAGE=with-pinned-rust"))
     if metadata is not None:
-        command.extend(("--metadata-file", docker.path(metadata)))
+        # WHY: WSL maps existing directories. BuildKit creates the metadata file.
+        metadata_path = PurePosixPath(docker.path(metadata.parent), metadata.name)
+        command.extend(("--metadata-file", str(metadata_path)))
     command.append(docker.path(RECIPE.parent))
     with log.open("w", encoding="utf-8") as stream:
         subprocess.run(command, stdout=stream, stderr=subprocess.STDOUT, check=True, timeout=1200)
