@@ -295,3 +295,162 @@ def test_riscv64_requires_signed_same_attempt_storage_and_the_full_lifecycle(tmp
     else:
         with pytest.raises((RuntimeError, ValueError), match=error):
             verify()
+
+
+@pytest.mark.parametrize(("target", "fault", "error"), [
+    ("i686", None, None), ("ppc64le", None, None),
+    ("i686", "local-runtime", "hosted runtime inputs"),
+    ("ppc64le", "other-firmware", "retained firmware differs"),
+    ("i686", "old-firmware-proof", "signed platform firmware"),
+    ("ppc64le", "old-storage-proof", "hosted storage proof"),
+    ("i686", "wrong-storage-firmware", "storage inputs"),
+    ("ppc64le", "wrong-storage-index", "signed storage kernel"),
+    ("i686", "wrong-rootfs-exclusion", "signed package closure"),
+    ("ppc64le", "wrong-package-inventory", "exact signed package rows"),
+    ("ppc64le", "missing-pack", "exact raw source packs"),
+    ("i686", "small-offset", "beyond 4 GiB"),
+    ("ppc64le", "unowned", "ownership of every delivered fixture"),
+])
+def test_direct_gnu_ports_require_hosted_firmware_storage_and_native_smoke(tmp_path, monkeypatch, target, fault, error):
+    context, console, evidence = _exact_guest(tmp_path, target)
+    port = guest._PORTS[target]
+    smoke = evidence["runtime/package-smoke.json"]
+    result = smoke["results"][0]
+    if fault == "small-offset":
+        result["portableAbi"]["sparseLargeFile"]["offsetBytes"] = 2**32
+    if fault == "unowned":
+        result["parallelDownloads"]["deliveries"][0]["deliveryOwnership"] = "unowned"
+    ubuntu = guest.ubuntu_qemu_firmware
+    firmware_data = b"verified Ubuntu firmware fixture"
+    pinned = ubuntu.firmware_identity(target)
+    fw = {**pinned["firmware"], "bytes": len(firmware_data), "sha256": _sha(firmware_data)}
+    monkeypatch.setitem(ubuntu._FIRMWARE, target, {"firmwarePackage": pinned["firmwarePackage"], "firmware": fw})
+    debian = guest.debian_guest_media
+    common = {
+        "origin": "github-actions", "workflow": context.workflow, "status": "passed", "publicationEligible": False,
+        "runtimeExecuted": False, "snapshot": debian._SNAPSHOT, "archiveKeyringSha256": debian._KEYRING_SHA256,
+    }
+    if target == "i686":
+        builder = guest.i686_media
+        authority, authority_sha = builder._load_lock()
+        rows, lock_sha, excludes = builder._load_runtime_lock(authority)
+        release, kernel, pin = builder._KERNEL_RELEASE, builder._KERNEL[1], builder._KERNEL_PACKAGE
+        name, version = builder._KERNEL_NAME, builder._KERNEL_VERSION
+        common.update({key: authority[key] for key in ("inReleaseSha256", "signer")})
+        common.update(guestArchitecture="i386", packageIndexSha256=authority["indexSha256"],
+                      indexAuthorityLockSha256=authority_sha, guestExecuted=False, packageSmokeExecuted=False)
+
+        def member(pin, local_file):
+            return {"member": pin[0], "sha256": pin[1], "bytes": pin[2], "localFile": local_file}
+
+        storage_kind = "signed-storage-inputs"
+        storage_fields = {
+            "scope": "signed-bookworm-storage-and-static-busybox-inputs",
+            "kernel": member(builder._KERNEL, "vmlinuz"), "kernelConfig": member(builder._CONFIG, "kernel.config"),
+            "busybox": {**member(builder._BUSYBOX, "busybox"), "elfClass": "ELF32", "elfMachine": "EM_386", "static": True},
+        }
+        package_fields = {"rootfsExclusions": [] if fault == "wrong-rootfs-exclusion" else excludes}
+    else:
+        builder = guest.ppc64le_media
+        rows, lock_sha = builder._load_runtime_lock()
+        release, kernel, pin = builder._KERNEL_RELEASE, builder._KERNEL[1], builder._KERNEL_PACKAGE
+        name, version = builder._KERNEL_PACKAGE_NAME, builder._KERNEL_PACKAGE_VERSION
+        common.update(guestArchitecture="ppc64el", packageIndexSha256=builder._INDEX[1],
+                      signer=debian._STABLE_SIGNER, inReleaseSha256=debian._INRELEASE[1])
+        storage_kind = "storage-kernel"
+        storage_fields = {
+            "scope": "signed-storage-kernel", "kernelSha256": kernel, "kernelBytes": builder._KERNEL[2],
+            "netbootInitrdSha256": builder._INITRD[1], "netbootInitrdBytes": builder._INITRD[2],
+            "installerChecksumsSha256": builder._CHECKSUMS[1],
+        }
+        package_fields = {"roleCounts": builder._RUNTIME_ROLES}
+    busybox, = (row for row in rows if row["name"] == "busybox-static")
+    if target == "i686":
+        storage_fields["busyboxPackage"] = busybox
+
+    media = evidence["media.json"]
+    del media["artifactSha256"]
+    media.update(artifactDigest="sha256:" + "c" * 64, firmwareSha256=fw["sha256"], kernelSha256=kernel,
+                 profileDiskSha256="e" * 64, rootfsLockSha256=lock_sha, packageSmokeExecuted=False,
+                 version=context.version, channel="nightly", sbomSha256=result["sbomSha256"],
+                 members={"rust.pack": "1" * 64, "harness.pack": "2" * 64} if fault != "missing-pack" else {})
+    inputs = evidence["runtime/runtime-inputs.json"]
+    runtime = inputs["mediaSha256"]
+    runtime.update(kernel=kernel, firmware=fw["sha256"], qemu="a" * 64, qemu_img="b" * 64)
+
+    def bind(path, document, field):
+        evidence[path] = document
+        media[field] = _sha(json.dumps(document).encode())
+
+    bind("package-authority.json", {
+        "scope": "archive and hosted producer provenance", "target": port.target, "status": "passed",
+        "archiveSha256": media["packageSha256"], "manifestSha256": media["manifestSha256"], "rustSha": media["sourceSha"],
+        "sbomSha256": media["sbomSha256"], "artifactId": 777, "artifactDigest": media["artifactDigest"],
+        "workflow": context.workflow, "sameRunGuestExecuted": False, "publicationEligible": False,
+    }, "packageAuthoritySha256")
+    bind("platform-firmware.json", {
+        **ubuntu.firmware_identity(target), "origin": "github-actions",
+        "workflow": context.workflow | ({"runAttempt": "1"} if fault == "old-firmware-proof" else {}),
+    }, "firmwareReceiptSha256")
+    evidence["base-profile.json"] = {
+        "schema": f"emulebb.{target}-diagnostic-base/1", "filesystem": "ext4", "label": f"emulebb-{target}",
+        "coldCheckErrors": 0, "pristine": True, "virtualBytes": 8 * 1024**3, "baseSha256": runtime["base"],
+        "qemuSha256": runtime["qemu"], "qemuImgSha256": runtime["qemu_img"], "publicationEligible": False,
+    }
+    bind(f"{target}-{storage_kind}.json", {
+        **common, **storage_fields, "schema": f"emulebb.{target}.{storage_kind}/1", "kernelRelease": release,
+        "packageIndexSha256": "0" * 64 if fault == "wrong-storage-index" else common["packageIndexSha256"],
+        "kernelPackage": {"name": name, "version": version, "architecture": common["guestArchitecture"],
+                          "filename": pin[0], "sha256": pin[1], "bytes": pin[2]},
+    }, "storageKernelReceiptSha256")
+    media["signedBootReceiptSha256"] = media["storageKernelReceiptSha256"]
+    staged = [{**row, "localFile": "debs/" + row["filename"].rsplit("/", 1)[1]} for row in rows]
+    if fault == "wrong-package-inventory":
+        staged[0]["sha256"] = "0" * 64
+    bind(f"{target}-runtime-packages.json", {
+        **common, **package_fields, "schema": f"emulebb.{target}.runtime-packages/1", "scope": "signed-deb-inputs",
+        "rootfsAssembled": False, "packageLockSha256": lock_sha, "packageCount": len(rows), "packages": staged,
+    }, "smokeDependenciesReceiptSha256")
+    storage_console = f"EMULEBB_{target.upper()}_STORAGE {target} {release} ext4 lo\n".encode("ascii")
+    bind(f"storage-proof/{target}-storage-boot.json", {
+        "schema": f"emulebb.{target}.storage-boot/1", "scope": "hosted-storage-boot", "status": "passed",
+        "workflow": context.workflow | ({"runAttempt": "1"} if fault == "old-storage-proof" else {}),
+        "origin": "github-actions", "guestMachine": target, "filesystem": "ext4", "kernelRelease": release,
+        "interfaces": ["lo"], "guestExit": 0, "guestShutdown": True, "runtimeExecuted": True,
+        "persistedAcrossRemount": True, "packageSmokeExecuted": False, "publicationEligible": False,
+        "serialSha256": _sha(storage_console), "coldCheck": {"commandExit": 0, "check-errors": 0},
+        "busyboxPackageSha256": busybox["sha256"], "inputsSha256": {
+            **runtime, "initrd": "1" * 64, "storage": media["storageKernelReceiptSha256"],
+            "staged_packages": media["smokeDependenciesReceiptSha256"],
+            "firmware_receipt": "2" * 64 if fault == "wrong-storage-firmware" else media["firmwareReceiptSha256"],
+        },
+    }, "storageProofSha256")
+    inputs.update(executionOrigin="local-development" if fault == "local-runtime" else "github-actions",
+                  mediaReceiptSha256=_sha(json.dumps(media).encode()))
+    archive = tmp_path / "guest.zip"
+    with ZipFile(archive, "w") as entries:
+        entries.writestr("runtime/guest-console.log", console)
+        entries.writestr("storage-proof/guest-console.log", storage_console)
+        entries.writestr(fw["localFile"], b"changed Ubuntu firmware" if fault == "other-firmware" else firmware_data)
+        for path, value in evidence.items():
+            entries.writestr(path, json.dumps(value))
+
+    def read_serial(name, observed):
+        assert name == target and observed in (storage_console, console)
+        return {"target": target, "serialSha256": _sha(observed), "shutdownMarker": True, "guestExit": 0,
+                "guestReport": smoke if observed == console else None}
+
+    def verify():
+        return guest.verify_hosted_gnu_package(
+            target, tmp_path, archive, context=context, package_artifact_id=777, package_artifact_sha256="c" * 64,
+            guest_archive_sha256=_sha(archive.read_bytes()), base_sha256="e" * 64, cargo_lock_sha256="7" * 64,
+            openapi_sha256="8" * 64, read_serial_evidence=read_serial,
+        )
+
+    if error is None:
+        receipt = verify()
+        assert receipt["publicationEligible"] is False and receipt["firmwareSha256"] == fw["sha256"]
+        assert receipt["storageSerialSha256"] == _sha(storage_console)
+    else:
+        with pytest.raises((RuntimeError, ValueError), match=error):
+            verify()

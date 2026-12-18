@@ -3,9 +3,9 @@ on:
   workflow_dispatch:
     inputs:
       gnu_port_preflight:
-        description: Verify one port's media, build one GNU archive, or replay an exact ARMv7 or RISC-V64 archive
+        description: Verify one port's media, build one GNU archive, or replay an exact GNU archive
         type: choice
-        options: [none, ibm-z, loongarch64, riscv64, armv7, armv7-package, i686-package, ppc64le-package, riscv64-package, armv7-runtime, riscv64-runtime]
+        options: [none, ibm-z, loongarch64, riscv64, armv7, armv7-package, i686-package, ppc64le-package, riscv64-package, armv7-runtime, riscv64-runtime, i686-runtime, ppc64le-runtime]
         default: none
       release_version:
         description: Exact version, version@full-Rust-SHA for GNU archive or replay, or unused for NetBSD scratch and source-free media checks.
@@ -421,6 +421,8 @@ jobs:
               "riscv64-package": "riscv64gc-unknown-linux-gnu",
               "armv7-runtime": "armv7-unknown-linux-gnueabihf",
               "riscv64-runtime": "riscv64gc-unknown-linux-gnu",
+              "i686-runtime": "i686-unknown-linux-gnu",
+              "ppc64le-runtime": "powerpc64le-unknown-linux-gnu",
           }
           inputs = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes()).get("inputs")
           selector = inputs.get("gnu_port_preflight") if isinstance(inputs, dict) else None
@@ -461,7 +463,7 @@ jobs:
   gnu-runtime:
     name: Replay the same-attempt GNU archive in an isolated guest
     needs: [gnu-package-admission, gnu-package]
-    if: inputs.gnu_port_preflight == 'armv7-runtime' || inputs.gnu_port_preflight == 'riscv64-runtime'
+    if: endsWith(inputs.gnu_port_preflight, '-runtime')
     runs-on: ubuntu-24.04
     permissions:
       actions: read
@@ -481,6 +483,7 @@ jobs:
       # The Harness branch is checked for ancestry, but only this review-pinned revision executes.
       ARMV7_HARNESS_SHA: 33392060d59f8d93d7507b8e4203ace3e0776458
       RISCV64_HARNESS_SHA: 560a07b397fa6d7d877c31421f62880bc5c2b0f4
+      I686_POWER_HARNESS_SHA: 9ebff65ec51b5e9aafb32f59fece12f59cb22097
       TOOLING_SHA: ${{ needs.gnu-package.outputs.tooling }}
       MINIUPNP_SHA: ${{ needs.gnu-package.outputs.miniupnp }}
       PCP_SHA: ${{ needs.gnu-package.outputs.pcp }}
@@ -509,6 +512,7 @@ jobs:
           case "$GNU_RUNTIME_PORT:$GNU_RUNTIME_TARGET" in
             armv7:armv7-unknown-linux-gnueabihf) HARNESS_SHA="$ARMV7_HARNESS_SHA" ;;
             riscv64:riscv64gc-unknown-linux-gnu) HARNESS_SHA="$RISCV64_HARNESS_SHA" ;;
+            i686:i686-unknown-linux-gnu|ppc64le:powerpc64le-unknown-linux-gnu) HARNESS_SHA="$I686_POWER_HARNESS_SHA" ;;
             *) exit 1 ;;
           esac
           for sha in "$SOURCE_SHA" "$BUILDER_SHA" "$HARNESS_SHA" "$TOOLING_SHA" "$MINIUPNP_SHA" "$PCP_SHA"; do
@@ -637,6 +641,8 @@ jobs:
           case "$GNU_RUNTIME_PORT" in
             armv7) package=qemu-system-arm ;;
             riscv64) package=qemu-system-misc ;;
+            i686) package=qemu-system-x86 ;;
+            ppc64le) package=qemu-system-ppc ;;
             *) exit 1 ;;
           esac
           sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources \
@@ -655,45 +661,63 @@ jobs:
               python -B -m emule_workspace.armv7_media --stage-storage-kernel --output "$root/storage"
               python -B -m emule_workspace.armv7_media --stage-smoke-dependencies --output "$root/dependencies"
               cp -- "$root/userspace/armv7-rootfs-packages.json" "$root/dependencies/armv7-smoke-dependencies.json" "$root/evidence/"
+              cp -- "$root/boot/armv7-media-preflight.json" "$root/storage/armv7-storage-kernel.json" "$root/evidence/"
               ;;
             riscv64)
               python -B -m emule_workspace.riscv64_media --retain-boot-firmware --output "$root/boot"
               python -B -m emule_workspace.riscv64_media --stage-storage-kernel --output "$root/storage"
               python -B -m emule_workspace.riscv64_media --stage-runtime-packages --output "$root/userspace"
-              cp -- "$root/userspace/riscv64-runtime-packages.json" "$root/evidence/"
+              cp -- "$root/boot/riscv64-media-preflight.json" "$root/storage/riscv64-storage-kernel.json" \
+                "$root/userspace/riscv64-runtime-packages.json" "$root/evidence/"
+              ;;
+            i686|ppc64le)
+              port="$GNU_RUNTIME_PORT"
+              case "$port" in
+                i686) storage_receipt=i686-signed-storage-inputs.json ;;
+                ppc64le) storage_receipt=ppc64le-storage-kernel.json ;;
+              esac
+              python -B -m "emule_workspace.${port}_media" --output "$root/storage"
+              python -B -m "emule_workspace.${port}_media" --stage-runtime-packages --output "$root/userspace"
+              python -B -m emule_workspace.ubuntu_qemu_firmware "$port" --output "$root/firmware"
+              firmware_receipt="$root/firmware/platform-firmware.json"
+              firmware_file="$root/firmware/$(jq -er .firmware.localFile "$firmware_receipt")"
+              cp -- "$root/storage/$storage_receipt" "$root/userspace/$port-runtime-packages.json" \
+                "$firmware_receipt" "$firmware_file" "$root/evidence/"
               ;;
             *) exit 1 ;;
           esac
-          cp -- "$root/boot/$GNU_RUNTIME_PORT-media-preflight.json" \
-            "$root/storage/$GNU_RUNTIME_PORT-storage-kernel.json" "$root/evidence/"
       - name: Seal the GNU replay media and verify the full packaged lifecycle
         id: replay
         working-directory: harness
         run: |
           set -euo pipefail
           root="$EMULEBB_WORKSPACE_OUTPUT_ROOT"
+          port="$GNU_RUNTIME_PORT"
           digest() { sha256sum "$1" | cut -d ' ' -f 1; }
           capsule() {
             local name="$1" checkout="$2" sha="$3" bare="$root/$1.git"
             test "$(git -C "$checkout" rev-parse HEAD)" = "$sha"
             git init --quiet --bare --template= --initial-branch=fixture "$bare"
             git -C "$bare" fetch --quiet --no-tags --no-write-fetch-head --depth=1 "$checkout" "$sha:refs/heads/fixture"
-            tar -czf "$root/$name.tar.gz" -C "$bare" .
+            if [[ "$port" == i686 || "$port" == ppc64le ]]; then
+              printf '%s\n' "$sha" | git -C "$bare" pack-objects --stdout --revs > "$root/$name.pack"
+            else
+              tar -czf "$root/$name.tar.gz" -C "$bare" .
+            fi
           }
           capsule rust-git "$GITHUB_WORKSPACE/rust" "$SOURCE_SHA"
           capsule harness-git "$PWD" "$HARNESS_SHA"
           locks="$GITHUB_WORKSPACE/builder/emule_workspace/release_assets/linux-ports"
           contract="$GITHUB_WORKSPACE/tooling/$OPENAPI_PATH"
-          port="$GNU_RUNTIME_PORT"
           package="$root/package/emulebb-rust-v$RELEASE_VERSION-linux-$port-gnu.tar.zst"
           base="$root/base.qcow2"
-          if [[ "$port" == armv7 ]]; then
-            kernel="$root/storage/vmlinuz"
-            qemu="$(command -v qemu-system-arm)"
-          else
-            kernel="$root/storage/vmlinux"
-            qemu="$(command -v qemu-system-riscv64)"
-          fi
+          case "$port" in
+            armv7) kernel="$root/storage/vmlinuz"; qemu="$(command -v qemu-system-arm)" ;;
+            riscv64) kernel="$root/storage/vmlinux"; qemu="$(command -v qemu-system-riscv64)" ;;
+            i686) kernel="$root/storage/vmlinuz"; qemu="$(command -v qemu-system-i386)" ;;
+            ppc64le) kernel="$root/storage/vmlinux"; qemu="$(command -v qemu-system-ppc64)" ;;
+            *) exit 1 ;;
+          esac
           authority="$root/evidence/package-authority.json"
           signed_boot="$root/boot/$port-media-preflight.json"
           storage="$root/storage/$port-storage-kernel.json"
@@ -717,12 +741,17 @@ jobs:
             --kernel "$kernel" "$(digest "$kernel")"
             --package "$package" "$PACKAGE_SHA" --manifest-sha256 "$MANIFEST_SHA"
             --source-sha "$SOURCE_SHA" --harness-sha "$HARNESS_SHA"
-            --rust-git "$root/rust-git.tar.gz" "$(digest "$root/rust-git.tar.gz")"
-            --harness-git "$root/harness-git.tar.gz" "$(digest "$root/harness-git.tar.gz")"
             --contract "$contract" "$OPENAPI_SHA" --authority "$authority" "$(digest "$authority")"
             --hosted-scratch --output "$root/runtime.cpio" --receipt "$media"
           )
           firmware=()
+          hosted_receipt=()
+          if [[ "$port" == armv7 || "$port" == riscv64 ]]; then
+            common+=(
+              --rust-git "$root/rust-git.tar.gz" "$(digest "$root/rust-git.tar.gz")"
+              --harness-git "$root/harness-git.tar.gz" "$(digest "$root/harness-git.tar.gz")"
+            )
+          fi
           if [[ "$port" == armv7 ]]; then
             staged="$root/userspace/armv7-rootfs-packages.json"
             dependencies="$root/dependencies/armv7-smoke-dependencies.json"
@@ -733,7 +762,7 @@ jobs:
               --signed-boot "$signed_boot" "$(digest "$signed_boot")" --storage-kernel "$storage" "$(digest "$storage")" \
               --smoke-dependencies "$dependencies" "$(digest "$dependencies")" \
               --smoke-dependency-lock "$smoke_lock" "$(digest "$smoke_lock")" "${common[@]}"
-          else
+          elif [[ "$port" == riscv64 ]]; then
             staged="$root/userspace/riscv64-runtime-packages.json"
             lock="$locks/riscv64-runtime-package-lock.json"
             firmware=(--firmware "$root/boot/fw_dynamic.bin" "$(digest "$root/boot/fw_dynamic.bin")")
@@ -743,13 +772,34 @@ jobs:
               --lock "$lock" "$(digest "$lock")" "${firmware[@]}" \
               --hosted-storage-evidence-dir "$root/evidence/storage-proof" \
               --qemu "$qemu" "$(digest "$qemu")" --qemu-img "$image" "$(digest "$image")" "${common[@]}"
+          else
+            stage_name="$port-storage-kernel.json"
+            lock="$locks/ppc64le-runtime-package-lock.json"
+            if [[ "$port" == i686 ]]; then
+              stage_name=i686-signed-storage-inputs.json
+              lock="$locks/i686-bookworm-runtime-package-lock.json"
+            fi
+            storage="$root/storage/$stage_name"
+            staged="$root/userspace/$port-runtime-packages.json"
+            firmware_receipt="$root/firmware/platform-firmware.json"
+            firmware_file="$root/firmware/$(jq -er .firmware.localFile "$firmware_receipt")"
+            firmware=(--firmware "$firmware_file" "$(digest "$firmware_file")")
+            python -B -m emule_test_harness.signed_gnu_package_media "$port" \
+              --storage "$storage" "$(digest "$storage")" --base "$base" "$base_sha" \
+              --staged-packages "$staged" "$(digest "$staged")" --lock "$lock" "$(digest "$lock")" \
+              --rust-pack "$root/rust-git.pack" "$(digest "$root/rust-git.pack")" \
+              --harness-pack "$root/harness-git.pack" "$(digest "$root/harness-git.pack")" "${firmware[@]}" \
+              --firmware-receipt "$firmware_receipt" "$(digest "$firmware_receipt")" \
+              --hosted-storage-evidence-dir "$root/evidence/storage-proof" \
+              --qemu "$qemu" "$(digest "$qemu")" --qemu-img "$image" "$(digest "$image")" "${common[@]}"
+            hosted_receipt=(--hosted-signed-gnu-receipt "$media" "$(digest "$media")")
           fi
           python -B -m emule_test_harness.portable_guest_replay "$port" \
             --qemu "$qemu" "$(digest "$qemu")" --qemu-img "$image" "$(digest "$image")" \
             --base "$base" "$base_sha" --kernel "$kernel" "$(digest "$kernel")" \
             --initrd "$root/runtime.cpio" "$(jq -er .initramfsSha256 "$media")" "${firmware[@]}" \
             --source "$SOURCE_SHA" --harness "$HARNESS_SHA" --package "$PACKAGE_SHA" --manifest "$MANIFEST_SHA" \
-            --work-dir "$root/overlay" --output-dir "$root/evidence/runtime"
+            "${hosted_receipt[@]}" --work-dir "$root/overlay" --output-dir "$root/evidence/runtime"
           printf 'base_sha=%s\n' "$base_sha" >> "$GITHUB_OUTPUT"
       - name: Retain the nonpublishing GNU diagnostic evidence
         id: evidence
@@ -764,7 +814,7 @@ jobs:
   verify-gnu-runtime:
     name: Read back the GNU package and guest evidence independently
     needs: [gnu-package-admission, gnu-package, gnu-runtime]
-    if: inputs.gnu_port_preflight == 'armv7-runtime' || inputs.gnu_port_preflight == 'riscv64-runtime'
+    if: endsWith(inputs.gnu_port_preflight, '-runtime')
     runs-on: ubuntu-24.04
     permissions:
       actions: read
@@ -863,7 +913,7 @@ jobs:
           }.items())):
               raise SystemExit("GNU runtime readback source contract or native material differs from its producer inputs")
           port = env["GNU_RUNTIME_PORT"]
-          if port not in {"armv7", "riscv64"}:
+          if port not in {"armv7", "riscv64", "i686", "ppc64le"}:
               raise SystemExit("Select a reviewed GNU runtime readback profile")
           root = Path(env["RUNNER_TEMP"]) / "gnu-readback"
           package = root / "package"

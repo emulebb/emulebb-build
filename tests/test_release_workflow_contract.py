@@ -888,6 +888,8 @@ GNU_DIAGNOSTIC_TARGETS = {
     **GNU_PACKAGE_ONLY_TARGETS,
     "armv7-runtime": GNU_PACKAGE_ONLY_TARGETS["armv7-package"],
     "riscv64-runtime": GNU_PACKAGE_ONLY_TARGETS["riscv64-package"],
+    "i686-runtime": GNU_PACKAGE_ONLY_TARGETS["i686-package"],
+    "ppc64le-runtime": GNU_PACKAGE_ONLY_TARGETS["ppc64le-package"],
 }
 
 
@@ -960,7 +962,8 @@ def test_gnu_package_diagnostic_reuses_the_existing_producer_without_enabling_re
     assert 'if [[ "$mode" != diagnostic ||' in guard
     assert '"$GITHUB_WORKFLOW_REF" != "emulebb/emulebb-build/.github/workflows/rust-distribution-candidates.yml@$GITHUB_REF"' in guard
     assert 'local selector="${cpu}-package"' in guard
-    assert '[[ ( "$cpu" == armv7 || "$cpu" == riscv64 ) && "$GNU_PACKAGE_SELECTION" == "${cpu}-runtime" ]]' in guard
+    assert '[[ ( "$cpu" == armv7 || "$cpu" == riscv64 || "$cpu" == i686 || "$cpu" == ppc64le ) &&' in guard
+    assert '"$GNU_PACKAGE_SELECTION" == "${cpu}-runtime" ]]' in guard
     assert '"$GNU_PACKAGE_SELECTION" != "$selector"' in guard
     assert '"$GNU_PACKAGE_REQUEST" != "$RELEASE_VERSION@$SOURCE_SHA"' in guard
     assert "exit 1" in guard
@@ -985,7 +988,9 @@ def test_gnu_package_diagnostic_reuses_the_existing_producer_without_enabling_re
      "a" * 40, "0.1.1-nightly.20261218.gaaaaaaaa", "defaults"),
     ({"gnu_port_preflight": "riscv64-runtime", "nas_only": "true"},
      "a" * 40, "0.1.1-nightly.20261218.gaaaaaaaa", "defaults"),
-    ({"gnu_port_preflight": "ppc64le-runtime"},
+    ({"gnu_port_preflight": "i686-runtime", "nas_only": "true"},
+     "a" * 40, "0.1.1-nightly.20261218.gaaaaaaaa", "defaults"),
+    ({"gnu_port_preflight": "s390x-runtime"},
      "a" * 40, "0.1.1-nightly.20261218.gaaaaaaaa", "supported GNU package"),
     ({"nas_only": True}, "a" * 40, "0.1.1-nightly.20261218.gaaaaaaaa", "defaults"),
     ({}, "short", "0.1.1-nightly.20261218.gaaaaaaaa", "full lowercase"),
@@ -1026,13 +1031,14 @@ def test_gnu_runtime_is_opt_in_and_independently_reads_back_same_attempt_artifac
     assert runtime["needs"] == ["gnu-package-admission", "gnu-package"]
     assert readback["needs"] == ["gnu-package-admission", "gnu-package", "gnu-runtime"]
     for job in (runtime, readback):
-        assert job["if"] == "inputs.gnu_port_preflight == 'armv7-runtime' || inputs.gnu_port_preflight == 'riscv64-runtime'"
+        assert job["if"] == "endsWith(inputs.gnu_port_preflight, '-runtime')"
         assert job["env"]["GNU_RUNTIME_PORT"] == "${{ needs.gnu-package-admission.outputs.runtime_port }}"
         assert job["permissions"] == {"actions": "read", "contents": "read"}
         for checkout in (step for step in job["steps"] if step.get("uses", "").startswith("actions/checkout@")):
             assert checkout["with"]["persist-credentials"] is False
     assert runtime["env"]["ARMV7_HARNESS_SHA"] == "33392060d59f8d93d7507b8e4203ace3e0776458"
     assert re.fullmatch(r"[0-9a-f]{40}", runtime["env"]["RISCV64_HARNESS_SHA"])
+    assert re.fullmatch(r"[0-9a-f]{40}", runtime["env"]["I686_POWER_HARNESS_SHA"])
     assert readback["env"]["HARNESS_SHA"] == "${{ needs.gnu-runtime.outputs.harness_sha }}"
     assert readback["env"]["BASE_SHA"] == "${{ needs.gnu-runtime.outputs.base_sha }}"
     assert readback["env"]["GUEST_DIGEST"] == "${{ needs.gnu-runtime.outputs.artifact_digest }}"
@@ -1050,12 +1056,17 @@ def test_gnu_runtime_is_opt_in_and_independently_reads_back_same_attempt_artifac
     assert "riscv64_media --retain-boot-firmware" in staging
     assert "riscv64_media --stage-storage-kernel" in staging
     assert "riscv64_media --stage-runtime-packages" in staging
+    assert 'ubuntu_qemu_firmware "$port" --output "$root/firmware"' in staging
     replay = steps["Seal the GNU replay media and verify the full packaged lifecycle"]["run"]
     assert "armv7_package_media --mode full-smoke" in replay
     assert "riscv64_package_media" in replay
     assert '--hosted-storage-evidence-dir "$root/evidence/storage-proof"' in replay
     assert 'portable_guest_replay "$port"' in replay
     assert '--local-riscv64-diagnostic-receipt' not in replay
+    assert 'pack-objects --stdout --revs' in replay and '--thin' not in replay
+    assert 'signed_gnu_package_media "$port"' in replay
+    assert '--hosted-signed-gnu-receipt "$media"' in replay
+    assert '--firmware-receipt "$firmware_receipt"' in replay
     assert 'chmod a-w "$base"' in replay
     assert '--work-dir "$root/overlay" --output-dir "$root/evidence/runtime"' in replay
     verify = next(step["run"] for step in readback["steps"] if step.get("shell") == "python")

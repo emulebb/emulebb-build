@@ -122,7 +122,8 @@ jobs:
             cpu="$1"
             lane="$cpu"
             local selector="${cpu}-package"
-            if [[ ( "$cpu" == armv7 || "$cpu" == riscv64 ) && "$GNU_PACKAGE_SELECTION" == "${cpu}-runtime" ]]; then
+            if [[ ( "$cpu" == armv7 || "$cpu" == riscv64 || "$cpu" == i686 || "$cpu" == ppc64le ) &&
+                  "$GNU_PACKAGE_SELECTION" == "${cpu}-runtime" ]]; then
               selector="${cpu}-runtime"
             fi
             if [[ "$mode" != diagnostic ||
