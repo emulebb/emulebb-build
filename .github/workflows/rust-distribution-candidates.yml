@@ -1028,6 +1028,7 @@ jobs:
             !inputs.openwrt_arm64_replay && !inputs.phase1_only && !inputs.retained_linux_smoke && !inputs.servercore_x64_baseline }}
         run: |
           test "$ALLOWED" = true
+          test "$GITHUB_SHA" = "$GITHUB_WORKFLOW_SHA"
           [[ "$RUST_SHA" =~ ^[0-9a-f]{40}$ ]]
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -1064,7 +1065,7 @@ jobs:
               raise SystemExit("Select the exact Nightly-style version for the requested source revision")
           pins = yaml.safe_load(Path(".github/workflows/release.yml").read_bytes())["env"]
           with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
-              for name, pin in {"builder": "EMULEBB_BUILD_REF", "tooling": "EMULEBB_TOOLING_REF",
+              for name, pin in {"tooling": "EMULEBB_TOOLING_REF",
                                 "miniupnp": "MINIUPNP_REF", "pcp": "PCPNATPMP_REF"}.items():
                   value = pins[pin]
                   if re.fullmatch(r"[0-9a-f]{40}", value) is None:
@@ -1072,7 +1073,7 @@ jobs:
                   print(f"{name}={value}", file=output)
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ${{ steps.source.outputs.builder }}
+          ref: ${{ github.sha }}
           path: repos/emulebb-build
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -1117,8 +1118,9 @@ jobs:
           stage="$RUNNER_TEMP/arch-arm-diagnostic-input"
           asset="emulebb-rust-v$RELEASE_VERSION-linux-arm64-musl.tar.zst"
           sbom="${asset%.tar.zst}.sbom.spdx.json"
-          jq -e --arg source "$RUST_SHA" --arg version "$RELEASE_VERSION" --arg asset "$asset" '
+          jq -e --arg source "$RUST_SHA" --arg builder "$GITHUB_WORKFLOW_SHA" --arg version "$RELEASE_VERSION" --arg asset "$asset" '
             if .schema == "emulebb.rust.package/2" and .sourceDirty == false and .source.emulebbRust.commit == $source
+                and .source.emulebbBuild.commit == $builder and .workflow.workflowSha == $builder
                 and .version == $version and .channel == "nightly" and .asset == $asset
                 and .target == "aarch64-unknown-linux-musl" and .buildExecution == "native"
             then true

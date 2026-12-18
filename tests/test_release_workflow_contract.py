@@ -914,7 +914,12 @@ def test_arch_arm_preview_binds_the_topic_ancestor_and_nightly_version(
     checkout = next(step for step in producer["steps"] if step.get("with", {}).get("path") == "repos/emulebb-rust")
     assert checkout["with"]["ref"] == "${{ github.ref }}"
     assert checkout["with"]["fetch-depth"] == 0
+    builder_checkout = next(step for step in producer["steps"] if step.get("with", {}).get("path") == "repos/emulebb-build")
+    assert builder_checkout["with"]["ref"] == "${{ github.sha }}"
+    assert 'test "$GITHUB_SHA" = "$GITHUB_WORKFLOW_SHA"' in producer["steps"][0]["run"]
     assert '[[ "$RUST_SHA" =~ ^[0-9a-f]{40}$ ]]' in producer["steps"][0]["run"]
+    package = next(step["run"] for step in producer["steps"] if step.get("id") == "package")
+    assert ".source.emulebbBuild.commit == $builder and .workflow.workflowSha == $builder" in package
     bind = next(step["run"] for step in producer["steps"] if step.get("id") == "source")
 
     def git(*arguments):
@@ -928,7 +933,7 @@ def test_arch_arm_preview_binds_the_topic_ancestor_and_nightly_version(
     release = tmp_path / ".github/workflows/release.yml"
     release.parent.mkdir(parents=True)
     release.write_text(yaml.safe_dump({"env": {key: "a" * 40 for key in (
-        "EMULEBB_BUILD_REF", "EMULEBB_TOOLING_REF", "MINIUPNP_REF", "PCPNATPMP_REF",
+        "EMULEBB_TOOLING_REF", "MINIUPNP_REF", "PCPNATPMP_REF",
     )}}), encoding="utf-8")
     git("init", "--quiet", "--initial-branch=feature/next-cycle")
     git("add", ".")
@@ -947,6 +952,9 @@ def test_arch_arm_preview_binds_the_topic_ancestor_and_nightly_version(
                             env={**os.environ, "RUST_SHA": source, "RELEASE_VERSION": version, "GITHUB_OUTPUT": str(output)})
     assert (result.returncode == 0) == accepted, result.stderr
     assert output.is_file() == accepted
+    if accepted:
+        expected_pins = [f"{name}={'a' * 40}" for name in ("tooling", "miniupnp", "pcp")]
+        assert output.read_text(encoding="utf-8").splitlines() == expected_pins
 
     qualification = yaml.safe_load((workflows / "rust-distribution-qualification.yml").read_bytes())["jobs"]
     admission = next(step for step in qualification["select-release"]["steps"] if step.get("id") == "diagnostic")
