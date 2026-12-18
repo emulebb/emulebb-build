@@ -144,3 +144,76 @@ def test_storage_kernel_requires_signed_matching_inputs(monkeypatch, tmp_path, f
     assert (output / report["kernelPackage"]["localFile"]).read_bytes() == b"verified package"
     with pytest.raises(FileExistsError):
         media.stage_storage_kernel(output)
+
+
+@pytest.mark.parametrize(("fault", "error"), [
+    (None, None),
+    ("wrong-lock-index", "signed Debian snapshot"),
+    ("wrong-lock-arch", "invalid or duplicate package"),
+    ("wrong-lock-role", "invalid package roles"),
+    ("missing-signed-package", "exact record per package"),
+    ("wrong-signed-digest", "signed index does not bind"),
+    ("package-tamper", "digest mismatch"),
+])
+def test_riscv64_runtime_stages_exact_signed_lock(monkeypatch, tmp_path, fault, error):
+    lock = json.loads(media._RUNTIME_LOCK.read_bytes())
+    rows = lock["packages"]
+    assert len(rows) == 84
+    assert "binutils-riscv64-linux-gnu" in {row["name"] for row in rows}
+    assert next(row for row in rows if row["name"] == "libcom-err2")["version"] == "1.47.2-3+b12"
+    if fault == "wrong-lock-index":
+        lock["indexSha256"] = "0" * 64
+    elif fault == "wrong-lock-arch":
+        rows[0]["architecture"] = "amd64"
+    elif fault == "wrong-lock-role":
+        rows[0]["roles"] = ["unreviewed"]
+    lockfile = tmp_path / "lock.json"
+    lockfile.write_text(json.dumps(lock), encoding="utf-8")
+    monkeypatch.setattr(media, "_RUNTIME_LOCK", lockfile)
+
+    index_path, index_sha, index_bytes = media._INDEX
+    release = f"Suite: stable\nSHA256:\n {index_sha} {index_bytes} {index_path}\n"
+    monkeypatch.setattr(shared, "_read_signed_release", lambda _stage: release)
+    index_rows = [dict(row) for row in rows[1 if fault == "missing-signed-package" else 0:]]
+    if fault == "wrong-signed-digest":
+        index_rows[0]["sha256"] = "0" * 64
+    stanzas = "".join(
+        f"Package: {row['name']}\nVersion: {row['version']}\nArchitecture: {row['architecture']}\n"
+        f"Filename: {row['filename']}\nSHA256: {row['sha256']}\nSize: {row['bytes']}\n\n"
+        for row in index_rows
+    )
+    downloaded = []
+
+    def fetch(pin, destination, *, under_suite=False):
+        if under_suite:
+            assert pin == media._INDEX
+            destination.write_bytes(lzma.compress(stanzas.encode()))
+        else:
+            row = rows[len(downloaded)]
+            assert pin == (row["filename"], row["sha256"], row["bytes"])
+            downloaded.append(pin)
+            if fault == "package-tamper":
+                raise RuntimeError("Debian package digest mismatch")
+            destination.write_bytes(b"verified fixture")
+
+    monkeypatch.setattr(shared, "_fetch", fetch)
+    output = tmp_path / "runtime"
+    if error:
+        with pytest.raises((RuntimeError, ValueError), match=error):
+            media.stage_runtime_packages(output)
+        assert not output.exists() or not list(output.iterdir())
+        assert len(downloaded) == (1 if fault == "package-tamper" else 0)
+        return
+
+    media.stage_runtime_packages(output)
+    receipt = json.loads((output / "riscv64-runtime-packages.json").read_bytes())
+    assert receipt["schema"] == "emulebb.riscv64.runtime-packages/1"
+    assert receipt["guestArchitecture"] == "riscv64" and receipt["scope"] == "signed-deb-inputs"
+    assert receipt["runtimeExecuted"] is receipt["rootfsAssembled"] is receipt["publicationEligible"] is False
+    assert receipt["packageCount"] == len(rows) == len(downloaded)
+    assert receipt["roleCounts"] == {"base": 29, "native-tools": 50, "smoke": 9}
+    assert receipt["packageLockSha256"] == hashlib.sha256(lockfile.read_bytes()).hexdigest()
+    for staged, locked in zip(receipt["packages"], rows, strict=True):
+        name = PurePosixPath(locked["filename"]).name
+        assert staged == {**locked, "localFile": f"debs/{name}"}
+        assert (output / staged["localFile"]).read_bytes() == b"verified fixture"

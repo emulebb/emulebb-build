@@ -11,6 +11,7 @@ import re
 import shutil
 import subprocess
 import tarfile
+from tempfile import TemporaryDirectory
 
 from .python_runtime import download_verified, sha256
 from .release_support import _emulebb_rust_artifact_origin
@@ -85,6 +86,54 @@ def _verify_package_index(index: Path, packages: dict[str, tuple[str, str, str, 
             stanza = {}
     if pending:
         raise RuntimeError(f"{label} signed index lacks one exact record per package")
+
+
+def _package_rows(packages: object, *, architecture: str, count: int, label: str) -> list[dict]:
+    if not isinstance(packages, list) or len(packages) != count:
+        raise ValueError(f"{label} lock has the wrong package count")
+    names, assets = set(), set()
+    for row in packages:
+        if not isinstance(row, dict):
+            raise ValueError(f"{label} lock has a malformed package row")
+        name, arch, filename, version, digest = (
+            row.get(key) for key in ("name", "architecture", "filename", "version", "sha256")
+        )
+        if not all(isinstance(value, str) for value in (name, arch, filename, version, digest)):
+            raise ValueError(f"{label} lock has missing package identity")
+        asset = PurePosixPath(filename).name
+        if (re.fullmatch(r"[a-z0-9][a-z0-9+.-]*", name) is None or name in names or asset in assets
+                or arch not in {architecture, "all"}
+                or re.fullmatch(r"[0-9][0-9A-Za-z.+:~_-]*", version) is None
+                or not re.fullmatch(rf"pool/main/[a-z0-9+.-]+/[a-z0-9+.-]+/{re.escape(name)}_[0-9A-Za-z.+~_-]+_{arch}\.deb", filename)
+                or ".." in PurePosixPath(filename).parts
+                or re.fullmatch(r"[0-9a-f]{64}", digest) is None
+                or type(row.get("bytes")) is not int or row["bytes"] <= 0):
+            raise ValueError(f"{label} lock has an invalid or duplicate package row: {name}")
+        names.add(name)
+        assets.add(asset)
+    return packages
+
+
+def _stage_signed_debs(output: Path, index: tuple[str, str, int], packages: list[dict], *, label: str) -> list[dict]:
+    output.mkdir()
+    with TemporaryDirectory(prefix=".signed-debs-", dir=output) as temporary:
+        stage = Path(temporary)
+        _verify_release(_read_signed_release(stage), index)
+        _fetch(index, stage / "Packages.xz", under_suite=True)
+        _verify_package_index(stage / "Packages.xz", {
+            row["name"]: (row["version"], row["architecture"], row["filename"], row["sha256"], row["bytes"])
+            for row in packages
+        }, label=label)
+
+        debs = stage / "debs"
+        debs.mkdir()
+        staged_packages = []
+        for row in packages:
+            name = PurePosixPath(row["filename"]).name
+            _fetch((row["filename"], row["sha256"], row["bytes"]), debs / name)
+            staged_packages.append({**row, "localFile": f"debs/{name}"})
+        debs.rename(output / "debs")
+    return staged_packages
 
 
 def _verify_installer_member(checksums: Path, path: str, digest: str) -> None:

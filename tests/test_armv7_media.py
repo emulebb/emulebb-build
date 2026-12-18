@@ -57,7 +57,7 @@ def test_stages_only_the_complete_signed_armv7_closure(monkeypatch, tmp_path, fa
     index, packages, lock_sha = armv7_media._load_rootfs_lock()
     assert len(packages) == 74
     release = f"Suite: stable\nSHA256:\n {index[1]} {index[2]} {index[0]}\n"
-    monkeypatch.setattr(armv7_media, "_read_signed_release", lambda _stage: release)
+    monkeypatch.setattr(debian_guest_media, "_read_signed_release", lambda _stage: release)
     rows = packages[1:] if fault == "missing" else packages
     signed = [dict(row) for row in rows]
     if fault == "wrong-arch":
@@ -86,7 +86,7 @@ def test_stages_only_the_complete_signed_armv7_closure(monkeypatch, tmp_path, fa
             raise RuntimeError("Exact Debian package digest mismatch")
         destination.write_bytes(b"verified payload stub")
 
-    monkeypatch.setattr(armv7_media, "_fetch", fetch)
+    monkeypatch.setattr(debian_guest_media, "_fetch", fetch)
     output = tmp_path / "fresh"
     receipt = output / "armv7-rootfs-packages.json"
     if fault:
@@ -209,7 +209,7 @@ def test_armv7_smoke_supplement_uses_the_signed_index_and_does_not_repeat_base_p
         monkeypatch.setattr(armv7_media, "_SMOKE_LOCK", substitute)
 
     release = f"Suite: stable\nSHA256:\n {index[1]} {index[2]} {index[0]}\n"
-    monkeypatch.setattr(armv7_media, "_read_signed_release", lambda _stage: release)
+    monkeypatch.setattr(debian_guest_media, "_read_signed_release", lambda _stage: release)
     signed_rows = [dict(row) for row in packages]
     if fault == "wrong-index-row":
         signed_rows[0]["sha256"] = "0" * 64
@@ -230,7 +230,7 @@ def test_armv7_smoke_supplement_uses_the_signed_index_and_does_not_repeat_base_p
             assert pin == (row["filename"], row["sha256"], row["bytes"])
             destination.write_bytes(b"verified supplement input")
 
-    monkeypatch.setattr(armv7_media, "_fetch", fetch)
+    monkeypatch.setattr(debian_guest_media, "_fetch", fetch)
     output = tmp_path / "fresh"
     if fault in {"wrong-base-lock", "overlap"}:
         with pytest.raises(ValueError, match="signed userspace authority|reviewed supplemental packages"):

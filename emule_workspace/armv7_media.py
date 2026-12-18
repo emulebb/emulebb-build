@@ -11,8 +11,8 @@ import re
 from tempfile import TemporaryDirectory
 
 from .debian_guest_media import (
-    _INRELEASE, _SNAPSHOT, _deb_member, _fetch, _probe_qemu, _read_signed_release, _stage_installer_media,
-    _verify_package_index, _verify_release, _write_receipt,
+    _INRELEASE, _SNAPSHOT, _deb_member, _fetch, _package_rows, _probe_qemu, _read_signed_release,
+    _stage_installer_media, _stage_signed_debs, _verify_package_index, _verify_release, _write_receipt,
 )
 
 
@@ -51,32 +51,6 @@ def prepare_media(output: Path) -> None:
         })
 
 
-def _package_rows(packages: object, *, count: int, label: str) -> list[dict]:
-    if not isinstance(packages, list) or len(packages) != count:
-        raise ValueError(f"{label} lock has the wrong package count")
-    names, assets = set(), set()
-    for row in packages:
-        if not isinstance(row, dict):
-            raise ValueError(f"{label} lock has a malformed package row")
-        name, arch, filename, version, digest = (
-            row.get(key) for key in ("name", "architecture", "filename", "version", "sha256")
-        )
-        if not all(isinstance(value, str) for value in (name, arch, filename, version, digest)):
-            raise ValueError(f"{label} lock has missing package identity")
-        asset = PurePosixPath(filename).name
-        if (re.fullmatch(r"[a-z0-9][a-z0-9+.-]*", name) is None or name in names or asset in assets
-                or arch not in {"armhf", "all"}
-                or re.fullmatch(r"[0-9][0-9A-Za-z.+:~_-]*", version) is None
-                or not re.fullmatch(rf"pool/main/[a-z0-9+.-]+/[a-z0-9+.-]+/{re.escape(name)}_[0-9A-Za-z.+~_-]+_{arch}\.deb", filename)
-                or ".." in PurePosixPath(filename).parts
-                or re.fullmatch(_SHA256, digest) is None
-                or type(row.get("bytes")) is not int or row["bytes"] <= 0):
-            raise ValueError(f"{label} lock has an invalid or duplicate package row: {name}")
-        names.add(name)
-        assets.add(asset)
-    return packages
-
-
 def _load_rootfs_lock() -> tuple[tuple[str, str, int], list[dict], str]:
     raw = _ROOTFS_LOCK.read_bytes()
     lock = json.loads(raw)
@@ -86,7 +60,7 @@ def _load_rootfs_lock() -> tuple[tuple[str, str, int], list[dict], str]:
             or re.fullmatch(_SHA256, str(lock.get("indexSha256"))) is None
             or type(lock.get("indexBytes")) is not int or lock["indexBytes"] <= 0):
         raise ValueError("ARMv7 userspace lock differs from the signed Debian snapshot")
-    packages = _package_rows(lock.get("packages"), count=_ROOTFS_PACKAGES, label="ARMv7 userspace")
+    packages = _package_rows(lock.get("packages"), architecture="armhf", count=_ROOTFS_PACKAGES, label="ARMv7 userspace")
     roles = Counter()
     for row in packages:
         package_roles = row.get("roles")
@@ -98,28 +72,6 @@ def _load_rootfs_lock() -> tuple[tuple[str, str, int], list[dict], str]:
     if roles != _ROOTFS_ROLES:
         raise ValueError("ARMv7 userspace lock does not bind the reviewed package roles")
     return (lock["indexPath"], lock["indexSha256"], lock["indexBytes"]), packages, hashlib.sha256(raw).hexdigest()
-
-
-def _stage_signed_debs(output: Path, index: tuple[str, str, int], packages: list[dict], *, label: str) -> list[dict]:
-    output.mkdir()
-    with TemporaryDirectory(prefix=".signed-armv7-debs-", dir=output) as temporary:
-        stage = Path(temporary)
-        _verify_release(_read_signed_release(stage), index)
-        _fetch(index, stage / "Packages.xz", under_suite=True)
-        _verify_package_index(stage / "Packages.xz", {
-            row["name"]: (row["version"], row["architecture"], row["filename"], row["sha256"], row["bytes"])
-            for row in packages
-        }, label=label)
-
-        debs = stage / "debs"
-        debs.mkdir()
-        staged_packages = []
-        for row in packages:
-            name = PurePosixPath(row["filename"]).name
-            _fetch((row["filename"], row["sha256"], row["bytes"]), debs / name)
-            staged_packages.append({**row, "localFile": f"debs/{name}"})
-        debs.rename(output / "debs")
-    return staged_packages
 
 
 def stage_rootfs_packages(output: Path) -> None:
@@ -143,7 +95,9 @@ def stage_smoke_dependencies(output: Path) -> None:
             or lock.get("snapshot") != _SNAPSHOT or lock.get("inReleaseSha256") != _INRELEASE[1]
             or lock.get("indexSha256") != index[1] or lock.get("basePackageLockSha256") != base_sha):
         raise ValueError("ARMv7 smoke dependency lock differs from the signed userspace authority")
-    packages = _package_rows(lock.get("packages"), count=len(_SMOKE_PACKAGES), label="ARMv7 smoke dependencies")
+    packages = _package_rows(
+        lock.get("packages"), architecture="armhf", count=len(_SMOKE_PACKAGES), label="ARMv7 smoke dependencies",
+    )
     names = {row["name"] for row in packages}
     if names != _SMOKE_PACKAGES or names.intersection(row["name"] for row in base):
         raise ValueError("ARMv7 smoke dependency lock must name only the reviewed supplemental packages")

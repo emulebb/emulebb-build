@@ -1,15 +1,18 @@
-"""Verify immutable Debian RISC-V boot and storage inputs without starting a guest."""
+"""Verify immutable Debian RISC-V boot, storage and runtime inputs without starting a guest."""
 
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import hashlib
+import json
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 
 from .debian_guest_media import (
-    _KEYRING, _deb_member, _fetch, _probe_qemu, _read_signed_release, _stage_installer_media,
-    _verify_installer_member, _verify_package_index, _verify_release, _write_receipt,
+    _INRELEASE, _KEYRING, _SNAPSHOT, _deb_member, _fetch, _package_rows, _probe_qemu, _read_signed_release,
+    _stage_installer_media, _stage_signed_debs, _verify_installer_member, _verify_package_index, _verify_release,
+    _write_receipt,
 )
 from .python_runtime import sha256
 
@@ -26,6 +29,9 @@ _KERNEL_PACKAGE = (f"pool/main/l/linux/{_KERNEL_PACKAGE_NAME}_{_KERNEL_PACKAGE_V
 _OPENSBI = ("pool/main/o/opensbi/opensbi_1.6-1_all.deb",
             "dc4a43bd21a0ca11771ed8b19ee6fa8476d1d0f4976bd0b27c0357c699d27e1e", 204072)
 _FIRMWARE_SHA256 = "8f34d231fde9554e1a3c511bb1efac489da310ab0462504c512994601e12d213"
+_RUNTIME_LOCK = Path(__file__).with_name("release_assets") / "linux-ports" / "riscv64-runtime-package-lock.json"
+_RUNTIME_ROLES = {"base": 29, "native-tools": 50, "smoke": 9}
+_RUNTIME_PACKAGES = 84
 
 
 def _verify_packages(index: Path) -> None:
@@ -103,14 +109,53 @@ def stage_storage_kernel(output: Path) -> None:
     }, kind="storage-kernel")
 
 
+def _load_runtime_lock() -> tuple[list[dict], str]:
+    raw = _RUNTIME_LOCK.read_bytes()
+    lock = json.loads(raw)
+    if (not isinstance(lock, dict) or lock.get("schema") != "emulebb.riscv64-native-userspace-inputs/1"
+            or lock.get("snapshot") != _SNAPSHOT or lock.get("inReleaseSha256") != _INRELEASE[1]
+            or (lock.get("indexPath"), lock.get("indexSha256"), lock.get("indexBytes")) != _INDEX):
+        raise ValueError("RISC-V runtime lock differs from the signed Debian snapshot")
+    packages = _package_rows(lock.get("packages"), architecture="riscv64", count=_RUNTIME_PACKAGES,
+                             label="RISC-V runtime")
+    roles = Counter()
+    for row in packages:
+        package_roles = row.get("roles")
+        if (not isinstance(package_roles, list) or not package_roles
+                or any(not isinstance(role, str) or role not in _RUNTIME_ROLES for role in package_roles)
+                or len(set(package_roles)) != len(package_roles)):
+            raise ValueError(f"RISC-V runtime lock has invalid package roles: {row['name']}")
+        roles.update(package_roles)
+    if roles != _RUNTIME_ROLES:
+        raise ValueError("RISC-V runtime lock does not bind the reviewed package roles")
+    return packages, hashlib.sha256(raw).hexdigest()
+
+
+def stage_runtime_packages(output: Path) -> None:
+    """Retain only the signed package inputs for the isolated native smoke fixture."""
+    packages, lock_sha = _load_runtime_lock()
+    output = output.resolve()
+    staged_packages = _stage_signed_debs(output, _INDEX, packages, label="RISC-V runtime")
+    _write_receipt(output, "riscv64", {
+        "scope": "signed-deb-inputs", "guestArchitecture": "riscv64", "rootfsAssembled": False,
+        "packageIndexSha256": _INDEX[1], "packageLockSha256": lock_sha, "roleCounts": _RUNTIME_ROLES,
+        "packageCount": len(staged_packages), "packages": staged_packages,
+    }, kind="runtime-packages")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--stage-storage-kernel", action="store_true",
-                        help="Stage the signed RISC-V kernel DEB and matching installer boot image")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--stage-storage-kernel", action="store_true",
+                       help="Stage the signed RISC-V kernel DEB and matching installer boot image")
+    modes.add_argument("--stage-runtime-packages", action="store_true",
+                       help="Stage the signed RISC-V runtime packages for isolated native package smoke")
     args = parser.parse_args()
     if args.stage_storage_kernel:
         stage_storage_kernel(args.output)
+    elif args.stage_runtime_packages:
+        stage_runtime_packages(args.output)
     else:
         prepare_media(args.output)
 
