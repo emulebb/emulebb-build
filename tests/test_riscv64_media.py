@@ -1,5 +1,8 @@
+import hashlib
 import io
+import json
 import lzma
+from pathlib import PurePosixPath
 import tarfile
 
 import pytest
@@ -82,3 +85,62 @@ def test_deb_member_requires_a_regular_file(monkeypatch, tmp_path, symbolic_link
             shared._deb_member(tmp_path / "test.deb", "firmware", limit=2)
     else:
         assert shared._deb_member(tmp_path / "test.deb", "firmware", limit=2) == b"fw"
+
+
+@pytest.mark.parametrize("fault", [None, "missing-signed-list", "wrong-architecture", "wrong-installer-path", "different-kernel"])
+def test_storage_kernel_requires_signed_matching_inputs(monkeypatch, tmp_path, fault):
+    output = tmp_path / "storage"
+    kernel = b"pinned test kernel"
+    digest = hashlib.sha256(kernel).hexdigest()
+    monkeypatch.setattr(media, "_KERNEL", (media._KERNEL[0], digest, len(kernel)))
+    signed_pins = [media._INDEX, media._CHECKSUMS]
+    if fault == "missing-signed-list":
+        signed_pins.remove(media._CHECKSUMS)
+    release = "Suite: stable\nSHA256:\n" + "".join(f" {d} {n} {p}\n" for p, d, n in signed_pins)
+    monkeypatch.setattr(media, "_read_signed_release", lambda _stage: release)
+    path, package_sha, package_bytes = media._KERNEL_PACKAGE
+    architecture = "armhf" if fault == "wrong-architecture" else "riscv64"
+    row = (f"Package: {media._KERNEL_PACKAGE_NAME}\nVersion: {media._KERNEL_PACKAGE_VERSION}\n"
+           f"Architecture: {architecture}\nFilename: {path}\nSHA256: {package_sha}\nSize: {package_bytes}\n")
+    installer_path = "./netboot/vmlinux" if fault == "wrong-installer-path" else "./cdrom/vmlinux"
+    fetches = []
+
+    def fetch(pin, destination, *, under_suite=False):
+        fetches.append(pin)
+        if pin == media._INDEX:
+            assert under_suite
+            destination.write_bytes(lzma.compress(row.encode("ascii")))
+        elif pin == media._CHECKSUMS:
+            assert under_suite
+            destination.write_text(f"{digest}  {installer_path}\n", encoding="ascii")
+        else:
+            assert pin == media._KERNEL_PACKAGE and not under_suite
+            destination.write_bytes(b"verified package")
+
+    def deb_member(package, member, *, limit):
+        assert package.name == PurePosixPath(path).name
+        assert member == f"boot/vmlinux-{media._KERNEL_RELEASE}" and limit == len(kernel)
+        return b"mutated test kernel" if fault == "different-kernel" else kernel
+
+    monkeypatch.setattr(media, "_fetch", fetch)
+    monkeypatch.setattr(media, "_deb_member", deb_member)
+    receipt = output / "riscv64-storage-kernel.json"
+    if fault:
+        with pytest.raises(RuntimeError, match="signed release|signed index|signed installer list|pinned installer kernel"):
+            media.stage_storage_kernel(output)
+        assert list(output.iterdir()) == []
+        return
+
+    media.stage_storage_kernel(output)
+    assert fetches == [media._INDEX, media._CHECKSUMS, media._KERNEL_PACKAGE]
+    report = json.loads(receipt.read_text(encoding="utf-8"))
+    assert report["schema"] == "emulebb.riscv64.storage-kernel/1"
+    assert report["scope"] == "signed-storage-kernel" and report["status"] == "passed"
+    assert report["runtimeExecuted"] is False and report["publicationEligible"] is False
+    assert report["kernelSha256"] == digest and report["installerChecksumsSha256"] == media._CHECKSUMS[1]
+    assert report["kernelRelease"] == media._KERNEL_RELEASE
+    assert report["kernelPackage"]["architecture"] == "riscv64"
+    assert (output / report["kernelFile"]).read_bytes() == kernel
+    assert (output / report["kernelPackage"]["localFile"]).read_bytes() == b"verified package"
+    with pytest.raises(FileExistsError):
+        media.stage_storage_kernel(output)
