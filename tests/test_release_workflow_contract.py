@@ -48,7 +48,8 @@ def test_native_bsd_workflow_matches_explicit_openbsd_arm64_deferrals():
         match = re.fullmatch(r"inputs\.release_version != '([0-9]+\.[0-9]+\.[0-9]+)'", clause)
         assert match is not None
         versions.append(match[1])
-    assert versions == ["0.1.0", "0.1.1"]
+    assert versions == ["0.1.0"]
+    assert native_bsd_release_lanes("0.1.1") == lanes
     for version in versions:
         assert set(lanes) - set(native_bsd_release_lanes(version)) == {"openbsd-arm64"}
 

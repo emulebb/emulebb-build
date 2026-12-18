@@ -94,8 +94,8 @@ jobs:
       baseline_source_sha: 1279550349faca5fbad70d7273a91a7de556f700
       baseline_version: 0.1.0-beta.2.nightly.20261213.g12795503
   openbsd-arm64:
-    # Keep these explicit release exceptions aligned with native_bsd_deferred.
-    if: inputs.release_version != '0.1.0' && inputs.release_version != '0.1.1'
+    # Keep this historical release exception aligned with native_bsd_deferred.
+    if: inputs.release_version != '0.1.0'
     uses: ./.github/workflows/rust-openbsd-install.yml
     with:
       builder_sha: ${{ inputs.builder_sha }}

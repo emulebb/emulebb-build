@@ -45,26 +45,25 @@ def sealed_bsd(tmp_path, request):
     return context, receipt, data
 
 
+@pytest.mark.parametrize("sealed_bsd", ["0.1.1", "0.1.2"], indirect=True)
 def test_stable_bsd_seal_must_match_all_seven_packages(sealed_bsd):
     context, receipt, data = sealed_bsd
     found, names = verify_native_bsd(receipt.parent, context, required=True)
     assert found == data and len(names) == 15
+    assert "deferred" not in found and "openbsd-arm64" in found["packages"]
 
 
-@pytest.mark.parametrize(("sealed_bsd", "reason"), [
-    ("0.1.0", "native-build-hosted-runtime-limit"),
-    ("0.1.1", "pending-independent-native-qualification"),
-], indirect=["sealed_bsd"])
-def test_versioned_stable_seal_explicitly_defers_only_openbsd_arm64(sealed_bsd, reason):
+@pytest.mark.parametrize("sealed_bsd", ["0.1.0"], indirect=True)
+def test_versioned_stable_seal_explicitly_defers_only_openbsd_arm64(sealed_bsd):
     context, receipt, data = sealed_bsd
     found, names = verify_native_bsd(receipt.parent, context, required=True)
     assert found == data and len(names) == 13
     assert set(found["packages"]) == set(_LANES) - {"openbsd-arm64"}
-    assert found["deferred"] == {"openbsd-arm64": reason}
+    assert found["deferred"] == {"openbsd-arm64": "native-build-hosted-runtime-limit"}
     assert not any("openbsd-arm64" in name for name in names)
 
 
-@pytest.mark.parametrize("sealed_bsd", ["0.1.0", "0.1.1"], indirect=True)
+@pytest.mark.parametrize("sealed_bsd", ["0.1.0"], indirect=True)
 @pytest.mark.parametrize("fault", ["another-lane", "extra-lane", "missing-deferral", "misstated-deferral"])
 def test_deferred_stable_rejects_other_omissions_or_incorrect_disclosure(sealed_bsd, fault):
     context, receipt, data = sealed_bsd
@@ -81,11 +80,14 @@ def test_deferred_stable_rejects_other_omissions_or_incorrect_disclosure(sealed_
         verify_native_bsd(receipt.parent, context, required=True)
 
 
-@pytest.mark.parametrize("fault", ["missing-lane", "source", "package", "upgrade", "openbsd-single-cpu"])
+@pytest.mark.parametrize("sealed_bsd", ["0.1.1"], indirect=True)
+@pytest.mark.parametrize("fault", ["missing-lane", "openbsd-missing", "source", "package", "upgrade", "openbsd-single-cpu"])
 def test_stable_bsd_seal_rejects_incomplete_or_mismatched_evidence(sealed_bsd, fault):
     context, receipt, data = sealed_bsd
     if fault == "missing-lane":
         del data["packages"]["freebsd-x64"]
+    elif fault == "openbsd-missing":
+        del data["packages"]["openbsd-arm64"]
     elif fault == "source":
         data["source"]["emulebbRust"] = "d" * 40
     elif fault == "package":
@@ -108,7 +110,7 @@ def test_stable_bsd_requires_all_same_run_downloads(sealed_bsd):
         admit_native_bsd(receipt.parent, downloads, context, "c" * 64)
 
 
-@pytest.mark.parametrize("sealed_bsd", ["0.1.0", "0.1.1"], indirect=True)
+@pytest.mark.parametrize("sealed_bsd", ["0.1.0"], indirect=True)
 def test_deferred_stable_refuses_an_extra_openbsd_arm64_download(sealed_bsd):
     context, receipt, _ = sealed_bsd
     downloads = receipt.parent / "incoming"

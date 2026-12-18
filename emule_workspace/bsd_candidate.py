@@ -41,8 +41,6 @@ def native_bsd_deferred(version: str) -> dict[str, str]:
     """Record explicit version-specific native BSD release exceptions."""
     if version == "0.1.0":
         return {"openbsd-arm64": "native-build-hosted-runtime-limit"}
-    if version == "0.1.1":
-        return {"openbsd-arm64": "pending-independent-native-qualification"}
     return {}
 
 
