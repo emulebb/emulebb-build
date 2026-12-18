@@ -1,15 +1,17 @@
-"""Stage signed Debian PPC64EL boot and storage inputs without starting a guest."""
+"""Stage signed Debian PPC64EL boot, storage and runtime inputs without starting a guest."""
 
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import hashlib
+import json
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 
 from .debian_guest_media import (
-    _deb_member, _fetch, _read_signed_release, _stage_installer_media, _verify_package_index, _verify_release,
-    _write_receipt,
+    _INRELEASE, _SNAPSHOT, _deb_member, _fetch, _package_rows, _read_signed_release, _stage_installer_media,
+    _stage_signed_debs, _verify_package_index, _verify_release, _write_receipt,
 )
 from .python_runtime import sha256
 
@@ -29,6 +31,9 @@ _KERNEL_PACKAGE = (
     "cdb687bdc1d7eb67879d4032d48c1ff55235bc41ad7bb9102d0d7df84e6ad26f",
     79947548,
 )
+_RUNTIME_LOCK = Path(__file__).with_name("release_assets") / "linux-ports" / "ppc64le-runtime-package-lock.json"
+_RUNTIME_ROLES = {"base": 29, "native-tools": 50, "smoke": 9}
+_RUNTIME_PACKAGES = 84
 
 
 def stage_storage_kernel(output: Path) -> None:
@@ -72,11 +77,50 @@ def stage_storage_kernel(output: Path) -> None:
     }, kind="storage-kernel")
 
 
+def _load_runtime_lock() -> tuple[list[dict], str]:
+    raw = _RUNTIME_LOCK.read_bytes()
+    lock = json.loads(raw)
+    if (not isinstance(lock, dict) or lock.get("schema") != "emulebb.ppc64le-native-userspace-inputs/1"
+            or lock.get("snapshot") != _SNAPSHOT or lock.get("inReleaseSha256") != _INRELEASE[1]
+            or (lock.get("indexPath"), lock.get("indexSha256"), lock.get("indexBytes")) != _INDEX):
+        raise ValueError("PPC64LE runtime lock differs from the signed Debian snapshot")
+    packages = _package_rows(lock.get("packages"), architecture=_ARCHITECTURE, count=_RUNTIME_PACKAGES,
+                             label="PPC64LE runtime")
+    roles = Counter()
+    for row in packages:
+        package_roles = row.get("roles")
+        if (not isinstance(package_roles, list) or not package_roles
+                or any(not isinstance(role, str) or role not in _RUNTIME_ROLES for role in package_roles)
+                or len(set(package_roles)) != len(package_roles)):
+            raise ValueError(f"PPC64LE runtime lock has invalid package roles: {row['name']}")
+        roles.update(package_roles)
+    if roles != _RUNTIME_ROLES:
+        raise ValueError("PPC64LE runtime lock does not bind the reviewed package roles")
+    return packages, hashlib.sha256(raw).hexdigest()
+
+
+def stage_runtime_packages(output: Path) -> None:
+    """Retain the exact signed package inputs for isolated native smoke."""
+    packages, lock_sha = _load_runtime_lock()
+    output = output.resolve()
+    staged_packages = _stage_signed_debs(output, _INDEX, packages, label="PPC64LE runtime")
+    _write_receipt(output, "ppc64le", {
+        "scope": "signed-deb-inputs", "guestArchitecture": _ARCHITECTURE, "rootfsAssembled": False,
+        "packageIndexSha256": _INDEX[1], "packageLockSha256": lock_sha, "roleCounts": _RUNTIME_ROLES,
+        "packageCount": len(staged_packages), "packages": staged_packages,
+    }, kind="runtime-packages")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True, help="Fresh directory for the signed PPC64LE inputs")
+    parser.add_argument("--stage-runtime-packages", action="store_true",
+                        help="Stage the signed PPC64LE runtime packages for isolated native package smoke")
     args = parser.parse_args()
-    stage_storage_kernel(args.output)
+    if args.stage_runtime_packages:
+        stage_runtime_packages(args.output)
+    else:
+        stage_storage_kernel(args.output)
 
 
 if __name__ == "__main__":

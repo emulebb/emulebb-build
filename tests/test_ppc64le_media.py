@@ -2,6 +2,7 @@ import hashlib
 import json
 import lzma
 from pathlib import PurePosixPath
+import sys
 
 import pytest
 
@@ -85,3 +86,78 @@ def test_storage_stage_requires_signed_netboot_and_matching_kernel_deb(monkeypat
     assert (output / receipt["kernelPackage"]["localFile"]).read_bytes() == package
     with pytest.raises(FileExistsError):
         media.stage_storage_kernel(output)
+
+
+@pytest.mark.parametrize(("fault", "error"), [
+    (None, None),
+    ("wrong-index", "signed Debian snapshot"),
+    ("wrong-architecture", "invalid or duplicate package row"),
+    ("wrong-role", "invalid package roles"),
+    ("missing-package", "exact record per package"),
+    ("wrong-version", "signed index does not bind"),
+    ("tampered-package", "digest mismatch"),
+])
+def test_runtime_stage_binds_signed_ppc64el_lock(monkeypatch, tmp_path, fault, error):
+    raw = media._RUNTIME_LOCK.read_bytes()
+    lock = json.loads(raw)
+    rows = lock["packages"]
+    assert len(rows) == 84 and {row["architecture"] for row in rows} == {"ppc64el", "all"}
+    assert "binutils-powerpc64le-linux-gnu" in {row["name"] for row in rows}
+    assert next(row for row in rows if row["name"] == "libcom-err2")["version"] == "1.47.2-3+b12"
+    if fault == "wrong-index":
+        lock["indexSha256"] = "0" * 64
+    elif fault == "wrong-architecture":
+        rows[0]["architecture"] = "riscv64"
+    elif fault == "wrong-role":
+        rows[0]["roles"] = ["unreviewed"]
+    if fault in {"wrong-index", "wrong-architecture", "wrong-role"}:
+        fixture = tmp_path / "runtime-lock.json"
+        fixture.write_text(json.dumps(lock), encoding="utf-8")
+        monkeypatch.setattr(media, "_RUNTIME_LOCK", fixture)
+
+    path, digest, size = media._INDEX
+    monkeypatch.setattr(shared, "_read_signed_release", lambda _: f"SHA256:\n {digest} {size} {path}\n")
+    entries = [dict(row) for row in (rows[1:] if fault == "missing-package" else rows)]
+    if fault == "wrong-version":
+        entries[0]["version"] = "0"
+    package_index = lzma.compress("".join(
+        f"Package: {row['name']}\nVersion: {row['version']}\nArchitecture: {row['architecture']}\n"
+        f"Filename: {row['filename']}\nSHA256: {row['sha256']}\nSize: {row['bytes']}\n\n"
+        for row in entries
+    ).encode())
+    downloaded = []
+
+    def fetch(pin, destination, *, under_suite=False):
+        if under_suite:
+            assert pin == media._INDEX
+            destination.write_bytes(package_index)
+            return
+        row = rows[len(downloaded)]
+        assert pin == (row["filename"], row["sha256"], row["bytes"])
+        downloaded.append(pin)
+        if fault == "tampered-package":
+            raise RuntimeError("Downloaded package digest mismatch")
+        destination.write_bytes(b"verified stub")
+
+    monkeypatch.setattr(shared, "_fetch", fetch)
+    output = tmp_path / "runtime"
+    if error:
+        with pytest.raises((RuntimeError, ValueError), match=error):
+            media.stage_runtime_packages(output)
+        assert not output.exists() or not list(output.iterdir())
+        assert len(downloaded) == int(fault == "tampered-package")
+        return
+
+    monkeypatch.setattr(sys, "argv", ["ppc64le_media", "--stage-runtime-packages", "--output", str(output)])
+    media.main()
+    receipt = json.loads((output / "ppc64le-runtime-packages.json").read_bytes())
+    assert receipt["schema"] == "emulebb.ppc64le.runtime-packages/1"
+    assert receipt["scope"] == "signed-deb-inputs" and receipt["guestArchitecture"] == "ppc64el"
+    assert receipt["packageLockSha256"] == hashlib.sha256(raw).hexdigest()
+    assert receipt["packageIndexSha256"] == digest and receipt["packageCount"] == len(downloaded) == 84
+    assert receipt["roleCounts"] == {"base": 29, "native-tools": 50, "smoke": 9}
+    assert receipt["runtimeExecuted"] is receipt["rootfsAssembled"] is receipt["publicationEligible"] is False
+    for actual, row in zip(receipt["packages"], rows, strict=True):
+        filename = f"debs/{PurePosixPath(row['filename']).name}"
+        assert actual == {**row, "localFile": filename}
+        assert (output / filename).read_bytes() == b"verified stub"
