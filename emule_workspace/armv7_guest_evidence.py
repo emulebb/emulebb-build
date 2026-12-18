@@ -29,6 +29,8 @@ def _document(archive: ZipFile, name: str) -> dict:
 
 def _require_native_smoke(smoke: dict, context: CandidateContext, asset: str, pins: dict, sbom_sha: str) -> None:
     result, = _smoke_results(smoke, "ARMv7 package smoke", PLATFORM, (asset,), context.source)
+    if smoke.get("origin") != "local-development" or "workflow" not in smoke or smoke["workflow"] is not None:
+        raise RuntimeError("ARMv7 smoke must originate inside the isolated guest")
     _fields(result, {
         "status": "passed", "assetSha256": pins["packageSha256"],
         "packageManifestSha256": pins["manifestSha256"], "sbomSha256": sbom_sha,
@@ -52,6 +54,9 @@ def _require_native_smoke(smoke: dict, context: CandidateContext, asset: str, pi
         raise RuntimeError("ARMv7 runtime requires a sparse-file read and write beyond 4 GiB")
     _transfer(result.get("localDownload"), "ARMv7 direct transfer")
     _verify_parallel_package_lifecycle(result, "ARMv7 parallel lifecycle")
+    if (result["localDownload"]["delivery"]["deliveryOwnership"] != "owned"
+            or any(row.get("deliveryOwnership") != "owned" for row in result["parallelDownloads"]["deliveries"])):
+        raise RuntimeError("ARMv7 package smoke requires ownership of every delivered fixture")
 
 
 def verify_hosted_armv7_package(
@@ -102,15 +107,16 @@ def verify_hosted_armv7_package(
             **pins, "schema": "emulebb.rust.portable-replay-media/1", "status": "verified",
             "packageOrigin": "github-actions", "publicationEligible": False, "runtimeExecuted": False,
             "openApiSha256": openapi_sha256, "mode": "full-smoke",
+            "artifactId": package_artifact_id, "artifactSha256": package_artifact_sha256,
         }, "ARMv7 replay media")
         _same(media.get("packageWorkflow"), context.workflow, "ARMv7 replay package workflow")
-        initramfs = media.get("initramfsSha256")
-        if not isinstance(initramfs, str) or HASH.fullmatch(initramfs) is None:
-            raise ValueError("ARMv7 replay requires an exact initramfs digest")
+        initramfs, kernel = media.get("initramfsSha256"), media.get("kernelSha256")
+        if any(not isinstance(value, str) or HASH.fullmatch(value) is None for value in (initramfs, kernel)):
+            raise ValueError("ARMv7 replay requires exact initramfs and kernel digests")
         inputs = _document(archive, "runtime/runtime-inputs.json")
         _fields(inputs, {**pins, "backingSha256": []}, "ARMv7 guest inputs")
         _fields(_object(inputs.get("mediaSha256"), "ARMv7 guest media"),
-                {"base": base_sha256, "initrd": initramfs}, "ARMv7 guest media")
+                {"base": base_sha256, "initrd": initramfs, "kernel": kernel}, "ARMv7 guest media")
         console = archive.getinfo("runtime/guest-console.log")
         if not 0 < console.file_size <= 64 * 1024**2:
             raise ValueError("Unexpected ARMv7 guest console size")

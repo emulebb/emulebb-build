@@ -73,13 +73,14 @@ def exact_armv7_guest(tmp_path):
             "deliveries": [{
                 "id": str(index), "hash": f"{index:032x}", "deliveredSha256": f"{index:064x}",
                 "state": "completed", "completedBytes": 4 * 1024**2,
-                "deliveredPathWithinIncoming": True, "sharedFileRegistered": True,
+                "deliveredPathWithinIncoming": True, "sharedFileRegistered": True, "deliveryOwnership": "owned",
             } for index in range(2, 18)],
         },
     }
     smoke = {
         "schema": "emulebb.rust.package-smoke/3", "status": "passed", "sourceSha": pins["sourceSha"],
         "harnessSha": pins["harnessSha"], "runtimeExecution": "native", "platform": guest.PLATFORM, "results": [result],
+        "origin": "local-development", "workflow": None,
     }
     console = b"ARMv7 synthetic framed receipt\n"
     evidence = {
@@ -91,8 +92,11 @@ def exact_armv7_guest(tmp_path):
             **pins, "schema": "emulebb.rust.portable-replay-media/1", "status": "verified",
             "packageOrigin": "github-actions", "publicationEligible": False, "packageWorkflow": workflow,
             "initramfsSha256": "d" * 64, "mode": "full-smoke", "runtimeExecuted": False, "openApiSha256": "8" * 64,
+            "kernelSha256": "f" * 64, "artifactId": 777, "artifactSha256": "c" * 64,
         },
-        "runtime/runtime-inputs.json": {**pins, "backingSha256": [], "mediaSha256": {"base": "e" * 64, "initrd": "d" * 64}},
+        "runtime/runtime-inputs.json": {
+            **pins, "backingSha256": [], "mediaSha256": {"base": "e" * 64, "initrd": "d" * 64, "kernel": "f" * 64},
+        },
         "runtime/runtime-exit.json": {
             "target": "armv7", "guestExit": 0, "qemuExit": 0, "serialSha256": _sha(console),
             "timeout": False, "baseUnchanged": True, "shutdownMarker": True, "publicationEligible": False,
@@ -108,11 +112,13 @@ def exact_armv7_guest(tmp_path):
     ("older-attempt", "ARMv7 package artifact"),
     ("mismatched-source", "ARMv7 guest inputs"),
     ("mismatched-openapi", "ARMv7 replay media"),
+    ("mismatched-kernel", "ARMv7 guest media"),
     ("cold-disk", "ARMv7 cold disk"),
     ("changed-serial-report", "reconstructed from the console"),
     ("preflight-only", "ARMv7 package smoke"),
     ("missing-sparse", "beyond 4 GiB"),
     ("missing-parallel", "sixteen delivered payloads"),
+    ("unowned-parallel", "ownership of every delivered fixture"),
 ])
 def test_armv7_verification_requires_the_same_attempt_and_full_native_report(tmp_path, exact_armv7_guest, fault, error):
     context, console, evidence = exact_armv7_guest
@@ -124,6 +130,8 @@ def test_armv7_verification_requires_the_same_attempt_and_full_native_report(tmp
         evidence["runtime/runtime-inputs.json"]["sourceSha"] = "9" * 40
     elif fault == "mismatched-openapi":
         evidence["media.json"]["openApiSha256"] = "9" * 64
+    elif fault == "mismatched-kernel":
+        evidence["runtime/runtime-inputs.json"]["mediaSha256"]["kernel"] = "9" * 64
     elif fault == "cold-disk":
         evidence["runtime/runtime-exit.json"]["coldChecks"][0]["check-errors"] = 3
     elif fault == "preflight-only":
@@ -132,6 +140,8 @@ def test_armv7_verification_requires_the_same_attempt_and_full_native_report(tmp
         result["portableAbi"]["sparseLargeFile"]["offsetBytes"] = 2**32
     elif fault == "missing-parallel":
         result["parallelDownloads"]["deliveries"].pop()
+    elif fault == "unowned-parallel":
+        result["parallelDownloads"]["deliveries"][0]["deliveryOwnership"] = "unowned"
     serial_smoke = copy.deepcopy(smoke)
     if fault == "changed-serial-report":
         serial_smoke["status"] = "failed"
