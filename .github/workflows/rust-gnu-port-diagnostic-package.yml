@@ -118,24 +118,28 @@ jobs:
             echo '::error::Select an exclusive Builder diagnostic or the exact Rust release caller'
             exit 1
           fi
-          select_package_only() {
+          select_archive_diagnostic() {
             cpu="$1"
             lane="$cpu"
+            local selector="${cpu}-package"
+            if [[ "$cpu" == armv7 && "$GNU_PACKAGE_SELECTION" == armv7-runtime ]]; then
+              selector=armv7-runtime
+            fi
             if [[ "$mode" != diagnostic ||
                   "$GITHUB_WORKFLOW_REF" != "emulebb/emulebb-build/.github/workflows/rust-distribution-candidates.yml@$GITHUB_REF" ||
-                  "$GNU_PACKAGE_SELECTION" != "${cpu}-package" ||
+                  "$GNU_PACKAGE_SELECTION" != "$selector" ||
                   "$GNU_PACKAGE_REQUEST" != "$RELEASE_VERSION@$SOURCE_SHA" ]]; then
-              echo '::error::Select the matching GNU package-only diagnostic for this target and source'
+              echo '::error::Select the matching GNU archive diagnostic for this target and source'
               exit 1
             fi
           }
           case "$TARGET" in
             s390x-unknown-linux-gnu) cpu=s390x; lane=ibm-z ;;
             loongarch64-unknown-linux-gnu) cpu=loong64; lane=loongarch ;;
-            armv7-unknown-linux-gnueabihf) select_package_only armv7 ;;
-            i686-unknown-linux-gnu) select_package_only i686 ;;
-            powerpc64le-unknown-linux-gnu) select_package_only ppc64le ;;
-            riscv64gc-unknown-linux-gnu) select_package_only riscv64 ;;
+            armv7-unknown-linux-gnueabihf) select_archive_diagnostic armv7 ;;
+            i686-unknown-linux-gnu) select_archive_diagnostic i686 ;;
+            powerpc64le-unknown-linux-gnu) select_archive_diagnostic ppc64le ;;
+            riscv64gc-unknown-linux-gnu) select_archive_diagnostic riscv64 ;;
             *)
               echo '::error::Unsupported GNU package target'
               exit 1
