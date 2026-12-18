@@ -2922,6 +2922,24 @@ def build_local_prepared_linux_image(*, builder_sha: str, workspace_options: Wor
     )))(workspace_options=workspace_options, layout=layout)
 
 
+@main.command("prepare-arm64-kad-capsule")
+@_common_options
+@click.option("--rust-sha", required=True)
+@click.option("--image-id", required=True)
+@click.option("--wsl-distro", default="Ubuntu", show_default=True)
+@click.option("--jobs", type=click.IntRange(min=1, max=8), default=2, show_default=True)
+def prepare_arm64_kad_capsule(*, rust_sha: str, image_id: str, wsl_distro: str,
+                              jobs: int, workspace_options: WorkspaceOptions, layout) -> None:
+    """Cross-compile only the private Kad overlap fixture from exact local inputs."""
+    from .arm64_kad_capsule import build_capsule
+
+    def prepare(**kwargs: Any) -> None:
+        print(build_capsule(kwargs["layout"], rust_sha=rust_sha, image_id=image_id,
+                            wsl_distro=wsl_distro, jobs=jobs))
+
+    _locked("prepare-arm64-kad-capsule", prepare)(workspace_options=workspace_options, layout=layout)
+
+
 @main.command("qualify-rust-linux-release-packages-local")
 @_common_options
 @click.option("--rust-sha", required=True)
