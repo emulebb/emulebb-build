@@ -26,6 +26,7 @@ SCHEMA = "emulebb.rust-source-cache/1"
 RECEIPT = ".emulebb-source-identity.json"
 MAX_FILES = 20000
 MAX_BYTES = 256 * 1024 * 1024
+MAX_ARTIFACT_DIRECTORIES = 20000
 
 
 def container_cargo_jobs(override: int | None = None) -> int:
@@ -244,9 +245,10 @@ def ensure_rust_source_cache(layout, *, target: Path | None = None, runner=None,
             raise RuntimeError("Cargo material source inputs changed during cache validation")
         return previous
     # Cargo must never clean redirected artifact directories. Only a source
-    # change pays this bounded directory inventory; warm reuse reads no artifacts.
+    # change pays this bounded inventory. Shared Windows targets accumulate
+    # fingerprints and build directories across several triples and profiles.
     for count, (directory, children, _files) in enumerate(os.walk(target, followlinks=False)):
-        if count >= 10000:
+        if count >= MAX_ARTIFACT_DIRECTORIES:
             raise RuntimeError("Cargo artifact directory inventory exceeds its bound")
         for name in children:
             _safe_path(output, Path(directory) / name)
