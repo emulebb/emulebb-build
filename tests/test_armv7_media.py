@@ -191,3 +191,64 @@ def test_stages_only_the_signed_armv7_deb_matching_the_pinned_guest_kernel(monke
         assert (output / package["localFile"]).is_file()
         with pytest.raises(FileExistsError):
             armv7_media.stage_storage_kernel(output)
+
+
+@pytest.mark.parametrize("fault", ("", "wrong-base-lock", "overlap", "wrong-index-row"))
+def test_armv7_smoke_supplement_uses_the_signed_index_and_does_not_repeat_base_packages(monkeypatch, tmp_path, fault):
+    index, base, base_sha = armv7_media._load_rootfs_lock()
+    original = armv7_media._SMOKE_LOCK.read_bytes()
+    lock = json.loads(original)
+    packages = lock["packages"]
+    if fault == "wrong-base-lock":
+        lock["basePackageLockSha256"] = "0" * 64
+    elif fault == "overlap":
+        packages[0] = {key: value for key, value in base[0].items() if key != "roles"}
+    if fault in {"wrong-base-lock", "overlap"}:
+        substitute = tmp_path / "smoke-lock.json"
+        substitute.write_text(json.dumps(lock), encoding="utf-8")
+        monkeypatch.setattr(armv7_media, "_SMOKE_LOCK", substitute)
+
+    release = f"Suite: stable\nSHA256:\n {index[1]} {index[2]} {index[0]}\n"
+    monkeypatch.setattr(armv7_media, "_read_signed_release", lambda _stage: release)
+    signed_rows = [dict(row) for row in packages]
+    if fault == "wrong-index-row":
+        signed_rows[0]["sha256"] = "0" * 64
+    stanzas = "".join(
+        f"Package: {row['name']}\nVersion: {row['version']}\nArchitecture: {row['architecture']}\n"
+        f"Filename: {row['filename']}\nSHA256: {row['sha256']}\nSize: {row['bytes']}\n\n"
+        for row in signed_rows
+    )
+    fetched = []
+
+    def fetch(pin, destination, *, under_suite=False):
+        fetched.append(pin)
+        if under_suite:
+            assert pin == index
+            destination.write_bytes(lzma.compress(stanzas.encode()))
+        else:
+            row = packages[len(fetched) - 2]
+            assert pin == (row["filename"], row["sha256"], row["bytes"])
+            destination.write_bytes(b"verified supplement input")
+
+    monkeypatch.setattr(armv7_media, "_fetch", fetch)
+    output = tmp_path / "fresh"
+    if fault in {"wrong-base-lock", "overlap"}:
+        with pytest.raises(ValueError, match="signed userspace authority|reviewed supplemental packages"):
+            armv7_media.stage_smoke_dependencies(output)
+        assert fetched == [] and not output.exists()
+    elif fault == "wrong-index-row":
+        with pytest.raises(RuntimeError, match="signed index does not bind"):
+            armv7_media.stage_smoke_dependencies(output)
+        assert fetched == [index] and not list(output.iterdir())
+    else:
+        armv7_media.stage_smoke_dependencies(output)
+        report = json.loads((output / "armv7-smoke-dependencies.json").read_bytes())
+        assert report["schema"] == "emulebb.armv7.smoke-dependencies/1"
+        assert report["status"] == "passed" and report["scope"] == "signed-smoke-dependencies"
+        assert report["runtimeExecuted"] is report["publicationEligible"] is False
+        assert report["guestArchitecture"] == "armhf" and report["packageIndexSha256"] == index[1]
+        assert report["packageCount"] == len(fetched) - 1 == 9
+        assert report["packageLockSha256"] == hashlib.sha256(original).hexdigest()
+        assert report["basePackageLockSha256"] == base_sha
+        assert {row["name"] for row in report["packages"]}.isdisjoint(row["name"] for row in base)
+        assert all((output / row["localFile"]).is_file() for row in report["packages"])
