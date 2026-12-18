@@ -63,12 +63,14 @@ def _snapshot(sources: dict[str, Path]) -> dict:
     return result
 
 
-def _committed_date(repo: Path) -> str:
+def _committed_date(repo: Path) -> str | None:
     sitemap = repo / "sitemap.xml"
     if sitemap.is_symlink() or not sitemap.is_file() or sitemap.stat().st_size > 1024 * 1024:
         raise RuntimeError("A bounded regular committed sitemap is required")
     root = ET.fromstring(sitemap.read_bytes())
     dates = {node.text for node in root.iter() if node.tag.rsplit("}", 1)[-1] == "lastmod"}
+    if not dates:
+        return None
     if len(dates) != 1 or re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", next(iter(dates)) or "") is None:
         raise RuntimeError("Committed sitemap must contain one consistent ISO lastmod date")
     value = next(iter(dates))
@@ -100,8 +102,12 @@ def public_presence_plan(sources: dict[str, Path], repository: str, staging: Pat
     authority = [*python, str(tooling / "helpers/public-presence.py"), "--contract", str(contract)]
     commands = [[*authority, "validate"]]
     if repository == "emulebb-pages":
+        published_date = _committed_date(repo)
         renderer = [*python, str(repo / "tools/render_pages.py"), "--root", str(repo),
-                    "--contract", str(contract), "--lastmod", _committed_date(repo)]
+                    "--contract", str(contract)]
+        # The legacy renderer needs the committed uniform date. An undated sitemap needs no substitute.
+        if published_date is not None:
+            renderer.extend(("--lastmod", published_date))
         commands.extend([
             [*renderer, "--check"],
             # Old renderers reject this external path. Propagate that failure;

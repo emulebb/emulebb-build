@@ -46,7 +46,12 @@ def stage_installer(path: Path, *, valid=True):
     (path / "install.ps1.sha256").write_text(f"{digest}  install.ps1\n", encoding="utf-8")
 
 
-def test_pages_checks_bind_selected_contract_date_and_output_only_stage(public_layout, monkeypatch):
+@pytest.mark.parametrize("dated", [True, False])
+def test_pages_checks_bind_selected_contract_and_output_only_stage(public_layout, monkeypatch, dated):
+    if not dated:
+        (public_layout.emulebb_pages_repo_root / "sitemap.xml").write_text(
+            "<urlset><url><loc>https://emulebb.org/</loc></url></urlset>", encoding="utf-8",
+        )
     commands = []
     def run(command, **kwargs):
         commands.append(command)
@@ -61,7 +66,10 @@ def test_pages_checks_bind_selected_contract_date_and_output_only_stage(public_l
     assert staging.is_relative_to(public_layout.output_root / "artifacts/public-presence")
     render = [command for command in commands if "render_pages.py" in " ".join(command)]
     assert len(render) == 2
-    assert all(command[command.index("--lastmod") + 1] == "2026-01-02" for command in render)
+    if dated:
+        assert all(command[command.index("--lastmod") + 1] == "2026-01-02" for command in render)
+    else:
+        assert all("--lastmod" not in command for command in render)
     assert all(command[command.index("--contract") + 1] == str(public_layout.tooling_repo_root / "manifests/public-presence.v1.json")
                for command in render)
     assert not (public_layout.emulebb_pages_repo_root / ".local").exists()
