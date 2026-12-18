@@ -3,12 +3,12 @@ on:
   workflow_dispatch:
     inputs:
       gnu_port_preflight:
-        description: Verify one port's media and host tools without packaging or booting a guest
+        description: Verify one port's media or run the ARMv7 package-only diagnostic
         type: choice
-        options: [none, ibm-z, loongarch64, riscv64, armv7]
+        options: [none, ibm-z, loongarch64, riscv64, armv7, armv7-package]
         default: none
       release_version:
-        description: Exact release version for package diagnostics. Use unused for NetBSD scratch or source-free GNU media preflight.
+        description: Exact version, version@full-Rust-SHA for armv7-package, or unused for NetBSD scratch and source-free media checks.
         required: true
         type: string
       nas_image:
@@ -242,7 +242,8 @@ jobs:
   freebsd-upgrade-baseline:
     if: github.ref_type == 'branch' && github.ref != 'refs/heads/main' &&
       github.ref_name != github.event.repository.default_branch &&
-      inputs.gnu_port_preflight != 'riscv64' && inputs.gnu_port_preflight != 'armv7' && inputs.openbsd_harness_sha == '' &&
+      inputs.gnu_port_preflight != 'riscv64' && inputs.gnu_port_preflight != 'armv7' &&
+      inputs.gnu_port_preflight != 'armv7-package' && inputs.openbsd_harness_sha == '' &&
       inputs.freebsd_diagnostic_architecture == 'x64-upgrade-rebuild'
     uses: ./.github/workflows/rust-freebsd-arm64-diagnostic.yml
     with:
@@ -265,6 +266,7 @@ jobs:
     if: ${{ !cancelled() && github.ref_type == 'branch' && github.ref != 'refs/heads/main' &&
       github.ref_name != github.event.repository.default_branch &&
       inputs.gnu_port_preflight != 'riscv64' && inputs.gnu_port_preflight != 'armv7' &&
+      inputs.gnu_port_preflight != 'armv7-package' &&
       inputs.openbsd_harness_sha == '' && !startsWith(inputs.freebsd_diagnostic_architecture, 'netbsd-') &&
       !startsWith(inputs.freebsd_diagnostic_architecture, 'bsd-') &&
       inputs.freebsd_diagnostic_architecture != 'dragonfly-x64' &&
@@ -385,6 +387,63 @@ jobs:
     env:
       GNU_MEDIA_TARGET: armv7
     steps: *small-port-readiness-steps
+
+  armv7-package-admission:
+    name: Verify the exclusive ARMv7 package request
+    if: >-
+      inputs.gnu_port_preflight == 'armv7-package' &&
+      github.repository == 'emulebb/emulebb-build' &&
+      github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' &&
+      github.ref != 'refs/heads/main' && github.ref_name != github.event.repository.default_branch
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      source_sha: ${{ steps.request.outputs.source_sha }}
+      release_version: ${{ steps.request.outputs.release_version }}
+    steps:
+      - name: Require a source-bound ARMv7 archive version and leave other lanes at defaults
+        id: request
+        shell: python
+        run: |
+          import json
+          import os
+          from pathlib import Path
+          import re
+
+          inputs = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes()).get("inputs")
+          if not isinstance(inputs, dict) or inputs.get("gnu_port_preflight") != "armv7-package":
+              raise SystemExit("Select the armv7-package diagnostic")
+          if inputs.get("freebsd_diagnostic_architecture", "arm64") != "arm64" or any(
+              value is not False and value != "false" and value != ""
+              for key, value in inputs.items()
+              if key not in {"gnu_port_preflight", "release_version", "freebsd_diagnostic_architecture"}
+          ):
+              raise SystemExit("Leave all other diagnostic inputs at their defaults for ARMv7 packaging")
+          selection = inputs.get("release_version", "")
+          numbered = r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}"
+          match = re.fullmatch(
+              rf"(?P<version>{numbered}(?:-nightly|-beta\.[0-9]+\.nightly)\.[0-9]{{8}}\.g[0-9a-f]{{8}})"
+              r"@(?P<source>[0-9a-f]{40})", selection,
+          ) if isinstance(selection, str) else None
+          if not match:
+              raise SystemExit("Use <Nightly-style version>@<full lowercase Rust SHA> for release_version")
+          source, version = match["source"], match["version"]
+          if not version.endswith(f".g{source[:8]}"):
+              raise SystemExit("The ARMv7 archive version must identify the exact Rust source")
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
+              output.write(f"source_sha={source}\nrelease_version={version}\n")
+
+  armv7-package:
+    name: Produce the exact ARMv7 GNU archive without guest qualification
+    needs: armv7-package-admission
+    uses: ./.github/workflows/rust-gnu-port-diagnostic-package.yml
+    with:
+      source_sha: ${{ needs.armv7-package-admission.outputs.source_sha }}
+      release_version: ${{ needs.armv7-package-admission.outputs.release_version }}
+      release_channel: nightly
+      target: armv7-unknown-linux-gnueabihf
+      exclusive: true
 
   loongarch-install:
     if: inputs.openbsd_harness_sha == '' && inputs.gnu_port_preflight == 'none' &&

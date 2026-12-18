@@ -98,6 +98,8 @@ jobs:
                  (github.ref_type == 'tag' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch'))) }}
           BUILDER_PIN: ${{ inputs.builder_sha }}
           HARNESS_PIN: ${{ inputs.harness_sha }}
+          ARMV7_PACKAGE_SELECTION: ${{ github.event.inputs.gnu_port_preflight }}
+          ARMV7_PACKAGE_REQUEST: ${{ github.event.inputs.release_version }}
           # The resolved reusable workflow revision supplies the Builder checkout authority.
           BUILDER_WORKFLOW_SHA: ${{ fromJSON(toJSON(job)).workflow_sha }}
         run: |
@@ -119,7 +121,20 @@ jobs:
           case "$TARGET" in
             s390x-unknown-linux-gnu) cpu=s390x; lane=ibm-z ;;
             loongarch64-unknown-linux-gnu) cpu=loong64; lane=loongarch ;;
-            *) exit 1 ;;
+            armv7-unknown-linux-gnueabihf)
+              if [[ "$mode" != diagnostic ||
+                    "$GITHUB_WORKFLOW_REF" != "emulebb/emulebb-build/.github/workflows/rust-distribution-candidates.yml@$GITHUB_REF" ||
+                    "$ARMV7_PACKAGE_SELECTION" != armv7-package ||
+                    "$ARMV7_PACKAGE_REQUEST" != "$RELEASE_VERSION@$SOURCE_SHA" ]]; then
+                echo '::error::ARMv7 is a package-only diagnostic until a hosted guest verifier is available'
+                exit 1
+              fi
+              cpu=armv7; lane=armv7
+              ;;
+            *)
+              echo '::error::Unsupported GNU package target'
+              exit 1
+              ;;
           esac
           printf 'ASSET_CPU=%s\n' "$cpu" >> "$GITHUB_ENV"
           printf 'artifact_name=%s-%s-package-%s\nbuilder_sha=%s\n' \
