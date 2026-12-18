@@ -474,7 +474,7 @@ jobs:
       RELEASE_VERSION: ${{ needs.gnu-package-admission.outputs.release_version }}
       BUILDER_SHA: ${{ needs.gnu-package.outputs.builder_sha }}
       # The Harness branch is checked for ancestry, but only this review-pinned revision executes.
-      HARNESS_SHA: afd2e7ec37a2b0f3243fe0e50c648749d55e7db0
+      HARNESS_SHA: 6a1eaedfba81360c7b4328a73a208a29bb3bd02f
       TOOLING_SHA: ${{ needs.gnu-package.outputs.tooling }}
       MINIUPNP_SHA: ${{ needs.gnu-package.outputs.miniupnp }}
       PCP_SHA: ${{ needs.gnu-package.outputs.pcp }}
