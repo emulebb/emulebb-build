@@ -1038,7 +1038,8 @@ def test_gnu_runtime_is_opt_in_and_independently_reads_back_same_attempt_artifac
             assert checkout["with"]["persist-credentials"] is False
     assert runtime["env"]["ARMV7_HARNESS_SHA"] == "33392060d59f8d93d7507b8e4203ace3e0776458"
     assert re.fullmatch(r"[0-9a-f]{40}", runtime["env"]["RISCV64_HARNESS_SHA"])
-    assert re.fullmatch(r"[0-9a-f]{40}", runtime["env"]["I686_POWER_HARNESS_SHA"])
+    assert re.fullmatch(r"[0-9a-f]{40}", runtime["env"]["I686_HARNESS_SHA"])
+    assert re.fullmatch(r"[0-9a-f]{40}", runtime["env"]["POWER_HARNESS_SHA"])
     assert readback["env"]["HARNESS_SHA"] == "${{ needs.gnu-runtime.outputs.harness_sha }}"
     assert readback["env"]["BASE_SHA"] == "${{ needs.gnu-runtime.outputs.base_sha }}"
     assert readback["env"]["GUEST_DIGEST"] == "${{ needs.gnu-runtime.outputs.artifact_digest }}"

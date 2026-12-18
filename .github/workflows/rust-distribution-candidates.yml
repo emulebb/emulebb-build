@@ -483,7 +483,8 @@ jobs:
       # The Harness branch is checked for ancestry, but only this review-pinned revision executes.
       ARMV7_HARNESS_SHA: 33392060d59f8d93d7507b8e4203ace3e0776458
       RISCV64_HARNESS_SHA: 560a07b397fa6d7d877c31421f62880bc5c2b0f4
-      I686_POWER_HARNESS_SHA: 9ebff65ec51b5e9aafb32f59fece12f59cb22097
+      I686_HARNESS_SHA: 9ebff65ec51b5e9aafb32f59fece12f59cb22097
+      POWER_HARNESS_SHA: 247c614774aef0dbb34aedb4a3700d16fd8a8500
       TOOLING_SHA: ${{ needs.gnu-package.outputs.tooling }}
       MINIUPNP_SHA: ${{ needs.gnu-package.outputs.miniupnp }}
       PCP_SHA: ${{ needs.gnu-package.outputs.pcp }}
@@ -512,7 +513,8 @@ jobs:
           case "$GNU_RUNTIME_PORT:$GNU_RUNTIME_TARGET" in
             armv7:armv7-unknown-linux-gnueabihf) HARNESS_SHA="$ARMV7_HARNESS_SHA" ;;
             riscv64:riscv64gc-unknown-linux-gnu) HARNESS_SHA="$RISCV64_HARNESS_SHA" ;;
-            i686:i686-unknown-linux-gnu|ppc64le:powerpc64le-unknown-linux-gnu) HARNESS_SHA="$I686_POWER_HARNESS_SHA" ;;
+            i686:i686-unknown-linux-gnu) HARNESS_SHA="$I686_HARNESS_SHA" ;;
+            ppc64le:powerpc64le-unknown-linux-gnu) HARNESS_SHA="$POWER_HARNESS_SHA" ;;
             *) exit 1 ;;
           esac
           for sha in "$SOURCE_SHA" "$BUILDER_SHA" "$HARNESS_SHA" "$TOOLING_SHA" "$MINIUPNP_SHA" "$PCP_SHA"; do
