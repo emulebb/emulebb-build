@@ -351,12 +351,22 @@ def test_optional_distributions_publish_only_independently_qualified_lanes(
         expected_lanes.add("nas")
     else:
         assert "proof" in selection["nas"]
-    path = candidate.write_candidate(**options)
+    index = add_candidate_index(options)
+    path = candidate.write_candidate(**options, indexed=True)
     saved = candidate.verify_candidate(**options)
     assert set(saved["optionalDistributions"]) == expected_lanes
     assert (f"{STEM}-nas-compose.zip" in {record["name"] for record in saved["artifacts"]}) == (failure is None)
     candidate.verify_public_candidate(release_dir=release_dir, context=context, verified_candidate_sha256=_sha256(path))
-    assert f"  {STEM}-scoop.json\n" in (release_dir / "SHA256SUMS").read_text()
+    sums = (release_dir / "SHA256SUMS").read_text()
+    indexed = index.read_text(encoding="utf-8")
+    assert f"  {STEM}-scoop.json\n" in sums
+    assert f"[{STEM}-scoop.json]" in indexed
+    assert f"[{STEM}-windows-x64.zip]" in indexed
+    if failed_fedora:
+        _, inputs, _ = candidate._distribution_files(context, failed_fedora)
+        for _, package in inputs.values():
+            assert package not in indexed
+            assert f"  {package}\n" not in sums
 
     (release_dir / f"{STEM}-scoop.json").write_text("changed after admission", encoding="utf-8")
     with pytest.raises(RuntimeError, match="scoop/x64 proof"):
@@ -625,6 +635,7 @@ def test_complete_candidate_covers_all_native_and_musl_cpus_and_both_images(evid
     path = candidate.write_candidate(**args(evidence))
     saved = candidate.verify_candidate(**args(evidence))
     assert len(saved["artifacts"]) == 73
+    assert "packageIndex" not in saved
     assert saved["formatVersion"] == 5
     assert saved["platformProfile"] == "full"
     assert saved["ociBuilder"] == "8" * 40
@@ -638,6 +649,79 @@ def test_complete_candidate_covers_all_native_and_musl_cpus_and_both_images(evid
         release_dir=evidence["release_dir"], context=evidence["context"],
         verified_candidate_sha256=_sha256(path),
     ) == saved
+
+
+def test_nightly_writes_require_changelog_and_legacy_public_readback_still_passes(evidence):
+    options = args(evidence)
+    original = candidate.candidate_manifest(**options)
+    root = options["release_dir"]
+    context = replace(evidence["context"], channel="nightly")
+    changelog = f"RELEASE-{context.version}-CHANGELOG.md"
+    old_names = candidate.public_names(context) - {changelog}
+    for name in sorted(old_names - {path.name for path in root.iterdir()}):
+        (root / name).write_text("Synthetic historical Nightly member\n", encoding="ascii")
+    (root / changelog).unlink()
+    members = tuple(root / name for name in sorted(old_names - {"SHA256SUMS"}))
+    (root / "SHA256SUMS").write_text(_sha256sums_text(root, members), encoding="ascii", newline="\n")
+    with pytest.raises(RuntimeError, match="exactly the allowed flat public files"):
+        candidate.write_candidate(**{**options, "context": context})
+
+    older = {**original, "channel": "nightly", "artifacts": candidate._records(root, old_names)}
+    manifest = candidate.candidate_path(root, context)
+    manifest.write_text(json.dumps(older), encoding="utf-8")
+    assert candidate.verify_public_candidate(release_dir=root, context=context,
+                                             verified_candidate_sha256=_sha256(manifest)) == older
+    assert changelog in candidate.public_names(context, sealed={"artifacts": [{"name": changelog}]})
+
+
+def add_candidate_index(options):
+    context, root = options["context"], options["release_dir"]
+    data = candidate.candidate_manifest(**options)
+    output = candidate.candidate_path(root, context)
+    index = root / candidate.package_index_name(context.version)
+    index.write_bytes(candidate.render_package_index(data, output.name).encode("utf-8"))
+    members = {item["name"] for item in data["artifacts"]} | {index.name}
+    members.remove("SHA256SUMS")
+    sums = root / "SHA256SUMS"
+    sums.write_bytes(candidate._sha256sums_text(root, tuple(root / name for name in sorted(members))).encode("ascii"))
+    return index
+
+
+def test_package_index_binds_exact_assets_without_a_self_digest(evidence):
+    options = args(evidence)
+    root, context = options["release_dir"], options["context"]
+    index = add_candidate_index(options)
+    output = candidate.write_candidate(**options, indexed=True)
+    saved = candidate.verify_candidate(**options)
+    assert saved["packageIndex"] == index.name
+    assert index.name not in index.read_text(encoding="utf-8")
+    assert f"{_sha256(index)}  {index.name}" in (root / "SHA256SUMS").read_text(encoding="ascii")
+    assert candidate.verify_public_candidate(release_dir=root, context=context,
+                                             verified_candidate_sha256=_sha256(output)) == saved
+    index.write_bytes(b"## stale index\n")
+    members = tuple(root / name for name in sorted(
+        item["name"] for item in saved["artifacts"] if item["name"] != "SHA256SUMS"
+    ))
+    (root / "SHA256SUMS").write_bytes(_sha256sums_text(root, members).encode("ascii"))
+    with pytest.raises(RuntimeError, match="Package index does not match"):
+        candidate.verify_candidate(**options)
+    index.unlink()
+    with pytest.raises(RuntimeError, match="exactly the allowed flat public files"):
+        candidate.verify_candidate(**options)
+
+
+def test_release_asset_limits_check_count_and_strict_size_boundary(tmp_path, monkeypatch):
+    candidate.check_release_asset_limits(1000)
+    with pytest.raises(RuntimeError, match="1001 assets"):
+        candidate.check_release_asset_limits(1001)
+    name = "package"
+    path_stat = type(tmp_path).stat
+    monkeypatch.setattr(type(tmp_path), "stat", lambda path, **kwargs: (
+        type("LargeAsset", (), {"st_size": candidate.GITHUB_RELEASE_ASSET_SIZE_LIMIT})()
+        if path == tmp_path / name else path_stat(path, **kwargs)
+    ))
+    with pytest.raises(RuntimeError, match="smaller than 2 GiB"):
+        candidate._check_release_inventory_limits(tmp_path, {name}, unsealed=True)
 
 
 @pytest.mark.parametrize("evidence", ["1.0.0"], indirect=True)
