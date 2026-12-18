@@ -315,7 +315,12 @@ jobs:
       preflight_only: true
 
   riscv64-readiness:
-    if: inputs.gnu_port_preflight == 'riscv64'
+    if: >-
+      inputs.gnu_port_preflight == 'riscv64' && github.ref_type == 'branch' &&
+      github.ref != 'refs/heads/main' && github.ref_name != github.event.repository.default_branch &&
+      inputs.openbsd_harness_sha == '' && inputs.freebsd_arm64_source_sha == '' &&
+      inputs.freebsd_arm64_harness_sha == '' && !inputs.freebsd_arm64_prepare_only &&
+      inputs.freebsd_diagnostic_architecture == 'arm64'
     name: Verify signed Debian RISC-V64 boot media without running a guest
     runs-on: ubuntu-24.04
     permissions: &small-port-readiness-permissions
@@ -368,7 +373,12 @@ jobs:
           if-no-files-found: error
 
   armv7-readiness:
-    if: inputs.gnu_port_preflight == 'armv7'
+    if: >-
+      inputs.gnu_port_preflight == 'armv7' && github.ref_type == 'branch' &&
+      github.ref != 'refs/heads/main' && github.ref_name != github.event.repository.default_branch &&
+      inputs.openbsd_harness_sha == '' && inputs.freebsd_arm64_source_sha == '' &&
+      inputs.freebsd_arm64_harness_sha == '' && !inputs.freebsd_arm64_prepare_only &&
+      inputs.freebsd_diagnostic_architecture == 'arm64'
     name: Verify signed Debian ARMv7 hard-float boot media without running a guest
     runs-on: ubuntu-24.04
     permissions: *small-port-readiness-permissions

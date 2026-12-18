@@ -126,6 +126,35 @@ jobs:
           printf 'sha=%s\n' "$harness_sha" >> "$GITHUB_OUTPUT"
           printf 'EMULEBB_WORKSPACE_OUTPUT_ROOT=%s\n' "$RUNNER_TEMP/openbsd-install" >> "$GITHUB_ENV"
           printf 'EMULEBB_MECHANICAL_VOLUME_ROOT=%s\n' "$RUNNER_TEMP/openbsd-install/guest-volume" >> "$GITHUB_ENV"
+      - name: Admit runner capacity for the native ARM64 build
+        id: arm64-build-capacity
+        if: inputs.architecture == 'arm64' && inputs.source_sha != ''
+        run: |
+          set -euo pipefail
+          guest_cpus=4
+          if [[ "$COMPILE_PROBE" == true && "$HARNESS_SELECTION" == arm64-probe:* ]]; then
+            guest_cpus=3
+          fi
+          # The Harness ARM64 package and probe profiles use a 10 GiB guest.
+          guest_memory_kib=$((10240 * 1024))
+          host_cpus="$(nproc)"
+          host_memory_kib="$(awk '$1 == "MemAvailable:" { print $2 }' /proc/meminfo)"
+          runner_free_kib="$(df -Pk "$RUNNER_TEMP" | awk 'NR == 2 { print $4 }')"
+          if ! [[ "$host_cpus" =~ ^[1-9][0-9]*$ && "$host_memory_kib" =~ ^[1-9][0-9]*$ && "$runner_free_kib" =~ ^[0-9]+$ ]]; then
+            echo '::error::Could not measure the ARM64 runner CPU, memory, or scratch capacity.'
+            exit 1
+          fi
+          printf 'OpenBSD ARM64 capacity: host CPUs=%s, available KiB=%s, scratch free KiB=%s; guest CPUs=%s, memory KiB=%s\n' \
+            "$host_cpus" "$host_memory_kib" "$runner_free_kib" "$guest_cpus" "$guest_memory_kib"
+          if (( host_cpus < guest_cpus || host_memory_kib <= guest_memory_kib )); then
+            echo '::error::The native ARM64 guest requires its requested CPU and memory capacity before boot.'
+            exit 1
+          fi
+          if (( runner_free_kib == 0 )); then
+            echo '::error::The runner has no free scratch space for the native ARM64 guest.'
+            exit 1
+          fi
+          printf 'guest_cpus=%s\n' "$guest_cpus" >> "$GITHUB_OUTPUT"
       - name: Checkout the exact Harness
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -220,6 +249,8 @@ jobs:
       - name: Install from the verified ISO and run the native compiler in an isolated overlay
         id: guest
         working-directory: harness
+        env:
+          ADMITTED_GUEST_CPUS: ${{ steps.arm64-build-capacity.outputs.guest_cpus }}
         run: |
           set -euo pipefail
           root="$EMULEBB_WORKSPACE_OUTPUT_ROOT"
@@ -249,19 +280,13 @@ jobs:
             if [[ "$OPENBSD_ARCH" == arm64 ]]; then deadline=20700; fi
             disk_capacity=64
           fi
-          compile_probe=()
+          build_mode=()
           if [[ "$COMPILE_PROBE" == true ]]; then
             [[ "$OPENBSD_ARCH" == arm64 && -n "$SOURCE_SHA" && "$RELEASE_CHANNEL" == nightly ]]
-            probe_jobs=3
-            if [[ "$HARNESS_SELECTION" == arm64-probe-4:* ]]; then probe_jobs=4; fi
-            host_cpus="$(nproc)"
-            printf 'OpenBSD probe host vCPUs: %s\n' "$host_cpus"
-            if (( probe_jobs > host_cpus )); then
-              echo 'The OpenBSD probe requires at least as many host vCPUs as Cargo jobs.'
-              exit 1
-            fi
-            compile_probe=(--compile-probe "$probe_jobs")
+            build_mode=(--compile-probe "$ADMITTED_GUEST_CPUS")
             deadline=3600
+          elif [[ "$OPENBSD_ARCH" == arm64 && -n "$SOURCE_SHA" ]]; then
+            build_mode=(--package-cpus "$ADMITTED_GUEST_CPUS")
           fi
           python -B -m emule_test_harness.openbsd_toolchain_media --inputs "$inputs" "$(hash "$inputs")" \
             --output "$input_cd" --receipt "$root/toolchain-media.json" "${source_inputs[@]}"
@@ -282,7 +307,7 @@ jobs:
           python -B -m emule_test_harness.openbsd_installer --accelerator "$(select_accelerator)" "${options[@]}" \
             --installed "$root/install/validation.json" "$(hash "$root/install/validation.json")" \
             --with-toolchain "$input_cd" "$(hash "$input_cd")" "$root/toolchain-media.json" "$(hash "$root/toolchain-media.json")" \
-            --report-dir "$root/first-boot" --deadline-seconds "$deadline" "${compile_probe[@]}"
+            --report-dir "$root/first-boot" --deadline-seconds "$deadline" "${build_mode[@]}"
       - name: Retain the cold native disk and install receipt
         if: ${{ !cancelled() && steps.guest.outputs.installed == 'true' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

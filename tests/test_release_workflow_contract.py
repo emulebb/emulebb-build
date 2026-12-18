@@ -132,6 +132,21 @@ def test_openbsd_full_arm64_guest_uses_the_hosted_budget_with_cleanup_time():
     assert "deadline=3600" in guest
 
 
+def test_openbsd_arm64_capacity_is_admitted_before_checkouts_and_used_at_guest_boot():
+    workflow = Path(__file__).resolve().parents[1] / ".github/workflows/rust-openbsd-install.yml"
+    steps = yaml.safe_load(workflow.read_bytes())["jobs"]["install"]["steps"]
+    capacity = next(step for step in steps if step.get("id") == "arm64-build-capacity")
+    assert capacity["if"] == "inputs.architecture == 'arm64' && inputs.source_sha != ''"
+    assert steps[0]["id"] == "authority"
+    assert steps.index(capacity) < next(i for i, step in enumerate(steps) if step.get("uses"))
+    assert 'host_cpus < guest_cpus || host_memory_kib <= guest_memory_kib' in capacity["run"]
+    assert 'printf \'guest_cpus=%s\\n\'' in capacity["run"]
+    guest = next(step for step in steps if step.get("id") == "guest")
+    assert guest["env"]["ADMITTED_GUEST_CPUS"] == "${{ steps.arm64-build-capacity.outputs.guest_cpus }}"
+    assert '--compile-probe "$ADMITTED_GUEST_CPUS"' in guest["run"]
+    assert '--package-cpus "$ADMITTED_GUEST_CPUS"' in guest["run"]
+
+
 def test_netbsd_full_arm64_guest_leaves_twenty_minutes_for_host_staging_and_readback():
     workflow = Path(__file__).resolve().parents[1] / ".github/workflows/rust-netbsd-toolchain.yml"
     job = yaml.safe_load(workflow.read_bytes())["jobs"]["native"]
@@ -895,7 +910,11 @@ def test_small_port_readiness_has_no_candidate_source_or_publish_path(target, pa
     root = Path(__file__).resolve().parents[1] / ".github/workflows"
     jobs = yaml.safe_load((root / "rust-distribution-candidates.yml").read_bytes())["jobs"]
     lane = jobs[f"{target}-readiness"]
-    assert lane["if"] == f"inputs.gnu_port_preflight == '{target}'"
+    condition = lane["if"]
+    assert condition.startswith(f"inputs.gnu_port_preflight == '{target}' &&")
+    assert "github.ref_name != github.event.repository.default_branch" in condition
+    assert "inputs.openbsd_harness_sha == ''" in condition
+    assert "inputs.freebsd_arm64_source_sha == ''" in condition
     assert lane["permissions"] == {"contents": "read"}
     assert lane["env"] == {"GNU_MEDIA_TARGET": target}
     assert "needs" not in lane
