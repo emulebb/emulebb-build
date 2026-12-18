@@ -1,9 +1,10 @@
-"""Stage signed Debian Bookworm i386 storage boot inputs without starting a guest."""
+"""Stage signed Debian Bookworm i386 boot and runtime inputs without starting a guest."""
 
 from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 from pathlib import Path, PurePosixPath
 import re
 import struct
@@ -11,7 +12,7 @@ import subprocess
 import tarfile
 from tempfile import TemporaryDirectory
 
-from .debian_guest_media import _deb_member, _fetch, _verify_package_index, _write_receipt
+from .debian_guest_media import _deb_member, _fetch, _package_rows, _stage_signed_debs, _verify_package_index, _write_receipt
 from .i686_bookworm_witness import _SIGNER, _load_lock, _require_i386_elf, _stage_bookworm_i386_index
 
 
@@ -43,6 +44,15 @@ _STORAGE_MODULES = (
     ("fs/ext4", "ext4", "b35d9fa1afcf79929176ff75af8f782ad542316a17361d55ad5ef1c9baa6d51f", 957861),
 )
 _DUMMY = ("drivers/net", "dummy", "beba2173b35018fe8a67a808d6e3af5f61f6ba28eb582db4b826bc199c99855b", 10741)
+_INDEX_PATH = "main/binary-i386/Packages.xz"
+_RUNTIME_LOCK = Path(__file__).with_name("release_assets") / "linux-ports" / "i686-bookworm-runtime-package-lock.json"
+_RUNTIME_PACKAGES = 89
+_ROOTFS_EXCLUSIONS = [{
+    "package": "base-files",
+    "packageVersion": "12.4+deb12u15",
+    "packageSha256": "95ab24c65cd128e5773bfa3d41b489dd5158f9081e6b757ac854d3820d721456",
+    "member": "var/local", "type": "directory", "uid": 0, "gid": 50, "mode": 0o2775,
+}]
 
 
 def _member_receipt(pin: tuple[str, str, int], payload: bytes) -> dict:
@@ -113,7 +123,7 @@ def _require_static_busybox(payload: bytes) -> None:
 def stage_storage(output: Path) -> None:
     lock, lock_sha = _load_lock()
     inrelease = ("dists/bookworm/InRelease", lock["inReleaseSha256"], lock["inReleaseBytes"])
-    index = ("main/binary-i386/Packages.xz", lock["indexSha256"], lock["indexBytes"])
+    index = (_INDEX_PATH, lock["indexSha256"], lock["indexBytes"])
     output = output.resolve()
     output.mkdir()
     with TemporaryDirectory(prefix=".signed-i686-storage-", dir=output) as temporary:
@@ -175,10 +185,53 @@ def stage_storage(output: Path) -> None:
     }, kind="signed-storage-inputs", inrelease=inrelease, signer=_SIGNER)
 
 
+def _load_runtime_lock(authority: dict) -> tuple[list[dict], str, list[dict]]:
+    raw = _RUNTIME_LOCK.read_bytes()
+    lock = json.loads(raw)
+    authority_fields = ("snapshot", "suite", "signer", "inReleaseSha256", "inReleaseBytes", "indexSha256", "indexBytes")
+    if (not isinstance(lock, dict) or lock.get("schema") != "emulebb.i686-native-userspace-inputs/1"
+            or lock.get("indexPath") != _INDEX_PATH or any(lock.get(field) != authority[field] for field in authority_fields)):
+        raise ValueError("i686 runtime lock differs from the signed Bookworm snapshot")
+    packages = _package_rows(lock.get("packages"), architecture="i386", count=_RUNTIME_PACKAGES,
+                             label="Bookworm i686 runtime")
+    # WHY: Only the exact signed base-files directory can be skipped during private rootfs assembly.
+    exclusion, = _ROOTFS_EXCLUSIONS
+    base = next((row for row in packages if row["name"] == exclusion["package"]), {})
+    if (lock.get("rootfsExclusions") != _ROOTFS_EXCLUSIONS
+            or (base.get("version"), base.get("sha256")) != (exclusion["packageVersion"], exclusion["packageSha256"])):
+        raise ValueError("i686 runtime lock does not bind the reviewed base-files exclusion")
+    return packages, hashlib.sha256(raw).hexdigest(), lock["rootfsExclusions"]
+
+
+def stage_runtime_packages(output: Path) -> None:
+    """Stage the reviewed signed i386 and architecture-independent runtime DEBs."""
+    authority, authority_sha = _load_lock()
+    packages, lock_sha, exclusions = _load_runtime_lock(authority)
+    inrelease = ("dists/bookworm/InRelease", authority["inReleaseSha256"], authority["inReleaseBytes"])
+    index = (_INDEX_PATH, authority["indexSha256"], authority["indexBytes"])
+    output = output.resolve()
+    staged_packages = _stage_signed_debs(
+        output, index, packages, label="Bookworm i686 runtime",
+        prepare_index=lambda stage: _stage_bookworm_i386_index(stage, inrelease, index),
+    )
+    _write_receipt(output, "i686", {
+        "scope": "signed-deb-inputs", "guestArchitecture": "i386", "rootfsAssembled": False,
+        "guestExecuted": False, "packageSmokeExecuted": False, "packageIndexSha256": index[1],
+        "indexAuthorityLockSha256": authority_sha, "packageLockSha256": lock_sha,
+        "packageCount": len(staged_packages), "packages": staged_packages, "rootfsExclusions": exclusions,
+    }, kind="runtime-packages", inrelease=inrelease, signer=_SIGNER)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
-    stage_storage(parser.parse_args().output)
+    parser.add_argument("--stage-runtime-packages", action="store_true",
+                        help="Stage the signed Bookworm runtime packages for isolated i386 package smoke")
+    args = parser.parse_args()
+    if args.stage_runtime_packages:
+        stage_runtime_packages(args.output)
+    else:
+        stage_storage(args.output)
 
 
 if __name__ == "__main__":

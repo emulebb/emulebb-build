@@ -1,7 +1,8 @@
-"""Verify shared Debian Trixie inputs for source-free GNU guest diagnostics."""
+"""Verify shared Debian inputs for source-free GNU guest diagnostics."""
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import io
 import json
 import lzma
@@ -114,13 +115,18 @@ def _package_rows(packages: object, *, architecture: str, count: int, label: str
     return packages
 
 
-def _stage_signed_debs(output: Path, index: tuple[str, str, int], packages: list[dict], *, label: str) -> list[dict]:
+def _stage_signed_debs(output: Path, index: tuple[str, str, int], packages: list[dict], *, label: str,
+                       prepare_index: Callable[[Path], Path] | None = None) -> list[dict]:
     output.mkdir()
     with TemporaryDirectory(prefix=".signed-debs-", dir=output) as temporary:
         stage = Path(temporary)
-        _verify_release(_read_signed_release(stage), index)
-        _fetch(index, stage / "Packages.xz", under_suite=True)
-        _verify_package_index(stage / "Packages.xz", {
+        if prepare_index is None:
+            signed_index = stage / "Packages.xz"
+            _verify_release(_read_signed_release(stage), index)
+            _fetch(index, signed_index, under_suite=True)
+        else:
+            signed_index = prepare_index(stage)
+        _verify_package_index(signed_index, {
             row["name"]: (row["version"], row["architecture"], row["filename"], row["sha256"], row["bytes"])
             for row in packages
         }, label=label)
