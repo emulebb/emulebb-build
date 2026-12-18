@@ -200,9 +200,10 @@ def run_owned_container(docker, arguments: list[str], log: Path, *, timeout: int
                     raise RuntimeError("Owned proof container survived cleanup")
 
 
-def report_linux_cargo_progress(line: str, label: str) -> None:
+def report_linux_cargo_progress(line: str, label: str, *, fetching: bool = False) -> None:
     """Report crate and test progress without exposing the full build log."""
-    crate = re.match(r"^\s*(Compiling|Checking) ([a-zA-Z0-9_-]{1,64}) v[0-9]", line)
+    action = "Downloaded" if fetching else "Compiling|Checking"
+    crate = re.match(rf"^\s*({action}) ([a-zA-Z0-9_-]{{1,64}}) v[0-9]", line)
     if crate:
         print(f"{label} {crate[1].lower()} {crate[2]}", flush=True)
         return
@@ -211,11 +212,11 @@ def report_linux_cargo_progress(line: str, label: str) -> None:
         print(f"{label} test suite {result[1].lower()}: {result[2]} passed, {result[3]} failed", flush=True)
 
 
-def run_linux_cargo_stage(docker, arguments: list[str], log: Path, *, lane: str) -> None:
+def run_linux_cargo_stage(docker, arguments: list[str], log: Path, *, lane: str, fetching: bool = False) -> None:
     """Expose Cargo progress and let the caller manage cancellation."""
     # WHY: Cold Cargo stages can still make progress beyond a fixed wall-clock limit.
     run_owned_container(docker, arguments, log, timeout=None,
-                        observe=lambda line: report_linux_cargo_progress(line, f"{lane} {log.stem}"))
+                        observe=lambda line: report_linux_cargo_progress(line, f"{lane} {log.stem}", fetching=fetching))
 
 
 def verify_linux_package_webui_tools(rust: Path) -> None:
@@ -1168,7 +1169,7 @@ def run_library_resource_campaign(layout, *, archive: Path, library_files: int =
                 raise RuntimeError("Library resource qualification requires native GNU/AMD64 Docker")
             runtime, image_id = _library_runtime(
                 docker, reports,
-                stream_build=resource_profile is not None or (persistence_policy is not None and not hosted),
+                stream_build=resource_profile is not None or persistence_policy is not None,
             )
             report.update(runtimeBase=RUNTIME_IMAGES["gnu"], runtimeImageId=image_id)
             source_mounts = [
@@ -1603,12 +1604,17 @@ def _build_linux_artifacts(layout, docker: LinuxDocker, *, libc: str, architectu
     profile_test_mount = (f"{target_root}/tmp/profile-ownership-tests:rw,exec,nosuid,nodev,"
                           f"size=8g,uid={uid},gid={gid},mode=0700")
     test_cargo = ["--tmpfs", profile_test_mount, *cargo]
+    lane = f"Linux {architecture}/{libc}"
     cache_invocation = 0
     def cache_cargo(arguments):
         nonlocal cache_invocation
         cache_invocation += 1
-        return run_owned_container(docker, [*cargo, *arguments],
-                                   log_root / f"source-cache-{cache_invocation}.log",
+        log = log_root / f"source-cache-{cache_invocation}.log"
+        if persistence_qualification and hosted_environment and arguments[0] == "fetch":
+            # The hosted job governs cold fetches, whose output the cache guard does not consume.
+            run_linux_cargo_stage(docker, [*cargo, *arguments], log, lane=lane, fetching=True)
+            return ""
+        return run_owned_container(docker, [*cargo, *arguments], log,
                                    timeout=600 if arguments[0] == "fetch" else 120, capture=True)
     ensure_rust_source_cache(layout, target=target_directory, runner=cache_cargo,
                              execution_source="/source", execution_target=target_root,
@@ -1621,7 +1627,6 @@ def _build_linux_artifacts(layout, docker: LinuxDocker, *, libc: str, architectu
                                                           capture=True, timeout=30).stdout.strip())
         return _prove_profile_test_scratch(docker, test_cargo, target, target_root,
                                           profile_test_scratch, user, log_root, profile_scratch_proof)
-    lane = f"Linux {architecture}/{libc}"
     for label, arguments in quality_plan:
         print(f"Checking Linux {architecture}/{libc}: {label}; log: {log_root / (label + '.log')}", flush=True)
         run_linux_cargo_stage(docker, [*cargo, *arguments], log_root / f"{label}.log", lane=lane)

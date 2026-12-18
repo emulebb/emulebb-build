@@ -535,12 +535,24 @@ def test_builder_rejects_invalid_operator_identity_before_docker(monkeypatch, va
         linux_containers._builder_user(SimpleNamespace(prefix=[]))
 
 
-@pytest.mark.parametrize("mirrors", [False, True])
-@pytest.mark.parametrize("redirect", [None, "leaf-before", "parent-before", "leaf-after", "junction-before"])
-def test_linux_build_prepares_user_owned_paths_and_never_runs_cargo_or_packaging_as_root(tmp_path, monkeypatch, mirrors, redirect):
+@pytest.mark.parametrize(("mirrors", "redirect", "persistence"), [
+    (mirrors, redirect, None)
+    for mirrors in (False, True)
+    for redirect in (None, "leaf-before", "parent-before", "leaf-after", "junction-before")
+] + [(False, None, "local"), (False, None, "hosted")])
+def test_linux_build_prepares_user_owned_paths_and_never_runs_cargo_or_packaging_as_root(
+    tmp_path, monkeypatch, request, capsys, mirrors, redirect, persistence,
+):
     guarded = []
-    monkeypatch.setattr("emule_workspace.rust_source_cache.ensure_rust_source_cache",
-                        lambda layout, **kwargs: guarded.append(kwargs))
+
+    def guard(layout, **kwargs):
+        guarded.append(kwargs)
+        if persistence:
+            assert kwargs["prefetch"] is True
+            kwargs["runner"](["fetch", "--locked"])
+            kwargs["runner"](["metadata", "--offline", "--locked", "--no-deps", "--format-version", "1"])
+
+    monkeypatch.setattr("emule_workspace.rust_source_cache.ensure_rust_source_cache", guard)
     from emule_workspace import release
 
     workspace, output = tmp_path / "workspace", tmp_path / "out"
@@ -563,8 +575,9 @@ def test_linux_build_prepares_user_owned_paths_and_never_runs_cargo_or_packaging
     (webui / "index.html").write_text("SPA")
     layout = SimpleNamespace(emule_workspace_root=workspace, output_root=output,
                              emulebb_rust_repo_root=rust, tooling_repo_root=tooling)
-    target = "x86_64-unknown-linux-musl"
-    target_directory = output / "builds/rust/target-linux-musl-amd64-uid-1001-gid-1002"
+    libc = "gnu" if persistence else "musl"
+    target = f"x86_64-unknown-linux-{libc}"
+    target_directory = output / f"builds/rust/target-linux-{libc}-amd64-uid-1001-gid-1002"
     target_mapping = "/output/" + target_directory.relative_to(output).as_posix()
     calls, cargo_calls = [], []
     class Docker:
@@ -590,7 +603,19 @@ def test_linux_build_prepares_user_owned_paths_and_never_runs_cargo_or_packaging
     def cargo(docker, arguments, *args, **kwargs):
         cargo_calls.append(arguments)
         assert f"CARGO_TARGET_DIR={target_mapping}" in arguments
-        if arguments[arguments.index("cargo") + 1] == "build":
+        tool = arguments[arguments.index("cargo") + 1]
+        if tool == "fetch":
+            assert kwargs["timeout"] == (None if persistence == "hosted" else 600)
+            if persistence == "hosted":
+                kwargs["observe"]("  Downloaded retained-input v1.2.3 (private detail)\n")
+            else:
+                assert kwargs["capture"] is True
+        elif tool == "metadata":
+            assert kwargs["timeout"] == 120 and kwargs["capture"] is True
+        else:
+            assert kwargs["timeout"] is None and callable(kwargs["observe"])
+        if tool == "build":
+            assert ("persistence-qualification" in arguments) is bool(persistence)
             binary = target_directory / target / "release/emulebb-rust"
             binary.parent.mkdir(parents=True)
             binary.write_bytes(b"ELF fixture")
@@ -598,6 +623,10 @@ def test_linux_build_prepares_user_owned_paths_and_never_runs_cargo_or_packaging
     def sbom(**kwargs):
         (kwargs["package_root"] / "SBOM.spdx.json").write_text('{"spdxVersion":"SPDX-2.3"}')
     monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    if persistence == "hosted":
+        request.getfixturevalue("hosted_context")
+        monkeypatch.setattr(linux_containers.platform, "system", lambda: "Linux")
+        monkeypatch.setattr(linux_containers.platform, "machine", lambda: "x86_64")
     monkeypatch.setattr(linux_containers, "_builder_user", lambda docker: "1001:1002")
     monkeypatch.setattr(linux_containers, "run_owned_container", cargo)
     monkeypatch.setattr(release, "_emulebb_rust_package_provenance", lambda *args: {
@@ -636,9 +665,10 @@ def test_linux_build_prepares_user_owned_paths_and_never_runs_cargo_or_packaging
         assert not cargo_calls
         assert not any(arguments[0] == "build" for arguments in calls)
         return
-    archive = linux_containers._build_linux_artifacts(layout, Docker(), libc="musl", architecture="amd64",
+    archive = linux_containers._build_linux_artifacts(layout, Docker(), libc=libc, architecture="amd64",
                                                       webui_dist=webui, release_version=None, test_scope="portable",
-                                                      use_ci_image_mirrors=mirrors)
+                                                      use_ci_image_mirrors=mirrors,
+                                                      persistence_qualification=bool(persistence))
     assert guarded[0]["target"] == target_directory
     assert guarded[0]["execution_source"] == "/source"
     assert guarded[0]["execution_target"] == target_mapping
@@ -651,6 +681,11 @@ def test_linux_build_prepares_user_owned_paths_and_never_runs_cargo_or_packaging
         assert arguments[arguments.index("--cap-drop") + 1] == "ALL"
     test_calls = [arguments for arguments in cargo_calls if arguments[arguments.index("cargo") + 1] == "test"]
     assert test_calls
+    if persistence:
+        assert any("download_admission::tests" in arguments for arguments in test_calls)
+        console = capsys.readouterr().out
+        assert ("downloaded retained-input" in console) is (persistence == "hosted")
+        assert "private detail" not in console
     scratch = (f"{target_mapping}/tmp/profile-ownership-tests:rw,exec,nosuid,nodev,"
                "size=8g,uid=1001,gid=1002,mode=0700")
     for arguments in cargo_calls:
@@ -665,7 +700,9 @@ def test_linux_build_prepares_user_owned_paths_and_never_runs_cargo_or_packaging
     manifest = json.loads(archive.with_name(archive.name + ".manifest.json").read_text())
     assert manifest["buildUser"] == "1001:1002"
     assert manifest["pathMapping"]["cargoTarget"] == target_mapping
-    expected = linux_containers.select_image("rust-musl", linux_containers.RUST_IMAGES["musl"], mirrors)
+    if persistence:
+        assert manifest["schema"] == linux_containers.PERSISTENCE_ARCHIVE_SCHEMA
+    expected = linux_containers.select_image(f"rust-{libc}", linux_containers.RUST_IMAGES[libc], mirrors)
     assert manifest["builderBase"] == expected
     assert "BASE_IMAGE=" + expected in next(args for args in calls if args[0] == "build")
 
@@ -1760,6 +1797,8 @@ def test_hosted_library_requires_its_workflow_and_companion_pins(library_contain
 def test_library_campaign_requires_full_workload_budget_cleanup_and_frozen_source(
     library_container_inputs, monkeypatch, request, fault, library_files, policy, larger_host, hosted,
 ):
+    from emule_workspace import process
+
     layout, archive, digest = library_container_inputs
     if policy is not None:
         with pytest.raises(RuntimeError, match="Archive qualification flavor"):
@@ -1790,23 +1829,31 @@ def test_library_campaign_requires_full_workload_budget_cleanup_and_frozen_sourc
         return "a" * 40
     monkeypatch.setattr(linux_containers, "git_output", git)
     class Docker:
+        prefix = []
         def __enter__(self): return self
         def __exit__(self, *args): pass
         def path(self, value): return value.as_posix()
         def run(self, *args, **kwargs):
             commands.append(args)
+            if args[0] == "build":
+                assert policy is None and kwargs["timeout"] == 600
             if args[:2] == ("volume", "inspect"):
                 value = json.dumps([{"Name": args[2], "Driver": "local", "Options": None,
                     "Labels": {"emulebb.scope": "shared-library-io", "emulebb.run": args[2].removeprefix("emulebb-library-")}}])
+            elif args[:2] == ("image", "inspect"):
+                value = "fixture-image"
             else: value = "amd64" if args[0] == "version" else ""
             return SimpleNamespace(stdout=value, stderr="")
     monkeypatch.setattr(linux_containers, "LinuxDocker", lambda *_args: Docker())
 
-    def runtime(_docker, _reports, *, stream_build):
-        assert stream_build is (policy is not None and not hosted)
-        return "fixture-runtime", "fixture-image"
+    def stream_image(command, stream, *, observe):
+        assert policy is not None and command[:3] == ["docker", "build", "--progress=plain"]
+        commands.append(command)
+        line = "#1 [1/1] RUN install runtime packages\n"
+        stream.write(line)
+        observe(line)
 
-    monkeypatch.setattr(linux_containers, "_library_runtime", runtime)
+    monkeypatch.setattr(process, "run_logged_progress", stream_image)
 
     def owned(_docker, arguments, _log, **kwargs):
         commands.append(arguments)
@@ -1850,6 +1897,10 @@ def test_library_campaign_requires_full_workload_budget_cleanup_and_frozen_sourc
             linux_containers.run_library_resource_campaign(layout, **options)
         receipt = next((layout.output_root / "reports/linux-containers/library").glob("*/report.json"))
     result = json.loads(receipt.read_text())
+    assert result["runtimeImageId"] == "fixture-image"
+    assert any(command[:3] == ["docker", "build", "--progress=plain"] for command in commands) is (policy is not None)
+    if policy is not None:
+        assert (receipt.parent / "image.log").read_text() == "#1 [1/1] RUN install runtime packages\n"
     assert result["workloadQualified"] is (fault == "none")
     assert result["volume"]["retained"] is True
     assert result["status"] == ("passed" if fault == "none" else "failed")
