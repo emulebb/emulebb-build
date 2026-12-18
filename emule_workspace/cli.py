@@ -3153,6 +3153,27 @@ def qualify_rust_openbsd_arm64_local(*, workspace_options: WorkspaceOptions, lay
     )
 
 
+@main.command("replay-rust-openbsd-arm64-local")
+@_local_openbsd_options
+@click.option("--prepared-sha", required=True)
+@click.option("--toolchain-inputs", type=_PINNED_OPENBSD_FILE, required=True)
+@click.option("--build-validation", type=_PINNED_OPENBSD_FILE, required=True)
+@click.option("--package-manifest-sha", required=True)
+@click.option("--installed", type=_PINNED_OPENBSD_FILE, required=True)
+@click.option("--qemu", type=_PINNED_OPENBSD_FILE, required=True)
+@click.option("--qemu-img", type=_PINNED_OPENBSD_FILE, required=True)
+@click.option("--firmware-code", type=_PINNED_OPENBSD_FILE, required=True)
+@click.option("--firmware-vars", type=_PINNED_OPENBSD_FILE, required=True)
+@click.option("--report-dir", type=click.Path(path_type=Path, file_okay=False), required=True)
+def replay_rust_openbsd_arm64_local(*, workspace_options: WorkspaceOptions, layout, **arguments: Any) -> None:
+    """Smoke the exact retained OpenBSD ARM64 package in a fresh installed-disk overlay."""
+    from .openbsd_local import replay_local_openbsd
+
+    _locked("replay local OpenBSD ARM64", lambda **_: replay_local_openbsd(layout, **arguments))(
+        workspace_options=workspace_options, layout=layout,
+    )
+
+
 def _run_freebsd_native_operation(name: str, operation: Callable[..., Path], **arguments: Any) -> None:
     try:
         root, output = resolve_required_workspace_roots()
