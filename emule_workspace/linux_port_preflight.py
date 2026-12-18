@@ -21,6 +21,7 @@ from .linux_containers import (
     run_owned_container, verify_linux_package_webui_tools,
 )
 from .release import _emulebb_rust_native_source_roots, _sha256
+from .release_candidate import DIGEST, _fields, _object, _positive
 from .rust_source_cache import ensure_rust_source_cache
 from .workstreams import _safe_path
 
@@ -67,6 +68,9 @@ TOOLCHAIN_BASES = {
 DEBIAN_RELEASES = {"bookworm": "Debian 12", "trixie": "Debian 13", "forky": "Debian Forky (testing)"}
 RECIPE = Path(__file__).parent / "release_assets/linux-ports/Dockerfile"
 PORT_CACHE_TARGET = "/port-target"
+PORT_IMAGE_PLATFORM = {"os": "linux", "architecture": "amd64"}
+IMAGE_INDEX_MEDIA = {"application/vnd.oci.image.index.v1+json", "application/vnd.docker.distribution.manifest.list.v2+json"}
+IMAGE_MANIFEST_MEDIA = {"application/vnd.oci.image.manifest.v1+json", "application/vnd.docker.distribution.manifest.v2+json"}
 C_PROBE = """\
 #define _FILE_OFFSET_BITS 64
 #include <sys/types.h>
@@ -157,8 +161,19 @@ def _cargo_registry_mount(docker: LinuxDocker, output: Path, user: str) -> str:
     return f"type=bind,source={docker.path(registry)},target=/usr/local/cargo/registry"
 
 
-def _toolchain_config(metadata: Path, image_id: str) -> str:
-    """Bind the native runtime config to the image just loaded by BuildKit."""
+def _inspect_port_image(docker: LinuxDocker, reference: str, *, native: bool = False) -> dict:
+    platform = ("--platform", "linux/amd64") if native else ()
+    raw = docker.run("image", "inspect", *platform, reference, capture=True, timeout=30).stdout
+    if len(raw) > 1024 * 1024:
+        raise ValueError("Loaded image inspection exceeds its size limit")
+    images = json.loads(raw)
+    if not isinstance(images, list) or len(images) != 1 or not isinstance(images[0], dict):
+        raise ValueError("Expected one loaded toolchain image")
+    return images[0]
+
+
+def _toolchain_execution(docker: LinuxDocker, metadata: Path, image_id: str, tag: str) -> tuple[str, str]:
+    """Return the verified native cache identity and the immutable local execution image."""
     with metadata.open("rb") as stream:
         raw = stream.read(1024 * 1024 + 1)
     if len(raw) > 1024 * 1024:
@@ -166,25 +181,81 @@ def _toolchain_config(metadata: Path, image_id: str) -> str:
     data = json.loads(raw)
     if not isinstance(data, dict):
         raise ValueError("BuildKit image metadata must be a JSON object")
-    config, result = data.get("containerimage.config.digest"), data.get("containerimage.digest")
-    if (any(re.fullmatch(r"sha256:[a-f0-9]{64}", str(item)) is None for item in (config, result))
-            or image_id not in (config, result)):
+    config, result, described = (data.get(key) for key in (
+        "containerimage.config.digest", "containerimage.digest", "containerimage.descriptor",
+    ))
+    if not isinstance(result, str) or DIGEST.fullmatch(result) is None:
         raise ValueError("BuildKit metadata does not identify the loaded toolchain")
-    # WHY: Attestations change the index ID even when the AMD64 config and
-    # its ordered root-filesystem layer digests are unchanged.
-    return config
+    if data.get("image.name", tag) not in (tag, f"docker.io/{tag}"):
+        raise ValueError("BuildKit output does not name the owned toolchain tag")
+    media = _object(described, "BuildKit image descriptor").get("mediaType") if described is not None else None
+    if described is not None and not isinstance(media, str):
+        raise ValueError("BuildKit image descriptor does not declare its media type")
+    is_index = media in IMAGE_INDEX_MEDIA
+    if is_index or (media in IMAGE_MANIFEST_MEDIA and image_id == result):
+        size = _positive(described.get("size"), "BuildKit image descriptor size")
+        header = {"digest": result, "mediaType": media, "size": size}
+        _fields(described, header, "BuildKit image descriptor")
+        if image_id != result:
+            raise ValueError("BuildKit index differs from the owned toolchain tag")
+        loaded = _inspect_port_image(docker, result)
+        _fields(loaded, {"Id": result}, "Loaded toolchain image")
+        _fields(_object(loaded.get("Descriptor"), "Loaded toolchain descriptor"), header, "Loaded toolchain descriptor")
+        repository = tag.rsplit(":", 1)[0]
+        repo_digests = loaded.get("RepoDigests")
+        if (not isinstance(repo_digests, list)
+                or not any(isinstance(entry, str) and entry.removeprefix("docker.io/") == f"{repository}@{result}"
+                           for entry in repo_digests)):
+            raise ValueError("Loaded toolchain repository does not match the BuildKit result")
+        # WHY: An index can include attestations. Select its native leaf by
+        # immutable ID so attestation changes do not invalidate Cargo artifacts.
+        native = _inspect_port_image(docker, result, native=True)
+        leaf = native.get("Id")
+        descriptor = _object(native.get("Descriptor"), "Native toolchain descriptor")
+        leaf_media = descriptor.get("mediaType")
+        _fields(native, {"Os": "linux", "Architecture": "amd64"}, "Native toolchain platform")
+        if (not isinstance(leaf, str) or DIGEST.fullmatch(leaf) is None
+                or not isinstance(leaf_media, str) or leaf_media not in IMAGE_MANIFEST_MEDIA):
+            raise ValueError("Expected an exact native toolchain manifest")
+        _fields(descriptor, {"digest": leaf}, "Native toolchain descriptor")
+        platform = _object(descriptor.get("platform"), "Native toolchain descriptor platform")
+        _fields(platform, PORT_IMAGE_PLATFORM, "Native toolchain descriptor platform")
+        _positive(descriptor.get("size"), "Native toolchain manifest size")
+        if (is_index and leaf == result) or (not is_index and leaf != result):
+            raise ValueError("Loaded toolchain native manifest differs from the selected image graph")
+        # WHY: Docker may expose the native manifest only through the loaded
+        # index. The explicit run platform selects the same verified child.
+        execution = result
+    else:
+        # A classic image store reports the proven config digest as its ID.
+        if (not isinstance(config, str) or DIGEST.fullmatch(config) is None or image_id != config
+                or (described is not None and media not in IMAGE_MANIFEST_MEDIA)):
+            raise ValueError("BuildKit metadata does not identify the loaded toolchain")
+        if described is not None:
+            _fields(described, {"digest": result}, "BuildKit image descriptor")
+            _positive(described.get("size"), "BuildKit image descriptor size")
+        leaf = config
+        execution = config
+        loaded = _inspect_port_image(docker, leaf)
+        _fields(loaded, {"Id": leaf, "Os": "linux", "Architecture": "amd64"}, "Loaded classic toolchain")
+        if loaded.get("Descriptor") is not None:
+            raise ValueError("Expected a classic config identity without a manifest descriptor")
+    tags = loaded.get("RepoTags")
+    if not isinstance(tags, list) or tag not in tags:
+        raise ValueError("Loaded toolchain does not own the selected tag")
+    return leaf, execution
 
 
 def _guarded_port_target(layout, docker: LinuxDocker, port: LinuxPort, user: str, image_id: str, image: str,
                          command: list[str], report: Path, miniupnp: Path, pcpnatpmp: Path,
-                         execution: dict[str, str]) -> tuple[Path, list[str]]:
+                         execution: dict[str, str]) -> tuple[Path, list[str], str]:
     output = layout.output_root.resolve()
-    config = _toolchain_config(report / "toolchain-build.json", image_id)
+    identity, execution_image = _toolchain_execution(docker, report / "toolchain-build.json", image_id, image)
     uid, gid = user.split(":")
-    role = f"target-linux-port-{port.asset_arch}-uid-{uid}-gid-{gid}-image-{config.removeprefix('sha256:')}"
+    role = f"target-linux-port-{port.asset_arch}-uid-{uid}-gid-{gid}-image-{identity.removeprefix('sha256:')}"
     directory = _safe_path(output, output / "builds/rust" / role)
     directory.mkdir(parents=True, exist_ok=True)
-    options = ["--mount", f"type=bind,source={docker.path(directory)},target={PORT_CACHE_TARGET}",
+    options = ["--pull", "never", "--mount", f"type=bind,source={docker.path(directory)},target={PORT_CACHE_TARGET}",
                "--env", f"CARGO_TARGET_DIR={PORT_CACHE_TARGET}"]
     cache_invocation = 0
 
@@ -192,15 +263,15 @@ def _guarded_port_target(layout, docker: LinuxDocker, port: LinuxPort, user: str
         nonlocal cache_invocation
         cache_invocation += 1
         return run_owned_container(
-            docker, ["--network", "none", *command, *options, image, "cargo", "+1.98.1", *arguments],
+            docker, ["--network", "none", *command, *options, execution_image, "cargo", "+1.98.1", *arguments],
             report / f"source-cache-{cache_invocation}.log", timeout=120, capture=True,
         )
 
     ensure_rust_source_cache(
         layout, target=directory, runner=cache_cargo, execution_source="/source", execution_target=PORT_CACHE_TARGET,
-        native_roots=(miniupnp, pcpnatpmp), execution_identity={**execution, "toolchainConfig": config},
+        native_roots=(miniupnp, pcpnatpmp), execution_identity={**execution, "toolchainImage": identity},
     )
-    return directory, options
+    return directory, options, execution_image
 
 
 def preflight_linux_port(layout, *, target: str, build_dependencies: bool, check_dependencies: bool = False) -> Path:
@@ -362,19 +433,22 @@ def package_linux_port(layout, *, target: str, version: str, expected_source_sha
             run_owned_container(docker, [*command, *cargo, *_locked_cargo_fetch(target)],
                                 report / "cargo-fetch.log", timeout=900)
             target_directory, container_target = scratch / "target", "/port/target"
+            execution_image = image
             if reuse_cargo_target:
                 try:
-                    target_directory, options = _guarded_port_target(
+                    target_directory, options, execution_image = _guarded_port_target(
                         layout, docker, port, user, image_id, image, command, report, miniupnp, pcpnatpmp,
                         {"target": target, "source": source, "version": version, "channel": channel,
                          "recipeSha256": _sha256(RECIPE)},
                     )
-                except (OSError, RuntimeError, ValueError) as error:
+                except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
                     print(f"GNU {port.asset_arch} Cargo target could not be reused. Using fresh scratch. {error}",
                           flush=True)
                 else:
                     command.extend(options)
                     container_target = PORT_CACHE_TARGET
+                    cargo = [execution_image, "cargo", "+1.98.1"]
+                    print(f"GNU {port.asset_arch} Cargo target verified for {execution_image}", flush=True)
             run_linux_cargo_stage(
                 docker, ["--network", "none", *command, *cargo, "build", "--offline", "--locked",
                          "--release", "--target", target, "--target-dir", container_target, "--jobs", "2",
@@ -384,14 +458,14 @@ def package_linux_port(layout, *, target: str, version: str, expected_source_sha
             minimum_glibc = {}
             for executable in ("emulebb-rust", "emulebb-profile-init"):
                 audit = run_owned_container(
-                    docker, ["--network", "none", *command, image, "readelf", "--wide", "--file-header",
+                    docker, ["--network", "none", *command, execution_image, "readelf", "--wide", "--file-header",
                              "--program-headers", "--dynamic", "--version-info",
                              f"{container_target}/{target}/release/{executable}"],
                     report / f"{executable}.elf.txt", timeout=60, capture=True,
                 )
                 minimum_glibc[executable] = _audit_probe(audit, port)
             tools = run_owned_container(
-                docker, ["--network", "none", *command, image, "dpkg-query", "-W",
+                docker, ["--network", "none", *command, execution_image, "dpkg-query", "-W",
                          f"gcc-{port.gnu_triple}", f"libc6-dev-{port.debian_architecture}-cross", "binutils"],
                 report / "toolchain-packages.txt", timeout=60, capture=True,
             )

@@ -103,7 +103,7 @@ def test_gnu_toolchain_maps_existing_wsl_directory_for_new_metadata(tmp_path, mo
     assert any(command[6:] == ["umount", mount[-1]] for command in commands)
 
 
-def test_gnu_port_cache_uses_runtime_image_config_and_isolates_port_and_owner(tmp_path, monkeypatch):
+def test_gnu_port_cache_uses_native_manifest_and_isolates_port_and_owner(tmp_path, monkeypatch):
     module = linux_port_preflight
     report = tmp_path / "report"
     report.mkdir()
@@ -112,6 +112,7 @@ def test_gnu_port_cache_uses_runtime_image_config_and_isolates_port_and_owner(tm
     metadata = report / "toolchain-build.json"
     miniupnp, pcp = tmp_path / "miniupnp", tmp_path / "pcp"
     calls = []
+    tag = "local/emulebb-linux-port:synthetic"
 
     def guard(layout_arg, **fields):
         assert layout_arg == layout and fields["native_roots"] == (miniupnp, pcp)
@@ -121,36 +122,124 @@ def test_gnu_port_cache_uses_runtime_image_config_and_isolates_port_and_owner(tm
 
     def owned(_docker, command, _log, **fields):
         assert command[:2] == ["--network", "none"] and fields["capture"]
+        assert command[command.index("--pull") + 1] == "never"
         assert f"CARGO_TARGET_DIR={module.PORT_CACHE_TARGET}" in command
+        assert command[-5] == execution_ids[-1] and tag not in command
         assert command[-4:] == ["cargo", "+1.98.1", "metadata", "--offline"]
         return "metadata"
 
     monkeypatch.setattr(module, "ensure_rust_source_cache", guard)
     monkeypatch.setattr(module, "run_owned_container", owned)
+    execution_ids = []
 
-    def select(index, config="f", owner="1000:1000", arch="i686-unknown-linux-gnu", *, inspected=None):
+    def select(index, leaf="f", owner="1000:1000", arch="i686-unknown-linux-gnu"):
         image_id = "sha256:" + index * 64
-        metadata.write_text(json.dumps({"containerimage.config.digest": "sha256:" + config * 64,
-                                        "containerimage.digest": image_id}))
-        return module._guarded_port_target(layout, docker, module.PORTS[arch], owner, inspected or image_id,
-                                           "owned-toolchain", [], report, miniupnp, pcp, {"target": arch})
+        native_id = "sha256:" + leaf * 64
+        metadata.write_text(json.dumps({"containerimage.digest": image_id}))
+        execution_ids.append(image_id)
+        monkeypatch.setattr(module, "_toolchain_execution", lambda *args: (native_id, image_id))
+        return module._guarded_port_target(layout, docker, module.PORTS[arch], owner, image_id,
+                                           tag, [], report, miniupnp, pcp, {"target": arch})
 
-    first, options = select("1")
+    first, options, image = select("1")
     assert first.parent == tmp_path / "builds/rust"
     assert first == select("2")[0]
-    assert first != select("2", config="e")[0]
+    assert first != select("2", leaf="e")[0]
     assert first != select("2", owner="1000:1001")[0]
     assert first != select("2", arch="powerpc64le-unknown-linux-gnu")[0]
     assert any(f"source={first.as_posix()},target={module.PORT_CACHE_TARGET}" in opt for opt in options)
     assert calls[0]["execution_target"] == module.PORT_CACHE_TARGET
-    assert calls[0]["execution_identity"]["toolchainConfig"] == "sha256:" + "f" * 64
-    with pytest.raises(ValueError, match="does not identify"):
-        select("2", inspected="sha256:" + "b" * 64)
+    assert calls[0]["execution_identity"]["toolchainImage"] == "sha256:" + "f" * 64
+    assert image == execution_ids[0]
     assert len(calls) == 5
+
+
+@pytest.mark.parametrize("fault", [
+    None, "build-index", "image-name", "tag-index", "local-index", "index-descriptor",
+    "repo", "local-tag", "platform", "descriptor-platform", "leaf-digest", "missing-leaf",
+    "index-instead-of-leaf",
+])
+def test_gnu_port_toolchain_binds_buildx_index_and_native_leaf(tmp_path, fault):
+    module = linux_port_preflight
+    repository = "local/emulebb-linux-port"
+    tag = f"{repository}:exact-attempt"
+    index, leaf, wrong = ("sha256:" + digit * 64 for digit in ("a", "b", "c"))
+    header = {"digest": index, "mediaType": "application/vnd.oci.image.index.v1+json", "size": 856}
+    native = {"digest": leaf, "mediaType": "application/vnd.oci.image.manifest.v1+json", "size": 1642,
+              "platform": {"os": "linux", "architecture": "amd64"}}
+    metadata = {"containerimage.digest": index, "containerimage.descriptor": dict(header),
+                "image.name": f"docker.io/{tag}"}
+    local = {"Id": index, "Descriptor": dict(header), "RepoTags": [tag], "RepoDigests": [f"{repository}@{index}"]}
+    selected = {"Id": leaf, "Descriptor": native, "Os": "linux", "Architecture": "amd64"}
+    inspected = index
+    if fault == "build-index":
+        metadata["containerimage.descriptor"]["digest"] = wrong
+    elif fault == "image-name":
+        metadata["image.name"] = "docker.io/local/emulebb-linux-port:other-attempt"
+    elif fault == "tag-index":
+        inspected = wrong
+    elif fault == "local-index":
+        local["Id"] = wrong
+    elif fault == "index-descriptor":
+        local["Descriptor"]["size"] += 1
+    elif fault == "repo":
+        local["RepoDigests"] = ["other/emulebb-linux-port@" + index]
+    elif fault == "local-tag":
+        local["RepoTags"] = ["local/emulebb-linux-port:other-attempt"]
+    elif fault == "platform":
+        selected["Architecture"] = "arm64"
+    elif fault == "descriptor-platform":
+        native["platform"]["architecture"] = "arm64"
+    elif fault == "leaf-digest":
+        native["digest"] = wrong
+    elif fault == "missing-leaf":
+        selected = None
+    elif fault == "index-instead-of-leaf":
+        selected["Id"] = native["digest"] = index
+
+    path = tmp_path / "toolchain-build.json"
+    path.write_text(json.dumps(metadata))
+    index_args = ("image", "inspect", index)
+    select_args = ("image", "inspect", "--platform", "linux/amd64", index)
+    leaf_args = ("image", "inspect", "--platform", "linux/amd64", leaf)
+    observations = {index_args: local, select_args: selected}
+    calls = []
+
+    def inspect(*args, **kwargs):
+        assert kwargs == {"capture": True, "timeout": 30}
+        calls.append(args)
+        if args == leaf_args:
+            raise subprocess.CalledProcessError(1, args, stderr="No such image")
+        row = observations[args]
+        return SimpleNamespace(stdout=json.dumps([row] if row else []))
+
+    docker = SimpleNamespace(run=inspect)
+    if fault:
+        with pytest.raises((ValueError, RuntimeError)):
+            module._toolchain_execution(docker, path, inspected, tag)
+    else:
+        assert module._toolchain_execution(docker, path, inspected, tag) == (leaf, index)
+        assert calls == [index_args, select_args]
+
+
+def test_gnu_port_toolchain_preserves_classic_config_identity(tmp_path):
+    module = linux_port_preflight
+    config, result = ("sha256:" + digit * 64 for digit in ("a", "b"))
+    tag = "local/emulebb-linux-port:classic"
+    path = tmp_path / "toolchain-build.json"
+    path.write_text(json.dumps({"containerimage.config.digest": config, "containerimage.digest": result}))
+    image = {"Id": config, "Os": "linux", "Architecture": "amd64", "RepoTags": [tag]}
+
+    def inspect(*args, **_kwargs):
+        assert args == ("image", "inspect", config)
+        return SimpleNamespace(stdout=json.dumps([image]))
+
+    assert module._toolchain_execution(SimpleNamespace(run=inspect), path, config, tag) == (config, config)
 
 
 @pytest.mark.parametrize(("origin", "reuse", "reject_cache"), [
     ("local-development", True, False), ("local-development", True, True),
+    ("local-development", True, "inspect-failed"),
     ("local-development", False, False), ("github-actions", False, False),
     ("github-actions", True, False),
 ])
@@ -160,6 +249,7 @@ def test_gnu_port_packages_with_guarded_local_or_fresh_target(tmp_path, monkeypa
 
     module = linux_port_preflight
     source, target = "f" * 40, "i686-unknown-linux-gnu"
+    toolchain_index = "sha256:" + "a" * 64
     workspace, output = tmp_path / "workspace", tmp_path / "output"
     rust = workspace / "rust"
     rust.mkdir(parents=True)
@@ -185,13 +275,15 @@ def test_gnu_port_packages_with_guarded_local_or_fresh_target(tmp_path, monkeypa
 
     def toolchain(_docker, _target, _port, _image, _log, *, metadata):
         calls.append(("buildkit", metadata is not None))
-        return "sha256:" + "a" * 64
+        return toolchain_index
 
     def guard(*_args):
         calls.append(("guard", target))
+        if reject_cache == "inspect-failed":
+            raise subprocess.CalledProcessError(1, ["docker", "image", "inspect"])
         if reject_cache:
             raise ValueError("metadata could not identify the image")
-        return output / "builds/rust/cached", ["--mount", "persistent"]
+        return output / "builds/rust/cached", ["--pull", "never", "--mount", "persistent"], toolchain_index
 
     def stage(**fields):
         calls.append(("asset", fields["executable"]))
@@ -225,13 +317,18 @@ def test_gnu_port_packages_with_guarded_local_or_fresh_target(tmp_path, monkeypa
     command, = [row for name, row in calls if name == "cargo"]
     assert command[:2] == ["--network", "none"]
     assert command[command.index("--target-dir") + 1] == directory and ("persistent" in command) is warm
+    assert (toolchain_index in command) is warm and ("--pull" in command) is warm
+    if warm:
+        assert command[command.index("--pull") + 1] == "never"
+        assert command[command.index("--platform") + 1] == "linux/amd64"
+        assert command[command.index("cargo") - 1] == toolchain_index
     audits = [row[-1] for name, row in calls if name == "container" and "readelf" in row]
     assert audits == [f"{directory}/{target}/release/emulebb-rust", f"{directory}/{target}/release/emulebb-profile-init"]
     selected = next(Path(path) for name, path in calls if name == "asset")
     assert selected.is_relative_to(output / ("builds/rust/cached" if warm else "tmp/rust-linux-port"))
     manifest = json.loads(asset.with_name(asset.name + ".manifest.json").read_bytes())
     assert manifest["minimumGlibc"] == {"emulebb-rust": "2.36", "emulebb-profile-init": "2.36"}
-    assert manifest["toolchainImageId"] == "sha256:" + "a" * 64
+    assert manifest["toolchainImageId"] == toolchain_index
     assert calls[-1] == ("provenance", provenance)
 
 
