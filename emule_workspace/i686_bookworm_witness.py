@@ -128,6 +128,13 @@ def _prove_native(root: Path, payloads: dict[str, bytes], libc: str) -> dict:
     }
 
 
+def _stage_bookworm_i386_index(stage: Path, inrelease: tuple[str, str, int], index: tuple[str, str, int]) -> Path:
+    _verify_release(_read_signed_release(stage, inrelease=inrelease, signer=_SIGNER), index)
+    destination = stage / "Packages.xz"
+    _fetch(index, destination, under_suite=True, suite="bookworm")
+    return destination
+
+
 def stage_witness(output: Path, *, prove_native: bool = False) -> None:
     """Stage only signed witness binaries. Native execution is explicitly selected."""
     lock, lock_sha = _load_lock()
@@ -139,9 +146,8 @@ def stage_witness(output: Path, *, prove_native: bool = False) -> None:
     payloads, staged_packages = {}, []
     with TemporaryDirectory(prefix=".signed-i686-", dir=output) as temp:
         stage = Path(temp)
-        _verify_release(_read_signed_release(stage, inrelease=inrelease, signer=_SIGNER), index)
-        _fetch(index, stage / "Packages.xz", under_suite=True, suite="bookworm")
-        _verify_package_index(stage / "Packages.xz", {
+        signed_index = _stage_bookworm_i386_index(stage, inrelease, index)
+        _verify_package_index(signed_index, {
             name: tuple(row[key] for key in ("version", "architecture", "filename", "sha256", "bytes"))
             for name, row in packages.items()
         }, label="i686 IA32 witness")
