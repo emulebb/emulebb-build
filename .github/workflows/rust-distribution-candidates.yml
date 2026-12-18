@@ -998,7 +998,9 @@ jobs:
 
   arch-arm-musl:
     name: Produce the exact diagnostic ARM64 musl input
-    if: inputs.openbsd_harness_sha == '' && inputs.gnu_port_preflight == 'none' && inputs.ibm_z_source_sha == '' && inputs.arch_arm_source_sha != '' &&
+    if: github.repository == 'emulebb/emulebb-build' && github.ref_type == 'branch' &&
+      github.ref != 'refs/heads/main' && github.ref_name != github.event.repository.default_branch &&
+      inputs.openbsd_harness_sha == '' && inputs.gnu_port_preflight == 'none' && inputs.ibm_z_source_sha == '' && inputs.arch_arm_source_sha != '' &&
       inputs.freebsd_arm64_source_sha == '' && inputs.freebsd_arm64_harness_sha == '' && !inputs.freebsd_arm64_prepare_only && inputs.freebsd_diagnostic_architecture == 'arm64' &&
       inputs.loongarch_iso_sha256 == '' && inputs.loongarch_checksums_sha256 == '' &&
       inputs.loongarch_harness_sha == '' && inputs.loongarch_source_sha == ''
@@ -1030,7 +1032,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: emulebb/emulebb-rust
-          ref: refs/heads/feature/distribution-phase-3
+          ref: ${{ github.ref }}
           path: repos/emulebb-rust
           fetch-depth: 0
           persist-credentials: false
@@ -1055,7 +1057,10 @@ jobs:
           subprocess.run(["git", "checkout", "--detach", "--quiet", source], check=True)
           version = os.environ["RELEASE_VERSION"]
           base = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
-          if re.fullmatch(re.escape(base) + r"\.nightly\.[0-9]{8}\.g" + source[:8], version) is None:
+          numbered = r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}"
+          separator = "-" if re.fullmatch(numbered, base) else "."
+          prefix = f"{base}{separator}nightly."
+          if re.fullmatch(re.escape(prefix) + r"[0-9]{8}\.g" + source[:8], version) is None:
               raise SystemExit("Select the exact Nightly-style version for the requested source revision")
           pins = yaml.safe_load(Path(".github/workflows/release.yml").read_bytes())["env"]
           with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:

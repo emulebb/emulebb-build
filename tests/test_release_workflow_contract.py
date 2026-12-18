@@ -1,4 +1,5 @@
 from copy import deepcopy
+import os
 from pathlib import Path
 import re
 import shlex
@@ -891,6 +892,67 @@ GNU_DIAGNOSTIC_TARGETS = {
     "i686-runtime": GNU_PACKAGE_ONLY_TARGETS["i686-package"],
     "ppc64le-runtime": GNU_PACKAGE_ONLY_TARGETS["ppc64le-package"],
 }
+
+
+@pytest.mark.parametrize(("base", "suffix", "on_branch", "accepted"), [
+    ("0.1.1", "-nightly.20261218.g{source}", True, True),
+    ("0.1.1-beta.2", ".nightly.20261218.g{source}", True, True),
+    ("0.1.1", ".nightly.20261218.g{source}", True, False),
+    ("0.1.1-beta.2", "-nightly.20261218.g{source}", True, False),
+    ("0.1.1", "-nightly.20261218.g{wrong_source}", True, False),
+    ("0.1.1", "-nightly.20261218.g{source}", False, False),
+])
+def test_arch_arm_preview_binds_the_topic_ancestor_and_nightly_version(
+    tmp_path, base, suffix, on_branch, accepted,
+):
+    workflows = Path(__file__).resolve().parents[1] / ".github/workflows"
+    jobs = yaml.safe_load((workflows / "rust-distribution-candidates.yml").read_bytes())["jobs"]
+    producer = jobs["arch-arm-musl"]
+    for guard in ("github.repository == 'emulebb/emulebb-build'", "github.ref_type == 'branch'",
+                  "github.ref != 'refs/heads/main'", "github.ref_name != github.event.repository.default_branch"):
+        assert guard in producer["if"]
+    checkout = next(step for step in producer["steps"] if step.get("with", {}).get("path") == "repos/emulebb-rust")
+    assert checkout["with"]["ref"] == "${{ github.ref }}"
+    assert checkout["with"]["fetch-depth"] == 0
+    assert '[[ "$RUST_SHA" =~ ^[0-9a-f]{40}$ ]]' in producer["steps"][0]["run"]
+    bind = next(step["run"] for step in producer["steps"] if step.get("id") == "source")
+
+    def git(*arguments):
+        return subprocess.check_output(
+            ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", *arguments],
+            cwd=tmp_path, text=True,
+        ).strip()
+
+    cargo = tmp_path / "Cargo.toml"
+    cargo.write_text(f'[workspace.package]\nversion = "{base}"\n', encoding="utf-8")
+    release = tmp_path / ".github/workflows/release.yml"
+    release.parent.mkdir(parents=True)
+    release.write_text(yaml.safe_dump({"env": {key: "a" * 40 for key in (
+        "EMULEBB_BUILD_REF", "EMULEBB_TOOLING_REF", "MINIUPNP_REF", "PCPNATPMP_REF",
+    )}}), encoding="utf-8")
+    git("init", "--quiet", "--initial-branch=feature/next-cycle")
+    git("add", ".")
+    git("commit", "--quiet", "-m", "Candidate")
+    source = git("rev-parse", "HEAD")
+    git("commit", "--quiet", "--allow-empty", "-m", "Topic tip")
+    if not on_branch:
+        git("checkout", "--quiet", "--detach", source)
+        git("commit", "--quiet", "--allow-empty", "-m", "Off-topic candidate")
+        source = git("rev-parse", "HEAD")
+        git("checkout", "--quiet", "feature/next-cycle")
+
+    version = base + suffix.format(source=source[:8], wrong_source=source[:7] + ("0" if source[7] != "0" else "1"))
+    output = tmp_path / "output"
+    result = subprocess.run([sys.executable, "-B", "-c", bind], cwd=tmp_path, capture_output=True, text=True,
+                            env={**os.environ, "RUST_SHA": source, "RELEASE_VERSION": version, "GITHUB_OUTPUT": str(output)})
+    assert (result.returncode == 0) == accepted, result.stderr
+    assert output.is_file() == accepted
+
+    qualification = yaml.safe_load((workflows / "rust-distribution-qualification.yml").read_bytes())["jobs"]
+    admission = next(step for step in qualification["select-release"]["steps"] if step.get("id") == "diagnostic")
+    version_pattern = next(line for line in admission["run"].splitlines() if line.startswith('[[ "$VERSION" =~ '))
+    shape = re.fullmatch(version_pattern.removeprefix('[[ "$VERSION" =~ ').removesuffix(" ]]"), version)
+    assert bool(shape and version.endswith(f".g{source[:8]}") and on_branch) == accepted
 
 
 def test_gnu_readiness_dispatch_keeps_media_and_package_independent():

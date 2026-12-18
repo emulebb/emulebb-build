@@ -418,7 +418,7 @@ jobs:
           [[ "$ID" =~ ^[1-9][0-9]*$ && "$SUMS" =~ ^[0-9a-f]{64}$ && "$SOURCE" =~ ^[0-9a-f]{40}$ ]]
           digest="${DIGEST#sha256:}"
           [[ "$digest" =~ ^[0-9a-f]{64}$ ]]
-          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-(beta|rc)\.[0-9]+)?\.nightly\.[0-9]{8}\.g[0-9a-f]{8}$ ]]
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-nightly|-(beta|rc)\.[0-9]+\.nightly)\.[0-9]{8}\.g[0-9a-f]{8}$ ]]
           test "${VERSION##*.g}" = "${SOURCE:0:8}"
           gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ID" |
             jq -e --arg id "$ID" --arg run "$GITHUB_RUN_ID" --arg name "arch-arm-diagnostic-musl-$GITHUB_RUN_ATTEMPT" \
