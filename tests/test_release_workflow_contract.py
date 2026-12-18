@@ -884,7 +884,11 @@ GNU_PACKAGE_ONLY_TARGETS = {
     "ppc64le-package": "powerpc64le-unknown-linux-gnu",
     "riscv64-package": "riscv64gc-unknown-linux-gnu",
 }
-GNU_DIAGNOSTIC_TARGETS = {**GNU_PACKAGE_ONLY_TARGETS, "armv7-runtime": GNU_PACKAGE_ONLY_TARGETS["armv7-package"]}
+GNU_DIAGNOSTIC_TARGETS = {
+    **GNU_PACKAGE_ONLY_TARGETS,
+    "armv7-runtime": GNU_PACKAGE_ONLY_TARGETS["armv7-package"],
+    "riscv64-runtime": GNU_PACKAGE_ONLY_TARGETS["riscv64-package"],
+}
 
 
 def test_gnu_readiness_dispatch_keeps_media_and_package_independent():
@@ -923,7 +927,7 @@ def test_gnu_package_diagnostic_reuses_the_existing_producer_without_enabling_re
     admission, call = (jobs[name] for name in ("gnu-package-admission", "gnu-package"))
     assert admission["permissions"] == {"contents": "read"}
     assert admission["if"].startswith(
-        "(endsWith(inputs.gnu_port_preflight, '-package') || inputs.gnu_port_preflight == 'armv7-runtime') &&"
+        "(endsWith(inputs.gnu_port_preflight, '-package') || endsWith(inputs.gnu_port_preflight, '-runtime')) &&"
     )
     assert "github.repository == 'emulebb/emulebb-build'" in admission["if"]
     assert "github.ref_type == 'branch'" in admission["if"]
@@ -940,14 +944,14 @@ def test_gnu_package_diagnostic_reuses_the_existing_producer_without_enabling_re
         "exclusive": True,
     }
     for name, other in jobs.items():
-        if name not in {"gnu-package-admission", "gnu-package", "armv7-runtime", "verify-armv7-runtime"}:
+        if name not in {"gnu-package-admission", "gnu-package", "gnu-runtime", "verify-gnu-runtime"}:
             assert re.search(
                 r"inputs\.gnu_port_preflight\s*==\s*'(none|ibm-z|loongarch64|riscv64|armv7)'"
                 r"|!endsWith\(inputs\.gnu_port_preflight, '-package'\)", other["if"],
             ), name
     for name in ("freebsd-upgrade-baseline", "freebsd-arm64-diagnostic"):
         assert "!endsWith(inputs.gnu_port_preflight, '-package')" in jobs[name]["if"]
-        assert "inputs.gnu_port_preflight != 'armv7-runtime'" in jobs[name]["if"]
+        assert "!endsWith(inputs.gnu_port_preflight, '-runtime')" in jobs[name]["if"]
     producer = yaml.safe_load((root / "rust-gnu-port-diagnostic-package.yml").read_bytes())
     step = next(item for item in producer["jobs"]["package"]["steps"] if item.get("id") == "target")
     assert "github.repository == 'emulebb/emulebb-build'" in step["env"]["DIAGNOSTIC"]
@@ -956,7 +960,7 @@ def test_gnu_package_diagnostic_reuses_the_existing_producer_without_enabling_re
     assert 'if [[ "$mode" != diagnostic ||' in guard
     assert '"$GITHUB_WORKFLOW_REF" != "emulebb/emulebb-build/.github/workflows/rust-distribution-candidates.yml@$GITHUB_REF"' in guard
     assert 'local selector="${cpu}-package"' in guard
-    assert '[[ "$cpu" == armv7 && "$GNU_PACKAGE_SELECTION" == armv7-runtime ]]' in guard
+    assert '[[ ( "$cpu" == armv7 || "$cpu" == riscv64 ) && "$GNU_PACKAGE_SELECTION" == "${cpu}-runtime" ]]' in guard
     assert '"$GNU_PACKAGE_SELECTION" != "$selector"' in guard
     assert '"$GNU_PACKAGE_REQUEST" != "$RELEASE_VERSION@$SOURCE_SHA"' in guard
     assert "exit 1" in guard
@@ -979,6 +983,10 @@ def test_gnu_package_diagnostic_reuses_the_existing_producer_without_enabling_re
     ({"freebsd_arm64_prepare_only": "true"}, "a" * 40, "0.1.1-nightly.20261218.gaaaaaaaa", "defaults"),
     ({"gnu_port_preflight": "armv7-runtime", "freebsd_arm64_prepare_only": "true"},
      "a" * 40, "0.1.1-nightly.20261218.gaaaaaaaa", "defaults"),
+    ({"gnu_port_preflight": "riscv64-runtime", "nas_only": "true"},
+     "a" * 40, "0.1.1-nightly.20261218.gaaaaaaaa", "defaults"),
+    ({"gnu_port_preflight": "ppc64le-runtime"},
+     "a" * 40, "0.1.1-nightly.20261218.gaaaaaaaa", "supported GNU package"),
     ({"nas_only": True}, "a" * 40, "0.1.1-nightly.20261218.gaaaaaaaa", "defaults"),
     ({}, "short", "0.1.1-nightly.20261218.gaaaaaaaa", "full lowercase"),
     ({}, "a" * 40, "0.1.1-nightly.20261218.gbbbbbbbb", "exact Rust source"),
@@ -1003,44 +1011,57 @@ def test_gnu_exclusive_dispatch_rejects_wrong_target_mixed_and_mismatched_inputs
         assert not output.exists()
     else:
         assert result.returncode == 0, result.stderr
-        target = GNU_DIAGNOSTIC_TARGETS[inputs["gnu_port_preflight"]]
-        assert output.read_text(encoding="utf-8") == f"source_sha={source}\nrelease_version={version}\ntarget={target}\n"
+        selector = inputs["gnu_port_preflight"]
+        target = GNU_DIAGNOSTIC_TARGETS[selector]
+        runtime_port = selector.removesuffix("-runtime") if selector.endswith("-runtime") else ""
+        assert output.read_text(encoding="utf-8") == (
+            f"source_sha={source}\nrelease_version={version}\ntarget={target}\nruntime_port={runtime_port}\n"
+        )
 
 
-def test_armv7_runtime_is_opt_in_and_independently_reads_back_same_attempt_artifacts():
+def test_gnu_runtime_is_opt_in_and_independently_reads_back_same_attempt_artifacts():
     workflow = Path(__file__).resolve().parents[1] / ".github/workflows/rust-distribution-candidates.yml"
     jobs = yaml.safe_load(workflow.read_bytes())["jobs"]
-    runtime, readback = jobs["armv7-runtime"], jobs["verify-armv7-runtime"]
+    runtime, readback = jobs["gnu-runtime"], jobs["verify-gnu-runtime"]
     assert runtime["needs"] == ["gnu-package-admission", "gnu-package"]
-    assert readback["needs"] == ["gnu-package-admission", "gnu-package", "armv7-runtime"]
+    assert readback["needs"] == ["gnu-package-admission", "gnu-package", "gnu-runtime"]
     for job in (runtime, readback):
-        assert job["if"] == "inputs.gnu_port_preflight == 'armv7-runtime'"
+        assert job["if"] == "inputs.gnu_port_preflight == 'armv7-runtime' || inputs.gnu_port_preflight == 'riscv64-runtime'"
+        assert job["env"]["GNU_RUNTIME_PORT"] == "${{ needs.gnu-package-admission.outputs.runtime_port }}"
         assert job["permissions"] == {"actions": "read", "contents": "read"}
         for checkout in (step for step in job["steps"] if step.get("uses", "").startswith("actions/checkout@")):
             assert checkout["with"]["persist-credentials"] is False
-    assert re.fullmatch(r"[0-9a-f]{40}", runtime["env"]["HARNESS_SHA"])
-    assert readback["env"]["HARNESS_SHA"] == "${{ needs.armv7-runtime.outputs.harness_sha }}"
-    assert readback["env"]["BASE_SHA"] == "${{ needs.armv7-runtime.outputs.base_sha }}"
-    assert readback["env"]["GUEST_DIGEST"] == "${{ needs.armv7-runtime.outputs.artifact_digest }}"
+    assert runtime["env"]["ARMV7_HARNESS_SHA"] == "33392060d59f8d93d7507b8e4203ace3e0776458"
+    assert re.fullmatch(r"[0-9a-f]{40}", runtime["env"]["RISCV64_HARNESS_SHA"])
+    assert readback["env"]["HARNESS_SHA"] == "${{ needs.gnu-runtime.outputs.harness_sha }}"
+    assert readback["env"]["BASE_SHA"] == "${{ needs.gnu-runtime.outputs.base_sha }}"
+    assert readback["env"]["GUEST_DIGEST"] == "${{ needs.gnu-runtime.outputs.artifact_digest }}"
     steps = {step["name"]: step for step in runtime["steps"] if "name" in step}
     authority = steps["Admit the exact diagnostic and immutable replay authorities"]["run"]
     assert 'test "$GITHUB_SHA" = "$GITHUB_WORKFLOW_SHA"' in authority
-    assert 'test "$ARTIFACT_NAME" = "armv7-diagnostic-package-$GITHUB_RUN_ATTEMPT"' in authority
+    assert 'test "$ARTIFACT_NAME" = "$GNU_RUNTIME_PORT-diagnostic-package-$GITHUB_RUN_ATTEMPT"' in authority
     artifact_name = "Verify the exact Actions archive and package against this run"
     assert list(steps).index(artifact_name) < list(steps).index("Prepare QEMU and filesystem tools from signed Ubuntu repositories")
     artifact = steps[artifact_name]["run"]
     for fragment in (".workflow_run.head_sha == $builder", "$ARTIFACT_DIGEST",
                      "sha256sum --check --strict", ".cargoLockSha256 == $cargo", 'publicationEligible:false'):
         assert fragment in artifact
-    replay = steps["Seal the ARMv7 replay media and verify the full packaged lifecycle"]["run"]
+    staging = steps["Assemble the signed GNU replay inputs"]["run"]
+    assert "riscv64_media --retain-boot-firmware" in staging
+    assert "riscv64_media --stage-storage-kernel" in staging
+    assert "riscv64_media --stage-runtime-packages" in staging
+    replay = steps["Seal the GNU replay media and verify the full packaged lifecycle"]["run"]
     assert "armv7_package_media --mode full-smoke" in replay
-    assert "portable_guest_replay armv7" in replay
+    assert "riscv64_package_media" in replay
+    assert '--hosted-storage-evidence-dir "$root/evidence/storage-proof"' in replay
+    assert 'portable_guest_replay "$port"' in replay
+    assert '--local-riscv64-diagnostic-receipt' not in replay
     assert 'chmod a-w "$base"' in replay
     assert '--work-dir "$root/overlay" --output-dir "$root/evidence/runtime"' in replay
     verify = next(step["run"] for step in readback["steps"] if step.get("shell") == "python")
-    assert 'package_name = f"armv7-diagnostic-package-{attempt}"' in verify
-    assert 'download("GUEST", f"armv7-diagnostic-guest-{attempt}")' in verify
-    assert 'verify_hosted_armv7_package(' in verify
+    assert 'package_name = f"{port}-diagnostic-package-{attempt}"' in verify
+    assert 'download("GUEST", f"{port}-diagnostic-guest-{attempt}")' in verify
+    assert 'verify_hosted_gnu_package(' in verify
     assert 'cargo_lock_sha256=hashlib.sha256(cargo).hexdigest()' in verify
     assert 'openapi_sha256=config["openapi_sha256"]' in verify
 

@@ -122,8 +122,8 @@ jobs:
             cpu="$1"
             lane="$cpu"
             local selector="${cpu}-package"
-            if [[ "$cpu" == armv7 && "$GNU_PACKAGE_SELECTION" == armv7-runtime ]]; then
-              selector=armv7-runtime
+            if [[ ( "$cpu" == armv7 || "$cpu" == riscv64 ) && "$GNU_PACKAGE_SELECTION" == "${cpu}-runtime" ]]; then
+              selector="${cpu}-runtime"
             fi
             if [[ "$mode" != diagnostic ||
                   "$GITHUB_WORKFLOW_REF" != "emulebb/emulebb-build/.github/workflows/rust-distribution-candidates.yml@$GITHUB_REF" ||

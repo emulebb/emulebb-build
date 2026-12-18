@@ -56,6 +56,30 @@ def test_package_index_binds_the_keyring_and_opensbi(tmp_path, fault):
         media._verify_packages(index)
 
 
+@pytest.mark.parametrize("retain", [False, True])
+def test_prepare_media_retains_only_verified_firmware_when_requested(monkeypatch, tmp_path, retain):
+    firmware = b"fixture verified firmware"
+    digest = hashlib.sha256(firmware).hexdigest()
+    monkeypatch.setattr(media, "_FIRMWARE_SHA256", digest)
+    monkeypatch.setattr(media, "_probe_qemu", lambda *args: {"machine": "virt"})
+    release = "SHA256:\n" + "".join(f" {sha} {size} {path}\n" for path, sha, size in (media._INDEX, media._CHECKSUMS))
+    monkeypatch.setattr(media, "_read_signed_release", lambda _: release)
+    monkeypatch.setattr(media, "_stage_installer_media", lambda *_args: None)
+    monkeypatch.setattr(media, "_verify_packages", lambda path: path.stat())
+    monkeypatch.setattr(media, "_fetch", lambda _pin, path, **_opts: path.write_bytes(b"fixture"))
+    monkeypatch.setattr(media, "_deb_member", lambda *_args, **_opts: firmware)
+    output = tmp_path / "boot"
+    media.prepare_media(output, retain_firmware=retain)
+    receipt = json.loads((output / "riscv64-media-preflight.json").read_bytes())
+    assert receipt["firmwareSha256"] == digest and receipt["runtimeExecuted"] is False
+    if retain:
+        assert (output / "fw_dynamic.bin").read_bytes() == firmware
+        with pytest.raises(FileExistsError):
+            media.prepare_media(output, retain_firmware=True)
+    else:
+        assert not (output / "fw_dynamic.bin").exists()
+
+
 @pytest.mark.parametrize("path", ["./cdrom/vmlinux", "./netboot/vmlinux"])
 def test_kernel_must_appear_under_the_signed_installer_path(tmp_path, path):
     checksums = tmp_path / "SHA256SUMS"

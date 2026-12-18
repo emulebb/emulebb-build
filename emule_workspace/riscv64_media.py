@@ -41,9 +41,9 @@ def _verify_packages(index: Path) -> None:
     }, label="RISC-V")
 
 
-def prepare_media(output: Path) -> None:
+def prepare_media(output: Path, *, retain_firmware: bool = False) -> None:
     output = output.resolve()
-    output.mkdir(parents=True, exist_ok=True)
+    output.mkdir(parents=True, exist_ok=not retain_firmware)
     qemu = _probe_qemu("qemu-system-riscv64", "qemu-system-misc")
     with TemporaryDirectory(prefix=".signed-riscv64-", dir=output) as temporary:
         stage = Path(temporary)
@@ -59,6 +59,8 @@ def prepare_media(output: Path) -> None:
                                          limit=1048576))
         if sha256(firmware) != _FIRMWARE_SHA256:
             raise RuntimeError("RISC-V OpenSBI firmware differs from the independently verified bytes")
+        if retain_firmware:
+            firmware.rename(output / firmware.name)
         _write_receipt(output, "riscv64", {
             "packageIndexSha256": _INDEX[1], "installerChecksumsSha256": _CHECKSUMS[1],
             "kernelSha256": _KERNEL[1], "kernelBytes": _KERNEL[2],
@@ -151,13 +153,15 @@ def main() -> None:
                        help="Stage the signed RISC-V kernel DEB and matching installer boot image")
     modes.add_argument("--stage-runtime-packages", action="store_true",
                        help="Stage the signed RISC-V runtime packages for isolated native package smoke")
+    modes.add_argument("--retain-boot-firmware", action="store_true",
+                       help="Verify the signed RISC-V boot inputs and retain the exact OpenSBI firmware")
     args = parser.parse_args()
     if args.stage_storage_kernel:
         stage_storage_kernel(args.output)
     elif args.stage_runtime_packages:
         stage_runtime_packages(args.output)
     else:
-        prepare_media(args.output)
+        prepare_media(args.output, retain_firmware=args.retain_boot_firmware)
 
 
 if __name__ == "__main__":

@@ -3,9 +3,9 @@ on:
   workflow_dispatch:
     inputs:
       gnu_port_preflight:
-        description: Verify one port's media, build one GNU archive, or replay the exact ARMv7 archive
+        description: Verify one port's media, build one GNU archive, or replay an exact ARMv7 or RISC-V64 archive
         type: choice
-        options: [none, ibm-z, loongarch64, riscv64, armv7, armv7-package, i686-package, ppc64le-package, riscv64-package, armv7-runtime]
+        options: [none, ibm-z, loongarch64, riscv64, armv7, armv7-package, i686-package, ppc64le-package, riscv64-package, armv7-runtime, riscv64-runtime]
         default: none
       release_version:
         description: Exact version, version@full-Rust-SHA for GNU archive or replay, or unused for NetBSD scratch and source-free media checks.
@@ -244,7 +244,7 @@ jobs:
       github.ref_name != github.event.repository.default_branch &&
       inputs.gnu_port_preflight != 'riscv64' && inputs.gnu_port_preflight != 'armv7' &&
       !endsWith(inputs.gnu_port_preflight, '-package') &&
-      inputs.gnu_port_preflight != 'armv7-runtime' && inputs.openbsd_harness_sha == '' &&
+      !endsWith(inputs.gnu_port_preflight, '-runtime') && inputs.openbsd_harness_sha == '' &&
       inputs.freebsd_diagnostic_architecture == 'x64-upgrade-rebuild'
     uses: ./.github/workflows/rust-freebsd-arm64-diagnostic.yml
     with:
@@ -267,7 +267,7 @@ jobs:
     if: ${{ !cancelled() && github.ref_type == 'branch' && github.ref != 'refs/heads/main' &&
       github.ref_name != github.event.repository.default_branch &&
       inputs.gnu_port_preflight != 'riscv64' && inputs.gnu_port_preflight != 'armv7' &&
-      !endsWith(inputs.gnu_port_preflight, '-package') && inputs.gnu_port_preflight != 'armv7-runtime' &&
+      !endsWith(inputs.gnu_port_preflight, '-package') && !endsWith(inputs.gnu_port_preflight, '-runtime') &&
       inputs.openbsd_harness_sha == '' && !startsWith(inputs.freebsd_diagnostic_architecture, 'netbsd-') &&
       !startsWith(inputs.freebsd_diagnostic_architecture, 'bsd-') &&
       inputs.freebsd_diagnostic_architecture != 'dragonfly-x64' &&
@@ -392,7 +392,7 @@ jobs:
   gnu-package-admission:
     name: Verify the exclusive GNU package request
     if: >-
-      (endsWith(inputs.gnu_port_preflight, '-package') || inputs.gnu_port_preflight == 'armv7-runtime') &&
+      (endsWith(inputs.gnu_port_preflight, '-package') || endsWith(inputs.gnu_port_preflight, '-runtime')) &&
       github.repository == 'emulebb/emulebb-build' &&
       github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' &&
       github.ref != 'refs/heads/main' && github.ref_name != github.event.repository.default_branch
@@ -403,6 +403,7 @@ jobs:
       source_sha: ${{ steps.request.outputs.source_sha }}
       release_version: ${{ steps.request.outputs.release_version }}
       target: ${{ steps.request.outputs.target }}
+      runtime_port: ${{ steps.request.outputs.runtime_port }}
     steps:
       - name: Require a source-bound GNU archive version and leave other lanes at defaults
         id: request
@@ -419,6 +420,7 @@ jobs:
               "ppc64le-package": "powerpc64le-unknown-linux-gnu",
               "riscv64-package": "riscv64gc-unknown-linux-gnu",
               "armv7-runtime": "armv7-unknown-linux-gnueabihf",
+              "riscv64-runtime": "riscv64gc-unknown-linux-gnu",
           }
           inputs = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes()).get("inputs")
           selector = inputs.get("gnu_port_preflight") if isinstance(inputs, dict) else None
@@ -442,7 +444,8 @@ jobs:
           if not version.endswith(f".g{source[:8]}"):
               raise SystemExit("The GNU archive version must identify the exact Rust source")
           with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
-              output.write(f"source_sha={source}\nrelease_version={version}\ntarget={targets[selector]}\n")
+              port = selector.removesuffix("-runtime") if selector.endswith("-runtime") else ""
+              output.write(f"source_sha={source}\nrelease_version={version}\ntarget={targets[selector]}\nruntime_port={port}\n")
 
   gnu-package:
     name: Produce the selected GNU archive without guest qualification
@@ -455,10 +458,10 @@ jobs:
       target: ${{ needs.gnu-package-admission.outputs.target }}
       exclusive: true
 
-  armv7-runtime:
-    name: Replay the same-attempt ARMv7 GNU archive in an isolated guest
+  gnu-runtime:
+    name: Replay the same-attempt GNU archive in an isolated guest
     needs: [gnu-package-admission, gnu-package]
-    if: inputs.gnu_port_preflight == 'armv7-runtime'
+    if: inputs.gnu_port_preflight == 'armv7-runtime' || inputs.gnu_port_preflight == 'riscv64-runtime'
     runs-on: ubuntu-24.04
     permissions:
       actions: read
@@ -473,8 +476,11 @@ jobs:
       SOURCE_SHA: ${{ needs.gnu-package-admission.outputs.source_sha }}
       RELEASE_VERSION: ${{ needs.gnu-package-admission.outputs.release_version }}
       BUILDER_SHA: ${{ needs.gnu-package.outputs.builder_sha }}
+      GNU_RUNTIME_PORT: ${{ needs.gnu-package-admission.outputs.runtime_port }}
+      GNU_RUNTIME_TARGET: ${{ needs.gnu-package-admission.outputs.target }}
       # The Harness branch is checked for ancestry, but only this review-pinned revision executes.
-      HARNESS_SHA: 33392060d59f8d93d7507b8e4203ace3e0776458
+      ARMV7_HARNESS_SHA: 33392060d59f8d93d7507b8e4203ace3e0776458
+      RISCV64_HARNESS_SHA: 560a07b397fa6d7d877c31421f62880bc5c2b0f4
       TOOLING_SHA: ${{ needs.gnu-package.outputs.tooling }}
       MINIUPNP_SHA: ${{ needs.gnu-package.outputs.miniupnp }}
       PCP_SHA: ${{ needs.gnu-package.outputs.pcp }}
@@ -500,6 +506,11 @@ jobs:
           test "$GITHUB_WORKFLOW_REF" = "emulebb/emulebb-build/.github/workflows/rust-distribution-candidates.yml@$GITHUB_REF"
           test "$GITHUB_SHA" = "$GITHUB_WORKFLOW_SHA"
           test "$GITHUB_SHA" = "$BUILDER_SHA"
+          case "$GNU_RUNTIME_PORT:$GNU_RUNTIME_TARGET" in
+            armv7:armv7-unknown-linux-gnueabihf) HARNESS_SHA="$ARMV7_HARNESS_SHA" ;;
+            riscv64:riscv64gc-unknown-linux-gnu) HARNESS_SHA="$RISCV64_HARNESS_SHA" ;;
+            *) exit 1 ;;
+          esac
           for sha in "$SOURCE_SHA" "$BUILDER_SHA" "$HARNESS_SHA" "$TOOLING_SHA" "$MINIUPNP_SHA" "$PCP_SHA"; do
             [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
           done
@@ -507,8 +518,8 @@ jobs:
             [[ "$sha" =~ ^[0-9a-f]{64}$ ]]
           done
           [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]
-          test "$ARTIFACT_NAME" = "armv7-diagnostic-package-$GITHUB_RUN_ATTEMPT"
-          printf 'EMULEBB_WORKSPACE_OUTPUT_ROOT=%s\n' "$RUNNER_TEMP/armv7-replay" >> "$GITHUB_ENV"
+          test "$ARTIFACT_NAME" = "$GNU_RUNTIME_PORT-diagnostic-package-$GITHUB_RUN_ATTEMPT"
+          printf 'EMULEBB_WORKSPACE_OUTPUT_ROOT=%s\nHARNESS_SHA=%s\n' "$RUNNER_TEMP/gnu-replay" "$HARNESS_SHA" >> "$GITHUB_ENV"
           printf 'harness_sha=%s\n' "$HARNESS_SHA" >> "$GITHUB_OUTPUT"
       - name: Checkout the workflow-bound Builder
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -527,7 +538,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: emulebb/emulebb-build-tests
-          ref: ${{ env.HARNESS_SHA }}
+          ref: ${{ steps.authority.outputs.harness_sha }}
           path: harness
           fetch-depth: 0
           persist-credentials: false
@@ -574,7 +585,8 @@ jobs:
           ' "$root/evidence/package-artifact.json" > /dev/null
           gh api "$endpoint/zip" > "$root/package.zip"
           printf '%s  %s\n' "$ARTIFACT_DIGEST" "$root/package.zip" | sha256sum --check --strict
-          asset="emulebb-rust-v$RELEASE_VERSION-linux-armv7-gnu.tar.zst"
+          platform="linux-$GNU_RUNTIME_PORT-gnu"
+          asset="emulebb-rust-v$RELEASE_VERSION-$platform.tar.zst"
           manifest="$asset.manifest.json"
           sbom="${asset%.tar.zst}.sbom.spdx.json"
           printf '%s\n' SHA256SUMS "$asset" "$manifest" "$sbom" | sort > "$root/expected-members"
@@ -590,11 +602,11 @@ jobs:
             --arg builder "$BUILDER_SHA" --arg source "$SOURCE_SHA" --arg tooling "$TOOLING_SHA" \
             --arg miniupnp "$MINIUPNP_SHA" --arg pcp "$PCP_SHA" --arg version "$RELEASE_VERSION" \
             --arg asset "$asset" --arg package_sha "$PACKAGE_SHA" --arg sbom "$sbom" --arg sbom_sha "$sbom_sha" \
-            --arg cargo "$cargo_lock_sha" '
+            --arg cargo "$cargo_lock_sha" --arg target "$GNU_RUNTIME_TARGET" --arg platform "$platform" '
             .schema == "emulebb.rust.package/2" and .package == "emulebb-rust" and .origin == "github-actions"
             and .workflow == {repository:$repo,runId:$run,runAttempt:$attempt,workflowSha:$builder}
             and .version == $version and .channel == "nightly" and .sourceDirty == false
-            and .target == "armv7-unknown-linux-gnueabihf" and .platform == "linux-armv7-gnu" and .libc == "gnu"
+            and .target == $target and .platform == $platform and .libc == "gnu"
             and .cargoLockSha256 == $cargo and .asset == $asset and .sha256 == $package_sha
             and .sbom == $sbom and .sbomSha256 == $sbom_sha
             and (.source | map_values(.commit)) == {emulebbRust:$source,emulebbBuild:$builder,emulebbTooling:$tooling,
@@ -603,11 +615,17 @@ jobs:
           jq -en --arg repo "$GITHUB_REPOSITORY" --arg run "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" \
             --arg builder "$BUILDER_SHA" --arg source "$SOURCE_SHA" --arg version "$RELEASE_VERSION" \
             --arg package_sha "$PACKAGE_SHA" --arg manifest_sha "$MANIFEST_SHA" --arg sbom_sha "$sbom_sha" \
-            --argjson id "$ARTIFACT_ID" --arg digest "$ARTIFACT_DIGEST" '
-            {schema:"emulebb.armv7-gnu-package-authority/1",origin:"github-actions",publicationEligible:false,
-             workflow:{repository:$repo,runId:$run,runAttempt:$attempt,workflowSha:$builder},
-             sourceSha:$source,version:$version,channel:"nightly",packageSha256:$package_sha,
-             manifestSha256:$manifest_sha,sbomSha256:$sbom_sha,artifactId:$id,artifactSha256:$digest}
+            --argjson id "$ARTIFACT_ID" --arg digest "$ARTIFACT_DIGEST" \
+            --arg port "$GNU_RUNTIME_PORT" --arg target "$GNU_RUNTIME_TARGET" '
+            {publicationEligible:false,workflow:{repository:$repo,runId:$run,runAttempt:$attempt,workflowSha:$builder},
+             manifestSha256:$manifest_sha,sbomSha256:$sbom_sha,artifactId:$id}
+            + (if $port == "armv7" then
+                {schema:"emulebb.armv7-gnu-package-authority/1",origin:"github-actions",
+                 sourceSha:$source,version:$version,channel:"nightly",packageSha256:$package_sha,artifactSha256:$digest}
+              else
+                {scope:"archive and hosted producer provenance",target:$target,status:"passed",
+                 archiveSha256:$package_sha,rustSha:$source,artifactDigest:("sha256:" + $digest),sameRunGuestExecuted:false}
+              end)
           ' > "$root/evidence/package-authority.json"
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -616,22 +634,39 @@ jobs:
         run: |
           set -euo pipefail
           test -s /etc/apt/sources.list.d/ubuntu.sources
+          case "$GNU_RUNTIME_PORT" in
+            armv7) package=qemu-system-arm ;;
+            riscv64) package=qemu-system-misc ;;
+            *) exit 1 ;;
+          esac
           sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources \
             -o Dir::Etc::sourceparts=- -o APT::Update::Error-Mode=any update
           sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources \
-            -o Dir::Etc::sourceparts=- install -y --no-install-recommends qemu-system-arm qemu-utils e2fsprogs gpgv
-      - name: Assemble the signed ARMv7 replay inputs
+            -o Dir::Etc::sourceparts=- install -y --no-install-recommends "$package" qemu-utils e2fsprogs gpgv
+      - name: Assemble the signed GNU replay inputs
         working-directory: builder
         run: |
           set -euo pipefail
           root="$EMULEBB_WORKSPACE_OUTPUT_ROOT"
-          python -B -m emule_workspace.armv7_media --output "$root/boot"
-          python -B -m emule_workspace.armv7_media --stage-rootfs-packages --output "$root/userspace"
-          python -B -m emule_workspace.armv7_media --stage-storage-kernel --output "$root/storage"
-          python -B -m emule_workspace.armv7_media --stage-smoke-dependencies --output "$root/dependencies"
-          cp -- "$root/boot/armv7-media-preflight.json" "$root/userspace/armv7-rootfs-packages.json" \
-            "$root/storage/armv7-storage-kernel.json" "$root/dependencies/armv7-smoke-dependencies.json" "$root/evidence/"
-      - name: Seal the ARMv7 replay media and verify the full packaged lifecycle
+          case "$GNU_RUNTIME_PORT" in
+            armv7)
+              python -B -m emule_workspace.armv7_media --output "$root/boot"
+              python -B -m emule_workspace.armv7_media --stage-rootfs-packages --output "$root/userspace"
+              python -B -m emule_workspace.armv7_media --stage-storage-kernel --output "$root/storage"
+              python -B -m emule_workspace.armv7_media --stage-smoke-dependencies --output "$root/dependencies"
+              cp -- "$root/userspace/armv7-rootfs-packages.json" "$root/dependencies/armv7-smoke-dependencies.json" "$root/evidence/"
+              ;;
+            riscv64)
+              python -B -m emule_workspace.riscv64_media --retain-boot-firmware --output "$root/boot"
+              python -B -m emule_workspace.riscv64_media --stage-storage-kernel --output "$root/storage"
+              python -B -m emule_workspace.riscv64_media --stage-runtime-packages --output "$root/userspace"
+              cp -- "$root/userspace/riscv64-runtime-packages.json" "$root/evidence/"
+              ;;
+            *) exit 1 ;;
+          esac
+          cp -- "$root/boot/$GNU_RUNTIME_PORT-media-preflight.json" \
+            "$root/storage/$GNU_RUNTIME_PORT-storage-kernel.json" "$root/evidence/"
+      - name: Seal the GNU replay media and verify the full packaged lifecycle
         id: replay
         working-directory: harness
         run: |
@@ -649,64 +684,87 @@ jobs:
           capsule harness-git "$PWD" "$HARNESS_SHA"
           locks="$GITHUB_WORKSPACE/builder/emule_workspace/release_assets/linux-ports"
           contract="$GITHUB_WORKSPACE/tooling/$OPENAPI_PATH"
-          package="$root/package/emulebb-rust-v$RELEASE_VERSION-linux-armv7-gnu.tar.zst"
+          port="$GNU_RUNTIME_PORT"
+          package="$root/package/emulebb-rust-v$RELEASE_VERSION-linux-$port-gnu.tar.zst"
           base="$root/base.qcow2"
-          kernel="$root/storage/vmlinuz"
+          if [[ "$port" == armv7 ]]; then
+            kernel="$root/storage/vmlinuz"
+            qemu="$(command -v qemu-system-arm)"
+          else
+            kernel="$root/storage/vmlinux"
+            qemu="$(command -v qemu-system-riscv64)"
+          fi
           authority="$root/evidence/package-authority.json"
-          signed_boot="$root/boot/armv7-media-preflight.json"
-          staged="$root/userspace/armv7-rootfs-packages.json"
-          storage="$root/storage/armv7-storage-kernel.json"
-          dependencies="$root/dependencies/armv7-smoke-dependencies.json"
+          signed_boot="$root/boot/$port-media-preflight.json"
+          storage="$root/storage/$port-storage-kernel.json"
           media="$root/evidence/media.json"
-          qemu="$(command -v qemu-system-arm)"
           image="$(command -v qemu-img)"
           mkfs="$(command -v mke2fs)"
           truncate -s 8G "$root/base.raw"
-          "$mkfs" -q -t ext4 -F -L emulebb-armv7 "$root/base.raw"
+          "$mkfs" -q -t ext4 -F -L "emulebb-$port" "$root/base.raw"
           "$image" convert -f raw -O qcow2 "$root/base.raw" "$base"
           "$image" check --output=json "$base" > "$root/base-cold-check.json"
           jq -e '."check-errors" == 0' "$root/base-cold-check.json" > /dev/null
           chmod a-w "$base"
           base_sha="$(digest "$base")"
-          jq -n --arg base "$base_sha" --arg mkfs "$(digest "$mkfs")" --arg qemu_img "$(digest "$image")" '
-            {schema:"emulebb.armv7-diagnostic-base/1",filesystem:"ext4",label:"emulebb-armv7",
+          jq -n --arg port "$port" --arg base "$base_sha" --arg mkfs "$(digest "$mkfs")" \
+            --arg qemu_img "$(digest "$image")" --arg qemu "$(digest "$qemu")" '
+            {schema:("emulebb." + $port + "-diagnostic-base/1"),filesystem:"ext4",label:("emulebb-" + $port),
              virtualBytes:8589934592,baseSha256:$base,mke2fsSha256:$mkfs,qemuImgSha256:$qemu_img,
-             coldCheckErrors:0,pristine:true,publicationEligible:false}
+             qemuSha256:$qemu,coldCheckErrors:0,pristine:true,publicationEligible:false}
           ' > "$root/evidence/base-profile.json"
-          python -B -m emule_test_harness.armv7_package_media --mode full-smoke \
-            --staged-packages "$staged" "$(digest "$staged")" \
-            --lock "$locks/armv7-rootfs-package-lock.json" "$(digest "$locks/armv7-rootfs-package-lock.json")" \
-            --signed-boot "$signed_boot" "$(digest "$signed_boot")" --kernel "$kernel" "$(digest "$kernel")" \
-            --storage-kernel "$storage" "$(digest "$storage")" \
-            --smoke-dependencies "$dependencies" "$(digest "$dependencies")" \
-            --smoke-dependency-lock "$locks/armv7-smoke-dependency-lock.json" "$(digest "$locks/armv7-smoke-dependency-lock.json")" \
-            --package "$package" "$PACKAGE_SHA" --manifest-sha256 "$MANIFEST_SHA" \
-            --source-sha "$SOURCE_SHA" --harness-sha "$HARNESS_SHA" \
-            --rust-git "$root/rust-git.tar.gz" "$(digest "$root/rust-git.tar.gz")" \
-            --harness-git "$root/harness-git.tar.gz" "$(digest "$root/harness-git.tar.gz")" \
-            --contract "$contract" "$OPENAPI_SHA" --authority "$authority" "$(digest "$authority")" \
+          common=(
+            --kernel "$kernel" "$(digest "$kernel")"
+            --package "$package" "$PACKAGE_SHA" --manifest-sha256 "$MANIFEST_SHA"
+            --source-sha "$SOURCE_SHA" --harness-sha "$HARNESS_SHA"
+            --rust-git "$root/rust-git.tar.gz" "$(digest "$root/rust-git.tar.gz")"
+            --harness-git "$root/harness-git.tar.gz" "$(digest "$root/harness-git.tar.gz")"
+            --contract "$contract" "$OPENAPI_SHA" --authority "$authority" "$(digest "$authority")"
             --hosted-scratch --output "$root/runtime.cpio" --receipt "$media"
-          python -B -m emule_test_harness.portable_guest_replay armv7 \
+          )
+          firmware=()
+          if [[ "$port" == armv7 ]]; then
+            staged="$root/userspace/armv7-rootfs-packages.json"
+            dependencies="$root/dependencies/armv7-smoke-dependencies.json"
+            lock="$locks/armv7-rootfs-package-lock.json"
+            smoke_lock="$locks/armv7-smoke-dependency-lock.json"
+            python -B -m emule_test_harness.armv7_package_media --mode full-smoke \
+              --staged-packages "$staged" "$(digest "$staged")" --lock "$lock" "$(digest "$lock")" \
+              --signed-boot "$signed_boot" "$(digest "$signed_boot")" --storage-kernel "$storage" "$(digest "$storage")" \
+              --smoke-dependencies "$dependencies" "$(digest "$dependencies")" \
+              --smoke-dependency-lock "$smoke_lock" "$(digest "$smoke_lock")" "${common[@]}"
+          else
+            staged="$root/userspace/riscv64-runtime-packages.json"
+            lock="$locks/riscv64-runtime-package-lock.json"
+            firmware=(--firmware "$root/boot/fw_dynamic.bin" "$(digest "$root/boot/fw_dynamic.bin")")
+            python -B -m emule_test_harness.riscv64_package_media \
+              --boot "$signed_boot" "$(digest "$signed_boot")" --storage "$storage" "$(digest "$storage")" \
+              --base "$base" "$base_sha" --staged-packages "$staged" "$(digest "$staged")" \
+              --lock "$lock" "$(digest "$lock")" "${firmware[@]}" \
+              --hosted-storage-evidence-dir "$root/evidence/storage-proof" \
+              --qemu "$qemu" "$(digest "$qemu")" --qemu-img "$image" "$(digest "$image")" "${common[@]}"
+          fi
+          python -B -m emule_test_harness.portable_guest_replay "$port" \
             --qemu "$qemu" "$(digest "$qemu")" --qemu-img "$image" "$(digest "$image")" \
             --base "$base" "$base_sha" --kernel "$kernel" "$(digest "$kernel")" \
-            --initrd "$root/runtime.cpio" "$(jq -er .initramfsSha256 "$media")" \
+            --initrd "$root/runtime.cpio" "$(jq -er .initramfsSha256 "$media")" "${firmware[@]}" \
             --source "$SOURCE_SHA" --harness "$HARNESS_SHA" --package "$PACKAGE_SHA" --manifest "$MANIFEST_SHA" \
             --work-dir "$root/overlay" --output-dir "$root/evidence/runtime"
           printf 'base_sha=%s\n' "$base_sha" >> "$GITHUB_OUTPUT"
-      - name: Retain the nonpublishing ARMv7 diagnostic evidence
+      - name: Retain the nonpublishing GNU diagnostic evidence
         id: evidence
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: armv7-diagnostic-guest-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/armv7-replay/evidence/
+          name: ${{ env.GNU_RUNTIME_PORT }}-diagnostic-guest-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/gnu-replay/evidence/
           retention-days: 7
           if-no-files-found: warn
 
-  verify-armv7-runtime:
-    name: Read back the ARMv7 package and guest evidence independently
-    needs: [gnu-package-admission, gnu-package, armv7-runtime]
-    if: inputs.gnu_port_preflight == 'armv7-runtime'
+  verify-gnu-runtime:
+    name: Read back the GNU package and guest evidence independently
+    needs: [gnu-package-admission, gnu-package, gnu-runtime]
+    if: inputs.gnu_port_preflight == 'armv7-runtime' || inputs.gnu_port_preflight == 'riscv64-runtime'
     runs-on: ubuntu-24.04
     permissions:
       actions: read
@@ -715,7 +773,8 @@ jobs:
       SOURCE_SHA: ${{ needs.gnu-package-admission.outputs.source_sha }}
       RELEASE_VERSION: ${{ needs.gnu-package-admission.outputs.release_version }}
       BUILDER_SHA: ${{ needs.gnu-package.outputs.builder_sha }}
-      HARNESS_SHA: ${{ needs.armv7-runtime.outputs.harness_sha }}
+      GNU_RUNTIME_PORT: ${{ needs.gnu-package-admission.outputs.runtime_port }}
+      HARNESS_SHA: ${{ needs.gnu-runtime.outputs.harness_sha }}
       TOOLING_SHA: ${{ needs.gnu-package.outputs.tooling }}
       MINIUPNP_SHA: ${{ needs.gnu-package.outputs.miniupnp }}
       PCP_SHA: ${{ needs.gnu-package.outputs.pcp }}
@@ -723,9 +782,9 @@ jobs:
       PACKAGE_ID: ${{ needs.gnu-package.outputs.artifact_id }}
       PACKAGE_DIGEST: ${{ needs.gnu-package.outputs.artifact_digest }}
       PACKAGE_NAME: ${{ needs.gnu-package.outputs.artifact_name }}
-      GUEST_ID: ${{ needs.armv7-runtime.outputs.artifact_id }}
-      GUEST_DIGEST: ${{ needs.armv7-runtime.outputs.artifact_digest }}
-      BASE_SHA: ${{ needs.armv7-runtime.outputs.base_sha }}
+      GUEST_ID: ${{ needs.gnu-runtime.outputs.artifact_id }}
+      GUEST_DIGEST: ${{ needs.gnu-runtime.outputs.artifact_digest }}
+      BASE_SHA: ${{ needs.gnu-runtime.outputs.base_sha }}
     steps:
       - name: Checkout the workflow-bound Builder verifier
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -776,10 +835,10 @@ jobs:
           for repo, sha in ((Path.cwd(), env["BUILDER_SHA"]), (harness, env["HARNESS_SHA"]), (rust, env["SOURCE_SHA"])):
               if (subprocess.check_output(["git", "-C", repo, "rev-parse", "HEAD"], text=True).strip() != sha
                       or subprocess.check_output(["git", "-C", repo, "status", "--porcelain"])):
-                  raise SystemExit("The ARMv7 readback requires clean, immutable verifier checkouts")
+                  raise SystemExit("GNU runtime readback requires clean, immutable verifier checkouts")
           sys.path.insert(0, str(Path.cwd()))
           sys.path.insert(0, str(harness))
-          from emule_workspace.armv7_guest_evidence import verify_hosted_armv7_package
+          from emule_workspace.armv7_guest_evidence import verify_hosted_gnu_package
           from emule_workspace.release_candidate import CandidateContext, package_sbom
           from emule_test_harness.portable_guest_receipt import read_serial_evidence
 
@@ -792,7 +851,7 @@ jobs:
               "emulebbTooling": "TOOLING_SHA", "emulebbMiniupnp": "MINIUPNP_SHA", "emulebbLibpcpnatpmp": "PCP_SHA",
           }.items()}
           if workflow["repository"] != "emulebb/emulebb-build" or workflow["workflowSha"] != source["emulebbBuild"]:
-              raise SystemExit("The ARMv7 readback requires the exact Builder diagnostic workflow")
+              raise SystemExit("GNU runtime readback requires the exact Builder diagnostic workflow")
           context = CandidateContext(env["RELEASE_VERSION"], "nightly", source, workflow).checked()
           cargo = subprocess.check_output(["git", "-C", rust, "show", f"{source['emulebbRust']}:Cargo.lock"])
           config = json.loads(subprocess.check_output(
@@ -802,8 +861,11 @@ jobs:
               "emulebb-tooling": "emulebbTooling", "emulebb-miniupnp": "emulebbMiniupnp",
               "emulebb-libpcpnatpmp": "emulebbLibpcpnatpmp",
           }.items())):
-              raise SystemExit("The ARMv7 readback source contract or native material differs from its producer inputs")
-          root = Path(env["RUNNER_TEMP"]) / "armv7-readback"
+              raise SystemExit("GNU runtime readback source contract or native material differs from its producer inputs")
+          port = env["GNU_RUNTIME_PORT"]
+          if port not in {"armv7", "riscv64"}:
+              raise SystemExit("Select a reviewed GNU runtime readback profile")
+          root = Path(env["RUNNER_TEMP"]) / "gnu-readback"
           package = root / "package"
           package.mkdir(parents=True)
 
@@ -827,21 +889,21 @@ jobs:
               return output
 
           attempt = workflow["runAttempt"]
-          package_name = f"armv7-diagnostic-package-{attempt}"
+          package_name = f"{port}-diagnostic-package-{attempt}"
           if package_name != env["PACKAGE_NAME"]:
-              raise SystemExit("The ARMv7 producer selected an unexpected artifact name")
+              raise SystemExit("The GNU producer selected an unexpected artifact name")
           package_zip = download("PACKAGE", package_name)
-          guest_zip = download("GUEST", f"armv7-diagnostic-guest-{attempt}")
-          asset = f"{context.stem}-linux-armv7-gnu.tar.zst"
+          guest_zip = download("GUEST", f"{port}-diagnostic-guest-{attempt}")
+          asset = f"{context.stem}-linux-{port}-gnu.tar.zst"
           members = [asset, asset + ".manifest.json", package_sbom(asset), "SHA256SUMS"]
           with ZipFile(package_zip) as archive:
               if sorted(archive.namelist()) != sorted(members):
-                  raise SystemExit("Unexpected ARMv7 package artifact inventory")
+                  raise SystemExit("Unexpected GNU package artifact inventory")
               for name in members:
                   with archive.open(name) as origin, (package / name).open("xb") as destination:
                       shutil.copyfileobj(origin, destination)
-          receipt = verify_hosted_armv7_package(
-              package, guest_zip, context=context, package_artifact_id=int(env["PACKAGE_ID"]),
+          receipt = verify_hosted_gnu_package(
+              port, package, guest_zip, context=context, package_artifact_id=int(env["PACKAGE_ID"]),
               package_artifact_sha256=env["PACKAGE_DIGEST"], guest_archive_sha256=env["GUEST_DIGEST"],
               base_sha256=env["BASE_SHA"], cargo_lock_sha256=hashlib.sha256(cargo).hexdigest(),
               openapi_sha256=config["openapi_sha256"], read_serial_evidence=read_serial_evidence,
@@ -849,8 +911,8 @@ jobs:
           (root / "verified-guest.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: armv7-diagnostic-verified-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/armv7-readback/verified-guest.json
+          name: ${{ env.GNU_RUNTIME_PORT }}-diagnostic-verified-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/gnu-readback/verified-guest.json
           retention-days: 7
           if-no-files-found: error
 
