@@ -878,12 +878,20 @@ def test_retained_loongarch_intake_is_main_only_and_keeps_media_signature_gates(
     assert 'media_member = "retained-media.json"' in readback["run"] and "verify-loongarch-guest.py" in readback["run"]
 
 
+GNU_PACKAGE_ONLY_TARGETS = {
+    "armv7-package": "armv7-unknown-linux-gnueabihf",
+    "i686-package": "i686-unknown-linux-gnu",
+    "ppc64le-package": "powerpc64le-unknown-linux-gnu",
+    "riscv64-package": "riscv64gc-unknown-linux-gnu",
+}
+
+
 def test_gnu_readiness_dispatch_keeps_media_and_package_independent():
     root = Path(__file__).resolve().parents[1] / ".github/workflows"
     preflight = yaml.safe_load((root / "rust-distribution-candidates.yml").read_text(encoding="utf-8"))
     assert preflight["permissions"] == {"actions": "read", "contents": "read"}
     assert preflight[True]["workflow_dispatch"]["inputs"]["gnu_port_preflight"]["options"] == [
-        "none", "ibm-z", "loongarch64", "riscv64", "armv7", "armv7-package",
+        "none", "ibm-z", "loongarch64", "riscv64", "armv7", *GNU_PACKAGE_ONLY_TARGETS,
     ]
     for job in ("ibm-z-diagnostic", "loongarch-install", "arch-arm-musl", "qualify"):
         assert "inputs.gnu_port_preflight == 'none'" in preflight["jobs"][job]["if"]
@@ -905,53 +913,61 @@ def test_gnu_readiness_dispatch_keeps_media_and_package_independent():
     assert restore["with"]["digest-mismatch"] == "error"
 
 
-def test_armv7_package_diagnostic_reuses_the_existing_producer_without_enabling_release():
+def test_gnu_package_diagnostic_reuses_the_existing_producer_without_enabling_release():
     root = Path(__file__).resolve().parents[1] / ".github/workflows"
     workflow = yaml.safe_load((root / "rust-distribution-candidates.yml").read_bytes())
     assert set(workflow[True]) == {"workflow_dispatch"}
     assert len(workflow[True]["workflow_dispatch"]["inputs"]) == 25
     jobs = workflow["jobs"]
-    admission, call = (jobs[name] for name in ("armv7-package-admission", "armv7-package"))
+    admission, call = (jobs[name] for name in ("gnu-package-admission", "gnu-package"))
     assert admission["permissions"] == {"contents": "read"}
-    assert admission["if"].startswith("inputs.gnu_port_preflight == 'armv7-package' &&")
+    assert admission["if"].startswith("endsWith(inputs.gnu_port_preflight, '-package') &&")
     assert "github.repository == 'emulebb/emulebb-build'" in admission["if"]
     assert "github.ref_type == 'branch'" in admission["if"]
     assert "github.ref != 'refs/heads/main'" in admission["if"]
     assert "github.ref_name != github.event.repository.default_branch" in admission["if"]
-    assert call["needs"] == "armv7-package-admission"
+    assert call["needs"] == "gnu-package-admission"
     assert "if" not in call
     assert call["uses"] == "./.github/workflows/rust-gnu-port-diagnostic-package.yml"
     assert call["with"] == {
-        "source_sha": "${{ needs.armv7-package-admission.outputs.source_sha }}",
-        "release_version": "${{ needs.armv7-package-admission.outputs.release_version }}",
+        "source_sha": "${{ needs.gnu-package-admission.outputs.source_sha }}",
+        "release_version": "${{ needs.gnu-package-admission.outputs.release_version }}",
         "release_channel": "nightly",
-        "target": "armv7-unknown-linux-gnueabihf",
+        "target": "${{ needs.gnu-package-admission.outputs.target }}",
         "exclusive": True,
     }
     for name, other in jobs.items():
-        if name not in {"armv7-package-admission", "armv7-package"}:
+        if name not in {"gnu-package-admission", "gnu-package"}:
             assert re.search(
                 r"inputs\.gnu_port_preflight\s*==\s*'(none|ibm-z|loongarch64|riscv64|armv7)'"
-                r"|inputs\.gnu_port_preflight\s*!=\s*'armv7-package'", other["if"],
+                r"|!endsWith\(inputs\.gnu_port_preflight, '-package'\)", other["if"],
             ), name
+    for name in ("freebsd-upgrade-baseline", "freebsd-arm64-diagnostic"):
+        assert "!endsWith(inputs.gnu_port_preflight, '-package')" in jobs[name]["if"]
     producer = yaml.safe_load((root / "rust-gnu-port-diagnostic-package.yml").read_bytes())
     step = next(item for item in producer["jobs"]["package"]["steps"] if item.get("id") == "target")
     assert "github.repository == 'emulebb/emulebb-build'" in step["env"]["DIAGNOSTIC"]
     assert "inputs.exclusive" in step["env"]["DIAGNOSTIC"]
-    armv7 = step["run"].split("armv7-unknown-linux-gnueabihf)", 1)[1].split(";;", 1)[0]
-    assert 'if [[ "$mode" != diagnostic ||' in armv7
-    assert '"$GITHUB_WORKFLOW_REF" != "emulebb/emulebb-build/.github/workflows/rust-distribution-candidates.yml@$GITHUB_REF"' in armv7
-    assert '"$ARMV7_PACKAGE_SELECTION" != armv7-package' in armv7
-    assert '"$ARMV7_PACKAGE_REQUEST" != "$RELEASE_VERSION@$SOURCE_SHA"' in armv7
-    assert armv7.index("exit 1") < armv7.index("cpu=armv7; lane=armv7")
+    guard = step["run"].split("select_package_only() {", 1)[1].split("\n}", 1)[0]
+    assert 'if [[ "$mode" != diagnostic ||' in guard
+    assert '"$GITHUB_WORKFLOW_REF" != "emulebb/emulebb-build/.github/workflows/rust-distribution-candidates.yml@$GITHUB_REF"' in guard
+    assert '"$GNU_PACKAGE_SELECTION" != "${cpu}-package"' in guard
+    assert '"$GNU_PACKAGE_REQUEST" != "$RELEASE_VERSION@$SOURCE_SHA"' in guard
+    assert "exit 1" in guard
+    for selector, target in GNU_PACKAGE_ONLY_TARGETS.items():
+        assert f"{target}) select_package_only {selector.removesuffix('-package')} ;;" in step["run"]
+    assert "s390x-unknown-linux-gnu) cpu=s390x; lane=ibm-z ;;" in step["run"]
+    assert "loongarch64-unknown-linux-gnu) cpu=loong64; lane=loongarch ;;" in step["run"]
 
 
 @pytest.mark.parametrize(("overrides", "source", "version", "expected_error"), [
-    ({}, "a" * 40, "0.1.1-nightly.20261218.gaaaaaaaa", None),
+    *(({"gnu_port_preflight": selector}, "a" * 40, "0.1.1-nightly.20261218.gaaaaaaaa", None)
+      for selector in GNU_PACKAGE_ONLY_TARGETS),
     ({"freebsd_diagnostic_architecture": "arm64", "nas_only": "false", "ibm_z_source_sha": ""},
      "a" * 40, "0.1.0-beta.2.nightly.20261218.gaaaaaaaa", None),
     ({"target": "riscv64gc-unknown-linux-gnu"}, "a" * 40, "0.1.1-nightly.20261218.gaaaaaaaa", "defaults"),
-    ({"gnu_port_preflight": "armv7"}, "a" * 40, "0.1.1-nightly.20261218.gaaaaaaaa", "Select the armv7-package"),
+    ({"gnu_port_preflight": "armv7"}, "a" * 40, "0.1.1-nightly.20261218.gaaaaaaaa", "supported GNU package"),
+    ({"gnu_port_preflight": "loongarch64-package"}, "a" * 40, "0.1.1-nightly.20261218.gaaaaaaaa", "supported GNU package"),
     ({"freebsd_diagnostic_architecture": "x64-upgrade-rebuild"}, "a" * 40, "0.1.1-nightly.20261218.gaaaaaaaa", "defaults"),
     ({"freebsd_arm64_source_sha": "b" * 40}, "a" * 40, "0.1.1-nightly.20261218.gaaaaaaaa", "defaults"),
     ({"freebsd_arm64_prepare_only": "true"}, "a" * 40, "0.1.1-nightly.20261218.gaaaaaaaa", "defaults"),
@@ -959,14 +975,14 @@ def test_armv7_package_diagnostic_reuses_the_existing_producer_without_enabling_
     ({}, "short", "0.1.1-nightly.20261218.gaaaaaaaa", "full lowercase"),
     ({}, "a" * 40, "0.1.1-nightly.20261218.gbbbbbbbb", "exact Rust source"),
 ])
-def test_armv7_exclusive_dispatch_rejects_wrong_target_mixed_and_mismatched_inputs(
+def test_gnu_exclusive_dispatch_rejects_wrong_target_mixed_and_mismatched_inputs(
     tmp_path, overrides, source, version, expected_error,
 ):
     import json
     import os
 
     workflow = Path(__file__).resolve().parents[1] / ".github/workflows/rust-distribution-candidates.yml"
-    step = yaml.safe_load(workflow.read_bytes())["jobs"]["armv7-package-admission"]["steps"][0]
+    step = yaml.safe_load(workflow.read_bytes())["jobs"]["gnu-package-admission"]["steps"][0]
     assert step["shell"] == "python"
     inputs = {"gnu_port_preflight": "armv7-package", "release_version": f"{version}@{source}", **overrides}
     event = tmp_path / "event.json"
@@ -979,7 +995,8 @@ def test_armv7_exclusive_dispatch_rejects_wrong_target_mixed_and_mismatched_inpu
         assert not output.exists()
     else:
         assert result.returncode == 0, result.stderr
-        assert output.read_text(encoding="utf-8") == f"source_sha={source}\nrelease_version={version}\n"
+        target = GNU_PACKAGE_ONLY_TARGETS[inputs["gnu_port_preflight"]]
+        assert output.read_text(encoding="utf-8") == f"source_sha={source}\nrelease_version={version}\ntarget={target}\n"
 
 
 @pytest.mark.parametrize(("target", "package"), [("riscv64", "qemu-system-misc"), ("armv7", "qemu-system-arm")])

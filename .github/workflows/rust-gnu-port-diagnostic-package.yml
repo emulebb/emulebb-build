@@ -98,8 +98,8 @@ jobs:
                  (github.ref_type == 'tag' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch'))) }}
           BUILDER_PIN: ${{ inputs.builder_sha }}
           HARNESS_PIN: ${{ inputs.harness_sha }}
-          ARMV7_PACKAGE_SELECTION: ${{ github.event.inputs.gnu_port_preflight }}
-          ARMV7_PACKAGE_REQUEST: ${{ github.event.inputs.release_version }}
+          GNU_PACKAGE_SELECTION: ${{ github.event.inputs.gnu_port_preflight }}
+          GNU_PACKAGE_REQUEST: ${{ github.event.inputs.release_version }}
           # The resolved reusable workflow revision supplies the Builder checkout authority.
           BUILDER_WORKFLOW_SHA: ${{ fromJSON(toJSON(job)).workflow_sha }}
         run: |
@@ -118,19 +118,24 @@ jobs:
             echo '::error::Select an exclusive Builder diagnostic or the exact Rust release caller'
             exit 1
           fi
+          select_package_only() {
+            cpu="$1"
+            lane="$cpu"
+            if [[ "$mode" != diagnostic ||
+                  "$GITHUB_WORKFLOW_REF" != "emulebb/emulebb-build/.github/workflows/rust-distribution-candidates.yml@$GITHUB_REF" ||
+                  "$GNU_PACKAGE_SELECTION" != "${cpu}-package" ||
+                  "$GNU_PACKAGE_REQUEST" != "$RELEASE_VERSION@$SOURCE_SHA" ]]; then
+              echo '::error::Select the matching GNU package-only diagnostic for this target and source'
+              exit 1
+            fi
+          }
           case "$TARGET" in
             s390x-unknown-linux-gnu) cpu=s390x; lane=ibm-z ;;
             loongarch64-unknown-linux-gnu) cpu=loong64; lane=loongarch ;;
-            armv7-unknown-linux-gnueabihf)
-              if [[ "$mode" != diagnostic ||
-                    "$GITHUB_WORKFLOW_REF" != "emulebb/emulebb-build/.github/workflows/rust-distribution-candidates.yml@$GITHUB_REF" ||
-                    "$ARMV7_PACKAGE_SELECTION" != armv7-package ||
-                    "$ARMV7_PACKAGE_REQUEST" != "$RELEASE_VERSION@$SOURCE_SHA" ]]; then
-                echo '::error::ARMv7 is a package-only diagnostic until a hosted guest verifier is available'
-                exit 1
-              fi
-              cpu=armv7; lane=armv7
-              ;;
+            armv7-unknown-linux-gnueabihf) select_package_only armv7 ;;
+            i686-unknown-linux-gnu) select_package_only i686 ;;
+            powerpc64le-unknown-linux-gnu) select_package_only ppc64le ;;
+            riscv64gc-unknown-linux-gnu) select_package_only riscv64 ;;
             *)
               echo '::error::Unsupported GNU package target'
               exit 1

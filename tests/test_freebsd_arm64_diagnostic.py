@@ -310,9 +310,9 @@ def test_manual_freebsd_dispatch_is_exclusive_and_admits_the_returned_package():
         assert "github.ref_type == 'branch' && github.ref != 'refs/heads/main'" in wrapper["jobs"][name]["if"]
         assert "github.ref_name != github.event.repository.default_branch" in wrapper["jobs"][name]["if"]
     for name, other in wrapper["jobs"].items():
-        # The ARMv7 admission script rejects mixed inputs before its dependent producer.
+        # The GNU package admission script rejects mixed inputs before its dependent producer.
         if name in {"freebsd-arm64-diagnostic", "freebsd-upgrade-baseline", "openbsd-install", "bsd-source-admission",
-                    "armv7-package-admission", "armv7-package"}:
+                    "gnu-package-admission", "gnu-package"}:
             continue
         if name not in {"netbsd-toolchain", "dragonfly-toolchain", "bsd-native-upgrade"}:
             assert "inputs.freebsd_arm64_source_sha == ''" in other["if"]
