@@ -24,9 +24,9 @@ _KEYRING = ("pool/main/d/debian-archive-keyring/debian-archive-keyring_2025.1_al
 _KEYRING_SHA256 = "506b815cbb32d9b6066b4a2aa524071e071761e7e7f68c3ac74f3061ba852017"
 
 
-def _fetch(pin: tuple[str, str, int], destination: Path, *, under_suite: bool = False) -> None:
+def _fetch(pin: tuple[str, str, int], destination: Path, *, under_suite: bool = False, suite: str = "trixie") -> None:
     path, digest, size = pin
-    prefix = "dists/trixie/" if under_suite else ""
+    prefix = f"dists/{suite}/" if under_suite else ""
     # WHY: Debian filenames contain underscores and version punctuation, while
     # the downloader's progress label accepts only short plain-text names.
     progress = re.sub(r"[^A-Za-z0-9 -]", " ", f"Debian {destination.name}")[:48]
@@ -123,8 +123,9 @@ def _probe_qemu(command: str, package: str, *, cpu: str | None = None) -> dict:
             "binarySha256": sha256(Path(executable)), **({"cpu": cpu} if cpu else {})}
 
 
-def _read_signed_release(stage: Path) -> str:
-    _fetch(_INRELEASE, stage / "InRelease")
+def _read_signed_release(stage: Path, *, inrelease: tuple[str, str, int] = _INRELEASE,
+                         signer: str = _STABLE_SIGNER) -> str:
+    _fetch(inrelease, stage / "InRelease")
     _fetch(_KEYRING, stage / "keyring.deb")
     keyring = stage / "archive.gpg"
     keyring.write_bytes(_deb_member(stage / "keyring.deb", "usr/share/keyrings/debian-archive-keyring.pgp",
@@ -135,14 +136,15 @@ def _read_signed_release(stage: Path) -> str:
         ["gpgv", "--homedir", ".", "--keyring", "archive.gpg", "--status-fd", "1",
          "--output", "Release", "InRelease"], cwd=stage, text=True, timeout=30,
     )
-    if not re.search(rf"(?m)^\[GNUPG:\] VALIDSIG {_STABLE_SIGNER} ", status):
+    if not re.search(rf"(?m)^\[GNUPG:\] VALIDSIG {re.escape(signer)} ", status):
         raise RuntimeError("Debian snapshot lacks the pinned Debian stable release signer")
     return (stage / "Release").read_text(encoding="utf-8")
 
 
-def _write_receipt(output: Path, target: str, evidence: dict, *, kind: str = "media-preflight") -> None:
+def _write_receipt(output: Path, target: str, evidence: dict, *, kind: str = "media-preflight",
+                   inrelease: tuple[str, str, int] = _INRELEASE, signer: str = _STABLE_SIGNER) -> None:
     receipt = {**evidence, "schema": f"emulebb.{target}.{kind}/1", "status": "passed", "snapshot": _SNAPSHOT,
-               "signer": _STABLE_SIGNER, "inReleaseSha256": _INRELEASE[1], "archiveKeyringSha256": _KEYRING_SHA256,
+               "signer": signer, "inReleaseSha256": inrelease[1], "archiveKeyringSha256": _KEYRING_SHA256,
                "runtimeExecuted": False, "publicationEligible": False, **_emulebb_rust_artifact_origin()}
     with (output / f"{target}-{kind}.json").open("x", encoding="utf-8", newline="\n") as stream:
         json.dump(receipt, stream, indent=2, sort_keys=True)
