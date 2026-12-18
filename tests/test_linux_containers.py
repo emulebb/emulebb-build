@@ -1780,6 +1780,48 @@ def test_hosted_library_requires_its_workflow_and_companion_pins(library_contain
         linux_containers._library_inputs(layout, archive, persistence_qualification=True, hosted=True)
 
 
+@pytest.fixture
+def hosted_arm64_library(library_container_inputs, hosted_context):
+    from emule_workspace import release
+
+    layout, amd64_archive, digest = library_container_inputs
+    archive = amd64_archive.with_name(amd64_archive.name.replace("amd64", "arm64"))
+    archive.write_bytes(amd64_archive.read_bytes())
+    manifest = json.loads(amd64_archive.with_name(amd64_archive.name + ".manifest.json").read_text())
+    manifest.update(asset=archive.name, target="aarch64-unknown-linux-gnu", channel="development",
+                    **release._emulebb_rust_artifact_origin())
+    manifest["source"].update(emulebbBuild={"commit": "a" * 40}, emulebbTooling={"commit": "a" * 40})
+    archive.with_name(archive.name + ".manifest.json").write_text(json.dumps(manifest))
+    return layout, archive, digest
+
+
+def test_hosted_arm64_library_requires_regression_and_exact_attempt(hosted_arm64_library, monkeypatch):
+    layout, archive, digest = hosted_arm64_library
+    with pytest.raises(RuntimeError, match="GNU/AMD64 archive"):
+        linux_containers._library_inputs(layout, archive, hosted=True)
+    assert linux_containers._library_inputs(layout, archive, hosted=True, allow_arm64=True)[-2:] == ("arm64", digest)
+    origin = json.loads(archive.with_name(archive.name + ".manifest.json").read_text())["workflow"]
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", str(int(origin["runAttempt"]) + 1))
+    with pytest.raises(RuntimeError, match="this exact run attempt"):
+        linux_containers._library_inputs(layout, archive, hosted=True, allow_arm64=True)
+
+
+def test_hosted_arm64_library_rejects_amd64_engine_before_runtime(hosted_arm64_library, monkeypatch):
+    layout, archive, _ = hosted_arm64_library
+    monkeypatch.setattr(linux_containers.platform, "machine", lambda: "aarch64")
+    monkeypatch.setattr(linux_containers.platform, "system", lambda: "Linux")
+
+    class Docker:
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+        def run(self, *args, **kwargs): return SimpleNamespace(stdout="amd64")
+
+    monkeypatch.setattr(linux_containers, "LinuxDocker", lambda *_args: Docker())
+    monkeypatch.setattr(linux_containers, "_library_runtime", lambda *_a, **_k: pytest.fail("Admitted wrong CPU"))
+    with pytest.raises(RuntimeError, match="matching native runner, Docker, and target CPUs"):
+        linux_containers.run_library_resource_campaign(layout, archive=archive, resource_profile="regression-256", hosted=True)
+
+
 @pytest.mark.parametrize(("fault", "library_files", "policy", "larger_host", "hosted"), [
     (fault, files, None, False, False)
     for files in (50_000, 100_000)
@@ -1926,6 +1968,7 @@ def test_library_campaign_requires_full_workload_budget_cleanup_and_frozen_sourc
 
 @pytest.mark.parametrize(("profile", "status", "qualified"), [
     ("regression-256", "passed", True), ("regression-256", "advisoryFailed", False),
+    ("regression-256", "arm64Passed", True),
     ("advisory-128", "passed", False), ("advisory-128", "advisoryFailed", False),
     ("advisory-128", "controllerOom", False), ("regression-256", "controllerOom", False),
     ("advisory-128", "controllerOomWrongSource", False), ("advisory-128", "controllerOomNoAdmission", False),
@@ -1933,16 +1976,22 @@ def test_library_campaign_requires_full_workload_budget_cleanup_and_frozen_sourc
     ("advisory-128", "controllerOomFinalExists", False),
 ])
 def test_small_library_profile_distinguishes_gate_and_advisory(
-    library_container_inputs, monkeypatch, profile, status, qualified,
+    library_container_inputs, monkeypatch, request, profile, status, qualified,
 ):
-    layout, archive, digest = library_container_inputs
+    hosted = status == "arm64Passed"
+    expected_architecture = "arm64" if hosted else "amd64"
+    layout, archive, digest = request.getfixturevalue("hosted_arm64_library") if hosted else library_container_inputs
+    if hosted:
+        monkeypatch.setattr(linux_containers.platform, "machine", lambda: "aarch64")
+        monkeypatch.setattr(linux_containers.platform, "system", lambda: "Linux")
+        status = "passed"
     memory, files, unfinished, seconds = linux_containers.LOW_LIBRARY_PROFILES[profile]
     memory_bytes = memory * 1024 ** 2
     gate = profile == "regression-256"
     dead_controller = status.startswith("controllerOom")
     monkeypatch.setattr(linux_containers, "_inspect_library_volume", lambda *args: None)
-    def runtime(*args, stream_build):
-        assert stream_build is True
+    def runtime(*args, architecture, stream_build):
+        assert stream_build is True and architecture == expected_architecture
         return "runtime", "sha256:image"
 
     monkeypatch.setattr(linux_containers, "_library_runtime", runtime)
@@ -1952,7 +2001,7 @@ def test_small_library_profile_distinguishes_gate_and_advisory(
         def __enter__(self): return self
         def __exit__(self, *args): pass
         def path(self, value): return value.as_posix()
-        def run(self, *args, **kwargs): return SimpleNamespace(stdout="amd64")
+        def run(self, *args, **kwargs): return SimpleNamespace(stdout=expected_architecture)
 
     monkeypatch.setattr(linux_containers, "LinuxDocker", lambda *_args: Docker())
     def owned(_docker, arguments, _log, **kwargs):
@@ -1964,6 +2013,10 @@ def test_small_library_profile_distinguishes_gate_and_advisory(
         if gate:
             assert "size=4m,nr_inodes=64" in arguments[arguments.index("--tmpfs") + 1]
         assert "--library-files" not in arguments and "--rm" not in arguments
+        if hosted:
+            assert arguments[arguments.index("--platform") + 1] == "linux/arm64"
+            assert arguments[arguments.index("--target") + 1] == "aarch64-unknown-linux-gnu"
+            assert "--hosted-disk-preflight" in arguments
         for option, value in (("--resource-profile", profile), ("--memory", str(memory_bytes)),
                               ("--memory-swap", str(memory_bytes)), ("--cpus", "1"), ("--cgroupns", "private")):
             assert arguments[arguments.index(option) + 1] == value
@@ -1993,6 +2046,8 @@ def test_small_library_profile_distinguishes_gate_and_advisory(
         passed = status == "passed"
         receipt.write_text(json.dumps({
             "profile": profile, "gate": gate, "status": status, "sourceSha": "a" * 40,
+            "target": "aarch64-unknown-linux-gnu" if hosted else "x86_64-unknown-linux-gnu",
+            "hostedDiskPreflight": {"admitted": hosted},
             "archiveSha256": digest, "firstBlocker": None if passed else "startup",
             "qualificationScope": {"containerLimitsEnforced": True}, "acceptance": {"ok": passed},
             "capacityTarget": capacity,
@@ -2016,7 +2071,7 @@ def test_small_library_profile_distinguishes_gate_and_advisory(
             linux_containers.run_library_resource_campaign(layout, archive=archive, resource_profile=profile)
         receipt = next((layout.output_root / "reports/linux-containers/library").glob("*/report.json"))
     else:
-        receipt = linux_containers.run_library_resource_campaign(layout, archive=archive, resource_profile=profile)
+        receipt = linux_containers.run_library_resource_campaign(layout, archive=archive, resource_profile=profile, hosted=hosted)
     report = json.loads(receipt.read_text())
     assert report["workloadQualified"] is qualified
     if recovered_oom:

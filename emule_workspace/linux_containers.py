@@ -987,7 +987,7 @@ def _inspect_library_volume(docker, volume: str, labels: dict[str, str]) -> None
 
 
 def _library_inputs(layout, archive: Path, *, persistence_qualification: bool = False,
-                    hosted: bool = False):
+                    hosted: bool = False, allow_arm64: bool = False):
     """Admit the current clean archive and all participating source identities."""
     output = layout.output_root.resolve()
     archive = archive.resolve()
@@ -1005,29 +1005,36 @@ def _library_inputs(layout, archive: Path, *, persistence_qualification: bool = 
     if manifest.get("schema") != expected_schema:
         raise RuntimeError("Archive qualification flavor does not match the selected persistence policy")
     version = manifest.get("version")
+    target = manifest.get("target")
+    architecture = "arm64" if allow_arm64 and target == "aarch64-unknown-linux-gnu" else "amd64"
+    expected_target = "aarch64-unknown-linux-gnu" if architecture == "arm64" else "x86_64-unknown-linux-gnu"
     with archive.open("rb") as stream:
         archive_sha = hashlib.file_digest(stream, "sha256").hexdigest()
     if (not isinstance(version, str) or not version
-            or archive.name != f"emulebb-rust-v{version}-linux-amd64-gnu.tar.zst"
-            or manifest.get("asset") != archive.name or manifest.get("target") != "x86_64-unknown-linux-gnu"
+            or archive.name != f"emulebb-rust-v{version}-linux-{architecture}-gnu.tar.zst"
+            or manifest.get("asset") != archive.name or target != expected_target
             or manifest.get("sha256") != archive_sha or manifest.get("sourceDirty") is not False
             or manifest.get("source", {}).get("emulebbRust", {}).get("commit") != revisions["rust"]):
-        raise RuntimeError("Library campaign requires the exact current clean GNU/AMD64 archive")
+        raise RuntimeError(f"Library campaign requires the exact current clean GNU/{architecture.upper()} archive")
     if hosted:
-        from .release import _assert_emulebb_rust_hosted_artifact
+        from .release import _assert_emulebb_rust_hosted_artifact, _emulebb_rust_artifact_origin
 
         _assert_emulebb_rust_hosted_artifact(manifest)
+        if allow_arm64 and (architecture != "arm64" or manifest.get("channel") != "development"
+                            or manifest["workflow"] != _emulebb_rust_artifact_origin()["workflow"]):
+            raise RuntimeError("Hosted 256 MiB qualification requires the development GNU/ARM64 archive from this exact run attempt")
         for name, key in (("builder", "emulebbBuild"), ("tooling", "emulebbTooling")):
             if manifest.get("source", {}).get(key, {}).get("commit") != revisions[name]:
                 raise RuntimeError(f"Hosted library archive used a different {name} checkout")
-    return output, archive, sources, revisions, version, archive_sha
+    return output, archive, sources, revisions, version, architecture, archive_sha
 
 
-def _library_runtime(docker, reports: Path, *, heap_profile: bool = False, stream_build: bool = False):
+def _library_runtime(docker, reports: Path, *, architecture: str = "amd64",
+                     heap_profile: bool = False, stream_build: bool = False):
     context = Path(__file__).parent / "release_assets/rust_linux"
-    runtime = "local/emulebb-rust-runtime:gnu-amd64" + ("-heaptrack" if heap_profile else "")
+    runtime = f"local/emulebb-rust-runtime:gnu-{architecture}" + ("-heaptrack" if heap_profile else "")
     extra = ["--build-arg", "HEAP_PROFILE=1"] if heap_profile else []
-    arguments = ["--platform", "linux/amd64", "--build-arg", f"BASE_IMAGE={RUNTIME_IMAGES['gnu']}",
+    arguments = ["--platform", f"linux/{architecture}", "--build-arg", f"BASE_IMAGE={RUNTIME_IMAGES['gnu']}",
                  *extra, "--file", docker.path(context) + "/Dockerfile.runtime", "--tag", runtime, docker.path(context)]
     log = reports / "image.log"
     if stream_build:
@@ -1123,8 +1130,9 @@ def run_library_resource_campaign(layout, *, archive: Path, library_files: int =
         raise ValueError("Unknown persistence qualification policy")
     if larger_host and (persistence_policy is None or library_files != 100_000):
         raise ValueError("The larger host comparison requires a policy and the 100000-file fixture")
-    if hosted and (larger_host or persistence_policy not in ("adaptive", "fixed")):
-        raise ValueError("Hosted library qualification requires a one-CPU comparison policy")
+    hosted_low_resource = hosted and resource_profile == "regression-256"
+    if hosted and not hosted_low_resource and (larger_host or persistence_policy not in ("adaptive", "fixed")):
+        raise ValueError("Hosted library qualification requires a one-CPU comparison policy or the 256 MiB regression")
     memory_bytes = (512 if library_files == 50_000 else 1024) * 1024 * 1024
     cpus = 1
     if larger_host:
@@ -1134,15 +1142,15 @@ def run_library_resource_campaign(layout, *, archive: Path, library_files: int =
     if resource_profile is not None:
         if resource_profile not in LOW_LIBRARY_PROFILES:
             raise ValueError("Unknown low-resource library profile")
-        if hosted or larger_host or persistence_policy is not None or library_files != 100_000:
-            raise ValueError("Low-resource profiles have a fixed workload and require a local standard package")
+        if (hosted and not hosted_low_resource) or larger_host or persistence_policy is not None or library_files != 100_000:
+            raise ValueError("Low-resource profiles have a fixed workload and require a standard package")
         memory_mib, files, unfinished, seconds = LOW_LIBRARY_PROFILES[resource_profile]
         memory_bytes = memory_mib * 1024 * 1024
         capacity = {"libraryFiles": files, "memoryBytes": memory_bytes, "retainedJobs": files,
                     "incompleteJobs": unfinished, "observationSeconds": seconds}
-    output, archive, sources, revisions, version, archive_sha = _library_inputs(
+    output, archive, sources, revisions, version, architecture, archive_sha = _library_inputs(
         layout, archive, persistence_qualification=persistence_policy is not None,
-        **({"hosted": True} if hosted else {}))
+        hosted=hosted, allow_arm64=resource_profile == "regression-256")
     run_id = uuid4().hex
     reports = output / "reports/linux-containers/library" / run_id
     reports.mkdir(parents=True)
@@ -1156,7 +1164,7 @@ def run_library_resource_campaign(layout, *, archive: Path, library_files: int =
               "volume": {"name": volume, "labels": labels, "retained": False},
               "container": {}, "initializationContainer": {}, "inputCheckContainer": {}, "workloadQualified": False}
     if resource_profile is not None:
-        report.update(profile=resource_profile, gate=resource_profile == "regression-256")
+        report.update(profile=resource_profile, gate=resource_profile == "regression-256", architecture=architecture)
     if persistence_policy is not None:
         report["persistencePolicy"] = persistence_policy
         report["cpuBudget"] = cpus
@@ -1165,10 +1173,13 @@ def run_library_resource_campaign(layout, *, archive: Path, library_files: int =
         harness = _runtime_source_snapshot(layout, reports)
         rust = _runtime_source_snapshot(layout, reports, source=layout.emulebb_rust_repo_root, name="rust")
         with LinuxDocker(wsl_distro) as docker:
-            if docker.run("version", "--format", "{{.Server.Arch}}", capture=True, timeout=30).stdout.strip() != "amd64":
-                raise RuntimeError("Library resource qualification requires native GNU/AMD64 Docker")
+            engine_arch = docker.run("version", "--format", "{{.Server.Arch}}", capture=True, timeout=30).stdout.strip()
+            if hosted_low_resource:
+                _hosted_linux_environment(architecture, engine_arch)
+            if engine_arch != architecture:
+                raise RuntimeError(f"Library resource qualification requires native GNU/{architecture.upper()} Docker")
             runtime, image_id = _library_runtime(
-                docker, reports,
+                docker, reports, architecture=architecture,
                 stream_build=resource_profile is not None or persistence_policy is not None,
             )
             report.update(runtimeBase=RUNTIME_IMAGES["gnu"], runtimeImageId=image_id)
@@ -1178,7 +1189,7 @@ def run_library_resource_campaign(layout, *, archive: Path, library_files: int =
                 "--mount", f"type=bind,source={docker.path(layout.tooling_repo_root)},target=/workspace/repos/emulebb-tooling,readonly",
             ]
             # Validate real runtime imports before allocating the tier's fixture volume.
-            run_owned_container(docker, ["--rm", "--platform", "linux/amd64", "--user", "65534:65534",
+            run_owned_container(docker, ["--rm", "--platform", f"linux/{architecture}", "--user", "65534:65534",
                 "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--network", "none", *source_mounts,
                 "--env", "EMULEBB_WORKSPACE_ROOT=/workspace", "--env", "EMULEBB_WORKSPACE_OUTPUT_ROOT=/output",
                 "--env", RUNTIME_OPENAPI_ENV, "--workdir", "/workspace/repos/emulebb-build-tests",
@@ -1212,7 +1223,7 @@ def run_library_resource_campaign(layout, *, archive: Path, library_files: int =
                 native, report_root], reports / "initialize.log", timeout=60,
                 ownership=report["initializationContainer"])
             mounts.extend(source_mounts)
-            command = ["--platform", "linux/amd64", "--user", "65534:65534", "--cap-drop", "ALL",
+            command = ["--platform", f"linux/{architecture}", "--user", "65534:65534", "--cap-drop", "ALL",
                        "--security-opt", "no-new-privileges", "--network", "none", "--cgroupns", "private",
                        "--memory", str(memory_bytes), "--memory-swap", str(memory_bytes), "--cpus", str(cpus), *mounts,
                        "--env", "EMULEBB_WORKSPACE_ROOT=/workspace", "--env", "EMULEBB_WORKSPACE_OUTPUT_ROOT=/output",
@@ -1229,6 +1240,8 @@ def run_library_resource_campaign(layout, *, archive: Path, library_files: int =
                 command.extend(("--library-files", str(library_files)))
             else:
                 command.extend(("--resource-profile", resource_profile))
+            if architecture == "arm64":
+                command.extend(("--target", "aarch64-unknown-linux-gnu"))
             if persistence_policy is not None:
                 command.extend(("--persistence-policy", persistence_policy))
             elif resource_profile is None:
@@ -1271,6 +1284,8 @@ def run_library_resource_campaign(layout, *, archive: Path, library_files: int =
             report["campaign"] = result
             if hosted and result.get("hostedDiskPreflight", {}).get("admitted") is not True:
                 raise RuntimeError("Hosted campaign did not prove disk admission")
+            if architecture == "arm64" and result.get("target") != "aarch64-unknown-linux-gnu":
+                raise RuntimeError("ARM64 campaign did not report the admitted native target")
             if resource_profile is not None and not controller_oom:
                 if (result.get("profile") != resource_profile or result.get("gate") != report["gate"]
                         or result.get("capacityTarget") != capacity or result.get("sourceSha") != revisions["rust"]
@@ -1386,7 +1401,7 @@ def _library_volume_receipt(output: Path, receipt: Path):
 
 def run_library_heap_profile(layout, *, archive: Path, receipt: Path, wsl_distro: str = "Ubuntu") -> Path:
     """Collect allocation stacks from a copied retained profile; never qualify workload."""
-    output, archive, sources, revisions, version, archive_sha = _library_inputs(layout, archive)
+    output, archive, sources, revisions, version, _, archive_sha = _library_inputs(layout, archive)
     receipt, source, volume, labels = _library_volume_receipt(output, receipt)
     if (source["status"] not in {"passed", "failed"} or source.get("container", {}).get("absent") is not True
             or source.get("sourceRevisions", {}).get("rust") != revisions["rust"]

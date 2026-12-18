@@ -3360,15 +3360,21 @@ def test_rust_library_container(*, archive: Path, library_files: str | None, res
 
 @test.command("rust-library-container-ci")
 @click.option("--archive", type=click.Path(path_type=Path), required=True)
-@click.option("--library-files", type=click.Choice(["50000", "100000"]), required=True)
-@click.option("--persistence-policy", type=click.Choice(["adaptive", "fixed"]), required=True)
-def test_rust_library_container_ci(*, archive: Path, library_files: str, persistence_policy: str) -> None:
-    """Run a bounded one-CPU comparison using this workflow's private archive."""
+@click.option("--library-files", type=click.Choice(["50000", "100000"]))
+@click.option("--persistence-policy", type=click.Choice(["adaptive", "fixed"]))
+@click.option("--resource-profile", type=click.Choice(["regression-256"]))
+def test_rust_library_container_ci(*, archive: Path, library_files: str | None, persistence_policy: str | None,
+                                   resource_profile: str | None) -> None:
+    """Run the one-CPU persistence comparison or the native ARM64 regression."""
     from .linux_containers import run_library_resource_campaign
     from .release import _emulebb_rust_artifact_origin
 
     if _emulebb_rust_artifact_origin()["origin"] != "github-actions" or sys.platform != "linux":
         raise click.ClickException("Hosted resource qualification requires GitHub Actions on Linux")
+    if resource_profile is None and (library_files is None or persistence_policy is None):
+        raise click.UsageError("Select --resource-profile or both --library-files and --persistence-policy")
+    if resource_profile is not None and (library_files is not None or persistence_policy is not None):
+        raise click.UsageError("--resource-profile has a fixed capacity and takes no persistence override")
     workspace, output = resolve_required_workspace_roots()
     checkout_keys = ("EMULEBB_RUST_REPO", "EMULEBB_TOOLING_REPO", "EMULEBB_BUILD_TESTS_REPO")
     if any(not os.environ.get(key) for key in checkout_keys):
@@ -3377,9 +3383,11 @@ def test_rust_library_container_ci(*, archive: Path, library_files: str, persist
     layout = replace(build_ci_layout(output_root=output), emule_workspace_root=workspace,
                      emulebb_rust_repo_root=rust, tooling_repo_root=tooling, tests_repo_root=harness)
     options = WorkspaceOptions(workspace_root=workspace, output_root=output, workspace_name="ci")
+    capacity = {"resource_profile": resource_profile} if resource_profile is not None else {
+        "library_files": int(library_files), "persistence_policy": persistence_policy,
+    }
     _locked("test Rust library container ci", lambda **kwargs: run_library_resource_campaign(
-        kwargs["layout"], archive=archive, library_files=int(library_files),
-        persistence_policy=persistence_policy, hosted=True))(workspace_options=options, layout=layout)
+        kwargs["layout"], archive=archive, hosted=True, **capacity))(workspace_options=options, layout=layout)
 
 
 @test.command("rust-library-heap-profile")
