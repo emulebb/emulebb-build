@@ -1,3 +1,4 @@
+import hashlib
 import json
 import lzma
 from pathlib import PurePosixPath
@@ -120,3 +121,73 @@ def test_debian_fetch_preserves_qualified_deb_name_and_bounds_progress_label(mon
     monkeypatch.setattr(debian_guest_media, "download_verified", download)
     debian_guest_media._fetch((path, "a" * 64, 6), destination)
     assert destination.read_bytes() == b"sample"
+
+
+@pytest.mark.parametrize("fault", ("", "inrelease", "missing", "wrong-arch", "wrong-digest", "duplicate", "download", "kernel"))
+def test_stages_only_the_signed_armv7_deb_matching_the_pinned_guest_kernel(monkeypatch, tmp_path, fault):
+    index, _, _ = armv7_media._load_rootfs_lock()
+    filename, package_sha, package_size = armv7_media._KERNEL_PACKAGE
+    kernel = b"fixture matching kernel"
+    kernel_sha = hashlib.sha256(kernel).hexdigest()
+    monkeypatch.setattr(armv7_media, "_KERNEL", (armv7_media._KERNEL[0], kernel_sha, len(kernel)))
+    release_sha = "0" * 64 if fault == "inrelease" else index[1]
+    release = f"Suite: stable\nSHA256:\n {release_sha} {index[2]} {index[0]}\n"
+    monkeypatch.setattr(armv7_media, "_read_signed_release", lambda _stage: release)
+    arch = "amd64" if fault == "wrong-arch" else "armhf"
+    digest = "0" * 64 if fault == "wrong-digest" else package_sha
+    stanza = (
+        f"Package: {armv7_media._KERNEL_PACKAGE_NAME}\nVersion: {armv7_media._KERNEL_PACKAGE_VERSION}\n"
+        f"Architecture: {arch}\nFilename: {filename}\nSHA256: {digest}\nSize: {package_size}\n\n"
+    )
+    signed_index = lzma.compress(("" if fault == "missing" else stanza * (2 if fault == "duplicate" else 1)).encode())
+    fetched = []
+
+    def fetch(pin, destination, *, under_suite=False):
+        fetched.append(pin)
+        if under_suite:
+            assert pin == index
+            destination.write_bytes(signed_index)
+        else:
+            assert pin == armv7_media._KERNEL_PACKAGE and destination.name == PurePosixPath(filename).name
+            if fault == "download":
+                raise RuntimeError("Exact Debian package digest mismatch")
+            destination.write_bytes(b"verified package stub")
+
+    def member(package, path, *, limit):
+        assert package.is_file()
+        assert path == f"boot/vmlinuz-{armv7_media._KERNEL_RELEASE}" and limit == len(kernel)
+        return b"X" + kernel[1:] if fault == "kernel" else kernel
+
+    monkeypatch.setattr(armv7_media, "_fetch", fetch)
+    monkeypatch.setattr(armv7_media, "_deb_member", member)
+    output = tmp_path / "fresh"
+    receipt = output / "armv7-storage-kernel.json"
+    if fault:
+        with pytest.raises(RuntimeError, match="does not bind|exact record|digest mismatch|differs from the pinned"):
+            armv7_media.stage_storage_kernel(output)
+        assert not list(output.iterdir())
+        expected_fetches = [] if fault == "inrelease" else [index]
+        if fault in {"download", "kernel"}:
+            expected_fetches.append(armv7_media._KERNEL_PACKAGE)
+        assert fetched == expected_fetches
+    else:
+        armv7_media.stage_storage_kernel(output)
+        report = json.loads(receipt.read_bytes())
+        assert fetched == [index, armv7_media._KERNEL_PACKAGE]
+        assert report["schema"] == "emulebb.armv7.storage-kernel/1"
+        assert report["status"] == "passed" and report["scope"] == "signed-storage-kernel"
+        assert report["runtimeExecuted"] is report["publicationEligible"] is False
+        assert report["snapshot"] == armv7_media._SNAPSHOT and report["inReleaseSha256"] == armv7_media._INRELEASE[1]
+        assert report["guestArchitecture"] == "armhf" and report["packageIndexSha256"] == index[1]
+        assert report["kernelRelease"] == armv7_media._KERNEL_RELEASE
+        assert report["kernelSha256"] == kernel_sha and report["kernelBytes"] == len(kernel)
+        assert (output / report["kernelFile"]).read_bytes() == kernel
+        package = report["kernelPackage"]
+        assert package == {
+            "name": armv7_media._KERNEL_PACKAGE_NAME, "architecture": "armhf",
+            "version": armv7_media._KERNEL_PACKAGE_VERSION, "filename": filename,
+            "sha256": package_sha, "bytes": package_size, "localFile": f"debs/{PurePosixPath(filename).name}",
+        }
+        assert (output / package["localFile"]).is_file()
+        with pytest.raises(FileExistsError):
+            armv7_media.stage_storage_kernel(output)
