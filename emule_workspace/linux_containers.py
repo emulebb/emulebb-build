@@ -1,6 +1,7 @@
 """Shared native-Linux and Windows-to-WSL Docker execution for Rust packaging."""
 from __future__ import annotations
 
+import errno
 import json
 import hashlib
 import importlib
@@ -126,16 +127,39 @@ def _builder_user(docker) -> str:
     return ":".join(values)
 
 
+def _read_owned_container_state(docker, name: str) -> dict | None:
+    """Read only Docker's safe terminal fields for this exact owned container."""
+    fields = "{{.State.Status}} {{.State.Running}} {{.State.OOMKilled}} {{.State.Dead}} {{.State.ExitCode}}"
+    try:
+        result = subprocess.run([*docker.prefix, "docker", "inspect", "--type=container", "--format", fields, name],
+                                capture_output=True, encoding="ascii", errors="replace", timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode:
+        return None
+    state = re.fullmatch(
+        r"(created|running|paused|restarting|removing|exited|dead) (true|false) (true|false) (true|false) ([0-9]{1,3})",
+        result.stdout.strip(),
+    )
+    if state is None or int(state[5]) > 255:
+        return None
+    return {"Status": state[1], "Running": state[2] == "true", "OOMKilled": state[3] == "true",
+            "Dead": state[4] == "true", "ExitCode": int(state[5])}
+
+
 def run_owned_container(docker, arguments: list[str], log: Path, *, timeout: int | float | None, append: bool = False,
                         capture: bool = False, ownership: dict | None = None,
+                        inspect_state: bool = False,
                         environment: dict[str, str] | None = None, observe: Callable[[str], None] | None = None) -> str:
     """@brief Retain failure output and stop only this invocation's container on interruption."""
     name = f"emulebb-linux-{uuid4().hex}"
     command = [*docker.prefix, "docker", "run", "--name", name, *arguments]
     if observe is not None and (capture or timeout is not None):
         raise ValueError("Observed containers use the caller's job deadline and a retained log")
+    if inspect_state and (ownership is None or "--rm" in arguments):
+        raise ValueError("Docker state readback requires a retained container and an ownership receipt")
     try:
-        with log.open("a" if append else "w", encoding="utf-8") as stream:
+        with log.open("a" if append else "w", encoding="utf-8", buffering=1 if observe is not None else -1) as stream:
             if observe is not None:
                 from .process import run_logged_progress
 
@@ -158,19 +182,28 @@ def run_owned_container(docker, arguments: list[str], log: Path, *, timeout: int
             stream.write("\ncontainerFailure: " + json.dumps(failure, sort_keys=True) + "\n")
         raise RuntimeError(f"Linux container check failed; inspect {log}") from exc
     finally:
-        # WHY: terminating wsl.exe does not reliably terminate its Docker job.
-        subprocess.run([*docker.prefix, "docker", "rm", "--force", name], capture_output=True, timeout=60)
-        if ownership is not None:
-            remaining = subprocess.run([*docker.prefix, "docker", "ps", "--all", "--filter", f"name={name}",
-                                        "--format", "{{.Names}}"], check=True, capture_output=True, text=True, timeout=30)
-            ownership.update(name=name, absent=not remaining.stdout.strip())
-            if not ownership["absent"]:
-                raise RuntimeError("Owned proof container survived cleanup")
+        try:
+            if inspect_state:
+                state = _read_owned_container_state(docker, name)
+                if state is None:
+                    ownership["stateReadback"] = "unavailable"
+                else:
+                    ownership["state"] = state
+        finally:
+            # WHY: terminating wsl.exe does not reliably terminate its Docker job.
+            subprocess.run([*docker.prefix, "docker", "rm", "--force", name], capture_output=True, timeout=60)
+            if ownership is not None:
+                remaining = subprocess.run([*docker.prefix, "docker", "ps", "--all", "--filter", f"name={name}",
+                                            "--format", "{{.Names}}"], check=True, capture_output=True, text=True, timeout=30)
+                ownership.update(name=name, absent=not remaining.stdout.strip())
+                if not ownership["absent"]:
+                    raise RuntimeError("Owned proof container survived cleanup")
 
 
-def report_linux_cargo_progress(line: str, label: str) -> None:
+def report_linux_cargo_progress(line: str, label: str, *, fetching: bool = False) -> None:
     """Report crate and test progress without exposing the full build log."""
-    crate = re.match(r"^\s*(Compiling|Checking) ([a-zA-Z0-9_-]{1,64}) v[0-9]", line)
+    action = "Downloaded" if fetching else "Compiling|Checking"
+    crate = re.match(rf"^\s*({action}) ([a-zA-Z0-9_-]{{1,64}}) v[0-9]", line)
     if crate:
         print(f"{label} {crate[1].lower()} {crate[2]}", flush=True)
         return
@@ -179,13 +212,72 @@ def report_linux_cargo_progress(line: str, label: str) -> None:
         print(f"{label} test suite {result[1].lower()}: {result[2]} passed, {result[3]} failed", flush=True)
 
 
-def _run_linux_cargo_stage(docker, arguments: list[str], log: Path, *, hosted_musl: bool, local_timeout: int) -> None:
-    if hosted_musl:
-        # Actions owns the hosted build lifetime. Keep the detailed log for artifact readback.
-        run_owned_container(docker, arguments, log, timeout=None,
-                            observe=lambda line: report_linux_cargo_progress(line, f"Hosted musl {log.stem}"))
+def run_linux_cargo_stage(docker, arguments: list[str], log: Path, *, lane: str, fetching: bool = False) -> None:
+    """Expose Cargo progress and let the caller manage cancellation."""
+    # WHY: Cold Cargo stages can still make progress beyond a fixed wall-clock limit.
+    run_owned_container(docker, arguments, log, timeout=None,
+                        observe=lambda line: report_linux_cargo_progress(line, f"{lane} {log.stem}", fetching=fetching))
+
+
+def verify_linux_package_webui_tools(rust: Path) -> None:
+    """Check the selected Rust checkout's host WebUI tools before native compilation."""
+    pins = json.loads((rust / "tools/ci-toolchain.json").read_text(encoding="utf-8"))
+    for name, prefix in (("node", "v"), ("npm", "")):
+        version = pins.get(name)
+        if not isinstance(version, str) or not re.fullmatch(r"\d+\.\d+\.\d+", version):
+            raise RuntimeError(f"Linux packaging requires an exact {name} version in the Rust toolchain pins")
+        executable = shutil.which(name)
+        if executable is None:
+            raise RuntimeError(f"Linux packaging requires {name} {version} on PATH")
+        actual = subprocess.check_output([executable, "--version"], text=True, timeout=30).strip()
+        if actual != prefix + version:
+            raise RuntimeError(f"Linux packaging requires {name} {version}, found {actual}")
+        print(f"Linux package WebUI tool {name} {version} verified", flush=True)
+
+
+def _report_persistence_progress(line: str) -> None:
+    """Expose selected campaign counters without forwarding the workload log."""
+    if len(line) > 2048:
+        return
+    line = line.strip()
+    scan = re.fullmatch(
+        r"(bestEffortInitial|noChangeReload|onePercentMutation|emptyLibraryPreflight): "
+        r"scanned=([0-9]{1,19}) hashed=([0-9]{1,19}) active=([0-9]{1,19}) readBytes=([0-9]{1,19})",
+        line,
+    )
+    if scan is not None:
+        label = scan[1]
+        counters = dict(zip(("scanned", "hashed", "active", "readBytes"), map(int, scan.groups()[1:]), strict=True))
     else:
-        run_owned_container(docker, arguments, log, timeout=local_timeout)
+        label, separator, payload = line.partition(": ")
+        if not separator or label not in {"coupledTransfer", "fixtureMemory"}:
+            return
+        try:
+            record = json.loads(payload)
+        except (json.JSONDecodeError, RecursionError):
+            return
+        if not isinstance(record, dict):
+            return
+        if label == "coupledTransfer":
+            counters = {key: record.get(key) for key in ("presentBytes", "verifiedBytes", "activeHashCount", "active",
+                                                        "preparing")}
+        else:
+            phase = record.get("phase")
+            if phase not in ("writing", "before-campaign"):
+                return
+            label = f"fixtureMemory {phase}"
+            counters = {"preparedFiles": record.get("preparedFiles")}
+            memory = record.get("counters")
+            if isinstance(memory, dict):
+                counters.update({"memoryCurrentBytes": memory.get("memory.current"),
+                                 "memoryPeakBytes": memory.get("memory.peak")})
+                events = memory.get("memory.events")
+                if isinstance(events, dict):
+                    counters.update({"oomEvents": events.get("oom"), "oomKills": events.get("oom_kill"),
+                                     "oomGroupKills": events.get("oom_group_kill")})
+    verified = {key: value for key, value in counters.items() if type(value) is int and 0 <= value < 2**64}
+    if verified:
+        print(f"Persistence {label} " + json.dumps(verified, sort_keys=True, separators=(",", ":")), flush=True)
 
 
 class LinuxDocker:
@@ -879,6 +971,10 @@ def smoke_linux_archive(layout, *, archive: Path, libc: str, architecture: str, 
 
 LIBRARY_CONTAINER_SCHEMA = "emulebb.rust-container-library-io.v1"
 PERSISTENCE_ARCHIVE_SCHEMA = "emulebb.rust-persistence-qualification-package.v1"
+LOW_LIBRARY_PROFILES = {
+    "regression-256": (256, 1000, 20, 1800),
+    "advisory-128": (128, 100, 2, 600),
+}
 
 
 def _inspect_library_volume(docker, volume: str, labels: dict[str, str]) -> None:
@@ -891,7 +987,7 @@ def _inspect_library_volume(docker, volume: str, labels: dict[str, str]) -> None
 
 
 def _library_inputs(layout, archive: Path, *, persistence_qualification: bool = False,
-                    hosted: bool = False):
+                    hosted: bool = False, allow_arm64: bool = False):
     """Admit the current clean archive and all participating source identities."""
     output = layout.output_root.resolve()
     archive = archive.resolve()
@@ -909,39 +1005,124 @@ def _library_inputs(layout, archive: Path, *, persistence_qualification: bool = 
     if manifest.get("schema") != expected_schema:
         raise RuntimeError("Archive qualification flavor does not match the selected persistence policy")
     version = manifest.get("version")
+    target = manifest.get("target")
+    architecture = "arm64" if allow_arm64 and target == "aarch64-unknown-linux-gnu" else "amd64"
+    expected_target = "aarch64-unknown-linux-gnu" if architecture == "arm64" else "x86_64-unknown-linux-gnu"
     with archive.open("rb") as stream:
         archive_sha = hashlib.file_digest(stream, "sha256").hexdigest()
     if (not isinstance(version, str) or not version
-            or archive.name != f"emulebb-rust-v{version}-linux-amd64-gnu.tar.zst"
-            or manifest.get("asset") != archive.name or manifest.get("target") != "x86_64-unknown-linux-gnu"
+            or archive.name != f"emulebb-rust-v{version}-linux-{architecture}-gnu.tar.zst"
+            or manifest.get("asset") != archive.name or target != expected_target
             or manifest.get("sha256") != archive_sha or manifest.get("sourceDirty") is not False
             or manifest.get("source", {}).get("emulebbRust", {}).get("commit") != revisions["rust"]):
-        raise RuntimeError("Library campaign requires the exact current clean GNU/AMD64 archive")
+        raise RuntimeError(f"Library campaign requires the exact current clean GNU/{architecture.upper()} archive")
     if hosted:
-        from .release import _assert_emulebb_rust_hosted_artifact
+        from .release import _assert_emulebb_rust_hosted_artifact, _emulebb_rust_artifact_origin
 
         _assert_emulebb_rust_hosted_artifact(manifest)
+        if allow_arm64 and (architecture != "arm64" or manifest.get("channel") != "development"
+                            or manifest["workflow"] != _emulebb_rust_artifact_origin()["workflow"]):
+            raise RuntimeError("Hosted 256 MiB qualification requires the development GNU/ARM64 archive from this exact run attempt")
         for name, key in (("builder", "emulebbBuild"), ("tooling", "emulebbTooling")):
             if manifest.get("source", {}).get(key, {}).get("commit") != revisions[name]:
                 raise RuntimeError(f"Hosted library archive used a different {name} checkout")
-    return output, archive, sources, revisions, version, archive_sha
+    return output, archive, sources, revisions, version, architecture, archive_sha
 
 
-def _library_runtime(docker, reports: Path, *, heap_profile: bool = False):
+def _library_runtime(docker, reports: Path, *, architecture: str = "amd64",
+                     heap_profile: bool = False, stream_build: bool = False):
     context = Path(__file__).parent / "release_assets/rust_linux"
-    runtime = "local/emulebb-rust-runtime:gnu-amd64" + ("-heaptrack" if heap_profile else "")
+    runtime = f"local/emulebb-rust-runtime:gnu-{architecture}" + ("-heaptrack" if heap_profile else "")
     extra = ["--build-arg", "HEAP_PROFILE=1"] if heap_profile else []
-    image = docker.run("build", "--platform", "linux/amd64", "--build-arg", f"BASE_IMAGE={RUNTIME_IMAGES['gnu']}",
-                       *extra, "--file", docker.path(context) + "/Dockerfile.runtime", "--tag", runtime,
-                       docker.path(context), capture=True, timeout=600)
-    (reports / "image.log").write_text((image.stdout or "") + (image.stderr or ""), encoding="utf-8")
+    arguments = ["--platform", f"linux/{architecture}", "--build-arg", f"BASE_IMAGE={RUNTIME_IMAGES['gnu']}",
+                 *extra, "--file", docker.path(context) + "/Dockerfile.runtime", "--tag", runtime, docker.path(context)]
+    log = reports / "image.log"
+    if stream_build:
+        from .process import run_logged_progress
+
+        phase = None
+
+        def observe(line: str) -> None:
+            nonlocal phase
+            if re.match(r"^#\d+ \[internal\] load (?:build definition|metadata|build context)", line):
+                observed = "loading image inputs"
+            elif re.match(r"^#\d+ (?:\[[^\]]+\] RUN |\d+(?:\.\d+)? (?:Get:|Unpacking |Setting up ))", line):
+                observed = "installing runtime packages"
+            elif re.match(r"^#\d+ exporting ", line):
+                observed = "exporting the runtime image"
+            else:
+                return
+            if observed != phase:
+                print(f"Linux library runtime image: {observed}", flush=True)
+                phase = observed
+
+        # BuildKit may productively install packages for longer than a fixed
+        # deadline on a cold worker. Keep every line accessible while it runs.
+        with log.open("w", encoding="utf-8", buffering=1) as stream:
+            try:
+                run_logged_progress([*docker.prefix, "docker", "build", "--progress=plain", *arguments],
+                                    stream, observe=observe)
+            except subprocess.CalledProcessError as error:
+                raise RuntimeError(f"Linux library runtime image build failed; inspect {log}") from error
+    else:
+        image = docker.run("build", *arguments, capture=True, timeout=600)
+        log.write_text((image.stdout or "") + (image.stderr or ""), encoding="utf-8")
     identity = docker.run("image", "inspect", runtime, "--format", "{{.Id}}", capture=True, timeout=30).stdout.strip()
     return runtime, identity
 
 
+def _library_controller_oom(
+    reports: Path, report: dict, error: RuntimeError,
+) -> dict | None:
+    """Recover only an admitted advisory lane with Engine-confirmed controller OOM."""
+    ownership = report["container"]
+    state = ownership.get("state", {})
+    failure = error.__cause__
+    final = reports / "container-result.json"
+    if (report.get("profile") != "advisory-128" or final.exists() or final.is_symlink()
+            or not isinstance(failure, subprocess.CalledProcessError) or failure.returncode != 137
+            or ownership.get("absent") is not True or state.get("ExitCode") != 137
+            or state.get("Status") != "exited" or state.get("Running") is not False
+            or state.get("Dead") is not False or state.get("OOMKilled") is not True):
+        return None
+    path = reports / "container-admission.json"
+    if path.is_symlink() or not path.is_file():
+        return None
+    try:
+        admitted = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(admitted, dict):
+        return None
+    budget = admitted.get("kernelBudget")
+    capacity = report["capacityTarget"]
+    source_sha, archive_sha = report["sourceRevisions"]["rust"], report["archiveSha256"]
+    if (admitted.get("schema") != "emulebb.rust-low-resource-admission.v1"
+            or admitted.get("profile") != "advisory-128" or admitted.get("capacityTarget") != capacity
+            or admitted.get("sourceSha") != source_sha or admitted.get("archiveSha256") != archive_sha
+            or not isinstance(budget, dict) or budget.get("scope") != "campaign-process-tree"
+            or budget.get("memoryMaxBytes") != capacity["memoryBytes"] or budget.get("swapMaxBytes") != 0):
+        return None
+    period = budget.get("cpuPeriodMicros")
+    scope = budget.get("scopeIdentity")
+    if (type(period) is not int or period <= 0 or budget.get("cpuQuotaMicros") != period
+            or not isinstance(scope, list) or len(scope) != 2 or any(type(value) is not int for value in scope)):
+        return None
+    return {
+        "schema": "emulebb.rust-container-campaign.v1", "status": "advisoryFailed", "gate": False,
+        "profile": "advisory-128", "capacityTarget": capacity, "sourceSha": source_sha, "archiveSha256": archive_sha,
+        "firstBlocker": report.get("lastObservedPhase", "after-admission"), "failureKind": "controller-cgroup-oom",
+        "qualificationScope": {"containerLimitsEnforced": False, "containerLimitsObservedAtAdmission": True},
+        "kernelResourceBudget": {"before": budget, "after": None, "ok": False,
+                                 "afterUnavailableReason": "controller-cgroup-oom"},
+        "acceptance": {"ok": False},
+    }
+
+
 def run_library_resource_campaign(layout, *, archive: Path, library_files: int = 100_000,
                                   wsl_distro: str = "Ubuntu", persistence_policy: str | None = None,
-                                  larger_host: bool = False, hosted: bool = False) -> Path:
+                                  larger_host: bool = False, hosted: bool = False,
+                                  resource_profile: str | None = None) -> Path:
     """Run an approved physical-library/history tier in its measured native budget."""
     if library_files not in (50_000, 100_000):
         raise ValueError("library capacity must be 50000 or 100000 files")
@@ -949,17 +1130,27 @@ def run_library_resource_campaign(layout, *, archive: Path, library_files: int =
         raise ValueError("Unknown persistence qualification policy")
     if larger_host and (persistence_policy is None or library_files != 100_000):
         raise ValueError("The larger host comparison requires a policy and the 100000-file fixture")
-    if hosted and (larger_host or persistence_policy not in ("adaptive", "fixed")):
-        raise ValueError("Hosted library qualification requires a one-CPU comparison policy")
+    hosted_low_resource = hosted and resource_profile == "regression-256"
+    if hosted and not hosted_low_resource and (larger_host or persistence_policy not in ("adaptive", "fixed")):
+        raise ValueError("Hosted library qualification requires a one-CPU comparison policy or the 256 MiB regression")
     memory_bytes = (512 if library_files == 50_000 else 1024) * 1024 * 1024
     cpus = 1
     if larger_host:
         memory_bytes = 4 * 1024 * 1024 * 1024
         cpus = 8
     capacity = {"libraryFiles": library_files, "memoryBytes": memory_bytes, "retainedJobs": 100_000}
-    output, archive, sources, revisions, version, archive_sha = _library_inputs(
+    if resource_profile is not None:
+        if resource_profile not in LOW_LIBRARY_PROFILES:
+            raise ValueError("Unknown low-resource library profile")
+        if (hosted and not hosted_low_resource) or larger_host or persistence_policy is not None or library_files != 100_000:
+            raise ValueError("Low-resource profiles have a fixed workload and require a standard package")
+        memory_mib, files, unfinished, seconds = LOW_LIBRARY_PROFILES[resource_profile]
+        memory_bytes = memory_mib * 1024 * 1024
+        capacity = {"libraryFiles": files, "memoryBytes": memory_bytes, "retainedJobs": files,
+                    "incompleteJobs": unfinished, "observationSeconds": seconds}
+    output, archive, sources, revisions, version, architecture, archive_sha = _library_inputs(
         layout, archive, persistence_qualification=persistence_policy is not None,
-        **({"hosted": True} if hosted else {}))
+        hosted=hosted, allow_arm64=resource_profile == "regression-256")
     run_id = uuid4().hex
     reports = output / "reports/linux-containers/library" / run_id
     reports.mkdir(parents=True)
@@ -972,6 +1163,8 @@ def run_library_resource_campaign(layout, *, archive: Path, library_files: int =
               "sourceRevisions": revisions, "archiveSha256": archive_sha,
               "volume": {"name": volume, "labels": labels, "retained": False},
               "container": {}, "initializationContainer": {}, "inputCheckContainer": {}, "workloadQualified": False}
+    if resource_profile is not None:
+        report.update(profile=resource_profile, gate=resource_profile == "regression-256", architecture=architecture)
     if persistence_policy is not None:
         report["persistencePolicy"] = persistence_policy
         report["cpuBudget"] = cpus
@@ -980,9 +1173,15 @@ def run_library_resource_campaign(layout, *, archive: Path, library_files: int =
         harness = _runtime_source_snapshot(layout, reports)
         rust = _runtime_source_snapshot(layout, reports, source=layout.emulebb_rust_repo_root, name="rust")
         with LinuxDocker(wsl_distro) as docker:
-            if docker.run("version", "--format", "{{.Server.Arch}}", capture=True, timeout=30).stdout.strip() != "amd64":
-                raise RuntimeError("Library resource qualification requires native GNU/AMD64 Docker")
-            runtime, image_id = _library_runtime(docker, reports)
+            engine_arch = docker.run("version", "--format", "{{.Server.Arch}}", capture=True, timeout=30).stdout.strip()
+            if hosted_low_resource:
+                _hosted_linux_environment(architecture, engine_arch)
+            if engine_arch != architecture:
+                raise RuntimeError(f"Library resource qualification requires native GNU/{architecture.upper()} Docker")
+            runtime, image_id = _library_runtime(
+                docker, reports, architecture=architecture,
+                stream_build=resource_profile is not None or persistence_policy is not None,
+            )
             report.update(runtimeBase=RUNTIME_IMAGES["gnu"], runtimeImageId=image_id)
             source_mounts = [
                 "--mount", f"type=bind,source={docker.path(harness)},target=/workspace/repos/emulebb-build-tests,readonly",
@@ -990,7 +1189,7 @@ def run_library_resource_campaign(layout, *, archive: Path, library_files: int =
                 "--mount", f"type=bind,source={docker.path(layout.tooling_repo_root)},target=/workspace/repos/emulebb-tooling,readonly",
             ]
             # Validate real runtime imports before allocating the tier's fixture volume.
-            run_owned_container(docker, ["--rm", "--platform", "linux/amd64", "--user", "65534:65534",
+            run_owned_container(docker, ["--rm", "--platform", f"linux/{architecture}", "--user", "65534:65534",
                 "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--network", "none", *source_mounts,
                 "--env", "EMULEBB_WORKSPACE_ROOT=/workspace", "--env", "EMULEBB_WORKSPACE_OUTPUT_ROOT=/output",
                 "--env", RUNTIME_OPENAPI_ENV, "--workdir", "/workspace/repos/emulebb-build-tests",
@@ -1009,6 +1208,8 @@ def run_library_resource_campaign(layout, *, archive: Path, library_files: int =
             native = report_root + "/native"
             mounts = ["--mount", f"type=bind,source={docker.path(output)},target=/output",
                       "--mount", f"type=volume,source={volume},target={native}"]
+            if resource_profile == "regression-256":
+                mounts.extend(("--tmpfs", "/emulebb-low-disk:rw,noexec,nosuid,nodev,size=4m,nr_inodes=64,mode=1777"))
             # WHY: WSL can expand nested shell variables before Docker receives
             # them. The persisted initializer uses Python argv and filesystem APIs.
             initialization = "\n".join((
@@ -1022,7 +1223,7 @@ def run_library_resource_campaign(layout, *, archive: Path, library_files: int =
                 native, report_root], reports / "initialize.log", timeout=60,
                 ownership=report["initializationContainer"])
             mounts.extend(source_mounts)
-            command = ["--rm", "--platform", "linux/amd64", "--user", "65534:65534", "--cap-drop", "ALL",
+            command = ["--platform", f"linux/{architecture}", "--user", "65534:65534", "--cap-drop", "ALL",
                        "--security-opt", "no-new-privileges", "--network", "none", "--cgroupns", "private",
                        "--memory", str(memory_bytes), "--memory-swap", str(memory_bytes), "--cpus", str(cpus), *mounts,
                        "--env", "EMULEBB_WORKSPACE_ROOT=/workspace", "--env", "EMULEBB_WORKSPACE_OUTPUT_ROOT=/output",
@@ -1034,62 +1235,148 @@ def run_library_resource_campaign(layout, *, archive: Path, library_files: int =
                        "scripts/rust-shared-library-io.py", "--rust-repo", "/workspace/repos/emulebb-rust",
                        "container-run", "--archive", "/output/" + archive.relative_to(output).as_posix(),
                        "--source-sha", revisions["rust"], "--version", version,
-                       "--native-root", native, "--report-root", report_root,
-                       "--library-files", str(library_files)]
+                       "--native-root", native, "--report-root", report_root]
+            if resource_profile is None:
+                command.extend(("--library-files", str(library_files)))
+            else:
+                command.extend(("--resource-profile", resource_profile))
+            if architecture == "arm64":
+                command.extend(("--target", "aarch64-unknown-linux-gnu"))
             if persistence_policy is not None:
                 command.extend(("--persistence-policy", persistence_policy))
+            elif resource_profile is None:
+                command.insert(0, "--rm")
             if larger_host:
                 command.append("--larger-host")
             if hosted:
                 command.append("--hosted-disk-preflight")
-            run_owned_container(docker, command, reports / "campaign.log", timeout=4 * 60 * 60,
-                                ownership=report["container"])
-            result = json.loads((reports / "container-result.json").read_text(encoding="utf-8"))
+
+            def observe_low_resource(line: str) -> None:
+                prefix = f"{resource_profile}: "
+                if line.startswith(prefix):
+                    print(line.rstrip(), flush=True)
+                    phase = line.removeprefix(prefix).strip()
+                    if re.fullmatch(r"[a-z]+(?:-[a-z]+)*", phase):
+                        report["lastObservedPhase"] = phase
+
+            observe = None
+            if persistence_policy is not None:
+                observe = _report_persistence_progress
+            elif resource_profile is not None:
+                observe = observe_low_resource
+
+            # Harness governs local persistence workloads. Actions also governs hosted jobs.
+            controller_oom = False
+            try:
+                run_owned_container(
+                    docker, command, reports / "campaign.log",
+                    timeout=None if observe is not None else 4 * 60 * 60, ownership=report["container"],
+                    inspect_state=persistence_policy is not None or resource_profile is not None,
+                    observe=observe,
+                )
+            except RuntimeError as error:
+                result = _library_controller_oom(reports, report, error)
+                if result is None:
+                    raise
+                controller_oom = True
+            else:
+                result = json.loads((reports / "container-result.json").read_text(encoding="utf-8"))
             report["campaign"] = result
             if hosted and result.get("hostedDiskPreflight", {}).get("admitted") is not True:
                 raise RuntimeError("Hosted campaign did not prove disk admission")
-            campaign_path = result.get("campaignReport")
-            if not isinstance(campaign_path, str) or not campaign_path.startswith(report_root + "/campaign/"):
-                raise RuntimeError("Library campaign report escaped its managed report directory")
-            campaign_host = (output / campaign_path.removeprefix("/output/")).resolve()
-            if not campaign_host.is_relative_to(reports / "campaign"):
-                raise RuntimeError("Library campaign report escaped its managed report directory")
-            campaign = json.loads(campaign_host.read_text(encoding="utf-8"))
-            scope = campaign.get("qualificationScope", {})
-            if (campaign.get("schema") != "emulebb.rust-shared-library-io.v8"
-                    or campaign.get("capacityTarget") != capacity
-                    or result.get("capacityTarget") != capacity
-                    or campaign.get("fixture", {}).get("fileCount") != library_files
-                    or campaign.get("retainedDownloadFixture", {}).get("downloadJobs") != 100_000
-                    or campaign.get("status") != "passed" or campaign.get("acceptance", {}).get("ok") is not True
-                    or any(scope.get(key) is not True for key in
-                           ("fullCampaign", "physicalLibrary", "initialPayloadHashing", "containerLimitsEnforced"))
-                    or scope.get("downloadHistory") != "metadata-only"):
-                raise RuntimeError("Full physical-library/history campaign acceptance was not proved")
-            if (result.get("status") != "passed" or result.get("sourceSha") != revisions["rust"]
-                    or result.get("archiveSha256") != archive_sha or result.get("acceptance", {}).get("ok") is not True
-                    or result.get("qualificationScope", {}).get("containerLimitsEnforced") is not True
-                    or report["container"].get("absent") is not True):
-                raise RuntimeError("Library workload, kernel budget or owned container cleanup was not proved")
-            if persistence_policy is not None:
-                selection = result.get("persistencePolicy", {})
-                observed = selection.get("observed", {})
-                if (selection.get("requested") != persistence_policy or selection.get("verified") is not True
-                        or observed.get("policy") != persistence_policy
-                        or not isinstance(selection.get("usage"), dict)):
-                    raise RuntimeError("The receiver did not prove the selected persistence policy and usage")
+            if architecture == "arm64" and result.get("target") != "aarch64-unknown-linux-gnu":
+                raise RuntimeError("ARM64 campaign did not report the admitted native target")
+            if resource_profile is not None and not controller_oom:
+                if (result.get("profile") != resource_profile or result.get("gate") != report["gate"]
+                        or result.get("capacityTarget") != capacity or result.get("sourceSha") != revisions["rust"]
+                        or result.get("archiveSha256") != archive_sha or report["container"].get("absent") is not True
+                        or result.get("qualificationScope", {}).get("containerLimitsEnforced") is not True):
+                    raise RuntimeError("Small library campaign provenance, budget or cleanup was not proved")
+                if result.get("status") == "passed" and result.get("acceptance", {}).get("ok") is True:
+                    transfer = result.get("transfer", {})
+                    if (result.get("observationSeconds", 0) < capacity["observationSeconds"]
+                            or not transfer.get("delivery", {}).get("verifiedSha256")
+                            or not transfer.get("partialAfterRestart")
+                            or not result.get("rest", {}).get("getCount")
+                            or result.get("kernelResourceBudget", {}).get("ok") is not True):
+                        raise RuntimeError("Small library campaign did not prove the full workload")
+                    disk = result.get("boundedFilesystem", {})
+                    failure, recovered = disk.get("daemonFailure", {}), disk.get("delivery", {})
+                    if report["gate"] and (
+                        transfer.get("watcherDuringPayload", {}).get("watcherRemovalVerified") is not True
+                        or transfer.get("libraryPaging", {}).get("completedTraversals", 0) <= 0
+                        or disk.get("schema") != "emulebb.rust-low-disk-delivery.v1"
+                        or disk.get("recovered") is not True or failure.get("errno") != errno.ENOSPC
+                        or failure.get("code") != "DELIVERY_FAILED" or failure.get("payloadVerified") is not True
+                        or recovered.get("reusedJob") is not True or not recovered.get("sha256")
+                        or not failure.get("jobId") or failure.get("jobId") != recovered.get("jobId")
+                        or not failure.get("hash") or failure.get("hash") != recovered.get("hash")
+                        or disk.get("expectedSha256") != recovered.get("sha256")
+                        or result.get("retainedAfterLowDisk", {}).get("ok") is not True
+                    ):
+                        raise RuntimeError("Regression profile did not prove watch/paging overlap and daemon disk recovery")
+                elif (resource_profile != "advisory-128" or result.get("status") != "advisoryFailed"
+                      or not result.get("firstBlocker")):
+                    raise RuntimeError("Small library campaign acceptance was not proved")
+            elif resource_profile is None:
+                _verify_full_library_campaign(
+                    output, reports, report_root, result, report, capacity, library_files,
+                    revisions, archive_sha, persistence_policy,
+                )
         for name, source in sources.items():
             if (git_output(source, "rev-parse", "HEAD").strip() != revisions[name]
                     or git_output(source, "status", "--porcelain").strip()):
                 raise RuntimeError(f"Library campaign {name} source changed during execution")
-        report.update(status="passed", workloadQualified=True)
+        report.update(status=result["status"], workloadQualified=resource_profile != "advisory-128")
     except BaseException as error:
         report.update(status="failed", error=type(error).__name__)
+        if resource_profile is not None:
+            try:
+                report["campaign"] = json.loads((reports / "container-result.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                report["campaignReceipt"] = "unavailable"
         raise
     finally:
         receipt.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-    print(f"Constrained library campaign passed; native volume retained: {receipt}")
+    print(f"Constrained library campaign {report['status']}; native volume retained: {receipt}")
     return receipt
+
+
+def _verify_full_library_campaign(
+    output: Path, reports: Path, report_root: str, result: dict, report: dict, capacity: dict,
+    library_files: int, revisions: dict, archive_sha: str, persistence_policy: str | None,
+) -> None:
+    """Validate the full library campaign with the established acceptance contract."""
+    campaign_path = result.get("campaignReport")
+    if not isinstance(campaign_path, str) or not campaign_path.startswith(report_root + "/campaign/"):
+        raise RuntimeError("Library campaign report escaped its managed report directory")
+    campaign_host = (output / campaign_path.removeprefix("/output/")).resolve()
+    if not campaign_host.is_relative_to(reports / "campaign"):
+        raise RuntimeError("Library campaign report escaped its managed report directory")
+    campaign = json.loads(campaign_host.read_text(encoding="utf-8"))
+    scope = campaign.get("qualificationScope", {})
+    if (campaign.get("schema") != "emulebb.rust-shared-library-io.v8"
+            or campaign.get("capacityTarget") != capacity
+            or result.get("capacityTarget") != capacity
+            or campaign.get("fixture", {}).get("fileCount") != library_files
+            or campaign.get("retainedDownloadFixture", {}).get("downloadJobs") != 100_000
+            or campaign.get("status") != "passed" or campaign.get("acceptance", {}).get("ok") is not True
+            or any(scope.get(key) is not True for key in
+                   ("fullCampaign", "physicalLibrary", "initialPayloadHashing", "containerLimitsEnforced"))
+            or scope.get("downloadHistory") != "metadata-only"):
+        raise RuntimeError("Full physical-library/history campaign acceptance was not proved")
+    if (result.get("status") != "passed" or result.get("sourceSha") != revisions["rust"]
+            or result.get("archiveSha256") != archive_sha or result.get("acceptance", {}).get("ok") is not True
+            or result.get("qualificationScope", {}).get("containerLimitsEnforced") is not True
+            or report["container"].get("absent") is not True):
+        raise RuntimeError("Library workload, kernel budget or owned container cleanup was not proved")
+    if persistence_policy is not None:
+        selection = result.get("persistencePolicy", {})
+        observed = selection.get("observed", {})
+        if (selection.get("requested") != persistence_policy or selection.get("verified") is not True
+                or observed.get("policy") != persistence_policy
+                or not isinstance(selection.get("usage"), dict)):
+            raise RuntimeError("The receiver did not prove the selected persistence policy and usage")
 
 
 def _library_volume_receipt(output: Path, receipt: Path):
@@ -1100,7 +1387,8 @@ def _library_volume_receipt(output: Path, receipt: Path):
         raise RuntimeError("Campaign volume cleanup requires its managed receipt")
     report = json.loads(receipt.read_text(encoding="utf-8"))
     run_id = report.get("runId")
-    if (report.get("schema") != LIBRARY_CONTAINER_SCHEMA or report.get("status") not in {"running", "passed", "failed"}
+    if (report.get("schema") != LIBRARY_CONTAINER_SCHEMA
+            or report.get("status") not in {"running", "passed", "failed", "advisoryFailed"}
             or not isinstance(run_id, str) or re.fullmatch(r"[0-9a-f]{32}", run_id) is None
             or receipt.parent.name != run_id or report.get("volume", {}).get("retained") is not True):
         raise RuntimeError("Campaign volume receipt is not an owned allocation")
@@ -1113,7 +1401,7 @@ def _library_volume_receipt(output: Path, receipt: Path):
 
 def run_library_heap_profile(layout, *, archive: Path, receipt: Path, wsl_distro: str = "Ubuntu") -> Path:
     """Collect allocation stacks from a copied retained profile; never qualify workload."""
-    output, archive, sources, revisions, version, archive_sha = _library_inputs(layout, archive)
+    output, archive, sources, revisions, version, _, archive_sha = _library_inputs(layout, archive)
     receipt, source, volume, labels = _library_volume_receipt(output, receipt)
     if (source["status"] not in {"passed", "failed"} or source.get("container", {}).get("absent") is not True
             or source.get("sourceRevisions", {}).get("rust") != revisions["rust"]
@@ -1259,6 +1547,8 @@ def _build_linux_artifacts(layout, docker: LinuxDocker, *, libc: str, architectu
     base, build_arch, cross = build_configuration(libc, architecture, engine_arch, use_ci_image_mirrors=use_ci_image_mirrors)
     if cross:
         docker.require_arm64_execution()
+    if webui_dist is None:
+        verify_linux_package_webui_tools(rust)
     test_plan = linux_test_plan(test_scope, cross=cross, rust_root=rust)
     if persistence_qualification:
         test_plan.append(("persistence-qualification-tests", [
@@ -1311,8 +1601,6 @@ def _build_linux_artifacts(layout, docker: LinuxDocker, *, libc: str, architectu
     environment = [*hosted_environment, "--env", f"CARGO_TARGET_DIR={target_root}", "--env", "MINIUPNP_ROOT=/native/miniupnp",
                    "--env", "PCPNATPMP_ROOT=/native/pcpnatpmp", "--env", f"CARGO_BUILD_JOBS={cargo_jobs}",
                    "--env", "HOME=/output/" + home.relative_to(output).as_posix()]
-    hosted = os.environ.get("GITHUB_ACTIONS") == "true"
-    hosted_musl = hosted and libc == "musl"
     environment.extend(["--env", f"EMULEBB_RELEASE_VERSION={version}",
                         "--env", f"EMULEBB_SOURCE_REVISION={source_revision}",
                         "--env", f"EMULEBB_RELEASE_CHANNEL={channel}"])
@@ -1331,12 +1619,17 @@ def _build_linux_artifacts(layout, docker: LinuxDocker, *, libc: str, architectu
     profile_test_mount = (f"{target_root}/tmp/profile-ownership-tests:rw,exec,nosuid,nodev,"
                           f"size=8g,uid={uid},gid={gid},mode=0700")
     test_cargo = ["--tmpfs", profile_test_mount, *cargo]
+    lane = f"Linux {architecture}/{libc}"
     cache_invocation = 0
     def cache_cargo(arguments):
         nonlocal cache_invocation
         cache_invocation += 1
-        return run_owned_container(docker, [*cargo, *arguments],
-                                   log_root / f"source-cache-{cache_invocation}.log",
+        log = log_root / f"source-cache-{cache_invocation}.log"
+        if persistence_qualification and hosted_environment and arguments[0] == "fetch":
+            # The hosted job governs cold fetches, whose output the cache guard does not consume.
+            run_linux_cargo_stage(docker, [*cargo, *arguments], log, lane=lane, fetching=True)
+            return ""
+        return run_owned_container(docker, [*cargo, *arguments], log,
                                    timeout=600 if arguments[0] == "fetch" else 120, capture=True)
     ensure_rust_source_cache(layout, target=target_directory, runner=cache_cargo,
                              execution_source="/source", execution_target=target_root,
@@ -1351,8 +1644,7 @@ def _build_linux_artifacts(layout, docker: LinuxDocker, *, libc: str, architectu
                                           profile_test_scratch, user, log_root, profile_scratch_proof)
     for label, arguments in quality_plan:
         print(f"Checking Linux {architecture}/{libc}: {label}; log: {log_root / (label + '.log')}", flush=True)
-        _run_linux_cargo_stage(docker, [*cargo, *arguments], log_root / f"{label}.log",
-                               hosted_musl=hosted_musl, local_timeout=3600)
+        run_linux_cargo_stage(docker, [*cargo, *arguments], log_root / f"{label}.log", lane=lane)
     if quality_diagnostics_only:
         path = log_root / "diagnostic-collection.json"
         path.write_text(json.dumps({
@@ -1371,12 +1663,11 @@ def _build_linux_artifacts(layout, docker: LinuxDocker, *, libc: str, architectu
         command.extend(("--features", "persistence-qualification"))
     log = log_root / "build.log"
     print(f"Building Linux {architecture}/{libc}; log: {log}", flush=True)
-    _run_linux_cargo_stage(docker, command[1:], log, hosted_musl=hosted_musl, local_timeout=7200)
+    run_linux_cargo_stage(docker, command[1:], log, lane=lane)
     tests = ["run", *test_cargo, "test", "--locked", "--target", target]
     for label, arguments in test_plan:
         print(f"Checking Linux {architecture}/{libc}: {label}; log: {log_root / (label + '.log')}", flush=True)
-        _run_linux_cargo_stage(docker, [*tests[1:], *arguments], log_root / f"{label}.log",
-                               hosted_musl=hosted_musl, local_timeout=3600)
+        run_linux_cargo_stage(docker, [*tests[1:], *arguments], log_root / f"{label}.log", lane=lane)
     binary = target_directory / target / "release" / "emulebb-rust"
     audit = docker.run("run", "--rm", "--network", "none", "--platform", f"linux/{build_arch}", *mounts,
                        *user_options, *environment, builder, "readelf", "-h", "-l", "-d", f"{target_root}/{target}/release/emulebb-rust", capture=True).stdout

@@ -129,3 +129,15 @@ def test_apk_browser_image_pins_match_the_dockerfile_and_hashed_dependency_autho
     requirements = (root / "apk-browser-requirements.txt").read_text()
     assert "playwright==" + config["version"] in requirements
     assert "--hash=sha256:" in requirements and "../ci_linux/requirements.txt" in requirements
+
+
+def test_apk_browser_image_retries_signed_index_and_package_acquisition():
+    root = Path(qualification.__file__).parent / "release_assets/android"
+    dockerfile = (root / "Dockerfile.apk-emulator").read_text(encoding="utf-8")
+    apt = next(line for line in dockerfile.replace("\\\n", "").splitlines() if line.startswith("RUN apt-get "))
+    assert apt.split() == [
+        "RUN", "apt-get", "-o", "Acquire::Retries=3", "-o", "APT::Update::Error-Mode=any", "update", "&&",
+        "apt-get", "-o", "Acquire::Retries=3", "install", "--no-install-recommends", "-y",
+        "python3-venv", "libpulse0", "libegl1", "libgl1", "libxcb1", "libxkbcommon0", "&&",
+        "rm", "-rf", "/var/lib/apt/lists/*",
+    ]

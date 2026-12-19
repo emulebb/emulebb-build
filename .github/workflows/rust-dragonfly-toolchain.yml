@@ -102,7 +102,7 @@ jobs:
           fi
           if [[ "$RELEASE_CHANNEL" = nightly && -n "$SOURCE_SHA" ]]; then
             [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
-            [[ "$RELEASE_VERSION" =~ ^0\.1\.0-beta\.2\.nightly\.[0-9]{8}\.g[0-9a-f]{8}$ ]]
+            # Shared source preparation verifies the full Nightly form against Cargo.
             [[ "$RELEASE_VERSION" == *".g${SOURCE_SHA:0:8}" ]]
           fi
           root="$RUNNER_TEMP/dragonfly-toolchain"
@@ -132,7 +132,7 @@ jobs:
           test -z "$(git status --porcelain)"
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
-          python-version: '3.15.2'
+          python-version: '3.15.3'
       - name: Stage verified release media and the reviewed DPorts closure
         working-directory: harness
         run: |
@@ -220,7 +220,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: dragonfly-x64-native-toolchain-${{ github.run_attempt }}
+          name: dragonfly-x64-native-toolchain${{ inputs.schema147_baseline && '-baseline' || '' }}-${{ github.run_attempt }}
           path: |
             ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/native/validation.json
             ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/native/failure.json
@@ -248,7 +248,7 @@ jobs:
         if: inputs.source_sha != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: dragonfly-x64-native-package-${{ github.run_attempt }}
+          name: dragonfly-x64-native-package${{ inputs.schema147_baseline && '-baseline' || '' }}-${{ github.run_attempt }}
           path: |
             ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/native/emulebb-rust-v*-dragonfly-x64.pkg
             ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/native/emulebb-rust-v*-dragonfly-x64.pkg.manifest.json

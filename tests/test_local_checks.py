@@ -851,6 +851,22 @@ def test_development_plan_selects_touched_crates_without_platform_matrix(tmp_pat
                    for _, command in commands)
 
 
+def test_kad_swarm_only_narrows_explicit_development_checks(tmp_path):
+    repo = tmp_path / "repos/emulebb-rust"
+    crate = repo / "crates/emulebb-core"
+    crate.mkdir(parents=True)
+    (crate / "Cargo.toml").write_text('[package]\nname = "emulebb-core"\n', encoding="utf-8")
+    fixture = {"crates/emulebb-core/tests/kad_swarm.rs", "crates/emulebb-core/tests/kad_swarm_support/transfer.rs"}
+    def rust_tests(paths, stage):
+        commands = local_checks.check_plan(repo, paths, stage, tmp_path, tmp_path / "output", workstream="feature")
+        return [command for _, command in commands if "rust-unit" in command]
+    focused, = rust_tests(fixture, "dev")
+    assert focused[-6:] == ["--package", "emulebb-core", "--test-target", "kad_swarm", "--workstream", "feature"]
+    broad, = rust_tests(fixture | {"crates/emulebb-core/src/lib.rs"}, "dev")
+    assert broad[-4:] == ["--package", "emulebb-core", "--workstream", "feature"]
+    assert rust_tests(fixture, "push") == []
+
+
 def test_early_arm_failure_stops_before_expensive_host_checks_and_releases_session(tmp_path, monkeypatch):
     from emule_workspace import linux_containers
     root, output, repo, snapshots = _synthetic_check_runner(

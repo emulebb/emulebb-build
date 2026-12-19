@@ -1,0 +1,28 @@
+{
+  "schema": "emulebb.i686-bookworm-ia32-witness-inputs/1",
+  "snapshot": "https://snapshot.debian.org/archive/debian/20261130T000000Z/",
+  "suite": "bookworm",
+  "signer": "4D64FEC119C2029067D6E791F8D2585B8783D481",
+  "inReleaseSha256": "77737fa4b34f2693e982cc9ee35736816c35a7778fc2d326cc1bbf5b301fe1aa",
+  "inReleaseBytes": 151075,
+  "indexSha256": "900739f3ad35b689d23f4a97ee2dc7943bebb3763c7c41f9a03072d639444e4d",
+  "indexBytes": 8681800,
+  "packages": [
+    {
+      "name": "hello",
+      "version": "2.10-3",
+      "architecture": "i386",
+      "filename": "pool/main/h/hello/hello_2.10-3_i386.deb",
+      "sha256": "1c85790d934517fc7ca4ca3207db85c3cd4aab4b795809d77c38a6fbf2e529b1",
+      "bytes": 53520
+    },
+    {
+      "name": "libc6",
+      "version": "2.36-9+deb12u14",
+      "architecture": "i386",
+      "filename": "pool/main/g/glibc/libc6_2.36-9+deb12u14_i386.deb",
+      "sha256": "76b12e06be66ec3fc2c1791d7d8cf34c2b828ed210e3913feeeb8edc9688f820",
+      "bytes": 2626392
+    }
+  ]
+}

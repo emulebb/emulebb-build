@@ -92,7 +92,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
-          python-version: "3.15.2"
+          python-version: "3.15.3"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         if: inputs.distribution != 'nas'
         with:
@@ -107,7 +107,7 @@ jobs:
           path: ${{ runner.temp }}/nas-base
       - name: Verify the OCI identity and prepare the public bundle
         run: |
-          python -m pip install PyYAML==6.0.4 pydantic==2.14.3 click==8.4.1
+          python -m pip install PyYAML==6.0.5 pydantic==2.14.4 click==8.5.1
           python -B -m emule_workspace.nas_distribution stage \
             --lane "$COMPOSE_LANE" --rust-repo compose-source \
             --inputs "$RUNNER_TEMP/nas-base" --output "$RUNNER_TEMP/nas-inputs"
@@ -153,11 +153,11 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
-          python-version: "3.15.2"
+          python-version: "3.15.3"
       - name: Use the reviewed platform-aware Docker image store
-        uses: docker/setup-docker-action@3f1ab1ab0e29231562e4db4ca600c1a49653bac6
+        uses: docker/setup-docker-action@73d4724fbf5a35e09681793722cf06186c27f833
         with:
-          version: v29.6.1
+          version: v29.10.2
           daemon-config: '{"features":{"containerd-snapshotter":true}}'
       - name: Install the pinned registry client
         uses: regclient/actions/regctl-installer@dd58ad94f76adb73d8ac1bf75ed25f01545d5b32
@@ -175,7 +175,7 @@ jobs:
           path: ${{ runner.temp }}/nas-archive
       - name: Mirror the exact archive and exercise the original Compose configuration
         run: |
-          python -m pip install PyYAML==6.0.4 pydantic==2.14.3 click==8.4.1
+          python -m pip install PyYAML==6.0.5 pydantic==2.14.4 click==8.5.1
           mkdir "$RUNNER_TEMP/nas-report"
           python -B -m emule_workspace.nas_distribution native \
             --lane "$COMPOSE_LANE" \
@@ -253,7 +253,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
-          python-version: "3.15.2"
+          python-version: "3.15.3"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           artifact-ids: ${{ needs.stage.outputs.input_id }}
@@ -266,7 +266,7 @@ jobs:
           path: ${{ runner.temp }}/nas-proofs
       - name: Verify and stage the optional public NAS distribution
         run: |
-          python -m pip install PyYAML==6.0.4 pydantic==2.14.3 click==8.4.1
+          python -m pip install PyYAML==6.0.5 pydantic==2.14.4 click==8.5.1
           python -B -m emule_workspace.nas_distribution seal \
             --lane "$COMPOSE_LANE" \
             --inputs "$RUNNER_TEMP/nas-inputs" --reports "$RUNNER_TEMP/nas-proofs" \

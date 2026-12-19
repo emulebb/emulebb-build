@@ -1,0 +1,81 @@
+{
+  "basePackageLockSha256": "3a5a99c3c1accf44d851ae64359f0557ea27c58040047ae0d4fa44e9e7f5e132",
+  "inReleaseSha256": "bfacad4ca61899ce20d4a0d439f29339f66541561b67506364efb88e27dee870",
+  "indexSha256": "d9a47ec60215279a132e7ec4d6cdfabcddd950a9f63b3bc540b61f6b612f7f18",
+  "packages": [
+    {
+      "architecture": "armhf",
+      "bytes": 45360,
+      "filename": "pool/main/liby/libyaml/libyaml-0-2_0.2.5-2_armhf.deb",
+      "name": "libyaml-0-2",
+      "sha256": "154b40051946639dbd10f2b29645e77cd177c4f934648f4818333a4f2f63a620",
+      "version": "0.2.5-2"
+    },
+    {
+      "architecture": "all",
+      "bytes": 69532,
+      "filename": "pool/main/p/python-attrs/python3-attr_25.3.0-1_all.deb",
+      "name": "python3-attr",
+      "sha256": "72cee7fff9e57e8410956e3071ffe910d9de14ddedf14d598a616319428b369c",
+      "version": "25.3.0-1"
+    },
+    {
+      "architecture": "all",
+      "bytes": 71412,
+      "filename": "pool/main/p/python-jsonschema/python3-jsonschema_4.19.2-6_all.deb",
+      "name": "python3-jsonschema",
+      "sha256": "e826c2777771ca3852bf3ea4c5df11d8bec99648375c849225eb557411d1b694",
+      "version": "4.19.2-6"
+    },
+    {
+      "architecture": "all",
+      "bytes": 9020,
+      "filename": "pool/main/p/python-jsonschema-specifications/python3-jsonschema-specifications_2023.12.1-2_all.deb",
+      "name": "python3-jsonschema-specifications",
+      "sha256": "1057cbd1dbb47ca26400c4f96fff24249ef1a3d8300390740051d09b1488dac8",
+      "version": "2023.12.1-2"
+    },
+    {
+      "architecture": "armhf",
+      "bytes": 219364,
+      "filename": "pool/main/p/python-psutil/python3-psutil_7.0.0-2_armhf.deb",
+      "name": "python3-psutil",
+      "sha256": "e0a2839d02c45836e78068f44f18c4974f2e5460286f847763239c55b8ea07d6",
+      "version": "7.0.0-2"
+    },
+    {
+      "architecture": "all",
+      "bytes": 23712,
+      "filename": "pool/main/r/referencing/python3-referencing_0.36.2-1_all.deb",
+      "name": "python3-referencing",
+      "sha256": "225df288973a2930418f95d71f6ab075c0f0a1fbb5f42c44f53330738de9d89b",
+      "version": "0.36.2-1"
+    },
+    {
+      "architecture": "armhf",
+      "bytes": 230844,
+      "filename": "pool/main/r/rpds-py/python3-rpds-py_0.21.0-2+b1_armhf.deb",
+      "name": "python3-rpds-py",
+      "sha256": "87d398e857f227e6da0614966428e45a0efff697bc6625f3cf73ae60e47cd01c",
+      "version": "0.21.0-2+b1"
+    },
+    {
+      "architecture": "all",
+      "bytes": 90500,
+      "filename": "pool/main/p/python-typing-extensions/python3-typing-extensions_4.13.2-1_all.deb",
+      "name": "python3-typing-extensions",
+      "sha256": "b67662f211c35c17c74a0725bc7c8ffc3b126c650e2a2525593adee06f2bbf69",
+      "version": "4.13.2-1"
+    },
+    {
+      "architecture": "armhf",
+      "bytes": 126140,
+      "filename": "pool/main/p/pyyaml/python3-yaml_6.0.2-1+b2_armhf.deb",
+      "name": "python3-yaml",
+      "sha256": "da0afe3f4f190f42e5b41a5d09f9840add6f73befde4a5de610358b84e894949",
+      "version": "6.0.2-1+b2"
+    }
+  ],
+  "schema": "emulebb.armv7-smoke-dependency-inputs/1",
+  "snapshot": "https://snapshot.debian.org/archive/debian/20261130T000000Z/"
+}

@@ -24,8 +24,8 @@ from .ci_linux_tools import tool_inputs
 
 ROOT = Path(__file__).resolve().parents[1]
 PREPARED = NAMESPACE + "/ubuntu-rust"
-UBUNTU_BUILDER = "docker.io/library/ubuntu:24.04@sha256:fe81560990fae86dc4743202b2cb4d3df98d0bcf949173cecef15ce1127ef852"
-PYTHON_IMAGE = "docker.io/library/python:3.15.2-slim-bookworm@sha256:96599df822d0e1c6bb700014a05c7f3c8cabc6e0f7ff3c4f9f69cee033b4b5d9"
+UBUNTU_BUILDER = "docker.io/library/ubuntu:24.04@sha256:b70dd3c4c01054b2d52f59986b17a9b070612a0a8eee1bc8a8dde885bd120e18"
+PYTHON_IMAGE = "docker.io/library/python:3.15.3-slim-bookworm@sha256:703fe652e2a2e47adbeaad9e7513221004a80f013c7c2e01a5ddccf2854c43cc"
 SOURCES = {"rust-gnu": UPSTREAM_RUST["gnu"], "rust-musl": UPSTREAM_RUST["musl"],
            "ubuntu-runtime": UPSTREAM_RUNTIME["gnu"], "alpine-runtime": UPSTREAM_ALPINE,
            "ubuntu-builder-base": UBUNTU_BUILDER, "python-toolchain": PYTHON_IMAGE,
@@ -62,7 +62,7 @@ def context() -> dict:
     if any(not re.fullmatch(r"[1-9][0-9]*", os.environ.get(name, "")) for name in ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT")):
         raise RuntimeError("CI image receipts require actual positive run identities")
     from .python_runtime import python_version
-    if python_version() != "3.15.2":
+    if python_version() != "3.15.3":
         raise RuntimeError("Update the prepared Python image with the workspace interpreter pin")
     return {"repository": "emulebb/emulebb-build", "sourceSha": sha,
             "workflowSha": sha, "workflow": ".github/workflows/ci-linux-images.yml",
@@ -201,15 +201,16 @@ def material_hashes() -> dict[str, str]:
     return {name: hashlib.sha256((ROOT / name).read_bytes()).hexdigest() for name in paths}
 
 
-def prepared_bases() -> dict[str, str]:
-    """Use the exact replicated source identities, never moving mirror tags."""
-    return {"UBUNTU_IMAGE": NAMESPACE + "/ubuntu-builder-base@" + UBUNTU_BUILDER.rsplit("@", 1)[1],
-            "RUST_IMAGE": NAMESPACE + "/rust-gnu@" + UPSTREAM_RUST["gnu"].rsplit("@", 1)[1],
-            "PYTHON_IMAGE": NAMESPACE + "/python-toolchain@" + PYTHON_IMAGE.rsplit("@", 1)[1],
-            "NODE_IMAGE": NAMESPACE + "/node-toolchain@" + tool_inputs()["node"]["image"].rsplit("@", 1)[1]}
+def prepared_bases(*, use_mirrors: bool = True) -> dict[str, str]:
+    """Select immutable upstream references or their byte-identical mirrors."""
+    roles = {"UBUNTU_IMAGE": "ubuntu-builder-base", "RUST_IMAGE": "rust-gnu",
+             "PYTHON_IMAGE": "python-toolchain", "NODE_IMAGE": "node-toolchain"}
+    if not use_mirrors:
+        return {name: SOURCES[role] for name, role in roles.items()}
+    return {name: f"{NAMESPACE}/{role}@{SOURCES[role].rsplit('@', 1)[1]}" for name, role in roles.items()}
 
 
-def native_build_arguments(arch: str, metadata: Path, source_sha: str) -> list[str]:
+def native_build_arguments(arch: str, metadata: Path, source_sha: str, *, use_mirrors: bool = True) -> list[str]:
     """Share the exact recipe, source labels and pinned bases without selecting publication."""
     if (arch not in {"amd64", "arm64"} or not isinstance(source_sha, str)
             or not re.fullmatch(r"[0-9a-f]{40}", source_sha)):
@@ -220,7 +221,7 @@ def native_build_arguments(arch: str, metadata: Path, source_sha: str) -> list[s
                "--label", "org.opencontainers.image.source=https://github.com/emulebb/emulebb-build",
                "--label", "org.opencontainers.image.revision=" + source_sha,
                "--label", "io.emulebb.ci.recipe-sha256=" + materials[RECIPE]]
-    for name, value in prepared_bases().items():
+    for name, value in prepared_bases(use_mirrors=use_mirrors).items():
         command += ["--build-arg", name + "=" + value]
     return command
 
@@ -276,7 +277,7 @@ def assemble_platforms(records: list[dict], identity: dict, *, client=execute) -
                 or not DIGEST.fullmatch(record.get("digest", ""))
                 or probe.get("status") != "passed" or probe.get("architecture") != record["architecture"]
                 or type(probe.get("uid")) is not int or probe["uid"] <= 0
-                or probe.get("python") != "3.15.2" or not probe.get("rustc", "").startswith("rustc 1.98.1 ")):
+                or probe.get("python") != "3.15.3" or not probe.get("rustc", "").startswith("rustc 1.98.1 ")):
             raise RuntimeError("Prepared platform receipt differs from this exact producer")
     tag = "run-" + identity["runId"] + "-attempt-" + identity["runAttempt"]
     if tag in client(["regctl", "tag", "ls", PREPARED]).splitlines():

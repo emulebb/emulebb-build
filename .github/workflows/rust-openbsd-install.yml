@@ -5,6 +5,10 @@ on:
       compile_probe:
         type: boolean
         default: false
+      trusted_self_hosted:
+        description: Use the restricted release runner for the Stable ARM64 package
+        type: boolean
+        default: false
       schema147_baseline:
         type: boolean
         default: false
@@ -44,14 +48,28 @@ permissions:
   actions: read
 jobs:
   install:
+    # WHY: caller-selected diagnostic sources must stay outside protected cache scope.
+    if: >-
+      github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' && (
+        (github.repository == 'emulebb/emulebb-build' && inputs.builder_sha == '' &&
+          github.ref != 'refs/heads/main' && github.ref_name != github.event.repository.default_branch &&
+          inputs.release_channel == 'nightly') ||
+        (github.repository == 'emulebb/emulebb-rust' && inputs.builder_sha != '' &&
+          github.ref == 'refs/heads/main' &&
+          github.workflow_ref == 'emulebb/emulebb-rust/.github/workflows/release.yml@refs/heads/main')) &&
+      (!inputs.trusted_self_hosted || (github.repository == 'emulebb/emulebb-rust' &&
+        inputs.builder_sha != '' && inputs.architecture == 'arm64' && inputs.release_channel == 'stable' &&
+        inputs.source_sha == github.sha && !inputs.compile_probe && !inputs.schema147_baseline &&
+        inputs.baseline_artifact_id == '' && inputs.baseline_source_sha == '' && inputs.baseline_version == ''))
     name: Install OpenBSD 8.0 and boot its ${{ inputs.architecture }} disk
-    runs-on: ${{ inputs.architecture == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
-    timeout-minutes: ${{ inputs.compile_probe && 75 || inputs.source_sha == '' && 40 || (inputs.architecture == 'arm64' && 360 || 140) }}
+    runs-on: ${{ inputs.trusted_self_hosted && fromJSON('{"group":"rust-release-openbsd-arm64","labels":["self-hosted","linux","x64"]}') || (inputs.architecture == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04') }}
+    timeout-minutes: ${{ inputs.trusted_self_hosted && 600 || inputs.compile_probe && 75 || inputs.source_sha == '' && 40 || (inputs.architecture == 'arm64' && 360 || 140) }}
     outputs:
       package_artifact_id: ${{ steps.native-artifact.outputs.artifact-id }}
     env:
       BUILDER_SHA: ${{ inputs.builder_sha || github.workflow_sha }}
       COMPILE_PROBE: ${{ inputs.compile_probe }}
+      TRUSTED_SELF_HOSTED: ${{ inputs.trusted_self_hosted }}
       RELEASE_CHANNEL: ${{ inputs.release_channel }}
       HARNESS_SELECTION: ${{ inputs.harness_sha }}
       OPENBSD_ARCH: ${{ inputs.architecture }}
@@ -68,12 +86,17 @@ jobs:
           BASELINE_ID: ${{ inputs.baseline_artifact_id }}
           BASELINE_SOURCE: ${{ inputs.baseline_source_sha }}
           BASELINE_VERSION: ${{ inputs.baseline_version }}
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: |
           set -euo pipefail
           test "$GITHUB_EVENT_NAME" = workflow_dispatch
           test "$GITHUB_REF_TYPE" = branch
           [[ "$BUILDER_SHA" =~ ^[0-9a-f]{40}$ ]]
           test "$BUILDER_SHA" = "$RESOLVED_BUILDER"
+          if [[ "$TRUSTED_SELF_HOSTED" == true ]]; then
+            test "$RUNNER_ENVIRONMENT" = self-hosted
+            test "$RUNNER_OS:$RUNNER_ARCH" = Linux:X64
+          fi
           if [[ -z "$REQUESTED_BUILDER" ]]; then
             case "$GITHUB_WORKFLOW_REF" in
               "emulebb/emulebb-build/.github/workflows/rust-distribution-candidates.yml@$GITHUB_REF" | \
@@ -106,9 +129,8 @@ jobs:
           if [[ "$BASELINE_BUILD" == true || -n "$BASELINE_ID" ]]; then
             test "$OPENBSD_ARCH" = x64
             test -n "$SOURCE_SHA"
-            [[ "$BASELINE_SOURCE" =~ ^[0-9a-f]{40}$ ]]
-            [[ "$BASELINE_VERSION" =~ ^0\.1\.0-beta\.2\.nightly\.[0-9]{8}\.g[0-9a-f]{8}$ ]]
-            [[ "$BASELINE_VERSION" == *".g${BASELINE_SOURCE:0:8}" ]]
+            test "$BASELINE_SOURCE" = 1279550349faca5fbad70d7273a91a7de556f700
+            test "$BASELINE_VERSION" = 0.1.0-beta.2.nightly.20261213.g12795503
             if [[ "$BASELINE_BUILD" == true ]]; then
               test -z "$BASELINE_ID"
               test "$SOURCE_SHA:$RELEASE_VERSION:$RELEASE_CHANNEL" = "$BASELINE_SOURCE:$BASELINE_VERSION:nightly"
@@ -121,40 +143,97 @@ jobs:
           fi
           if [[ "$RELEASE_CHANNEL" = nightly && -n "$SOURCE_SHA" ]]; then
             [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
-            [[ "$RELEASE_VERSION" =~ ^0\.1\.0-beta\.2\.nightly\.[0-9]{8}\.g[0-9a-f]{8}$ ]]
-            [[ "$RELEASE_VERSION" == *".g${SOURCE_SHA:0:8}" ]]
           fi
-          printf 'HARNESS_SHA=%s\n' "$harness_sha" >> "$GITHUB_ENV"
-          printf 'sha=%s\n' "$harness_sha" >> "$GITHUB_OUTPUT"
-          printf 'EMULEBB_WORKSPACE_OUTPUT_ROOT=%s\n' "$RUNNER_TEMP/openbsd-install" >> "$GITHUB_ENV"
-          printf 'EMULEBB_MECHANICAL_VOLUME_ROOT=%s\n' "$RUNNER_TEMP/openbsd-install/guest-volume" >> "$GITHUB_ENV"
-      - name: Checkout the exact Harness
+          {
+            printf 'HARNESS_SHA=%s\n' "$harness_sha"
+            printf 'EMULEBB_WORKSPACE_OUTPUT_ROOT=%s\n' "$RUNNER_TEMP/openbsd-install"
+            printf 'EMULEBB_MECHANICAL_VOLUME_ROOT=%s\n' "$RUNNER_TEMP/openbsd-install/guest-volume"
+          } >> "$GITHUB_ENV"
+      - name: Admit runner capacity for the native ARM64 build
+        id: arm64-build-capacity
+        if: inputs.architecture == 'arm64' && inputs.source_sha != ''
+        run: |
+          set -euo pipefail
+          guest_cpus=4
+          if [[ "$COMPILE_PROBE" == true && "$HARNESS_SELECTION" == arm64-probe:* ]]; then
+            guest_cpus=3
+          fi
+          # The Harness ARM64 package and probe profiles use a 10 GiB guest.
+          guest_memory_kib=$((10240 * 1024))
+          host_cpus="$(nproc)"
+          host_memory_kib="$(awk '$1 == "MemAvailable:" { print $2 }' /proc/meminfo)"
+          runner_free_kib="$(df -Pk "$RUNNER_TEMP" | awk 'NR == 2 { print $4 }')"
+          if ! [[ "$host_cpus" =~ ^[1-9][0-9]*$ && "$host_memory_kib" =~ ^[1-9][0-9]*$ && "$runner_free_kib" =~ ^[0-9]+$ ]]; then
+            echo '::error::Could not measure the ARM64 runner CPU, memory, or scratch capacity.'
+            exit 1
+          fi
+          printf 'OpenBSD ARM64 capacity: host CPUs=%s, available KiB=%s, scratch free KiB=%s; guest CPUs=%s, memory KiB=%s\n' \
+            "$host_cpus" "$host_memory_kib" "$runner_free_kib" "$guest_cpus" "$guest_memory_kib"
+          if (( host_cpus < guest_cpus || host_memory_kib <= guest_memory_kib )); then
+            echo '::error::The native ARM64 guest requires its requested CPU and memory capacity before boot.'
+            exit 1
+          fi
+          if (( runner_free_kib == 0 )); then
+            echo '::error::The runner has no free scratch space for the native ARM64 guest.'
+            exit 1
+          fi
+          printf 'guest_cpus=%s\n' "$guest_cpus" >> "$GITHUB_OUTPUT"
+      - name: Checkout the trusted Harness history
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: emulebb/emulebb-build-tests
-          ref: ${{ steps.authority.outputs.sha }}
+          ref: refs/heads/main
           path: harness
+          fetch-depth: 0
           persist-credentials: false
       - name: Checkout the workflow-bound Builder
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: emulebb/emulebb-build
-          ref: ${{ env.BUILDER_SHA }}
+          ref: ${{ github.repository == 'emulebb/emulebb-build' && github.sha || 'refs/heads/main' }}
           path: builder
+          fetch-depth: 0
           persist-credentials: false
-      - name: Verify the Harness revision belongs to the topic branch
-        working-directory: harness
+      - name: Select the admitted Builder and Harness revisions
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$HARNESS_SHA"
-          git fetch --no-tags --unshallow origin "refs/heads/$GITHUB_REF_NAME"
-          git merge-base --is-ancestor "$HARNESS_SHA" FETCH_HEAD
-          test -z "$(git status --porcelain)"
+          # Release inputs must belong to trusted main history. Diagnostics may
+          # select an ancestor of the corresponding Harness topic branch.
+          git -C builder merge-base --is-ancestor "$BUILDER_SHA" HEAD
+          git -C builder checkout --detach --quiet "$BUILDER_SHA"
+          test "$(git -C builder rev-parse HEAD)" = "$BUILDER_SHA"
+          test -z "$(git -C builder status --porcelain)"
+          if [[ "$GITHUB_REPOSITORY" == emulebb/emulebb-build ]]; then
+            git -C harness fetch --no-tags origin "refs/heads/$GITHUB_REF_NAME"
+            git -C harness merge-base --is-ancestor "$HARNESS_SHA" FETCH_HEAD
+          else
+            git -C harness merge-base --is-ancestor "$HARNESS_SHA" HEAD
+          fi
+          git -C harness checkout --detach --quiet "$HARNESS_SHA"
+          test "$(git -C harness rev-parse HEAD)" = "$HARNESS_SHA"
+          test -z "$(git -C harness status --porcelain)"
+      - name: Validate the Nightly identity using the pinned Builder
+        if: inputs.release_channel == 'nightly' && inputs.source_sha != ''
+        working-directory: builder
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$BUILDER_SHA"
+          python3 - <<'PY'
+          import os
+
+          from emule_workspace.rust_release_version import matches_rust_nightly
+
+          source = os.environ["SOURCE_SHA"]
+          version = os.environ["RELEASE_VERSION"]
+          if not version.endswith(f".g{source[:8]}") or not matches_rust_nightly(version, source=source):
+              raise SystemExit("The Nightly package version must identify the exact Rust revision.")
+          PY
       - name: Set up pinned Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: '3.15.2'
+          python-version: '3.15.3'
       - name: Install QEMU from the signed Ubuntu package repositories
+        if: ${{ !inputs.trusted_self_hosted }}
         run: |
           set -euo pipefail
           test -s /etc/apt/sources.list.d/ubuntu.sources
@@ -164,6 +243,31 @@ jobs:
           if [[ "$OPENBSD_ARCH" == arm64 ]]; then qemu_packages=(qemu-system-arm qemu-efi-aarch64); fi
           sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources \
             -o Dir::Etc::sourceparts=- install -y --no-install-recommends "${qemu_packages[@]}" qemu-utils signify-openbsd
+      - name: Verify the dedicated ARM64 guest runner tools
+        if: ${{ inputs.trusted_self_hosted }}
+        run: |
+          set -euo pipefail
+          if [[ "$(id -u)" == 0 ]]; then
+            echo '::error::The dedicated OpenBSD release runner must launch under an unprivileged account.'
+            exit 1
+          fi
+          for tool in qemu-system-aarch64 qemu-img signify-openbsd; do
+            if ! command -v "$tool" >/dev/null; then
+              echo "::error::Provision $tool on the dedicated OpenBSD release runner before starting the job."
+              exit 1
+            fi
+          done
+          for firmware in /usr/share/AAVMF/AAVMF_CODE.fd /usr/share/AAVMF/AAVMF_VARS.fd; do
+            if ! test -s "$firmware" || ! test -r "$firmware"; then
+              echo "::error::Provision readable firmware at $firmware before starting the job."
+              exit 1
+            fi
+          done
+          python -m venv "$RUNNER_TEMP/openbsd-venv"
+          printf '%s\n' "$RUNNER_TEMP/openbsd-venv/bin" >> "$GITHUB_PATH"
+      - name: Prepare guest scratch and install the pinned ISO writer
+        run: |
+          set -euo pipefail
           mkdir -p "$EMULEBB_MECHANICAL_VOLUME_ROOT"
           printf '%s\n' 'pycdlib==1.14.0 --hash=sha256:a905827335f0066af3fd416c5cf9b1f29dffaf4d0914b714555213d1809f38d4' > "$RUNNER_TEMP/openbsd-requirements.txt"
           python -m pip install --require-hashes -r "$RUNNER_TEMP/openbsd-requirements.txt"
@@ -172,7 +276,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$BUILDER_SHA"
-          python -m pip install click==8.4.1 pydantic==2.14.3
+          python -m pip install click==8.5.1 pydantic==2.14.4
           python -B -m emule_workspace.openbsd_native_inputs --platform "$OPENBSD_ARCH" \
             --signify "$(command -v signify-openbsd)" --output-root "$EMULEBB_WORKSPACE_OUTPUT_ROOT" \
             --destination "$EMULEBB_WORKSPACE_OUTPUT_ROOT/toolchain" --with-build-dependencies
@@ -206,11 +310,16 @@ jobs:
       - name: Install from the verified ISO and run the native compiler in an isolated overlay
         id: guest
         working-directory: harness
+        env:
+          ADMITTED_GUEST_CPUS: ${{ steps.arm64-build-capacity.outputs.guest_cpus }}
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: |
           set -euo pipefail
           root="$EMULEBB_WORKSPACE_OUTPUT_ROOT"
           hash() { sha256sum "$1" | cut -d ' ' -f 1; }
-          qemu="$(command -v "qemu-system-$(uname -m)")"
+          guest_cpu=x86_64
+          if [[ "$OPENBSD_ARCH" == arm64 ]]; then guest_cpu=aarch64; fi
+          qemu="$(command -v "qemu-system-$guest_cpu")"
           img="$(command -v qemu-img)"
           options=(--architecture "$OPENBSD_ARCH" --qemu "$qemu" "$(hash "$qemu")" --qemu-img "$img" "$(hash "$img")")
           if [[ "$OPENBSD_ARCH" == arm64 ]]; then
@@ -235,19 +344,39 @@ jobs:
             if [[ "$OPENBSD_ARCH" == arm64 ]]; then deadline=20700; fi
             disk_capacity=64
           fi
-          compile_probe=()
-          if [[ "$COMPILE_PROBE" == true ]]; then
+          build_mode=()
+          if [[ "$TRUSTED_SELF_HOSTED" == true ]]; then
+            build_mode=(--package-cpus "$ADMITTED_GUEST_CPUS" --trusted-release-budget)
+            deadline=32400
+          elif [[ "$COMPILE_PROBE" == true ]]; then
             [[ "$OPENBSD_ARCH" == arm64 && -n "$SOURCE_SHA" && "$RELEASE_CHANNEL" == nightly ]]
-            probe_jobs=3
-            if [[ "$HARNESS_SELECTION" == arm64-probe-4:* ]]; then probe_jobs=4; fi
-            host_cpus="$(nproc)"
-            printf 'OpenBSD probe host vCPUs: %s\n' "$host_cpus"
-            if (( probe_jobs > host_cpus )); then
-              echo 'The OpenBSD probe requires at least as many host vCPUs as Cargo jobs.'
-              exit 1
-            fi
-            compile_probe=(--compile-probe "$probe_jobs")
+            build_mode=(--compile-probe "$ADMITTED_GUEST_CPUS")
             deadline=3600
+            host_report="$root/compile-host-cpu.log"
+            cgroup="/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)"
+            host_snapshot() {
+              printf '\n%s %s\n' "$(date -u +%FT%TZ)" "$1"
+              for metric in cpu.max cpu.stat memory.events; do
+                if [[ -r "$cgroup/$metric" ]]; then
+                  printf '%s\n' "$metric"
+                  cat "$cgroup/$metric"
+                fi
+              done
+              awk '$1 == "cpu"' /proc/stat
+            }
+            host_snapshot start > "$host_report"
+            vmstat -w -t 15 > "$root/compile-host-vmstat.log" &
+            vmstat_pid=$!
+            finish_host_probe() {
+              status=$?
+              host_snapshot end >> "$host_report" || true
+              kill "$vmstat_pid" 2>/dev/null || true
+              wait "$vmstat_pid" 2>/dev/null || true
+              return "$status"
+            }
+            trap finish_host_probe EXIT
+          elif [[ "$OPENBSD_ARCH" == arm64 && -n "$SOURCE_SHA" ]]; then
+            build_mode=(--package-cpus "$ADMITTED_GUEST_CPUS")
           fi
           python -B -m emule_test_harness.openbsd_toolchain_media --inputs "$inputs" "$(hash "$inputs")" \
             --output "$input_cd" --receipt "$root/toolchain-media.json" "${source_inputs[@]}"
@@ -268,12 +397,12 @@ jobs:
           python -B -m emule_test_harness.openbsd_installer --accelerator "$(select_accelerator)" "${options[@]}" \
             --installed "$root/install/validation.json" "$(hash "$root/install/validation.json")" \
             --with-toolchain "$input_cd" "$(hash "$input_cd")" "$root/toolchain-media.json" "$(hash "$root/toolchain-media.json")" \
-            --report-dir "$root/first-boot" --deadline-seconds "$deadline" "${compile_probe[@]}"
+            --report-dir "$root/first-boot" --deadline-seconds "$deadline" "${build_mode[@]}"
       - name: Retain the cold native disk and install receipt
         if: ${{ !cancelled() && steps.guest.outputs.installed == 'true' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: openbsd-${{ inputs.architecture }}-installed-guest-${{ github.run_attempt }}
+          name: openbsd-${{ inputs.architecture }}-installed-guest${{ inputs.schema147_baseline && '-baseline' || '' }}-${{ github.run_attempt }}
           path: |
             ${{ env.EMULEBB_MECHANICAL_VOLUME_ROOT }}/bsd-installed/openbsd-80-${{ inputs.architecture }}.qcow2
             ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/media-admission.json
@@ -285,7 +414,7 @@ jobs:
       - name: Retain native compiler and first-boot evidence
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: openbsd-${{ inputs.architecture }}-native-toolchain-${{ github.run_attempt }}
+          name: openbsd-${{ inputs.architecture }}-native-toolchain${{ inputs.schema147_baseline && '-baseline' || '' }}-${{ github.run_attempt }}
           path: |
             ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/first-boot/validation.json
             ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/toolchain-media.json
@@ -296,9 +425,17 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: openbsd-${{ inputs.architecture }}-guest-failure-${{ github.run_attempt }}
+          name: openbsd-${{ inputs.architecture }}-guest-failure${{ inputs.schema147_baseline && '-baseline' || '' }}-${{ github.run_attempt }}
           path: ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/*/failure.json
           if-no-files-found: ignore
+          retention-days: 7
+      - name: Retain OpenBSD compiler probe host measurements
+        if: ${{ !cancelled() && inputs.compile_probe }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: openbsd-arm64-compile-host-${{ github.run_attempt }}
+          path: ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/compile-host-*.log
+          if-no-files-found: warn
           retention-days: 7
       - name: Retain the independently selected baseline source
         if: inputs.schema147_baseline
@@ -322,7 +459,7 @@ jobs:
         if: inputs.source_sha != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: openbsd-${{ inputs.architecture }}-native-package-${{ github.run_attempt }}
+          name: openbsd-${{ inputs.architecture }}-native-package${{ inputs.schema147_baseline && '-baseline' || '' }}-${{ github.run_attempt }}
           path: |
             ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/first-boot/emulebb-rust-v*-openbsd-${{ inputs.architecture }}.tgz
             ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/first-boot/emulebb-rust-v*-openbsd-${{ inputs.architecture }}.tgz.manifest.json

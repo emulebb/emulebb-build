@@ -7,6 +7,10 @@ on:
         description: Exercise the ARM64 release-sized scratch disk without building or returning a package
         type: boolean
         default: false
+      scratch_toolchain:
+        description: Exercise the ARM64 release-sized scratch disk and pinned toolchain without release sources
+        type: boolean
+        default: false
       schema147_baseline:
         type: boolean
         default: false
@@ -58,6 +62,7 @@ jobs:
       HARNESS_SHA: ${{ inputs.harness_sha }}
       NETBSD_ARCH: ${{ inputs.architecture }}
       SCRATCH_ONLY: ${{ inputs.scratch_only }}
+      SCRATCH_TOOLCHAIN: ${{ inputs.scratch_toolchain }}
       SOURCE_SHA: ${{ inputs.source_sha }}
       RELEASE_VERSION: ${{ inputs.release_version }}
       EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
@@ -94,7 +99,8 @@ jobs:
             fi
           fi
           [[ "$HARNESS_SHA" =~ ^[0-9a-f]{40}$ ]]
-          if [[ "$SCRATCH_ONLY" == true ]]; then
+          if [[ "$SCRATCH_ONLY" == true || "$SCRATCH_TOOLCHAIN" == true ]]; then
+            test "$SCRATCH_ONLY:$SCRATCH_TOOLCHAIN" != true:true
             test "$NETBSD_ARCH" = arm64
             test "$GITHUB_WORKFLOW_REF" = "emulebb/emulebb-build/.github/workflows/rust-distribution-candidates.yml@$GITHUB_REF"
             test "$BASELINE_BUILD" = false
@@ -118,7 +124,7 @@ jobs:
           fi
           if [[ "$RELEASE_CHANNEL" = nightly && -n "$SOURCE_SHA" ]]; then
             [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
-            [[ "$RELEASE_VERSION" =~ ^0\.1\.0-beta\.2\.nightly\.[0-9]{8}\.g[0-9a-f]{8}$ ]]
+            # Shared source preparation verifies the full Nightly form against Cargo.
             [[ "$RELEASE_VERSION" == *".g${SOURCE_SHA:0:8}" ]]
           fi
           case "$NETBSD_ARCH:$(uname -m)" in
@@ -152,7 +158,7 @@ jobs:
           test -z "$(git status --porcelain)"
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
-          python-version: '3.15.2'
+          python-version: '3.15.3'
       - name: Stage official NetBSD boot media and pinned Rust packages
         working-directory: harness
         run: |
@@ -261,6 +267,7 @@ jobs:
             --builder-sha "$BUILDER_SHA" --harness-sha "$HARNESS_SHA"
       - name: >-
           ${{ inputs.scratch_only && 'Verify the release-sized NetBSD ARM64 scratch disk'
+              || inputs.scratch_toolchain && 'Verify the release-sized NetBSD ARM64 scratch disk and pinned toolchain'
               || 'Install and run the pinned compiler on the isolated native guest' }}
         id: native-guest
         working-directory: harness
@@ -297,6 +304,25 @@ jobs:
             ' "$root/native/validation.json" >/dev/null
             exit 0
           fi
+          pkgsrc_manifest="$root/pkgsrc/toolchain.json"
+          pkgsrc_sha="$(hash "$pkgsrc_manifest")"
+          toolchain_inputs=(--rust-input-dir "$root/rust" --pkgsrc "$pkgsrc_manifest" "$pkgsrc_sha")
+          if [[ "$SCRATCH_TOOLCHAIN" == true ]]; then
+            printf '%s\n' 'NetBSD scratch toolchain probe accelerator: tcg'
+            run_native tcg --probe-build-scratch-with-toolchain "${toolchain_inputs[@]}"
+            jq -e --arg pkgsrc "$pkgsrc_sha" '
+              .schema == "emulebb.netbsd.bootable-image/1" and
+              .status == "passed" and .osVersion == "11.1" and .architecture == "arm64" and .accelerator == "tcg" and
+              .nativeDiskRoot == true and .serialLogin == true and .scratch.capacityBytes == 34359738368 and
+              (.scratch.availableKiB | type == "number" and . >= 8388608) and
+              .scratch.filesystem == "ffs" and .scratch.unmounted == true and
+              .nativeRust.version == "1.98.1" and .nativeRust.host == "aarch64-unknown-netbsd" and
+              .nativeRust.nativeLinkAndExecution == true and .nativeRust.pkgsrc.inputsSha256 == $pkgsrc and
+              .nativeRust.pkgsrc.pythonVersion == "3.14.7" and .nativeRust.pkgsrc.dependencyImportsVerified == true and
+              .publicationEligible == false and (has("nativePackage") | not)
+            ' "$root/native/validation.json" >/dev/null
+            exit 0
+          fi
           if test -c /dev/kvm && sudo setfacl -m "u:$(id -un):rw" /dev/kvm && test -r /dev/kvm && test -w /dev/kvm; then
             if [[ "$NETBSD_ARCH" != arm64 ]]; then
               accelerator=kvm
@@ -318,8 +344,7 @@ jobs:
             deadline=6000
             if [[ "$NETBSD_ARCH" == arm64 ]]; then deadline=20100; fi
           fi
-          toolchain_inputs=(--rust-input-dir "$root/rust" \
-            --pkgsrc "$root/pkgsrc/toolchain.json" "$(hash "$root/pkgsrc/toolchain.json")" "${source_inputs[@]}")
+          toolchain_inputs+=("${source_inputs[@]}")
           if run_native "$accelerator" "${toolchain_inputs[@]}"; then
             exit 0
           fi
@@ -337,7 +362,7 @@ jobs:
         if: ${{ !cancelled() && steps.native-guest.outputs.kvm_no_serial == 'true' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: netbsd-${{ inputs.architecture }}-kvm-no-serial-${{ github.run_attempt }}
+          name: netbsd-${{ inputs.architecture }}-kvm-no-serial${{ inputs.schema147_baseline && '-baseline' || '' }}-${{ github.run_attempt }}
           path: ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/native-kvm/failure.json
           if-no-files-found: error
           retention-days: 7
@@ -349,10 +374,18 @@ jobs:
           path: ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/native/validation.json
           if-no-files-found: error
           retention-days: 7
-      - if: ${{ !inputs.scratch_only }}
+      - name: Retain the release-sized scratch and toolchain validation
+        if: ${{ inputs.scratch_toolchain }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: netbsd-${{ inputs.architecture }}-native-toolchain-${{ github.run_attempt }}
+          name: netbsd-arm64-build-scratch-toolchain-${{ github.run_attempt }}
+          path: ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/native/validation.json
+          if-no-files-found: error
+          retention-days: 7
+      - if: ${{ !inputs.scratch_only && !inputs.scratch_toolchain }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: netbsd-${{ inputs.architecture }}-native-toolchain${{ inputs.schema147_baseline && '-baseline' || '' }}-${{ github.run_attempt }}
           path: ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/native/validation.json
           if-no-files-found: error
           retention-days: 7
@@ -378,7 +411,7 @@ jobs:
         if: inputs.source_sha != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: netbsd-${{ inputs.architecture }}-native-package-${{ github.run_attempt }}
+          name: netbsd-${{ inputs.architecture }}-native-package${{ inputs.schema147_baseline && '-baseline' || '' }}-${{ github.run_attempt }}
           path: |
             ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/native/emulebb-rust-v*-netbsd-${{ inputs.architecture }}.tgz
             ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/native/emulebb-rust-v*-netbsd-${{ inputs.architecture }}.tgz.manifest.json
@@ -394,7 +427,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: netbsd-${{ inputs.architecture }}-failure-${{ github.run_attempt }}
+          name: netbsd-${{ inputs.architecture }}-failure${{ inputs.schema147_baseline && '-baseline' || '' }}-${{ github.run_attempt }}
           path: ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/native/failure.json
           if-no-files-found: ignore
           retention-days: 7

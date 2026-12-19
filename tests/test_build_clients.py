@@ -62,21 +62,52 @@ def test_build_amule_msys2_command_enters_repo_and_runs_windows_recipe(tmp_path:
     assert "pacman -Q" in command
     assert "mingw-w64-clang-x86_64-wxwidgets3.3-msw" in command
     assert "./packaging/windows/build.sh" in command
+    assert "-DENABLE_ALL_EXPERIMENTAL=ON" in command
+    assert "-DBUILD_FILEVIEW=ON" in command
     assert build.windows_path_to_msys(repo) in command
 
 
-def test_fetch_current_amule_revision_tracks_the_advertised_default_branch(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_verify_amule_experimental_build_requires_effective_compile_definitions(tmp_path: Path) -> None:
+    build_root = tmp_path / "build-windows-x64"
+    build_root.mkdir()
+    (tmp_path / "cmake").mkdir()
+    (tmp_path / "cmake/options.cmake").write_text(
+        "set (AMULE_EXPERIMENTAL_OPTIONS\n ENABLE_KAD_NODE_PROTECTION\n)\n", encoding="utf-8",
+    )
+    (build_root / "CMakeCache.txt").write_text(
+        "\n".join(f"{flag}:BOOL=ON" for flag in (
+            "ENABLE_ALL_EXPERIMENTAL", "BUILD_FILEVIEW", "ENABLE_UTP", "ENABLE_QUIC",
+            "ENABLE_NAT_TRAVERSAL", "ENABLE_IPV6",
+        )), encoding="utf-8",
+    )
+    commands = build_root / "compile_commands.json"
+    commands.write_text('[{"command":"clang++ -c test.cpp"}]\n', encoding="utf-8")
+    with pytest.raises(RuntimeError, match="ENABLE_KAD_NODE_PROTECTION is missing"):
+        build.verify_amule_experimental_build(tmp_path)
+    commands.write_text('[{"command":"clang++ -DENABLE_KAD_NODE_PROTECTION -c test.cpp"}]\n', encoding="utf-8")
+    assert build.verify_amule_experimental_build(tmp_path)["ENABLE_KAD_NODE_PROTECTION"] == "ON"
+
+
+@pytest.mark.parametrize("matches", [True, False])
+def test_fetch_current_amule_revision_tracks_the_advertised_default_branch(
+    monkeypatch: pytest.MonkeyPatch, matches: bool,
+) -> None:
     revision = "a" * 40
     calls = {
         ("remote", "get-url", "origin"): build.AMULE_UPSTREAM_URL,
         ("ls-remote", "--symref", "origin", "HEAD"): f"ref: refs/heads/main\tHEAD\n{revision}\tHEAD",
-        ("fetch", "--no-tags", "origin", "+refs/heads/main:refs/remotes/origin/main"): "",
-        ("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"): "",
-        ("rev-parse", "--verify", "refs/remotes/origin/main^{commit}"): revision,
+        ("fetch", "--no-tags", "origin", f"+{revision}:refs/remotes/origin/main"): "",
+        ("rev-parse", "--verify", "refs/remotes/origin/main^{commit}"): revision if matches else "b" * 40,
     }
+    if matches:
+        calls[("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")] = ""
     monkeypatch.setattr(build, "git_output", lambda _repo, *args: calls.pop(args))
 
-    assert build.fetch_current_amule_revision(Path("amule")) == revision
+    if matches:
+        assert build.fetch_current_amule_revision(Path("amule")) == revision
+    else:
+        with pytest.raises(RuntimeError, match="differs from the advertised upstream commit"):
+            build.fetch_current_amule_revision(Path("amule"))
     assert not calls
 
 
@@ -90,11 +121,15 @@ def test_stage_amule_runtime_receipt_matches_built_executables(tmp_path: Path, m
         executable.parent.mkdir(parents=True, exist_ok=True)
         executable.write_bytes(executable.name.encode())
     revision = "a" * 40
-    monkeypatch.setattr(build, "git_output", lambda _repo, *_args: revision)
+    monkeypatch.setattr(build, "git_output", lambda _repo, command, *_args: revision if command == "rev-parse" else "src/client.cpp")
 
     with pytest.raises(RuntimeError, match="does not match"):
         build.stage_amule_runtime(layout, source_root=source_root, revision="b" * 40)
 
+    with pytest.raises(RuntimeError, match="Tracked aMule source differs"):
+        build.stage_amule_runtime(layout, source_root=source_root, revision=revision)
+
+    monkeypatch.setattr(build, "git_output", lambda _repo, command, *_args: revision if command == "rev-parse" else "")
     build.stage_amule_runtime(layout, source_root=source_root, revision=revision)
 
     stage = layout.output_tools_root / "amule" / "bin"

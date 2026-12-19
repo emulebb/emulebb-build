@@ -154,7 +154,7 @@ def test_hosted_oci_digest_uses_only_the_clean_workflow_pinned_control_code(host
         rust_images.archive_digest(candidate, tmp_path / "image")
 
 
-@pytest.mark.parametrize("fault", ["timeout", "builder-moved"])
+@pytest.mark.parametrize("fault", ["build-failed", "builder-moved"])
 @pytest.mark.parametrize("variant,mirrors", [("debian", False), ("alpine", True)])
 def test_failed_image_build_invalidates_old_sidecars_and_removes_only_its_worker(tmp_path, monkeypatch, fault, variant, mirrors):
     monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
@@ -186,19 +186,22 @@ def test_failed_image_build_invalidates_old_sidecars_and_removes_only_its_worker
             return str(value)
         def run(self, *arguments, **kwargs):
             calls.append(list(arguments))
-    def run(command, **kwargs):
+    def build(command, stream, *, observe):
         nonlocal revision
         calls.append(command)
-        if "--output" in command:
-            kwargs["stdout"].write("retained build diagnostics\n")
-            if fault == "timeout":
-                raise subprocess.TimeoutExpired(command, 1)
-            archive.write_bytes(b"new archive")
-            revision = "b" * 40
+        stream.write("retained build diagnostics\n")
+        observe("#2 DONE 3000.0s\n")
+        if fault == "build-failed":
+            raise subprocess.CalledProcessError(1, command)
+        archive.write_bytes(b"new archive")
+        revision = "b" * 40
+    def run(command, **kwargs):
+        calls.append(command)
         return subprocess.CompletedProcess(command, 0)
     monkeypatch.setattr(rust_images, "LinuxDocker", Docker)
     monkeypatch.setattr(rust_images, "verified_packages", lambda *args, **kwargs: [])
     monkeypatch.setattr(rust_images, "git_output", lambda repo, *args: "" if args[0] == "status" else revision)
+    monkeypatch.setattr(rust_images, "run_logged_progress", build)
     monkeypatch.setattr(rust_images.subprocess, "run", run)
     with pytest.raises(RuntimeError, match="diagnostics"):
         rust_images.build_image(rust_root=rust, output_root=output, assets_dir=assets,
@@ -224,14 +227,15 @@ def test_failed_image_build_invalidates_old_sidecars_and_removes_only_its_worker
         assert json.loads(report_path.read_text())["unpackBase"] == selected
 
 
-@pytest.mark.parametrize(("expected_channel", "fault"), [
-    *[(None, fault) for fault in (None, "timeout", "invalid-schema", "wrong-version", "root-daemon",
-                                 "missing-temp-owner", "wrong-network-fixture", "missing-trust",
-                                 "wrong-elf", "newer-glibc")],
-    ("stable", None), ("stable", "missing-channel"), ("stable", "wrong-channel"), ("stable", "wrong-source"),
+@pytest.mark.parametrize(("expected_channel", "strict_shutdown", "fault"), [
+    *[(None, False, fault) for fault in (None, "smoke-failed", "invalid-schema", "wrong-version", "root-daemon",
+                                        "missing-temp-owner", "wrong-network-fixture", "missing-trust",
+                                        "wrong-elf", "newer-glibc")],
+    *[("stable", False, fault) for fault in (None, "missing-channel", "wrong-channel", "wrong-source")],
+    *[(None, True, fault) for fault in (None, "missing-teardown", "missing-signal", "bad-exit")],
 ])
 def test_fresh_wsl_smoke_requires_current_release_proof_and_removes_only_labeled_workloads(
-        tmp_path, monkeypatch, fault, image_runtime_fields, expected_channel):
+        tmp_path, monkeypatch, fault, image_runtime_fields, expected_channel, strict_shutdown):
     output = tmp_path / "output"
     output.mkdir()
     archive = output / "image.oci.tar"
@@ -259,6 +263,8 @@ def test_fresh_wsl_smoke_requires_current_release_proof_and_removes_only_labeled
                                    "b" * 12 + "\n" if arguments[:2] == ("network", "ls") else "")
     def run(command, **kwargs):
         calls.append(command)
+        assert "timeout" not in kwargs
+        assert ("--require-daemon-shutdown-completion" in command) == strict_shutdown
         identity_flags = ("--release-version", "--expected-channel", "--expected-source-sha")
         if expected_channel:
             assert tuple(command[command.index(flag) + 1] for flag in identity_flags) == (
@@ -267,8 +273,8 @@ def test_fresh_wsl_smoke_requires_current_release_proof_and_removes_only_labeled
         else:
             assert not any(flag in command for flag in identity_flags)
         kwargs["stdout"].write("retained runtime diagnostics\n")
-        if fault == "timeout":
-            raise subprocess.TimeoutExpired(command, 1)
+        if fault == "smoke-failed":
+            raise subprocess.CalledProcessError(1, command)
         result = {"schema": "emulebb.rust.image-smoke/5", "status": "passed", "image": image, "archiveSha256": manifest["archiveSha256"],
                   "platforms": [{"platform": "linux/amd64", **image_runtime_fields("debian", "amd64"),
                                  "appVersion": manifest["version"], "appBuild": "release",
@@ -279,6 +285,13 @@ def test_fresh_wsl_smoke_requires_current_release_proof_and_removes_only_labeled
                                  "restAuthentication": True, "networkIsolation": "internal-bridge", "dns": "loopback-only",
                                  "imageManifestDigest": "sha256:" + "b" * 64, "imageConfigDigest": "sha256:" + "c" * 64,
                                  "daemonUid": 1234, "daemonGid": 1235, "gracefulShutdown": True}]}
+        if strict_shutdown:
+            result["platforms"][0]["daemonShutdown"] = {
+                "containerExit": 1 if fault == "bad-exit" else 0,
+                "teardownStarted": True,
+                "teardownCompleted": fault != "missing-teardown",
+                "sigtermObserved": fault != "missing-signal",
+            }
         if expected_channel:
             runtime, = result["platforms"]
             runtime.update(appChannel=expected_channel, appSourceRevision=manifest["sourceSha"])
@@ -310,11 +323,11 @@ def test_fresh_wsl_smoke_requires_current_release_proof_and_removes_only_labeled
     monkeypatch.setattr(rust_images.subprocess, "run", run)
     if fault is None:
         rust_images.smoke_image(layout, archive=archive, image=image, architectures=("amd64",),
-                                expected_channel=expected_channel)
+                                expected_channel=expected_channel, require_daemon_shutdown_completion=strict_shutdown)
     else:
         with pytest.raises(RuntimeError, match="Image smoke failed"):
             rust_images.smoke_image(layout, archive=archive, image=image, architectures=("amd64",),
-                                    expected_channel=expected_channel)
+                                    expected_channel=expected_channel, require_daemon_shutdown_completion=strict_shutdown)
     owner = calls[0][calls[0].index("--run-id") + 1]
     assert f"label=io.emulebb.ci.image-smoke-owner={owner}" in calls[1]
     assert ["rm", "--force", "a" * 12] in calls

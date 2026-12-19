@@ -33,13 +33,13 @@ def inputs(tmp_path, monkeypatch):
     contract.parent.mkdir(parents=True)
     contract.write_bytes(b"openapi: 3.1.0\n")
     (rust / "tools").mkdir()
-    (rust / "tools/ci-toolchain.json").write_text(json.dumps({"node": "26.13.0", "npm": "11.20.0", "python": "3.15.2",
+    (rust / "tools/ci-toolchain.json").write_text(json.dumps({"node": "26.15.0", "npm": "12.2.3", "python": "3.15.3",
         "openapi_sha256": _sha256(contract)}), encoding="utf-8")
     recipe = roots["build"] / prepared.RECIPE
     recipe.parent.mkdir(parents=True)
     recipe.write_text("FROM scratch\n", encoding="utf-8")
-    recipe.with_name("toolchain.json").write_text(json.dumps({"node": {"version": "26.13.0"},
-        "npm": {"version": "11.20.0"}}), encoding="utf-8")
+    recipe.with_name("toolchain.json").write_text(json.dumps({"node": {"version": "26.15.0"},
+        "npm": {"version": "12.2.3"}}), encoding="utf-8")
     return output, roots, revisions, contract, image
 
 

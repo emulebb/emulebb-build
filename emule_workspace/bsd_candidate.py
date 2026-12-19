@@ -38,7 +38,7 @@ _UPGRADE_BASELINES = {
 
 
 def native_bsd_deferred(version: str) -> dict[str, str]:
-    """Record the launch-only release exception without making it an operator switch."""
+    """Record explicit version-specific native BSD release exceptions."""
     if version == "0.1.0":
         return {"openbsd-arm64": "native-build-hosted-runtime-limit"}
     return {}

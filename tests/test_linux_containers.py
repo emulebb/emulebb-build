@@ -17,11 +17,31 @@ from emule_workspace import linux_containers
 from emule_workspace import linux_port_preflight
 
 
+@pytest.mark.parametrize(("node", "npm", "error"), [
+    ("v26.15.0", "12.2.3", None),
+    ("v26.13.0", "12.2.3", "node 26.15.0, found v26.13.0"),
+    ("v26.15.0", "12.2.2", "npm 12.2.3, found 12.2.2"),
+])
+def test_linux_package_webui_tool_versions_match_checkout(tmp_path, monkeypatch, node, npm, error):
+    (tmp_path / "tools").mkdir()
+    (tmp_path / "tools/ci-toolchain.json").write_text('{"node":"26.15.0","npm":"12.2.3"}')
+    monkeypatch.setattr(linux_containers.shutil, "which", lambda tool: tool)
+    versions = {"node": node, "npm": npm}
+    monkeypatch.setattr(linux_containers.subprocess, "check_output",
+                        lambda command, **kwargs: versions[command[0]] + "\n")
+    if error:
+        with pytest.raises(RuntimeError, match=error):
+            linux_containers.verify_linux_package_webui_tools(tmp_path)
+    else:
+        linux_containers.verify_linux_package_webui_tools(tmp_path)
+
+
 @pytest.mark.parametrize(("target", "suite", "debian_arch"), [
     ("i686-unknown-linux-gnu", "bookworm", "i386"),
     ("loongarch64-unknown-linux-gnu", "forky", "loong64"),
 ])
-def test_gnu_toolchain_pins_base_suite_and_target(tmp_path, monkeypatch, target, suite, debian_arch):
+@pytest.mark.parametrize("want_metadata", [False, True])
+def test_gnu_toolchain_pins_base_suite_and_target(tmp_path, monkeypatch, target, suite, debian_arch, want_metadata):
     docker = SimpleNamespace(prefix=[], path=lambda path: path.as_posix(),
                              run=lambda *args, **kwargs: SimpleNamespace(
                                  stdout="amd64" if args[0] == "version" else "sha256:image"))
@@ -29,16 +49,287 @@ def test_gnu_toolchain_pins_base_suite_and_target(tmp_path, monkeypatch, target,
     monkeypatch.setattr(linux_port_preflight.subprocess, "run",
                         lambda command, **kwargs: commands.append(command))
     port = linux_port_preflight.PORTS[target]
+    metadata = tmp_path / "image.json" if want_metadata else None
     assert linux_port_preflight._build_toolchain(
-        docker, target, port, "owned-port", tmp_path / "docker.log") == "sha256:image"
+        docker, target, port, "owned-port", tmp_path / "docker.log", metadata=metadata) == "sha256:image"
     command, = commands
     assert f"BASE_IMAGE={linux_port_preflight.TOOLCHAIN_BASES[suite]}" in command
     assert {f"DEBIAN_SUITE={suite}", f"DEBIAN_ARCH={debian_arch}", f"RUST_TARGET={target}"} <= set(command)
+    assert ("--metadata-file" in command) is want_metadata
+    if want_metadata:
+        assert command[command.index("--metadata-file") + 1] == metadata.as_posix()
     if suite == "forky":
         assert "TOOLCHAIN_STAGE=with-pinned-rust" in command
         assert f"RUST_IMAGE={linux_port_preflight.TOOLCHAIN_BASES['trixie']}" in command
     else:
         assert not any(argument.startswith("TOOLCHAIN_STAGE=") for argument in command)
+
+
+def test_gnu_toolchain_maps_existing_wsl_directory_for_new_metadata(tmp_path, monkeypatch):
+    module = linux_port_preflight
+    target = "armv7-unknown-linux-gnueabihf"
+    port = module.PORTS[target]
+    report = tmp_path / "managed-volume" / "report"
+    report.mkdir(parents=True)
+    metadata = report / "toolchain-build.json"
+    docker = LinuxDocker()
+    docker.prefix = ["wsl.exe", "-d", "Ubuntu", "--"]
+    monkeypatch.setattr(docker, "run", lambda *args, **_kwargs: SimpleNamespace(
+        stdout="amd64" if args[0] == "version" else "sha256:image"))
+    translated = []
+    commands = []
+
+    def translate(command, **_kwargs):
+        host_path = command[-1]
+        assert host_path in {report.resolve().as_posix(), module.RECIPE.parent.resolve().as_posix()}
+        translated.append(host_path)
+        return "/mnt/c/report" if host_path == report.resolve().as_posix() else "/mnt/c/recipe"
+
+    def run(command, **_kwargs):
+        commands.append(command)
+        return SimpleNamespace(returncode=int(command[-2:] == ["-d", "/mnt/c/report"]))
+
+    monkeypatch.setattr(module.subprocess, "check_output", translate)
+    monkeypatch.setattr(module.subprocess, "run", run)
+    with docker:
+        image_id = module._build_toolchain(docker, target, port, "owned-port", report / "docker.log",
+                                           metadata=metadata)
+    assert image_id == "sha256:image" and not metadata.exists()
+    assert translated == [report.resolve().as_posix(), module.RECIPE.parent.resolve().as_posix()]
+    mount, = [command for command in commands if command[6:7] == ["mount"]]
+    build, = [command for command in commands if "docker" in command]
+    assert mount[-2] == report.resolve().as_posix()
+    assert build[build.index("--metadata-file") + 1] == f"{mount[-1]}/{metadata.name}"
+    assert any(command[6:] == ["umount", mount[-1]] for command in commands)
+
+
+def test_gnu_port_cache_uses_native_manifest_and_isolates_port_and_owner(tmp_path, monkeypatch):
+    module = linux_port_preflight
+    report = tmp_path / "report"
+    report.mkdir()
+    layout = SimpleNamespace(output_root=tmp_path)
+    docker = SimpleNamespace(path=lambda path: path.as_posix())
+    metadata = report / "toolchain-build.json"
+    miniupnp, pcp = tmp_path / "miniupnp", tmp_path / "pcp"
+    calls = []
+    tag = "local/emulebb-linux-port:synthetic"
+
+    def guard(layout_arg, **fields):
+        assert layout_arg == layout and fields["native_roots"] == (miniupnp, pcp)
+        assert fields["execution_source"] == "/source"
+        assert fields["runner"](["metadata", "--offline"]) == "metadata"
+        calls.append(fields)
+
+    def owned(_docker, command, _log, **fields):
+        assert command[:2] == ["--network", "none"] and fields["capture"]
+        assert command[command.index("--pull") + 1] == "never"
+        assert f"CARGO_TARGET_DIR={module.PORT_CACHE_TARGET}" in command
+        assert command[-5] == execution_ids[-1] and tag not in command
+        assert command[-4:] == ["cargo", "+1.98.1", "metadata", "--offline"]
+        return "metadata"
+
+    monkeypatch.setattr(module, "ensure_rust_source_cache", guard)
+    monkeypatch.setattr(module, "run_owned_container", owned)
+    execution_ids = []
+
+    def select(index, leaf="f", owner="1000:1000", arch="i686-unknown-linux-gnu"):
+        image_id = "sha256:" + index * 64
+        native_id = "sha256:" + leaf * 64
+        metadata.write_text(json.dumps({"containerimage.digest": image_id}))
+        execution_ids.append(image_id)
+        monkeypatch.setattr(module, "_toolchain_execution", lambda *args: (native_id, image_id))
+        return module._guarded_port_target(layout, docker, module.PORTS[arch], owner, image_id,
+                                           tag, [], report, miniupnp, pcp, {"target": arch})
+
+    first, options, image = select("1")
+    assert first.parent == tmp_path / "builds/rust"
+    assert first == select("2")[0]
+    assert first != select("2", leaf="e")[0]
+    assert first != select("2", owner="1000:1001")[0]
+    assert first != select("2", arch="powerpc64le-unknown-linux-gnu")[0]
+    assert any(f"source={first.as_posix()},target={module.PORT_CACHE_TARGET}" in opt for opt in options)
+    assert calls[0]["execution_target"] == module.PORT_CACHE_TARGET
+    assert calls[0]["execution_identity"]["toolchainImage"] == "sha256:" + "f" * 64
+    assert image == execution_ids[0]
+    assert len(calls) == 5
+
+
+@pytest.mark.parametrize("fault", [
+    None, "build-index", "image-name", "tag-index", "local-index", "index-descriptor",
+    "repo", "local-tag", "platform", "descriptor-platform", "leaf-digest", "missing-leaf",
+    "index-instead-of-leaf",
+])
+def test_gnu_port_toolchain_binds_buildx_index_and_native_leaf(tmp_path, fault):
+    module = linux_port_preflight
+    repository = "local/emulebb-linux-port"
+    tag = f"{repository}:exact-attempt"
+    index, leaf, wrong = ("sha256:" + digit * 64 for digit in ("a", "b", "c"))
+    header = {"digest": index, "mediaType": "application/vnd.oci.image.index.v1+json", "size": 856}
+    native = {"digest": leaf, "mediaType": "application/vnd.oci.image.manifest.v1+json", "size": 1642,
+              "platform": {"os": "linux", "architecture": "amd64"}}
+    metadata = {"containerimage.digest": index, "containerimage.descriptor": dict(header),
+                "image.name": f"docker.io/{tag}"}
+    local = {"Id": index, "Descriptor": dict(header), "RepoTags": [tag], "RepoDigests": [f"{repository}@{index}"]}
+    selected = {"Id": leaf, "Descriptor": native, "Os": "linux", "Architecture": "amd64"}
+    inspected = index
+    if fault == "build-index":
+        metadata["containerimage.descriptor"]["digest"] = wrong
+    elif fault == "image-name":
+        metadata["image.name"] = "docker.io/local/emulebb-linux-port:other-attempt"
+    elif fault == "tag-index":
+        inspected = wrong
+    elif fault == "local-index":
+        local["Id"] = wrong
+    elif fault == "index-descriptor":
+        local["Descriptor"]["size"] += 1
+    elif fault == "repo":
+        local["RepoDigests"] = ["other/emulebb-linux-port@" + index]
+    elif fault == "local-tag":
+        local["RepoTags"] = ["local/emulebb-linux-port:other-attempt"]
+    elif fault == "platform":
+        selected["Architecture"] = "arm64"
+    elif fault == "descriptor-platform":
+        native["platform"]["architecture"] = "arm64"
+    elif fault == "leaf-digest":
+        native["digest"] = wrong
+    elif fault == "missing-leaf":
+        selected = None
+    elif fault == "index-instead-of-leaf":
+        selected["Id"] = native["digest"] = index
+
+    path = tmp_path / "toolchain-build.json"
+    path.write_text(json.dumps(metadata))
+    index_args = ("image", "inspect", index)
+    select_args = ("image", "inspect", "--platform", "linux/amd64", index)
+    leaf_args = ("image", "inspect", "--platform", "linux/amd64", leaf)
+    observations = {index_args: local, select_args: selected}
+    calls = []
+
+    def inspect(*args, **kwargs):
+        assert kwargs == {"capture": True, "timeout": 30}
+        calls.append(args)
+        if args == leaf_args:
+            raise subprocess.CalledProcessError(1, args, stderr="No such image")
+        row = observations[args]
+        return SimpleNamespace(stdout=json.dumps([row] if row else []))
+
+    docker = SimpleNamespace(run=inspect)
+    if fault:
+        with pytest.raises((ValueError, RuntimeError)):
+            module._toolchain_execution(docker, path, inspected, tag)
+    else:
+        assert module._toolchain_execution(docker, path, inspected, tag) == (leaf, index)
+        assert calls == [index_args, select_args]
+
+
+def test_gnu_port_toolchain_preserves_classic_config_identity(tmp_path):
+    module = linux_port_preflight
+    config, result = ("sha256:" + digit * 64 for digit in ("a", "b"))
+    tag = "local/emulebb-linux-port:classic"
+    path = tmp_path / "toolchain-build.json"
+    path.write_text(json.dumps({"containerimage.config.digest": config, "containerimage.digest": result}))
+    image = {"Id": config, "Os": "linux", "Architecture": "amd64", "RepoTags": [tag]}
+
+    def inspect(*args, **_kwargs):
+        assert args == ("image", "inspect", config)
+        return SimpleNamespace(stdout=json.dumps([image]))
+
+    assert module._toolchain_execution(SimpleNamespace(run=inspect), path, config, tag) == (config, config)
+
+
+@pytest.mark.parametrize(("origin", "reuse", "reject_cache"), [
+    ("local-development", True, False), ("local-development", True, True),
+    ("local-development", True, "inspect-failed"),
+    ("local-development", False, False), ("github-actions", False, False),
+    ("github-actions", True, False),
+])
+def test_gnu_port_packages_with_guarded_local_or_fresh_target(tmp_path, monkeypatch, origin, reuse, reject_cache):
+    from contextlib import nullcontext
+    from pathlib import Path
+
+    module = linux_port_preflight
+    source, target = "f" * 40, "i686-unknown-linux-gnu"
+    toolchain_index = "sha256:" + "a" * 64
+    workspace, output = tmp_path / "workspace", tmp_path / "output"
+    rust = workspace / "rust"
+    rust.mkdir(parents=True)
+    output.mkdir()
+    (rust / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.98.1"\n')
+    (rust / "Cargo.lock").write_text("example lock")
+    layout = SimpleNamespace(emulebb_rust_repo_root=rust, emule_workspace_root=workspace, output_root=output)
+    provenance = {"origin": origin, "source": {"emulebbRust": {"commit": source}}}
+    docker = SimpleNamespace(prefix=[], path=lambda path: path.as_posix())
+    calls = []
+    monkeypatch.setattr(module, "LinuxDocker", lambda: nullcontext(docker))
+    monkeypatch.setattr(module, "_builder_user", lambda _docker: "1000:1000")
+    monkeypatch.setattr(module, "_emulebb_rust_native_source_roots", lambda _layout: (workspace / "mini", workspace / "pcp"))
+    monkeypatch.setattr(module, "_linux_release_channel", lambda **_fields: "development")
+    monkeypatch.setattr(module, "verify_linux_package_webui_tools", lambda _rust: None)
+    monkeypatch.setattr(module, "resolve_required_cargo_target_dir", lambda root: calls.append(("inherited", root)))
+    monkeypatch.setattr(module.release, "_assert_emulebb_rust_version_matches", lambda *_args: None)
+    monkeypatch.setattr(module.release, "_emulebb_rust_package_provenance", lambda *_args: provenance)
+    monkeypatch.setattr(module.release, "_emulebb_rust_workspace_version", lambda _rust: "0.1.1")
+    monkeypatch.setattr(module.release, "_assert_emulebb_rust_package_provenance",
+                        lambda *_args: calls.append(("provenance", _args[-1])))
+    monkeypatch.setattr(module.subprocess, "run", lambda *_args, **_fields: None)
+
+    def toolchain(_docker, _target, _port, _image, _log, *, metadata):
+        calls.append(("buildkit", metadata is not None))
+        return toolchain_index
+
+    def guard(*_args):
+        calls.append(("guard", target))
+        if reject_cache == "inspect-failed":
+            raise subprocess.CalledProcessError(1, ["docker", "image", "inspect"])
+        if reject_cache:
+            raise ValueError("metadata could not identify the image")
+        return output / "builds/rust/cached", ["--pull", "never", "--mount", "persistent"], toolchain_index
+
+    def stage(**fields):
+        calls.append(("asset", fields["executable"]))
+        fields["stage"].mkdir(parents=True)
+        (fields["stage"] / "SBOM.spdx.json").write_bytes(b"SBOM")
+
+    monkeypatch.setattr(module, "_build_toolchain", toolchain)
+    monkeypatch.setattr(module, "_guarded_port_target", guard)
+    monkeypatch.setattr(module, "run_owned_container",
+                        lambda _docker, command, _log, **_fields: calls.append(("container", command)) or "evidence")
+    monkeypatch.setattr(module, "run_linux_cargo_stage",
+                        lambda _docker, command, _log, **_fields: calls.append(("cargo", command)))
+    monkeypatch.setattr(module, "_audit_probe", lambda audit, _port: "2.36" if audit == "evidence" else None)
+    monkeypatch.setattr(module.release, "_stage_emulebb_rust_linux_portable", lambda _layout, **fields: stage(**fields))
+    monkeypatch.setattr(module.release, "_write_emulebb_rust_linux_sbom", lambda **_fields: None)
+    monkeypatch.setattr(module.release, "_write_emulebb_rust_portable_archive",
+                        lambda _stage, asset: asset.write_bytes(b"PACKAGE"))
+
+    if origin == "github-actions" and reuse:
+        with pytest.raises(ValueError, match="local-development only"):
+            module.package_linux_port(layout, target=target, version="0.1.1", expected_source_sha=source,
+                                      reuse_cargo_target=reuse)
+        assert calls == []
+        return
+    asset = module.package_linux_port(layout, target=target, version="0.1.1", expected_source_sha=source,
+                                      reuse_cargo_target=reuse)
+    warm = reuse and not reject_cache
+    assert asset.is_file() and ("buildkit", reuse) in calls
+    assert (("guard", target) in calls) is reuse
+    directory = module.PORT_CACHE_TARGET if warm else "/port/target"
+    command, = [row for name, row in calls if name == "cargo"]
+    assert command[:2] == ["--network", "none"]
+    assert command[command.index("--target-dir") + 1] == directory and ("persistent" in command) is warm
+    assert (toolchain_index in command) is warm and ("--pull" in command) is warm
+    if warm:
+        assert command[command.index("--pull") + 1] == "never"
+        assert command[command.index("--platform") + 1] == "linux/amd64"
+        assert command[command.index("cargo") - 1] == toolchain_index
+    audits = [row[-1] for name, row in calls if name == "container" and "readelf" in row]
+    assert audits == [f"{directory}/{target}/release/emulebb-rust", f"{directory}/{target}/release/emulebb-profile-init"]
+    selected = next(Path(path) for name, path in calls if name == "asset")
+    assert selected.is_relative_to(output / ("builds/rust/cached" if warm else "tmp/rust-linux-port"))
+    manifest = json.loads(asset.with_name(asset.name + ".manifest.json").read_bytes())
+    assert manifest["minimumGlibc"] == {"emulebb-rust": "2.36", "emulebb-profile-init": "2.36"}
+    assert manifest["toolchainImageId"] == toolchain_index
+    assert calls[-1] == ("provenance", provenance)
 
 
 @pytest.mark.parametrize("minimum", ["2.34", "2.38"])
@@ -244,12 +535,24 @@ def test_builder_rejects_invalid_operator_identity_before_docker(monkeypatch, va
         linux_containers._builder_user(SimpleNamespace(prefix=[]))
 
 
-@pytest.mark.parametrize("mirrors", [False, True])
-@pytest.mark.parametrize("redirect", [None, "leaf-before", "parent-before", "leaf-after", "junction-before"])
-def test_linux_build_prepares_user_owned_paths_and_never_runs_cargo_or_packaging_as_root(tmp_path, monkeypatch, mirrors, redirect):
+@pytest.mark.parametrize(("mirrors", "redirect", "persistence"), [
+    (mirrors, redirect, None)
+    for mirrors in (False, True)
+    for redirect in (None, "leaf-before", "parent-before", "leaf-after", "junction-before")
+] + [(False, None, "local"), (False, None, "hosted")])
+def test_linux_build_prepares_user_owned_paths_and_never_runs_cargo_or_packaging_as_root(
+    tmp_path, monkeypatch, request, capsys, mirrors, redirect, persistence,
+):
     guarded = []
-    monkeypatch.setattr("emule_workspace.rust_source_cache.ensure_rust_source_cache",
-                        lambda layout, **kwargs: guarded.append(kwargs))
+
+    def guard(layout, **kwargs):
+        guarded.append(kwargs)
+        if persistence:
+            assert kwargs["prefetch"] is True
+            kwargs["runner"](["fetch", "--locked"])
+            kwargs["runner"](["metadata", "--offline", "--locked", "--no-deps", "--format-version", "1"])
+
+    monkeypatch.setattr("emule_workspace.rust_source_cache.ensure_rust_source_cache", guard)
     from emule_workspace import release
 
     workspace, output = tmp_path / "workspace", tmp_path / "out"
@@ -272,8 +575,9 @@ def test_linux_build_prepares_user_owned_paths_and_never_runs_cargo_or_packaging
     (webui / "index.html").write_text("SPA")
     layout = SimpleNamespace(emule_workspace_root=workspace, output_root=output,
                              emulebb_rust_repo_root=rust, tooling_repo_root=tooling)
-    target = "x86_64-unknown-linux-musl"
-    target_directory = output / "builds/rust/target-linux-musl-amd64-uid-1001-gid-1002"
+    libc = "gnu" if persistence else "musl"
+    target = f"x86_64-unknown-linux-{libc}"
+    target_directory = output / f"builds/rust/target-linux-{libc}-amd64-uid-1001-gid-1002"
     target_mapping = "/output/" + target_directory.relative_to(output).as_posix()
     calls, cargo_calls = [], []
     class Docker:
@@ -299,7 +603,19 @@ def test_linux_build_prepares_user_owned_paths_and_never_runs_cargo_or_packaging
     def cargo(docker, arguments, *args, **kwargs):
         cargo_calls.append(arguments)
         assert f"CARGO_TARGET_DIR={target_mapping}" in arguments
-        if arguments[arguments.index("cargo") + 1] == "build":
+        tool = arguments[arguments.index("cargo") + 1]
+        if tool == "fetch":
+            assert kwargs["timeout"] == (None if persistence == "hosted" else 600)
+            if persistence == "hosted":
+                kwargs["observe"]("  Downloaded retained-input v1.2.3 (private detail)\n")
+            else:
+                assert kwargs["capture"] is True
+        elif tool == "metadata":
+            assert kwargs["timeout"] == 120 and kwargs["capture"] is True
+        else:
+            assert kwargs["timeout"] is None and callable(kwargs["observe"])
+        if tool == "build":
+            assert ("persistence-qualification" in arguments) is bool(persistence)
             binary = target_directory / target / "release/emulebb-rust"
             binary.parent.mkdir(parents=True)
             binary.write_bytes(b"ELF fixture")
@@ -307,6 +623,10 @@ def test_linux_build_prepares_user_owned_paths_and_never_runs_cargo_or_packaging
     def sbom(**kwargs):
         (kwargs["package_root"] / "SBOM.spdx.json").write_text('{"spdxVersion":"SPDX-2.3"}')
     monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    if persistence == "hosted":
+        request.getfixturevalue("hosted_context")
+        monkeypatch.setattr(linux_containers.platform, "system", lambda: "Linux")
+        monkeypatch.setattr(linux_containers.platform, "machine", lambda: "x86_64")
     monkeypatch.setattr(linux_containers, "_builder_user", lambda docker: "1001:1002")
     monkeypatch.setattr(linux_containers, "run_owned_container", cargo)
     monkeypatch.setattr(release, "_emulebb_rust_package_provenance", lambda *args: {
@@ -345,9 +665,10 @@ def test_linux_build_prepares_user_owned_paths_and_never_runs_cargo_or_packaging
         assert not cargo_calls
         assert not any(arguments[0] == "build" for arguments in calls)
         return
-    archive = linux_containers._build_linux_artifacts(layout, Docker(), libc="musl", architecture="amd64",
+    archive = linux_containers._build_linux_artifacts(layout, Docker(), libc=libc, architecture="amd64",
                                                       webui_dist=webui, release_version=None, test_scope="portable",
-                                                      use_ci_image_mirrors=mirrors)
+                                                      use_ci_image_mirrors=mirrors,
+                                                      persistence_qualification=bool(persistence))
     assert guarded[0]["target"] == target_directory
     assert guarded[0]["execution_source"] == "/source"
     assert guarded[0]["execution_target"] == target_mapping
@@ -360,6 +681,11 @@ def test_linux_build_prepares_user_owned_paths_and_never_runs_cargo_or_packaging
         assert arguments[arguments.index("--cap-drop") + 1] == "ALL"
     test_calls = [arguments for arguments in cargo_calls if arguments[arguments.index("cargo") + 1] == "test"]
     assert test_calls
+    if persistence:
+        assert any("download_admission::tests" in arguments for arguments in test_calls)
+        console = capsys.readouterr().out
+        assert ("downloaded retained-input" in console) is (persistence == "hosted")
+        assert "private detail" not in console
     scratch = (f"{target_mapping}/tmp/profile-ownership-tests:rw,exec,nosuid,nodev,"
                "size=8g,uid=1001,gid=1002,mode=0700")
     for arguments in cargo_calls:
@@ -374,7 +700,9 @@ def test_linux_build_prepares_user_owned_paths_and_never_runs_cargo_or_packaging
     manifest = json.loads(archive.with_name(archive.name + ".manifest.json").read_text())
     assert manifest["buildUser"] == "1001:1002"
     assert manifest["pathMapping"]["cargoTarget"] == target_mapping
-    expected = linux_containers.select_image("rust-musl", linux_containers.RUST_IMAGES["musl"], mirrors)
+    if persistence:
+        assert manifest["schema"] == linux_containers.PERSISTENCE_ARCHIVE_SCHEMA
+    expected = linux_containers.select_image(f"rust-{libc}", linux_containers.RUST_IMAGES[libc], mirrors)
     assert manifest["builderBase"] == expected
     assert "BASE_IMAGE=" + expected in next(args for args in calls if args[0] == "build")
 
@@ -664,8 +992,7 @@ def diagnostics_step():
         linux_quality_plan(tmp_path, target)
 
 
-@pytest.mark.parametrize("hosted_musl", [False, True])
-def test_linux_cargo_stage_lets_actions_own_hosted_musl_deadline(tmp_path, monkeypatch, capsys, hosted_musl):
+def test_linux_cargo_stage_reports_progress_without_cutting_off_cargo(tmp_path, monkeypatch, capsys):
     log = tmp_path / "workspace-tests.log"
     command = ["--rm", "image", "cargo", "test"]
     docker = object()
@@ -673,24 +1000,22 @@ def test_linux_cargo_stage_lets_actions_own_hosted_musl_deadline(tmp_path, monke
 
     def run(engine, arguments, path, *, timeout, observe=None):
         assert (engine, arguments, path) == (docker, command, log)
-        assert timeout == (None if hosted_musl else 3600)
-        assert (observe is not None) == hosted_musl
+        assert timeout is None
         lines = ["   Compiling project-core v0.1.0 (/workspace/private)\n",
                  "    Checking dependency v1.0.0\n",
                  "test result: ok. 18 passed; 0 failed; 2 ignored\n", private_output]
         log.write_text("".join(lines))
-        if observe:
-            for line in lines:
-                observe(line)
+        for line in lines:
+            observe(line)
 
     monkeypatch.setattr(linux_containers, "run_owned_container", run)
-    linux_containers._run_linux_cargo_stage(docker, command, log, hosted_musl=hosted_musl, local_timeout=3600)
+    linux_containers.run_linux_cargo_stage(docker, command, log, lane="Linux amd64/musl")
     assert private_output.strip() in log.read_text()
-    assert capsys.readouterr().out.splitlines() == ([
-        "Hosted musl workspace-tests compiling project-core",
-        "Hosted musl workspace-tests checking dependency",
-        "Hosted musl workspace-tests test suite ok: 18 passed, 0 failed",
-    ] if hosted_musl else [])
+    assert capsys.readouterr().out.splitlines() == [
+        "Linux amd64/musl workspace-tests compiling project-core",
+        "Linux amd64/musl workspace-tests checking dependency",
+        "Linux amd64/musl workspace-tests test suite ok: 18 passed, 0 failed",
+    ]
 
 
 @pytest.mark.parametrize("outcome", ["success", "failed", "timeout", "remaining"])
@@ -726,6 +1051,112 @@ def test_owned_container_removes_only_its_invocation_and_retains_log(tmp_path, m
                            {"error": "CalledProcessError", "exitCode": 3})
     else:
         assert retained == "retained container output\n"
+
+
+@pytest.mark.parametrize(("outcome", "inspect_output"), [
+    ("success", "exited false false false 0"),
+    ("oom", "exited false true false 137"),
+    ("timeout", "running true false false 0"),
+    ("oom", "private Docker text"),
+    ("oom", None),
+])
+def test_owned_campaign_container_reads_only_safe_state_before_cleanup(tmp_path, monkeypatch, outcome, inspect_output):
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append(command)
+        if "--name" in command:
+            if outcome == "timeout":
+                raise subprocess.TimeoutExpired(command, 1)
+            if outcome == "oom":
+                raise subprocess.CalledProcessError(137, command)
+        if "inspect" in command:
+            assert "--type=container" in command
+            assert "State.Error" not in command[command.index("--format") + 1]
+            if inspect_output is None:
+                raise subprocess.TimeoutExpired(command, 30)
+            return SimpleNamespace(stdout=inspect_output, returncode=0)
+        return SimpleNamespace(stdout="")
+
+    monkeypatch.setattr(linux_containers.subprocess, "run", run)
+    ownership = {}
+    log = tmp_path / "campaign.log"
+    options = {"timeout": 1, "ownership": ownership, "inspect_state": True}
+    if outcome == "success":
+        run_owned_container(LinuxDocker(), ["image", "workload"], log, **options)
+    else:
+        with pytest.raises(RuntimeError, match="Linux container check failed") as failure:
+            run_owned_container(LinuxDocker(), ["image", "workload"], log, **options)
+        if outcome == "oom":
+            assert failure.value.__cause__.returncode == 137
+        else:
+            assert isinstance(failure.value.__cause__, subprocess.TimeoutExpired)
+    name = calls[0][calls[0].index("--name") + 1]
+    assert "--rm" not in calls[0]
+    assert calls[1][-1] == name and "inspect" in calls[1]
+    assert calls[2][-3:] == ["rm", "--force", name]
+    assert ownership["absent"] is True and ownership["name"] == name
+    if inspect_output and inspect_output.startswith(("exited ", "running ")):
+        assert ownership["state"] == {"Status": "running" if outcome == "timeout" else "exited",
+                                     "Running": outcome == "timeout", "OOMKilled": outcome == "oom",
+                                     "Dead": False, "ExitCode": 137 if outcome == "oom" else 0}
+    else:
+        assert ownership["stateReadback"] == "unavailable"
+        assert "state" not in ownership
+    assert "private Docker text" not in log.read_text()
+
+
+def test_owned_containers_expose_each_retained_progress_line_while_running(tmp_path, monkeypatch):
+    from emule_workspace import process
+
+    log = tmp_path / "campaign.log"
+    lines = ["regression-256: startup\n", "regression-256: transfer-resume\n"]
+
+    def progress(command, stream, *, observe, env):
+        assert "run" in command and env is None
+        for index, line in enumerate(lines):
+            stream.write(line)
+            observe(line)
+            assert log.read_text(encoding="utf-8") == "".join(lines[:index + 1])
+
+    def cleanup(command, **kwargs):
+        assert "rm" in command
+        return SimpleNamespace(stdout="")
+
+    monkeypatch.setattr(process, "run_logged_progress", progress)
+    monkeypatch.setattr(linux_containers.subprocess, "run", cleanup)
+    observed = []
+    run_owned_container(SimpleNamespace(prefix=[]), ["image", "workload"], log, timeout=None, observe=observed.append)
+    assert observed == lines
+
+
+def test_hosted_persistence_progress_preserves_private_log_and_filters_console(tmp_path, capsys):
+    from emule_workspace.process import run_logged_progress
+
+    lines = [
+        'coupledTransfer: {"presentBytes":128,"verifiedBytes":64,"activeHashCount":true,"preparing":2,'
+        '"path":"/private/transfer","residentMemory":{"usedBytes":12}}',
+        'fixtureMemory: {"phase":"writing","preparedFiles":1000,"counters":{"memory.current":42,'
+        '"memory.peak":99,"memory.events":{"oom":0,"oom_kill":1,"other":77},"path":"/private/memory"}}',
+        'bestEffortInitial: scanned=1000 hashed=100 active=2 readBytes=4096',
+        'path=/private/scan: scanned=1000 hashed=100 active=2 readBytes=4096',
+        'fixtureMemory: {"phase":"/private/phase","preparedFiles":2000}',
+        'coupledTransfer: {"presentBytes":-1,"verifiedBytes":"64","active":18446744073709551616}',
+        'coupledTransfer: ' + 'a' * 2048,
+        "private raw line",
+    ]
+    log = tmp_path / "campaign.log"
+    command = [sys.executable, "-c", f"print('\\n'.join({lines!r})); raise SystemExit(137)"]
+    with log.open("w", encoding="utf-8") as stream, pytest.raises(subprocess.CalledProcessError) as error:
+        run_logged_progress(command, stream, observe=linux_containers._report_persistence_progress)
+    assert error.value.returncode == 137
+    assert log.read_text(encoding="utf-8").splitlines() == lines
+    assert capsys.readouterr().out.splitlines() == [
+        'Persistence coupledTransfer {"preparing":2,"presentBytes":128,"verifiedBytes":64}',
+        'Persistence fixtureMemory writing {"memoryCurrentBytes":42,"memoryPeakBytes":99,"oomEvents":0,'
+        '"oomKills":1,"preparedFiles":1000}',
+        'Persistence bestEffortInitial {"active":2,"hashed":100,"readBytes":4096,"scanned":1000}',
+    ]
 
 
 @pytest.mark.parametrize("counts", [(0, 0, 0), (1, 0, 0), (2, 0, 0), (1, 1, 0), (1, 0, 1)])
@@ -1349,19 +1780,67 @@ def test_hosted_library_requires_its_workflow_and_companion_pins(library_contain
         linux_containers._library_inputs(layout, archive, persistence_qualification=True, hosted=True)
 
 
-@pytest.mark.parametrize(("fault", "library_files", "policy", "larger_host"), [
-    (fault, files, None, False)
+@pytest.fixture
+def hosted_arm64_library(library_container_inputs, hosted_context):
+    from emule_workspace import release
+
+    layout, amd64_archive, digest = library_container_inputs
+    archive = amd64_archive.with_name(amd64_archive.name.replace("amd64", "arm64"))
+    archive.write_bytes(amd64_archive.read_bytes())
+    manifest = json.loads(amd64_archive.with_name(amd64_archive.name + ".manifest.json").read_text())
+    manifest.update(asset=archive.name, target="aarch64-unknown-linux-gnu", channel="development",
+                    **release._emulebb_rust_artifact_origin())
+    manifest["source"].update(emulebbBuild={"commit": "a" * 40}, emulebbTooling={"commit": "a" * 40})
+    archive.with_name(archive.name + ".manifest.json").write_text(json.dumps(manifest))
+    return layout, archive, digest
+
+
+def test_hosted_arm64_library_requires_regression_and_exact_attempt(hosted_arm64_library, monkeypatch):
+    layout, archive, digest = hosted_arm64_library
+    with pytest.raises(RuntimeError, match="GNU/AMD64 archive"):
+        linux_containers._library_inputs(layout, archive, hosted=True)
+    assert linux_containers._library_inputs(layout, archive, hosted=True, allow_arm64=True)[-2:] == ("arm64", digest)
+    origin = json.loads(archive.with_name(archive.name + ".manifest.json").read_text())["workflow"]
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", str(int(origin["runAttempt"]) + 1))
+    with pytest.raises(RuntimeError, match="this exact run attempt"):
+        linux_containers._library_inputs(layout, archive, hosted=True, allow_arm64=True)
+
+
+def test_hosted_arm64_library_rejects_amd64_engine_before_runtime(hosted_arm64_library, monkeypatch):
+    layout, archive, _ = hosted_arm64_library
+    monkeypatch.setattr(linux_containers.platform, "machine", lambda: "aarch64")
+    monkeypatch.setattr(linux_containers.platform, "system", lambda: "Linux")
+
+    class Docker:
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+        def run(self, *args, **kwargs): return SimpleNamespace(stdout="amd64")
+
+    monkeypatch.setattr(linux_containers, "LinuxDocker", lambda *_args: Docker())
+    monkeypatch.setattr(linux_containers, "_library_runtime", lambda *_a, **_k: pytest.fail("Admitted wrong CPU"))
+    with pytest.raises(RuntimeError, match="matching native runner, Docker, and target CPUs"):
+        linux_containers.run_library_resource_campaign(layout, archive=archive, resource_profile="regression-256", hosted=True)
+
+
+@pytest.mark.parametrize(("fault", "library_files", "policy", "larger_host", "hosted"), [
+    (fault, files, None, False, False)
     for files in (50_000, 100_000)
     for fault in ("none", "kernel", "cleanup", "partial-campaign", "source-drift", "wrong-tier", "wrong-files", "wrong-jobs")
 ] + [
-    ("none", 50_000, "fixed", False),
-    ("none", 100_000, "candidate-eight", True),
-    ("wrong-policy", 100_000, "scaled-bytes", True),
-    ("missing-usage", 100_000, "adaptive", True),
+    ("none", 50_000, "fixed", False, False),
+    ("none", 50_000, "adaptive", False, False),
+    ("none", 100_000, "adaptive", False, False),
+    ("none", 100_000, "candidate-eight", True, False),
+    ("wrong-policy", 100_000, "scaled-bytes", True, False),
+    ("missing-usage", 100_000, "adaptive", True, False),
+    ("none", 50_000, "fixed", False, True),
+    ("none", 100_000, "adaptive", False, True),
 ])
 def test_library_campaign_requires_full_workload_budget_cleanup_and_frozen_source(
-    library_container_inputs, monkeypatch, fault, library_files, policy, larger_host,
+    library_container_inputs, monkeypatch, request, fault, library_files, policy, larger_host, hosted,
 ):
+    from emule_workspace import process
+
     layout, archive, digest = library_container_inputs
     if policy is not None:
         with pytest.raises(RuntimeError, match="Archive qualification flavor"):
@@ -1369,6 +1848,12 @@ def test_library_campaign_requires_full_workload_budget_cleanup_and_frozen_sourc
         manifest_path = archive.with_name(archive.name + ".manifest.json")
         manifest = json.loads(manifest_path.read_text())
         manifest["schema"] = linux_containers.PERSISTENCE_ARCHIVE_SCHEMA
+        if hosted:
+            from emule_workspace import release
+
+            request.getfixturevalue("hosted_context")
+            manifest.update(**release._emulebb_rust_artifact_origin())
+            manifest["source"].update(emulebbBuild={"commit": "a" * 40}, emulebbTooling={"commit": "a" * 40})
         manifest_path.write_text(json.dumps(manifest))
         with pytest.raises(RuntimeError, match="Archive qualification flavor"):
             linux_containers._library_inputs(layout, archive)
@@ -1386,22 +1871,42 @@ def test_library_campaign_requires_full_workload_budget_cleanup_and_frozen_sourc
         return "a" * 40
     monkeypatch.setattr(linux_containers, "git_output", git)
     class Docker:
+        prefix = []
         def __enter__(self): return self
         def __exit__(self, *args): pass
         def path(self, value): return value.as_posix()
         def run(self, *args, **kwargs):
             commands.append(args)
+            if args[0] == "build":
+                assert policy is None and kwargs["timeout"] == 600
             if args[:2] == ("volume", "inspect"):
                 value = json.dumps([{"Name": args[2], "Driver": "local", "Options": None,
                     "Labels": {"emulebb.scope": "shared-library-io", "emulebb.run": args[2].removeprefix("emulebb-library-")}}])
+            elif args[:2] == ("image", "inspect"):
+                value = "fixture-image"
             else: value = "amd64" if args[0] == "version" else ""
             return SimpleNamespace(stdout=value, stderr="")
     monkeypatch.setattr(linux_containers, "LinuxDocker", lambda *_args: Docker())
+
+    def stream_image(command, stream, *, observe):
+        assert policy is not None and command[:3] == ["docker", "build", "--progress=plain"]
+        commands.append(command)
+        line = "#1 [1/1] RUN install runtime packages\n"
+        stream.write(line)
+        observe(line)
+
+    monkeypatch.setattr(process, "run_logged_progress", stream_image)
+
     def owned(_docker, arguments, _log, **kwargs):
         commands.append(arguments)
         initialization = "container-run" not in arguments
         kwargs["ownership"].update(absent=initialization or fault != "cleanup")
+        assert kwargs.get("inspect_state", False) is (not initialization and policy is not None)
+        assert ("--rm" in arguments) is (initialization or policy is None)
         if initialization: return ""
+        assert kwargs["timeout"] == (None if policy is not None else 4 * 60 * 60)
+        assert kwargs["observe"] is (linux_containers._report_persistence_progress if policy is not None else None)
+        assert ("--hosted-disk-preflight" in arguments) is hosted
         root = arguments[arguments.index("--report-root") + 1]
         host = layout.output_root / root.removeprefix("/output/")
         campaign = host / "campaign/full.json"
@@ -1415,6 +1920,8 @@ def test_library_campaign_requires_full_workload_budget_cleanup_and_frozen_sourc
         result = {"status": "passed", "capacityTarget": capacity, "sourceSha": "a" * 40,
             "archiveSha256": digest, "acceptance": {"ok": True}, "campaignReport": root + "/campaign/full.json",
             "qualificationScope": {"containerLimitsEnforced": fault != "kernel"}}
+        if hosted:
+            result["hostedDiskPreflight"] = {"admitted": True}
         if policy is not None:
             result["persistencePolicy"] = {"requested": policy, "verified": True,
                                            "observed": {"policy": "adaptive" if fault == "wrong-policy" else policy}}
@@ -1424,7 +1931,7 @@ def test_library_campaign_requires_full_workload_budget_cleanup_and_frozen_sourc
         return ""
     monkeypatch.setattr(linux_containers, "run_owned_container", owned)
     options = {"archive": archive, "library_files": library_files,
-               "persistence_policy": policy, "larger_host": larger_host}
+               "persistence_policy": policy, "larger_host": larger_host, "hosted": hosted}
     if fault == "none":
         receipt = linux_containers.run_library_resource_campaign(layout, **options)
     else:
@@ -1432,6 +1939,10 @@ def test_library_campaign_requires_full_workload_budget_cleanup_and_frozen_sourc
             linux_containers.run_library_resource_campaign(layout, **options)
         receipt = next((layout.output_root / "reports/linux-containers/library").glob("*/report.json"))
     result = json.loads(receipt.read_text())
+    assert result["runtimeImageId"] == "fixture-image"
+    assert any(command[:3] == ["docker", "build", "--progress=plain"] for command in commands) is (policy is not None)
+    if policy is not None:
+        assert (receipt.parent / "image.log").read_text() == "#1 [1/1] RUN install runtime packages\n"
     assert result["workloadQualified"] is (fault == "none")
     assert result["volume"]["retained"] is True
     assert result["status"] == ("passed" if fault == "none" else "failed")
@@ -1453,6 +1964,183 @@ def test_library_campaign_requires_full_workload_budget_cleanup_and_frozen_sourc
     assert "--tmpfs" not in arguments
     assert any("type=volume" in value for value in arguments)
     assert sum("readonly" in value for value in arguments) == 3
+
+
+@pytest.mark.parametrize(("profile", "status", "qualified"), [
+    ("regression-256", "passed", True), ("regression-256", "advisoryFailed", False),
+    ("regression-256", "arm64Passed", True),
+    ("advisory-128", "passed", False), ("advisory-128", "advisoryFailed", False),
+    ("advisory-128", "controllerOom", False), ("regression-256", "controllerOom", False),
+    ("advisory-128", "controllerOomWrongSource", False), ("advisory-128", "controllerOomNoAdmission", False),
+    ("advisory-128", "controllerOomUnconfirmed", False), ("advisory-128", "controllerOomCleanupFailed", False),
+    ("advisory-128", "controllerOomFinalExists", False),
+])
+def test_small_library_profile_distinguishes_gate_and_advisory(
+    library_container_inputs, monkeypatch, request, profile, status, qualified,
+):
+    hosted = status == "arm64Passed"
+    expected_architecture = "arm64" if hosted else "amd64"
+    layout, archive, digest = request.getfixturevalue("hosted_arm64_library") if hosted else library_container_inputs
+    if hosted:
+        monkeypatch.setattr(linux_containers.platform, "machine", lambda: "aarch64")
+        monkeypatch.setattr(linux_containers.platform, "system", lambda: "Linux")
+        status = "passed"
+    memory, files, unfinished, seconds = linux_containers.LOW_LIBRARY_PROFILES[profile]
+    memory_bytes = memory * 1024 ** 2
+    gate = profile == "regression-256"
+    dead_controller = status.startswith("controllerOom")
+    monkeypatch.setattr(linux_containers, "_inspect_library_volume", lambda *args: None)
+    def runtime(*args, architecture, stream_build):
+        assert stream_build is True and architecture == expected_architecture
+        return "runtime", "sha256:image"
+
+    monkeypatch.setattr(linux_containers, "_library_runtime", runtime)
+    monkeypatch.setattr(linux_containers, "_runtime_source_snapshot", lambda *a, **k: layout.tests_repo_root)
+
+    class Docker:
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+        def path(self, value): return value.as_posix()
+        def run(self, *args, **kwargs): return SimpleNamespace(stdout=expected_architecture)
+
+    monkeypatch.setattr(linux_containers, "LinuxDocker", lambda *_args: Docker())
+    def owned(_docker, arguments, _log, **kwargs):
+        kwargs["ownership"].update(absent=True)
+        if "container-run" not in arguments:
+            return
+        assert kwargs["timeout"] is None and kwargs["inspect_state"] is True
+        assert ("--tmpfs" in arguments) is gate
+        if gate:
+            assert "size=4m,nr_inodes=64" in arguments[arguments.index("--tmpfs") + 1]
+        assert "--library-files" not in arguments and "--rm" not in arguments
+        if hosted:
+            assert arguments[arguments.index("--platform") + 1] == "linux/arm64"
+            assert arguments[arguments.index("--target") + 1] == "aarch64-unknown-linux-gnu"
+            assert "--hosted-disk-preflight" in arguments
+        for option, value in (("--resource-profile", profile), ("--memory", str(memory_bytes)),
+                              ("--memory-swap", str(memory_bytes)), ("--cpus", "1"), ("--cgroupns", "private")):
+            assert arguments[arguments.index(option) + 1] == value
+        root = arguments[arguments.index("--report-root") + 1]
+        receipt = layout.output_root / root.removeprefix("/output/") / "container-result.json"
+        capacity = {"libraryFiles": files, "retainedJobs": files, "incompleteJobs": unfinished,
+                    "memoryBytes": memory_bytes, "observationSeconds": seconds}
+        if dead_controller:
+            kwargs["observe"](f"{profile}: startup\n")
+            kwargs["ownership"].update(
+                absent=status != "controllerOomCleanupFailed",
+                state={"Status": "exited", "Running": False, "Dead": False, "ExitCode": 137,
+                       "OOMKilled": status != "controllerOomUnconfirmed"},
+            )
+            if status != "controllerOomNoAdmission":
+                receipt.with_name("container-admission.json").write_text(json.dumps({
+                    "schema": "emulebb.rust-low-resource-admission.v1", "profile": profile,
+                    "capacityTarget": capacity, "archiveSha256": digest,
+                    "sourceSha": "b" * 40 if status == "controllerOomWrongSource" else "a" * 40,
+                    "kernelBudget": {"scope": "campaign-process-tree", "scopeIdentity": [1, 2],
+                                     "memoryMaxBytes": memory_bytes, "swapMaxBytes": 0,
+                                     "cpuPeriodMicros": 100000, "cpuQuotaMicros": 100000},
+                }))
+            if status == "controllerOomFinalExists":
+                receipt.write_text(json.dumps({"status": "failed", "firstBlocker": "archive"}))
+            raise RuntimeError("container failure") from subprocess.CalledProcessError(137, "fake docker")
+        passed = status == "passed"
+        receipt.write_text(json.dumps({
+            "profile": profile, "gate": gate, "status": status, "sourceSha": "a" * 40,
+            "target": "aarch64-unknown-linux-gnu" if hosted else "x86_64-unknown-linux-gnu",
+            "hostedDiskPreflight": {"admitted": hosted},
+            "archiveSha256": digest, "firstBlocker": None if passed else "startup",
+            "qualificationScope": {"containerLimitsEnforced": True}, "acceptance": {"ok": passed},
+            "capacityTarget": capacity,
+            "observationSeconds": seconds, "rest": {"getCount": 12}, "kernelResourceBudget": {"ok": True},
+            "transfer": {"delivery": {"verifiedSha256": "b" * 64}, "partialAfterRestart": {"verifiedBytes": 1},
+                         "watcherDuringPayload": {"watcherRemovalVerified": True},
+                         "libraryPaging": {"completedTraversals": 1}},
+            "retainedAfterLowDisk": {"ok": True},
+            "boundedFilesystem": {
+                "schema": "emulebb.rust-low-disk-delivery.v1", "recovered": True, "expectedSha256": "c" * 64,
+                "daemonFailure": {"errno": 28, "code": "DELIVERY_FAILED", "payloadVerified": True,
+                                  "jobId": "1001", "hash": "d" * 32},
+                "delivery": {"reusedJob": True, "jobId": "1001", "hash": "d" * 32, "sha256": "c" * 64},
+            },
+        }))
+
+    monkeypatch.setattr(linux_containers, "run_owned_container", owned)
+    recovered_oom = profile == "advisory-128" and status == "controllerOom"
+    if (gate and status != "passed") or (dead_controller and not recovered_oom):
+        with pytest.raises(RuntimeError, match="container failure" if dead_controller else "acceptance was not proved"):
+            linux_containers.run_library_resource_campaign(layout, archive=archive, resource_profile=profile)
+        receipt = next((layout.output_root / "reports/linux-containers/library").glob("*/report.json"))
+    else:
+        receipt = linux_containers.run_library_resource_campaign(layout, archive=archive, resource_profile=profile, hosted=hosted)
+    report = json.loads(receipt.read_text())
+    assert report["workloadQualified"] is qualified
+    if recovered_oom:
+        evidence = report["campaign"]
+        assert report["status"] == "advisoryFailed" and report["container"]["state"]["OOMKilled"] is True
+        assert evidence["firstBlocker"] == "startup" and evidence["failureKind"] == "controller-cgroup-oom"
+        assert evidence["kernelResourceBudget"]["after"] is None
+        assert evidence["qualificationScope"]["containerLimitsEnforced"] is False
+    elif dead_controller:
+        assert report["status"] == "failed"
+        if status == "controllerOomFinalExists":
+            assert report["campaign"]["firstBlocker"] == "archive"
+        else:
+            assert report["campaignReceipt"] == "unavailable"
+    else:
+        assert report["campaign"]["firstBlocker"] == (None if status == "passed" else "startup")
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_low_resource_runtime_image_retains_live_log_and_reports_only_phases(tmp_path, monkeypatch, capsys, fail):
+    from emule_workspace import process
+
+    lines = [
+        "#1 [internal] load metadata for upstream\n",
+        "#2 [2/2] RUN install packages\n",
+        "#2 344.4 Setting up a-package\n",
+        "builder details stay in the log\n",
+        "#3 exporting to image\n",
+    ]
+    log = tmp_path / "image.log"
+    inspections = []
+
+    class Docker:
+        prefix = ["wsl", "--exec"]
+
+        def path(self, value):
+            return value.as_posix()
+
+        def run(self, *options, **kwargs):
+            inspections.append((options, kwargs))
+            return SimpleNamespace(stdout="sha256:runtime\n")
+
+    def progress(command, stream, *, observe):
+        assert command[:5] == ["wsl", "--exec", "docker", "build", "--progress=plain"]
+        assert "--platform" in command and "linux/amd64" in command
+        for index, line in enumerate(lines):
+            stream.write(line)
+            observe(line)
+            assert log.read_text(encoding="utf-8") == "".join(lines[:index + 1])
+        if fail:
+            raise subprocess.CalledProcessError(1, command)
+
+    monkeypatch.setattr(process, "run_logged_progress", progress)
+    if fail:
+        with pytest.raises(RuntimeError, match="runtime image build failed"):
+            linux_containers._library_runtime(Docker(), tmp_path, stream_build=True)
+        assert inspections == []
+    else:
+        assert linux_containers._library_runtime(Docker(), tmp_path, stream_build=True) == (
+            "local/emulebb-rust-runtime:gnu-amd64", "sha256:runtime",
+        )
+        assert inspections[0][0][:2] == ("image", "inspect")
+        assert inspections[0][1]["timeout"] == 30
+    assert log.read_text(encoding="utf-8") == "".join(lines)
+    assert capsys.readouterr().out.splitlines() == [
+        "Linux library runtime image: loading image inputs",
+        "Linux library runtime image: installing runtime packages",
+        "Linux library runtime image: exporting the runtime image",
+    ]
 
 
 @pytest.mark.parametrize("fault", ["none", "cleanup", "claims-qualification", "attached"])

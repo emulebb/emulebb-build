@@ -234,13 +234,15 @@ def test_unknown_or_duplicate_image_selection_fails_before_downloading(monkeypat
     download.assert_not_called()
 
 
-def test_apk_image_is_probed_after_registration_as_nonroot_and_readonly(tmp_path, monkeypatch):
+@pytest.mark.parametrize("hosted", [False, True])
+def test_apk_image_is_probed_after_registration_as_nonroot_and_readonly(tmp_path, monkeypatch, hosted):
     from emule_workspace import linux_containers
     base = Mock()
     monkeypatch.setattr(android, "prepare_toolchain", base)
     docker = Mock()
     docker.__enter__ = Mock(return_value=docker)
     docker.__exit__ = Mock(return_value=False)
+    docker.prefix = []
     docker.path.side_effect = str
     monkeypatch.setattr(linux_containers, "LinuxDocker", lambda distro: docker)
     monkeypatch.setattr(linux_containers, "_builder_user", lambda docker: "1000:1000")
@@ -250,9 +252,78 @@ def test_apk_image_is_probed_after_registration_as_nonroot_and_readonly(tmp_path
         assert "--read-only" in arguments and "none" in arguments and "1000:1000" in arguments
         log.write_text(json.dumps({"schema": "emulebb.android-apk-toolchain-probe/1", "inputs": android.tool_inputs()}))
     monkeypatch.setattr(linux_containers, "run_owned_container", execute)
-    report = android.prepare_apk_toolchain(SimpleNamespace(output_root=tmp_path))
+    build = Mock()
+    monkeypatch.setattr(android, "_build_android_image", build)
+    report = android.prepare_apk_toolchain(SimpleNamespace(output_root=tmp_path), hosted=hosted)
     assert json.loads(report.read_text())["schema"] == "emulebb.android-apk-toolchain-probe/1"
-    base.assert_called_once()
+    base.assert_called_once_with(SimpleNamespace(output_root=tmp_path), wsl_distro="Ubuntu", hosted=hosted)
+    if hosted:
+        docker.run.assert_not_called()
+        command, log = build.call_args.args
+        assert command[:3] == ["docker", "build", "--progress=plain"]
+        assert command[command.index("--file") + 1].endswith("/Dockerfile.apk")
+        assert log == report.with_name("build.log")
+    else:
+        build.assert_not_called()
+        assert docker.run.call_args.kwargs == {"timeout": 1800}
+
+
+@pytest.mark.parametrize(("hosted", "use_mirror"), [(False, False), (True, False), (True, True)])
+def test_native_image_build_uses_hosted_budget_only_with_explicit_hosted_provenance(
+        tmp_path, monkeypatch, hosted, use_mirror):
+    from emule_workspace import ci_image_sources, linux_containers
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setattr(config, "resolve_required_workspace_roots", lambda: (tmp_path, tmp_path))
+    fetch = Mock(return_value=tmp_path / "verified-inputs.json")
+    monkeypatch.setattr(android, "fetch_tool_inputs", fetch)
+    docker = Mock()
+    docker.__enter__ = Mock(return_value=docker)
+    docker.__exit__ = Mock(return_value=False)
+    docker.prefix = []
+    docker.path.side_effect = str
+    docker.run.return_value = SimpleNamespace(stdout="amd64")
+    monkeypatch.setattr(linux_containers, "LinuxDocker", lambda distro: docker)
+    monkeypatch.setattr(linux_containers, "_builder_user", lambda docker: "1000:1000")
+    build = Mock()
+    monkeypatch.setattr(android, "_build_android_image", build)
+
+    def execute(_docker, arguments, log, *, timeout):
+        assert "--read-only" in arguments and "none" in arguments and "1000:1000" in arguments
+        assert timeout == 300
+        log.write_text(json.dumps({"schema": "emulebb.android-toolchain-probe/1", "inputs": android.tool_inputs()}))
+
+    monkeypatch.setattr(linux_containers, "run_owned_container", execute)
+    report = android.prepare_toolchain(SimpleNamespace(output_root=tmp_path), hosted=hosted,
+                                       use_ci_image_mirrors=use_mirror)
+    assert json.loads(report.read_text())["schema"] == "emulebb.android-toolchain-probe/1"
+    fetch.assert_called_once_with()
+    if hosted:
+        docker.run.assert_called_once_with("version", "--format", "{{.Server.Arch}}", capture=True, timeout=30)
+        command, log = build.call_args.args
+        assert command[:3] == ["docker", "build", "--progress=plain"]
+        assert command[command.index("--file") + 1].endswith("/Dockerfile")
+        assert log == report.with_name("build.log")
+        if use_mirror:
+            upstream = ci_image_sources.UPSTREAM_RUST["gnu"]
+            digest = upstream.rsplit("@", 1)[1]
+            assert command[command.index("--build-arg") + 1] == (
+                f"RUST_IMAGE=ghcr.io/emulebb/emulebb-build-ci/rust-gnu@{digest}")
+            assert upstream not in command
+        else:
+            assert "--build-arg" not in command
+    else:
+        build.assert_not_called()
+        assert docker.run.call_args.kwargs == {"timeout": 1200}
+        assert "--build-arg" not in docker.run.call_args.args
+
+
+def test_native_android_image_default_pin_and_local_mirror_rejection():
+    from emule_workspace.ci_image_sources import UPSTREAM_RUST
+    dockerfile = Path(android.__file__).parent / "release_assets/android/Dockerfile"
+    assert dockerfile.read_text(encoding="utf-8").splitlines()[:2] == [
+        "ARG RUST_IMAGE=" + UPSTREAM_RUST["gnu"], "FROM ${RUST_IMAGE}"]
+    with pytest.raises(ValueError, match="requires hosted provenance"):
+        android.prepare_toolchain(None, use_ci_image_mirrors=True)
 
 
 def test_emulator_preparation_never_fetches_or_prepares_compiler_tools(tmp_path, monkeypatch):
@@ -276,7 +347,7 @@ def test_emulator_preparation_never_fetches_or_prepares_compiler_tools(tmp_path,
     monkeypatch.setattr(linux_containers, "LinuxDocker", lambda distro: docker)
     monkeypatch.setattr(linux_containers, "_builder_user", lambda docker: "1000:1000")
     build = Mock()
-    monkeypatch.setattr(android, "_build_emulator_image", build)
+    monkeypatch.setattr(android, "_build_android_image", build)
     inputs = android.emulator_subset(android.emulator_inputs(), ())
     def probe(docker, arguments, log, **kwargs):
         assert identity in arguments and "none" in arguments
@@ -291,16 +362,47 @@ def test_emulator_preparation_never_fetches_or_prepares_compiler_tools(tmp_path,
     compiler.assert_not_called()
     fetch.assert_called_once_with(images=())
     assert "--progress=plain" in build.call_args.args[0]
+    assert build.call_args.kwargs == {"phase": "emulator-tools"}
 
 
-def test_emulator_build_reports_completed_stages_without_echoing_raw_output(tmp_path, capsys):
+def test_android_image_build_reports_completed_stages_without_echoing_raw_output(tmp_path, capsys):
     log = tmp_path / "build.log"
-    android._build_emulator_image(
+    android._build_android_image(
         [sys.executable, "-c", 'print("#4 preparing /private/path"); print("#4 DONE 5.0s"); print("#5 CACHED")'],
         log,
     )
     assert "/private/path" in log.read_text()
     assert capsys.readouterr().out.splitlines() == ["Docker stage 4 done", "Docker stage 5 cached"]
 
-    with pytest.raises(RuntimeError, match="exited with code 7"):
-        android._build_emulator_image([sys.executable, "-c", "raise SystemExit(7)"], log)
+    with pytest.raises(RuntimeError, match="Android APK toolchain build exited with code 7") as compiler_failure:
+        android._build_android_image([sys.executable, "-c", "raise SystemExit(7)"], log, label="Android APK toolchain")
+    assert type(compiler_failure.value) is RuntimeError
+
+
+@pytest.mark.parametrize("second_failure", ["", "#9 ERROR: also-private"])
+def test_android_image_failure_preserves_only_bounded_buildkit_facts(tmp_path, capsys, second_failure):
+    log = tmp_path / "build.log"
+    lines = ["#7 CACHED", "#6 DONE 1.2s", "#8 0.2 #99 ERROR: forged stage",
+             "#10000 ERROR: unbounded-stage", "#8 ERROR: private-value", second_failure]
+    output = "\n".join(lines)
+    command = [sys.executable, "-c", f"print({output!r}); raise SystemExit(1)"]
+    with pytest.raises(android._AndroidImageBuildError) as caught:
+        android._build_android_image(command, log, phase="browser-image")
+    expected = {"phase": "image-build", "imagePhase": "browser-image", "reason": "docker-build-failed",
+                "exitCode": 1, "lastCompletedStage": 6}
+    if not second_failure:
+        expected["failedStage"] = 8
+    assert caught.value.public_details() == expected
+    assert "private-value" in log.read_text()
+    assert capsys.readouterr().out.splitlines() == ["Docker stage 7 cached", "Docker stage 6 done"]
+
+
+def test_android_image_failure_omits_untrusted_phase_and_invalid_numeric_fields():
+    def failure(phase):
+        return android._AndroidImageBuildError("private failure message", phase=phase, exit_code=-99,
+                                              completed_stage=True, failed_stage=10000)
+
+    assert failure("private phase").public_details() == {}
+    assert failure("emulator-tools").public_details() == {
+        "phase": "image-build", "imagePhase": "emulator-tools", "reason": "docker-build-failed",
+    }
