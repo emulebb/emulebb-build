@@ -124,7 +124,7 @@ jobs:
           fi
           if [[ "$RELEASE_CHANNEL" = nightly && -n "$SOURCE_SHA" ]]; then
             [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
-            [[ "$RELEASE_VERSION" =~ ^0\.1\.0-beta\.2\.nightly\.[0-9]{8}\.g[0-9a-f]{8}$ ]]
+            # Shared source preparation verifies the full Nightly form against Cargo.
             [[ "$RELEASE_VERSION" == *".g${SOURCE_SHA:0:8}" ]]
           fi
           case "$NETBSD_ARCH:$(uname -m)" in
