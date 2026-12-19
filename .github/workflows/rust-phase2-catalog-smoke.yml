@@ -30,7 +30,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
-          python-version: '3.15.2'
+          python-version: '3.15.3'
       - name: Verify and stage the exact published Nightly
         env:
           GH_TOKEN: ${{ github.token }}
@@ -67,7 +67,7 @@ jobs:
                 and .workflow.repository == $repo and .workflow.workflowSha == $source
                 and .workflow.runId == $run and .workflow.runAttempt == $attempt' "$stem-candidate-manifest.json" >/dev/null
           )
-          python -m pip install PyYAML==6.0.4 pydantic==2.14.3 click==8.4.1
+          python -m pip install PyYAML==6.0.5 pydantic==2.14.4 click==8.5.1
           for lane in homebrew aur; do
             recipe=$(python -B -c 'import sys; from pathlib import Path; from emule_workspace.rust_distribution import prepare_release_distribution; print(prepare_release_distribution(Path(sys.argv[1]), Path(sys.argv[2]), *sys.argv[3:], None))' \
               "$root" "$input" "$CANDIDATE_SHA256" "$lane")
@@ -118,7 +118,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
-          python-version: '3.15.2'
+          python-version: '3.15.3'
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           artifact-ids: ${{ needs.stage.outputs.homebrew }}
@@ -135,7 +135,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(uname -m)" = "$MACHINE"
-          python -m pip install PyYAML==6.0.4
+          python -m pip install PyYAML==6.0.5
           input="$RUNNER_TEMP/catalog-homebrew"
           work=$(mktemp -d "$RUNNER_TEMP/catalog-cask.XXXXXX")
           tap="emulebb-smoke/phase2-$GITHUB_RUN_ID"

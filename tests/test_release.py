@@ -2046,13 +2046,16 @@ def _fake_image_builder(monkeypatch):
             return subprocess.CompletedProcess(arguments, 0, "", "")
     def run(command, **kwargs):
         calls.append(command)
-        if command[:3] == ["docker", "buildx", "build"]:
-            value = command[command.index("--output") + 1]
-            Path(value.removeprefix("type=oci,dest=")).write_bytes(b"OCI fixture")
         return subprocess.CompletedProcess(command, 0, "", "")
+    def build(command, _log, **kwargs):
+        assert command[:3] == ["docker", "buildx", "build"]
+        calls.append(command)
+        value = command[command.index("--output") + 1]
+        Path(value.removeprefix("type=oci,dest=")).write_bytes(b"OCI fixture")
     monkeypatch.setattr(rust_images, "LinuxDocker", Docker)
     monkeypatch.setattr(rust_images, "git_output", lambda repo, *args: "" if args[0] == "status" else "a" * 40)
     monkeypatch.setattr(rust_images, "archive_digest", lambda *args, **kwargs: "sha256:" + "b" * 64)
+    monkeypatch.setattr(rust_images, "run_logged_progress", build)
     monkeypatch.setattr(rust_images.subprocess, "run", run)
     return calls
 

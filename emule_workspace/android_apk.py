@@ -12,7 +12,8 @@ import sys
 import time
 from uuid import uuid4
 
-from . import release
+from . import android_maven_preflight, release
+from .android_maven_preflight import MAVEN_CENTRAL, MAVEN_MIRROR
 from .android_inputs import tool_inputs
 from .android_package import identity
 from .android_apk_notices import (audit_packaged_notices, notice_inventory, spdx_components,
@@ -34,8 +35,6 @@ UNIVERSAL_API28_ABIS = (*TARGETS, ARMV7_ABI)
 TARGET_SDK = 37
 SIGNING_ENV = ("EMULEBB_ANDROID_KEYSTORE", "EMULEBB_ANDROID_KEY_ALIAS",
                "EMULEBB_ANDROID_KEYSTORE_PASSWORD", "EMULEBB_ANDROID_KEY_PASSWORD")
-MAVEN_CENTRAL = "repo.maven.apache.org"
-MAVEN_MIRROR = "maven-central.storage-download.googleapis.com"
 MAVEN_MIRROR_INIT = Path(__file__).resolve().parent / "release_assets/android/maven-central-mirror.init.gradle"
 MAVEN_REPOSITORIES = {MAVEN_CENTRAL, MAVEN_MIRROR, "dl.google.com", "plugins.gradle.org"}
 TRANSIENT_MAVEN_STATUS = {"429", "502", "503", "504"}
@@ -99,6 +98,22 @@ def run_kotlin_preflight(log_root: Path, run: Callable[[str], object]) -> None:
     """Retry the native runner's existing Kotlin check on its configured repositories."""
     run_verified_gradle(log_root, "kotlin-preflight", lambda label, _mirror: run(label),
                         use_mirror=False, allow_mirror=False)
+
+
+def _maven_mirror_preflight(docker, user: str, image: str, metadata: Path, report: Path) -> bool:
+    """Use Gradle's image and bridge without mounting writable inputs or signing material."""
+    script = Path(android_maven_preflight.__file__).resolve()
+    endpoint = run_owned_container(docker, [
+        "--rm", "--platform", "linux/amd64", "--user", user, "--read-only",
+        "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--network", "bridge",
+        "--mount", f"type=bind,source={docker.path(script)},target=/maven-preflight.py,readonly",
+        "--mount", f"type=bind,source={docker.path(metadata)},target=/verification-metadata.xml,readonly",
+        image, "python3", "-B", "/maven-preflight.py", "/verification-metadata.xml",
+    ], report, timeout=120, capture=True).strip()
+    if endpoint not in {"central", "mirror"}:
+        raise RuntimeError("Pinned Maven Central preflight returned an invalid endpoint")
+    print(f"Pinned Maven Central preflight verified {endpoint}", flush=True)
+    return endpoint == "mirror"
 
 
 def gradle_plugin_version(rust: Path) -> str:
@@ -418,7 +433,8 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
     if provenance["source"]["emulebbRust"]["commit"] != expected_source_sha:
         raise RuntimeError("APK source differs from the requested revision")
     release._assert_emulebb_rust_version_matches(rust, release_version)
-    prepare_toolchain(layout, wsl_distro=wsl_distro, x86_diagnostic=x86_diagnostic)
+    prepare_toolchain(layout, wsl_distro=wsl_distro, x86_diagnostic=x86_diagnostic,
+                      hosted=provenance["origin"] == "github-actions")
     run_id = uuid4().hex
     scratch = output / "tmp/android-apk" / run_id
     report_root = output / "reports/android-apk" / run_id
@@ -508,6 +524,10 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
                 )
 
             use_maven_mirror = False
+            if (channel in {"stable", "nightly"} and provenance["origin"] == "github-actions"
+                    and not (debug or author_gradle_verification or reproducibility_input or kotlin_only or lint_only)):
+                use_maven_mirror = _maven_mirror_preflight(docker, user, image,
+                    project / "gradle/verification-metadata.xml", report_root / "kotlin-preflight-maven-central.log")
 
             def gradle(task, label):
                 nonlocal use_maven_mirror

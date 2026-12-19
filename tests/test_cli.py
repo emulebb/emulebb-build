@@ -28,8 +28,8 @@ def test_rust_unit_package_flags_select_one_locked_run(tmp_path, monkeypatch, pa
     assert result.exit_code == 0, result.output
     assert lock_calls == ["test rust-unit"]
     assert calls == [(layout, {
-        "packages": packages, "library_only": True, "test_filter": "route_fixture",
-        "affected_since": None, "refresh_workspace_lock": False, "features": (), "nocapture": False,
+        "packages": packages, "library_only": True, "test_target": None, "test_filter": "route_fixture",
+        "affected_since": None, "refresh_workspace_lock": False, "features": (), "nocapture": False, "ignored_only": False,
     })]
 
     if packages:
@@ -37,6 +37,65 @@ def test_rust_unit_package_flags_select_one_locked_run(tmp_path, monkeypatch, pa
         assert result.exit_code == 2
         assert "--affected-since cannot be combined with --package or --refresh-workspace-lock" in result.output
         assert lock_calls == ["test rust-unit"]
+
+
+def test_rust_unit_exact_target_uses_workspace_lock(tmp_path, monkeypatch):
+    layout = object()
+    monkeypatch.setattr(cli, "resolve_workspace_options", lambda **_: cli.WorkspaceOptions(workspace_root=tmp_path))
+    monkeypatch.setattr(cli, "load_layout", lambda *_args, **_kwargs: layout)
+    lock_calls = []
+    calls = []
+    def lock(name, operation):
+        lock_calls.append(name)
+        return operation
+    monkeypatch.setattr(cli, "_locked", lock)
+    monkeypatch.setattr(cli, "invoke_rust_unit_tests",
+                        lambda selected, **kwargs: calls.append((selected, kwargs["packages"], kwargs["test_target"])))
+    base = ["test", "rust-unit", "--test-target", "kad_swarm"]
+    package = ["--package", "emulebb-core"]
+    runner = CliRunner()
+    for flags, reason in (
+        ([], "requires exactly one explicit --package"),
+        (package + ["--package", "emulebb-rest"], "requires exactly one explicit --package"),
+        (["--package", "emulebb-*"], "requires exactly one explicit --package"),
+        (package + ["--lib"], "cannot be combined with --lib or --affected-since"),
+        (package + ["--affected-since", "HEAD"], "cannot be combined with --lib or --affected-since"),
+    ):
+        result = runner.invoke(cli.main, base + flags)
+        assert result.exit_code == 2
+        assert reason in result.output
+    assert not lock_calls
+    result = runner.invoke(cli.main, base + package)
+    assert result.exit_code == 0, result.output
+    assert lock_calls == ["test rust-unit"]
+    assert calls == [(layout, ("emulebb-core",), "kad_swarm")]
+
+
+def test_rust_unit_ignored_requires_named_target_and_exact_filter_before_lock(tmp_path, monkeypatch):
+    monkeypatch.setattr(cli, "resolve_workspace_options", lambda **_: cli.WorkspaceOptions(workspace_root=tmp_path))
+    monkeypatch.setattr(cli, "load_layout", lambda *_args, **_kwargs: object())
+    locks = []
+    calls = []
+
+    def lock(name, operation):
+        locks.append(name)
+        return operation
+
+    monkeypatch.setattr(cli, "_locked", lock)
+    monkeypatch.setattr(cli, "invoke_rust_unit_tests", lambda *_args, **kwargs: calls.append(kwargs))
+    runner = CliRunner()
+    base = ["test", "rust-unit", "--package", "emulebb-core", "--ignored"]
+    target = ["--test-target", "kad_swarm"]
+    filter_name = ["--filter", "diagnose_overlapping_kad_downloads_from_one_seeder"]
+    for options in ([], target, filter_name, [*target, "--filter", "  "]):
+        result = runner.invoke(cli.main, base + options)
+        assert result.exit_code == 2
+        assert "requires --test-target and a non-empty exact --filter" in result.output
+    assert not locks and not calls
+    result = runner.invoke(cli.main, base + target + filter_name)
+    assert result.exit_code == 0, result.output
+    assert locks == ["test rust-unit"]
+    assert calls[0]["ignored_only"] is True and calls[0]["test_filter"] == filter_name[-1]
 
 
 def test_local_check_stage_dispatch_keeps_fast_hooks_outside_heavy_lock(tmp_path, monkeypatch):
@@ -497,7 +556,8 @@ def test_ci_android_validation_rejects_local_execution(monkeypatch):
     assert result.exit_code != 0 and "requires GitHub Actions" in result.output
 
 
-def test_ci_android_validation_uses_shared_checks_and_workspace_lock(tmp_path, monkeypatch):
+@pytest.mark.parametrize("use_mirror", [False, True])
+def test_ci_android_validation_uses_shared_checks_and_workspace_lock(tmp_path, monkeypatch, use_mirror):
     import os
     from emule_workspace import android_validation, release
 
@@ -521,18 +581,22 @@ def test_ci_android_validation_uses_shared_checks_and_workspace_lock(tmp_path, m
             captured.append("locked")
             return function(**kwargs)
         return invoke
-    def validate(layout, *, abis):
+    def validate(layout, *, abis, use_ci_image_mirrors):
         assert captured == ["locked"]
         assert layout.emule_workspace_root == workspace
         assert layout.output_root == output
         assert layout.emulebb_rust_repo_root == Path(os.environ["EMULEBB_RUST_REPO"])
         assert layout.tooling_repo_root == Path(os.environ["EMULEBB_TOOLING_REPO"])
         assert abis == ("x86_64",)
+        assert use_ci_image_mirrors == use_mirror
         captured.append("validated")
         return output / "validation.json"
     monkeypatch.setattr(cli, "_locked", locked)
     monkeypatch.setattr(android_validation, "validate_android", validate)
-    result = CliRunner().invoke(cli.main, ["validate-rust-android-ci", "--abi", "x86_64"])
+    args = ["validate-rust-android-ci", "--abi", "x86_64"]
+    if use_mirror:
+        args.append("--use-ci-image-mirrors")
+    result = CliRunner().invoke(cli.main, args)
     assert result.exit_code == 0, result.output
     assert captured == ["locked", "validated"]
     assert os.environ == before

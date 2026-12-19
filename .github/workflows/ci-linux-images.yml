@@ -65,9 +65,9 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: '3.15.2'
+          python-version: '3.15.3'
       - name: Install focused unit-test dependencies
-        run: python -m pip install click==8.4.1 pydantic==2.14.3 PyYAML==6.0.4 pytest==9.1.1
+        run: python -m pip install click==8.5.1 pydantic==2.14.4 PyYAML==6.0.5 pytest==9.2.0
       - name: Verify source, graph and real process deadlines without APT or Docker
         run: >-
           python -B -m pytest tests/test_ubuntu_ci.py tests/test_ci_linux_images.py tests/test_ci_linux_image_probe.py tests/test_ci_linux_tools.py tests/test_prepared_native_ci.py
@@ -92,12 +92,12 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: '3.15.2'
+          python-version: '3.15.3'
       - name: Install focused conformance dependencies
-        run: python -m pip install click==8.4.1 pydantic==2.14.3 PyYAML==6.0.4 pytest==9.1.1
-      - uses: docker/setup-docker-action@3f1ab1ab0e29231562e4db4ca600c1a49653bac6 # v5.7.0
+        run: python -m pip install click==8.5.1 pydantic==2.14.4 PyYAML==6.0.5 pytest==9.2.0
+      - uses: docker/setup-docker-action@73d4724fbf5a35e09681793722cf06186c27f833 # v5.8.0
         with:
-          version: v29.6.1
+          version: v29.10.2
           daemon-config: '{"features":{"containerd-snapshotter":true}}'
       - name: Prove pinned native leaf identity and non-root execution on containerd
         env:
@@ -108,9 +108,9 @@ jobs:
           --report "${{ runner.temp }}/native-image-conformance/${{ matrix.architecture }}.json"
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
-          version: v0.35.0
+          version: v0.39.1
           driver: docker-container
-          driver-opts: image=docker.io/moby/buildkit:v0.34.2@sha256:c5f8862f52499773af85bc07695b2379ef08e8002352b0df2c4864c91d78dabe
+          driver-opts: image=docker.io/moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
       - name: Prove complete prepared recipe and actual AppImage assembly without publication
         env:
           PYTHONPATH: ${{ github.workspace }}
@@ -140,9 +140,9 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: '3.15.2'
+          python-version: '3.15.3'
       - name: Install pinned orchestration dependencies
-        run: python -m pip install click==8.4.1 pydantic==2.14.3
+        run: python -m pip install click==8.5.1 pydantic==2.14.4
       - name: Install pinned registry client
         uses: regclient/actions/regctl-installer@dd58ad94f76adb73d8ac1bf75ed25f01545d5b32 # v0.2.0
         with:
@@ -184,18 +184,18 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: '3.15.2'
+          python-version: '3.15.3'
       - name: Install pinned orchestration dependencies
-        run: python -m pip install click==8.4.1 pydantic==2.14.3
-      - uses: docker/setup-docker-action@3f1ab1ab0e29231562e4db4ca600c1a49653bac6 # v5.7.0
+        run: python -m pip install click==8.5.1 pydantic==2.14.4
+      - uses: docker/setup-docker-action@73d4724fbf5a35e09681793722cf06186c27f833 # v5.8.0
         with:
-          version: v29.6.1
+          version: v29.10.2
           daemon-config: '{"features":{"containerd-snapshotter":true}}'
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
-          version: v0.35.0
+          version: v0.39.1
           driver: docker-container
-          driver-opts: image=docker.io/moby/buildkit:v0.34.2@sha256:c5f8862f52499773af85bc07695b2379ef08e8002352b0df2c4864c91d78dabe
+          driver-opts: image=docker.io/moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
@@ -232,19 +232,19 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: '3.15.2'
+          python-version: '3.15.3'
       - name: Install pinned orchestration dependencies
-        run: python -m pip install click==8.4.1 pydantic==2.14.3
+        run: python -m pip install click==8.5.1 pydantic==2.14.4
       - uses: regclient/actions/regctl-installer@dd58ad94f76adb73d8ac1bf75ed25f01545d5b32 # v0.2.0
         with:
           release: v0.11.6
-      - uses: docker/setup-docker-action@3f1ab1ab0e29231562e4db4ca600c1a49653bac6 # v5.7.0
+      - uses: docker/setup-docker-action@73d4724fbf5a35e09681793722cf06186c27f833 # v5.8.0
         with:
-          version: v29.6.1
+          version: v29.10.2
           daemon-config: '{"features":{"containerd-snapshotter":true}}'
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
-          version: v0.35.0
+          version: v0.39.1
           driver: docker
           use: false
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0

@@ -67,7 +67,7 @@ def _checked_sources(workspace: Path, output: Path, sources: dict[str, Path], *,
     builder_tools = _read(roots["build"] / "emule_workspace/release_assets/ci_linux/toolchain.json")
     channel = tomllib.loads((rust / "rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"]
     if (any(product_tools.get(name) != builder_tools[name]["version"] for name in ("node", "npm"))
-            or product_tools.get("python") != "3.15.2" or channel != "1.98.1"):
+            or product_tools.get("python") != "3.15.3" or channel != "1.98.1"):
         raise RuntimeError("Prepared toolchain versions differ from the proposed Rust release pins")
     contract_sha = _sha256(roots["tooling"] / OPENAPI)
     if contract_sha != product_tools["openapi_sha256"]:

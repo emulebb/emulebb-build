@@ -114,7 +114,7 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         if: inputs.fdroid_recipe == 'stock-unsigned'
         with:
-          python-version: '3.15.2'
+          python-version: '3.15.3'
       - name: Read the exact Rust source's pinned guest runtimes
         id: stock_source
         if: inputs.fdroid_recipe == 'stock-unsigned'
@@ -286,8 +286,8 @@ jobs:
           work="$RUNNER_TEMP/fdroid-stock-box"
           mkdir -p "$work/unsigned-evidence"
           exec > >(tee "$work/unsigned-evidence/controller.log") 2>&1
-          python -m pip install click==8.4.1 pydantic==2.14.3
-          PYYAML_FORCE_LIBYAML=0 python -m pip install PyYAML==6.0.4
+          python -m pip install click==8.5.1 pydantic==2.14.4
+          PYYAML_FORCE_LIBYAML=0 python -m pip install PyYAML==6.0.5
           npm install --global "npm@$NPM_VERSION"
           rustup toolchain install "$RUST_VERSION" --profile minimal
           rustup target add --toolchain "$RUST_VERSION" aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
@@ -447,20 +447,20 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: '3.15.2'
-      - run: python -m pip install click==8.4.1 pydantic==2.14.3
+          python-version: '3.15.3'
+      - run: python -m pip install click==8.5.1 pydantic==2.14.4
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: '26.13.0'
+          node-version: '26.15.0'
           package-manager-cache: false
-      - run: npm install --global npm@11.20.0
-      - uses: docker/setup-docker-action@3f1ab1ab0e29231562e4db4ca600c1a49653bac6 # v5.7.0
+      - run: npm install --global npm@12.2.3
+      - uses: docker/setup-docker-action@73d4724fbf5a35e09681793722cf06186c27f833 # v5.8.0
         with:
-          version: v29.6.1
+          version: v29.10.2
           daemon-config: '{"features":{"containerd-snapshotter":true}}'
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
         with:
-          version: v0.35.0
+          version: v0.39.1
           driver: docker
           use: false
       - name: Build one debug-signed APK
@@ -522,8 +522,8 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: '3.15.2'
-      - run: python -m pip install click==8.4.1 pydantic==2.14.3
+          python-version: '3.15.3'
+      - run: python -m pip install click==8.5.1 pydantic==2.14.4
       - name: Grant this hosted runner account access to KVM
         run: |
           test -c /dev/kvm

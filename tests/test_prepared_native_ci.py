@@ -25,7 +25,7 @@ def host(tmp_path, monkeypatch):
     (workspace / "tools").mkdir()
     tools = prepared.tool_inputs()
     (workspace / "tools/ci-toolchain.json").write_text(json.dumps({
-        "node": tools["node"]["version"], "npm": tools["npm"]["version"], "python": "3.15.2"}), encoding="utf-8")
+        "node": tools["node"]["version"], "npm": tools["npm"]["version"], "python": "3.15.3"}), encoding="utf-8")
     (workspace / "rust-toolchain.toml").write_text('[toolchain]\nchannel="1.98.1"\n', encoding="utf-8")
     sources = {"rust": "a" * 40, "build": "b" * 40, "tooling": "c" * 40,
                "miniupnp": "d" * 40, "pcpnatpmp": "e" * 40}
@@ -221,6 +221,17 @@ def test_attestation_failure_starts_no_docker_or_product(host, monkeypatch):
     monkeypatch.setattr(prepared, "verify_attestation", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("bad signature")))
     with pytest.raises(RuntimeError, match="signature"):
         prepared.package(image=host.image, release_version="synthetic", target_platform="x64")
+    assert not host.calls and not host.executed
+
+
+def test_frontend_mismatch_reports_both_versions_before_attestation(host):
+    rust_tools = host.workspace / "tools/ci-toolchain.json"
+    rust_tools.write_text(json.dumps({"node": "1.2.3", "npm": "4.5.6", "python": "3.15.3"}), encoding="utf-8")
+    image_tools = prepared.tool_inputs()
+    with pytest.raises(RuntimeError, match="Prepared Linux frontend mismatch") as error:
+        prepared.package(image=host.image, release_version="synthetic", target_platform="x64")
+    assert f"node requires '1.2.3', Builder provides {image_tools['node']['version']!r}" in str(error.value)
+    assert f"npm requires '4.5.6', Builder provides {image_tools['npm']['version']!r}" in str(error.value)
     assert not host.calls and not host.executed
 
 
@@ -449,8 +460,11 @@ def test_producer_upstream_authority_cannot_recursively_become_a_consumer_mirror
 
 def docker_conformance(architecture: str, report: Path) -> None:
     """Opt-in hosted Docker proof; ordinary pytest remains entirely mock-only."""
-    from emule_workspace.ci_image_sources import UPSTREAM_ALPINE, select_image
-    image = select_image("alpine-runtime", UPSTREAM_ALPINE, True)
+    from emule_workspace.ci_image_sources import NAMESPACE
+    # The containerd fixture is already mirrored on both CPUs. It must be
+    # available to this job before any new release mirror can be populated.
+    image = (f"{NAMESPACE}/alpine-runtime@"
+             "sha256:3f4d6b32e26703c6082839234f43769d5046b3ac7c910033911d1e71d8cd630a")
     if (not report.is_absolute() or report.is_symlink()
             or report.resolve().is_relative_to(prepared.ROOT)):
         raise RuntimeError("Docker conformance evidence must stay outside the source checkout")
@@ -477,8 +491,8 @@ def docker_conformance(architecture: str, report: Path) -> None:
                 raise RuntimeError("Docker version metadata exceeds its bound")
             server = json.loads(raw_version)
             value["docker"] = {key: prepared._identity_text(server.get(key)) for key in ("Version", "Arch", "Os")}
-            if server.get("Version") != "29.6.1" or server.get("Arch") != architecture or server.get("Os") != "linux":
-                raise RuntimeError("Docker conformance requires pinned 29.6.1 on the matching Linux CPU")
+            if server.get("Version") != "29.10.2" or server.get("Arch") != architecture or server.get("Os") != "linux":
+                raise RuntimeError("Docker conformance requires pinned 29.10.2 on the matching Linux CPU")
             docker.run("pull", "--platform", "linux/" + architecture, execution_image, timeout=budget(180))
             raw = docker.run("image", "inspect", "--platform", "linux/" + architecture, execution_image,
                              "--format", "{{json .}}", capture=True, timeout=budget(30)).stdout
@@ -519,7 +533,7 @@ def conformance_host(host, monkeypatch):
     native_image = image.rsplit("@", 1)[0] + "@" + host.descriptor["digest"]
     inspected = copy.deepcopy(host.inspected)
     inspected.update(Id=host.descriptor["digest"], Descriptor=dict(host.descriptor), RepoDigests=[native_image])
-    server = {"Version": "29.6.1", "Arch": "amd64", "Os": "linux"}
+    server = {"Version": "29.10.2", "Arch": "amd64", "Os": "linux"}
     calls = []
     class Docker:
         def __enter__(self):

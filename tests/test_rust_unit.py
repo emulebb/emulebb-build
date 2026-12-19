@@ -24,6 +24,49 @@ def _layout(tmp_path: Path) -> SimpleNamespace:
     )
 
 
+def test_rust_unit_passes_exact_target_to_existing_cargo_run(tmp_path, monkeypatch):
+    layout = _layout(tmp_path)
+    commands = []
+    cache = []
+    monkeypatch.setattr(test_runs, "_workspace_env", lambda _: {})
+    monkeypatch.setattr(test_runs, "ensure_rust_source_cache", lambda selected, **kwargs: cache.append((selected, kwargs)))
+    monkeypatch.setattr(test_runs, "run_native", lambda command, **_: commands.append(command))
+    with pytest.raises(ValueError, match="exact Cargo integration target name"):
+        test_runs.invoke_rust_unit_tests(layout, packages=("emulebb-core",), test_target="kad_*")
+    assert not commands and not cache
+    test_runs.invoke_rust_unit_tests(layout, packages=("emulebb-core",), test_target="kad_swarm",
+                                    features=("packet-diagnostics",), nocapture=True)
+    assert commands == [["cargo", "test", "--locked", "-p", "emulebb-core", "--test", "kad_swarm",
+                         "--features=packet-diagnostics", "--", "--nocapture"]]
+    assert cache == [(layout, {"prefetch": True})]
+
+
+@pytest.mark.parametrize(("passed", "ignored"), [(1, 0), (0, 1), (0, 0)])
+def test_ignored_rust_unit_selects_one_exact_test_and_requires_execution(tmp_path, monkeypatch, passed, ignored):
+    layout = _layout(tmp_path)
+    commands = []
+    monkeypatch.setattr(test_runs, "_workspace_env", lambda _: {})
+    monkeypatch.setattr(test_runs, "ensure_rust_source_cache", lambda *_args, **_kwargs: None)
+
+    def run(command, *, stdout_line, **_kwargs):
+        commands.append(command)
+        stdout_line(f"test result: ok. {passed} passed; 0 failed; {ignored} ignored; 0 measured;")
+
+    monkeypatch.setattr(test_runs, "run_native", run)
+
+    def invoke():
+        test_runs.invoke_rust_unit_tests(layout, packages=("emulebb-core",), test_target="kad_swarm",
+                                        test_filter="overlap_fixture", ignored_only=True, nocapture=True)
+
+    if passed:
+        invoke()
+    else:
+        with pytest.raises(RuntimeError, match="did not execute an ignored test"):
+            invoke()
+    assert commands == [["cargo", "test", "--locked", "-p", "emulebb-core", "--test", "kad_swarm",
+                         "--", "--nocapture", "--ignored", "--exact", "--", "overlap_fixture"]]
+
+
 @pytest.mark.parametrize("fail", (False, True))
 @pytest.mark.parametrize("diagnostic", (False, True))
 def test_rust_unit_prunes_runnable_cargo_artifacts_even_after_failure(

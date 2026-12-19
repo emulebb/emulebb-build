@@ -13,7 +13,7 @@ from emule_workspace.release_candidate import CandidateContext, SOURCE_NAMES, _r
 @pytest.fixture
 def sealed_bsd(tmp_path, request):
     context = CandidateContext(
-        getattr(request, "param", "0.1.1"), "stable", {name: "a" * 40 for name in SOURCE_NAMES},
+        getattr(request, "param", "0.1.2"), "stable", {name: "a" * 40 for name in SOURCE_NAMES},
         {"repository": "emulebb/emulebb-rust", "runId": "7", "runAttempt": "1", "workflowSha": "a" * 40},
     )
     packages = {}
@@ -45,14 +45,16 @@ def sealed_bsd(tmp_path, request):
     return context, receipt, data
 
 
+@pytest.mark.parametrize("sealed_bsd", ["0.1.1", "0.1.2"], indirect=True)
 def test_stable_bsd_seal_must_match_all_seven_packages(sealed_bsd):
     context, receipt, data = sealed_bsd
     found, names = verify_native_bsd(receipt.parent, context, required=True)
     assert found == data and len(names) == 15
+    assert "deferred" not in found and "openbsd-arm64" in found["packages"]
 
 
 @pytest.mark.parametrize("sealed_bsd", ["0.1.0"], indirect=True)
-def test_stable_010_seal_explicitly_defers_only_openbsd_arm64(sealed_bsd):
+def test_versioned_stable_seal_explicitly_defers_only_openbsd_arm64(sealed_bsd):
     context, receipt, data = sealed_bsd
     found, names = verify_native_bsd(receipt.parent, context, required=True)
     assert found == data and len(names) == 13
@@ -62,11 +64,13 @@ def test_stable_010_seal_explicitly_defers_only_openbsd_arm64(sealed_bsd):
 
 
 @pytest.mark.parametrize("sealed_bsd", ["0.1.0"], indirect=True)
-@pytest.mark.parametrize("fault", ["another-lane", "missing-deferral", "misstated-deferral"])
-def test_stable_010_rejects_other_omissions_or_incorrect_disclosure(sealed_bsd, fault):
+@pytest.mark.parametrize("fault", ["another-lane", "extra-lane", "missing-deferral", "misstated-deferral"])
+def test_deferred_stable_rejects_other_omissions_or_incorrect_disclosure(sealed_bsd, fault):
     context, receipt, data = sealed_bsd
     if fault == "another-lane":
         data["packages"].pop("openbsd-x64")
+    elif fault == "extra-lane":
+        data["packages"]["openbsd-arm64"] = data["packages"]["openbsd-x64"]
     elif fault == "missing-deferral":
         data.pop("deferred")
     else:
@@ -76,11 +80,14 @@ def test_stable_010_rejects_other_omissions_or_incorrect_disclosure(sealed_bsd, 
         verify_native_bsd(receipt.parent, context, required=True)
 
 
-@pytest.mark.parametrize("fault", ["missing-lane", "source", "package", "upgrade", "openbsd-single-cpu"])
+@pytest.mark.parametrize("sealed_bsd", ["0.1.1"], indirect=True)
+@pytest.mark.parametrize("fault", ["missing-lane", "openbsd-missing", "source", "package", "upgrade", "openbsd-single-cpu"])
 def test_stable_bsd_seal_rejects_incomplete_or_mismatched_evidence(sealed_bsd, fault):
     context, receipt, data = sealed_bsd
     if fault == "missing-lane":
         del data["packages"]["freebsd-x64"]
+    elif fault == "openbsd-missing":
+        del data["packages"]["openbsd-arm64"]
     elif fault == "source":
         data["source"]["emulebbRust"] = "d" * 40
     elif fault == "package":
@@ -104,7 +111,7 @@ def test_stable_bsd_requires_all_same_run_downloads(sealed_bsd):
 
 
 @pytest.mark.parametrize("sealed_bsd", ["0.1.0"], indirect=True)
-def test_stable_010_refuses_an_extra_openbsd_arm64_download(sealed_bsd):
+def test_deferred_stable_refuses_an_extra_openbsd_arm64_download(sealed_bsd):
     context, receipt, _ = sealed_bsd
     downloads = receipt.parent / "incoming"
     downloads.mkdir()

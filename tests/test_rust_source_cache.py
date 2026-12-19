@@ -99,8 +99,12 @@ def test_unqualified_cache_cleans_workspace_host_and_target_then_reuses_binding(
     assert calls == [["metadata", "--offline", "--locked", "--no-deps", "--format-version", "1"]]
 
 
-@pytest.mark.parametrize("role", ["target-android-uid-1000-gid-1000", "target-android-apk-uid-1000-gid-1000"])
-def test_android_cli_and_apk_have_separate_owned_cache_roles(guarded, role):
+@pytest.mark.parametrize("role", [
+    "target-android-uid-1000-gid-1000",
+    "target-android-apk-uid-1000-gid-1000",
+    "target-linux-port-i686-uid-1000-gid-1000-image-" + "a" * 64,
+])
+def test_container_targets_have_separate_owned_cache_roles(guarded, role):
     layout = guarded
     layout.emulebb_rust_repo_root = source(layout)
     target = layout.output_root / "builds/rust" / role
@@ -112,8 +116,12 @@ def test_android_cli_and_apk_have_separate_owned_cache_roles(guarded, role):
     assert calls[0][0] == "metadata"
 
 
-@pytest.mark.parametrize("role", ["target-android-anything-uid-1000-gid-1000", "target-android-apk-uid-1000-gid-other", "target-android-apk"])
-def test_apk_cache_role_does_not_allow_arbitrary_output_names(guarded, role):
+@pytest.mark.parametrize("role", [
+    "target-android-anything-uid-1000-gid-1000", "target-android-apk-uid-1000-gid-other", "target-android-apk",
+    "target-linux-port-i686-uid-1000-gid-1000-image-" + "a" * 63,
+    "target-linux-port-i686-uid-1000-gid-other-image-" + "a" * 64,
+])
+def test_container_cache_roles_do_not_allow_arbitrary_output_names(guarded, role):
     layout = guarded
     layout.emulebb_rust_repo_root = source(layout)
     target = layout.output_root / "builds/rust" / role

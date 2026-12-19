@@ -321,8 +321,13 @@ def check_plan(repo: Path, paths: set[str], stage: str, root: Path, output: Path
                     packages.clear()
                     break
                 packages.add(tomllib.loads(manifest.read_text(encoding="utf-8"))["package"]["name"])
+            kad_swarm_only = all(
+                path == "crates/emulebb-core/tests/kad_swarm.rs"
+                or path.startswith("crates/emulebb-core/tests/kad_swarm_support/") for path in code
+            )
             commands.extend((builder, [py, "-B", "-m", "emule_workspace", "test", "rust-unit",
                                        *(["--package", package] if package else []),
+                                       *(["--test-target", "kad_swarm"] if kad_swarm_only and package == "emulebb-core" else []),
                                        *(["--workstream", workstream] if workstream else [])])
                             for package in sorted(packages) or [None])
         return commands

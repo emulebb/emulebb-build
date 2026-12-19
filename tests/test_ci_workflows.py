@@ -308,10 +308,19 @@ def test_reusable_workspace_command_keeps_hyperv_local_only() -> None:
 
 
 def test_build_baseline_uses_supported_reusable_inputs() -> None:
+    import re
+    import yaml
+
     workflow = _repo_root() / ".github" / "workflows" / "baseline.yml"
     text = workflow.read_text(encoding="utf-8")
 
-    assert "uses: emulebb/emulebb-tooling/.github/workflows/reusable-baseline.yml@856e0499d12e281697618cc81a0b09805e96f59e" in text
+    baseline = yaml.safe_load(text)["jobs"]["baseline"]
+    branch_check = yaml.safe_load(workflow.with_name("branch-check.yml").read_text(encoding="utf-8"))["jobs"]["check"]
+    pin = baseline["with"]["tooling_ref"]
+    assert re.fullmatch(r"[0-9a-f]{40}", pin)
+    assert baseline["uses"] == f"emulebb/emulebb-tooling/.github/workflows/reusable-baseline.yml@{pin}"
+    assert branch_check["with"]["tooling_ref"] == pin
+    assert branch_check["uses"] == f"emulebb/emulebb-tooling/.github/workflows/branch-check.yml@{pin}"
     assert "repo_kind: emulebb-build" in text
     assert "extra_step_script:" not in text
     assert "extra_commands:" in text
@@ -359,7 +368,7 @@ def test_controlled_smoke_uses_reusable_core_offline_and_lan_suite() -> None:
     text = _read_app_workflow("controlled-smoke.yml")
 
     assert "workflow_dispatch:" in text
-    assert 'cron: "47 5 * * *"' in text
+    assert "schedule:" not in text
     assert "uses: emulebb/emulebb-build/.github/workflows/reusable-workspace-command.yml@main" in text
     assert "runs_on: ${{ matrix.runner.label }}" in text
     assert "label: windows-2022" in text
@@ -416,10 +425,10 @@ def test_controlled_smoke_gates_expensive_lanes_behind_wsl_preflight() -> None:
     assert "reports/ed2k-server-readiness-smoke/**" in text
     gate = (
         "if: ${{ needs.ed2k_wsl_preflight.result == 'success' && "
-        "(github.event_name == 'schedule' || inputs.scope == 'full') }}"
+        "inputs.scope == 'full' }}"
     )
     assert text.count(gate) == 2
-    assert "if: ${{ github.event_name == 'schedule' || inputs.scope == 'full' }}" in text
+    assert "if: ${{ inputs.scope == 'full' }}" in text
     assert "PREFLIGHT_RESULT: ${{ needs.ed2k_wsl_preflight.result }}" in text
 
 

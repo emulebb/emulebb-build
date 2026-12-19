@@ -94,7 +94,7 @@ jobs:
       baseline_source_sha: 1279550349faca5fbad70d7273a91a7de556f700
       baseline_version: 0.1.0-beta.2.nightly.20261213.g12795503
   openbsd-arm64:
-    # The 0.1.0 inventory records this guest build's hosted runtime limitation.
+    # Keep this historical release exception aligned with native_bsd_deferred.
     if: inputs.release_version != '0.1.0'
     uses: ./.github/workflows/rust-openbsd-install.yml
     with:
@@ -104,6 +104,7 @@ jobs:
       release_version: ${{ inputs.release_version }}
       release_channel: stable
       architecture: arm64
+      trusted_self_hosted: ${{ vars.EMULEBB_OPENBSD_ARM64_SELF_HOSTED == 'true' }}
   netbsd-x64-baseline:
     uses: ./.github/workflows/rust-netbsd-toolchain.yml
     with:

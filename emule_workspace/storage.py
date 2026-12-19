@@ -29,6 +29,15 @@ HOLD = ".retain"
 LEGACY_SCRATCH = re.compile(r"emulebb-(?:core|ed2k|rest|rust)-[\w-]+-(?P<pid>[1-9]\d{0,9})-(?P<stamp>\d{18,20})(?:-\d+)?")
 RUN_ID = re.compile(r"\d{8}T\d{6}Z-[\w.-]+")
 REPORT_SUITES = ("deterministic-two-client-transfer", "multi-client-p2p-matrix", "live-e2e-suite")
+SHARED_TOOLS = {
+    "npm": "validation toolchain",
+    "python": "workspace interpreter",
+    "uv": "workspace interpreter manager",
+    "shellcheck": "validation toolchain",
+    "playwright-browsers": "browser toolchain",
+    "github-actions-runner": "runner service",
+    "signing": "signing material",
+}
 
 
 @dataclass
@@ -79,7 +88,18 @@ def _scan(path: Path) -> Usage:
     return usage
 
 
-def _inventory(root: Path) -> dict[str, Usage]:
+def _directory_usage(children: dict[str, Usage]) -> Usage:
+    return Usage(
+        bytes=sum(item.bytes for item in children.values()),
+        files=sum(item.files for item in children.values()),
+        links=sum(item.links for item in children.values()),
+        errors=sum(item.errors for item in children.values()),
+        newest=max((item.newest for item in children.values()), default=0),
+        held=any(name == HOLD or item.held for name, item in children.items()),
+    )
+
+
+def _inventory(root: Path, *, measured: dict[str, dict[str, Usage] | None] | None = None) -> dict[str, Usage]:
     result = {}
     for child in root.iterdir():
         try:
@@ -87,7 +107,8 @@ def _inventory(root: Path) -> dict[str, Usage]:
             if _redirected(info):
                 result[child.name] = Usage(links=1)
             elif stat.S_ISDIR(info.st_mode):
-                result[child.name] = _scan(child)
+                children = measured.get(child.name) if measured else None
+                result[child.name] = _directory_usage(children) if children is not None else _scan(child)
             elif stat.S_ISREG(info.st_mode):
                 result[child.name] = Usage(bytes=info.st_size, files=1)
             else:
@@ -95,6 +116,92 @@ def _inventory(root: Path) -> dict[str, Usage]:
         except OSError:
             result[child.name] = Usage(errors=1)
     return result
+
+
+def _subtree_usage(root: Path, name: str) -> dict[str, Usage] | None:
+    try:
+        directory = _storage_path(root, root / name)
+        return _inventory(directory) if directory.is_dir() else None
+    except (OSError, RuntimeError):
+        return None
+
+
+def _runtime_registration(root: Path, owner: str) -> str:
+    try:
+        directory = _storage_path(root, root / "tmp" / "workstreams")
+        receipt = _storage_path(root, directory / f"{owner}.json")
+    except FileNotFoundError:
+        return "absent"
+    except (OSError, RuntimeError):
+        return "unverified"
+    record = _json_object(receipt)
+    if (record is not None and type(record.get("schema")) is int and record["schema"] == 1
+            and record.get("id") == owner and isinstance(record.get("repositories"), dict)
+            and "emulebb-rust" in record["repositories"]):
+        return "registered"
+    return "unverified"
+
+
+def _runtime_tool_row(root: Path, owner: str, target: Path, registration: str) -> dict:
+    from .rust_runtime_stage import RECEIPT, _owned_stage, _target
+
+    row = {"path": target.relative_to(root).as_posix(), "disposition": "preserved",
+           "registration": registration,
+           "reason": "unverified-runtime-stage"}
+    try:
+        _storage_path(root, target)
+        _target(target.name)
+        receipt = _storage_path(root, target / RECEIPT)
+        recorded = _json_object(receipt)
+        if recorded is None or _owned_stage(target, workstream=owner, target=target.name) != recorded:
+            return row
+        raw = receipt.read_bytes()
+        source = recorded.get("source")
+        revision = source.get("revision") if isinstance(source, dict) else None
+        if (len(raw) > 16 * 1024**2 or json.loads(raw) != recorded or not isinstance(revision, str)
+                or re.fullmatch(r"[0-9a-f]{40}", revision) is None):
+            return row
+    except (OSError, RuntimeError, ValueError):
+        return row
+    # WHY: a receipt proves payload ownership, not that a detached process or
+    # old qualification no longer needs the bundle. Only explicit workstream
+    # retirement may invalidate that ownership under its existing checks.
+    return {**row, "reason": "explicit-runtime-retirement-required", "revision": revision,
+            "receiptSha256": hashlib.sha256(raw).hexdigest(),
+            "payloadBytes": sum(member["size"] for member in recorded["files"])}
+
+
+def _tool_inventory(root: Path, usage: dict[str, Usage] | None) -> dict:
+    """Describe retained tools without treating timestamps as ownership."""
+    if usage is None:
+        return {"state": "unavailable", "families": {}, "managedRuntimeStages": []}
+    families = {}
+    for name, item in sorted(usage.items()):
+        reason = "unclassified-ownership"
+        if item.links or item.errors:
+            reason = "redirected-or-unreadable"
+        elif item.held:
+            reason = "retention-marker"
+        elif name in SHARED_TOOLS:
+            reason = SHARED_TOOLS[name]
+        elif name == "workstreams":
+            reason = "workstream-owned-runtime"
+        families[name] = {**asdict(item), "disposition": "preserved", "reason": reason}
+    stages = []
+    try:
+        runtime = _storage_path(root, root / "tools" / "workstreams")
+    except (OSError, RuntimeError):
+        return {"state": "observed", "families": families, "managedRuntimeStages": stages}
+    for owner, _ in sorted(_directories(runtime)):
+        try:
+            namespace = _storage_path(root, owner / "emulebb-rust")
+            targets = sorted(namespace.iterdir())
+        except (OSError, RuntimeError):
+            continue
+        registration = _runtime_registration(root, owner.name)
+        for target in targets:
+            stages.append(_runtime_tool_row(root, owner.name, target, registration))
+    return {"state": "observed", "families": families, "managedRuntimeStages": stages}
 
 
 def _storage_path(root: Path, path: Path) -> Path:
@@ -287,7 +394,9 @@ def maintain_storage(root: Path, *, apply: bool) -> CleanupRunSummary:
     root = root.absolute()
     if root.resolve(strict=True) != root or _redirected(root.lstat()):
         raise RuntimeError("Storage output root must be a direct filesystem path.")
-    before = _inventory(root)
+    measured = {name: _subtree_usage(root, name) for name in ("reports", "tools")}
+    before = _inventory(root, measured=measured)
+    retained_tools = _tool_inventory(root, measured["tools"])
     free_before = shutil.disk_usage(root).free
     required = _over_budget(before, free_before)
     print(f"Storage baseline: {sum(item.bytes for item in before.values())/GIB:.2f} GiB logical, "
@@ -346,17 +455,24 @@ def maintain_storage(root: Path, *, apply: bool) -> CleanupRunSummary:
                         print(f"  {name}: {category['removed']} removed so far", flush=True)
                     log.write(json.dumps({**row, "status": status}) + "\n")
     changed = any(item["removed"] or item["failed"] for item in counts.values())
-    after = _inventory(root) if changed else before
+    after = _inventory(root, measured={"tools": measured["tools"]}) if changed else before
     free_after = shutil.disk_usage(root).free
     failures = sum(item["failed"] for item in counts.values())
     total = sum(item.bytes for item in after.values())
     remaining = _over_budget(after, free_after)
+    report_families = {
+        name: {**asdict(item), "classification": ("verified-fixtures-only" if name in REPORT_SUITES
+                                                   else "evidence-or-unclassified")}
+        for name, item in sorted((measured["reports"] or {}).items())
+    }
     write_json(receipt / "results.json", {
         "profile": "storage", "apply": apply, "outputCapBytes": OUTPUT_CAP, "freeFloorBytes": FREE_FLOOR,
         "before": {name: asdict(item) for name, item in before.items()},
         "after": {name: asdict(item) for name, item in after.items()},
         "freeBeforeBytes": free_before, "freeAfterBytes": free_after, "overBudget": remaining,
-        "categories": counts, "processInventoryError": pid_error,
+        "categories": counts, "processInventoryError": pid_error, "retainedTools": retained_tools,
+        "reportInventory": {"families": report_families,
+                            "verifiedRepeatablePayloadBytes": counts["harness-fixtures"]["bytes"]},
     })
     print(f"Storage {'apply' if apply else 'preview'} · {total/GIB:.2f} GiB logical · {free_after/GIB:.2f} GiB free")
     print(f"Free space change: {(free_after-free_before)/GIB:+.2f} GiB")
@@ -369,6 +485,11 @@ def maintain_storage(root: Path, *, apply: bool) -> CleanupRunSummary:
         print(f"Storage remains over budget ({OUTPUT_CAP/GIB:g} GiB cap or {FREE_FLOOR/GIB:g} GiB free floor).")
         for name, values in sorted(after.items(), key=lambda entry: entry[1].bytes, reverse=True)[:5]:
             print(f"  {name}: {values.bytes/GIB:.2f} GiB")
+        if report_families:
+            print("Largest baseline report families:")
+            for name, values in sorted(report_families.items(),
+                                       key=lambda entry: entry[1]["bytes"], reverse=True)[:5]:
+                print(f"  reports/{name}: {values['bytes']/GIB:.2f} GiB ({values['classification']})")
     print(f"Storage report: {receipt / 'results.json'}")
     status = "failed" if failures or pid_error else ("passed" if apply else "planned")
     summary = CleanupRunSummary("storage", apply, status, sum(item["items"] for item in counts.values()),

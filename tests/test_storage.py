@@ -92,13 +92,19 @@ def test_completed_harness_keeps_two_newest_latest_and_held_runs(output):
     old_file(replaced, b"replace")
     latest = completed(family / "latest")
     manual = completed(family / "accepted-parity-evidence")
+    release_evidence = old_file(output / "reports/stable-release/qualification.json")
 
     summary = storage.maintain_storage(output, apply=True)
 
     assert summary.categories["harness-fixtures"]["removed"] == 1
     assert not eligible.exists()
     assert (eligible.parent.parent / "deterministic-two-client-transfer-result.json").is_file()
-    assert all(path.exists() for path in (*newest, held, latest, manual, replaced))
+    assert all(path.exists() for path in (*newest, held, latest, manual, replaced, release_evidence))
+    receipt, = (output / "reports/storage").glob("*/results.json")
+    inventory = json.loads(receipt.read_text(encoding="utf-8"))["reportInventory"]
+    assert inventory["verifiedRepeatablePayloadBytes"] == 7
+    assert inventory["families"][family.name]["classification"] == "verified-fixtures-only"
+    assert inventory["families"]["stable-release"]["classification"] == "evidence-or-unclassified"
 
 
 def test_under_budget_does_not_plan_removal(output, monkeypatch):
@@ -150,3 +156,76 @@ def test_partial_failure_is_reported_and_leaves_other_candidates_reclaimable(out
     counts = error.value.summary.categories["rust-test-scratch"]
     assert counts["failed"] == counts["removed"] == 1
     assert blocked.exists() and not eligible.exists()
+
+
+def test_storage_reports_exact_runtime_receipts_but_preserves_tools_on_apply(output):
+    from emule_workspace import rust_runtime_stage
+
+    def stage(owner):
+        target = "x86_64-pc-windows-msvc"
+        path = output / "tools" / "workstreams" / owner / "emulebb-rust" / target
+        old_file(path / "bin" / "emulebb-rust.exe")
+        old_file(path / "bin" / "webui" / "index.html")
+        receipt = old_file(path / rust_runtime_stage.RECEIPT, json.dumps({
+            "schema": rust_runtime_stage.SCHEMA, "workstream": owner, "target": target,
+            "stageRoot": str(path), "source": {"revision": "a" * 40},
+            "producerFlavor": "regular", "files": rust_runtime_stage._inventory(path, target),
+        }).encode())
+        return path, receipt
+
+    old_file(output / "tmp/workstreams/active.json",
+             b'{"schema":1,"id":"active","repositories":{"emulebb-rust":{}}}')
+    active, active_receipt = stage("active")
+    orphan, _ = stage("orphan")
+    invalid, _ = stage("invalid")
+    old_file(invalid / "bin" / "emulebb-rust.exe", b"changed")
+    pinned = old_file(output / "tools/npm/11.20.0/npm.cmd")
+    signing = old_file(output / "tools/signing/protected")
+    unknown = old_file(output / "tools/unknown-data/profile.db")
+    scratch = old_file(legacy(output, 42) / "payload")
+
+    assert storage.maintain_storage(output, apply=False).candidates == 1
+    preview, = (output / "reports/storage").glob("*/results.json")
+    assert scratch.exists()
+    result = json.loads(preview.read_text(encoding="utf-8"))
+    families = result["retainedTools"]["families"]
+    assert families["npm"]["reason"] == "validation toolchain"
+    assert families["signing"]["reason"] == "signing material"
+    assert families["unknown-data"]["reason"] == "unclassified-ownership"
+    assert sum(row["bytes"] for row in families.values()) == result["before"]["tools"]["bytes"]
+    rows = {row["path"].split("/")[2]: row for row in result["retainedTools"]["managedRuntimeStages"]}
+    assert rows["active"]["registration"] == "registered"
+    assert rows["active"]["revision"] == "a" * 40
+    assert rows["active"]["receiptSha256"] == hashlib.sha256(active_receipt.read_bytes()).hexdigest()
+    assert rows["orphan"]["registration"] == "absent"
+    assert rows["orphan"]["reason"] == "explicit-runtime-retirement-required"
+    assert rows["invalid"]["reason"] == "unverified-runtime-stage"
+    assert "receiptSha256" not in rows["invalid"]
+    assert all(row["disposition"] == "preserved" for row in rows.values())
+
+    applied = storage.maintain_storage(output, apply=True)
+    assert applied.categories["rust-test-scratch"]["removed"] == 1
+    assert not scratch.exists()
+    assert all(path.exists() for path in (active, orphan, invalid, pinned, signing, unknown))
+
+
+def test_storage_does_not_inventory_through_tools_redirect(output, tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    file = outside / "private"
+    file.write_bytes(b"private")
+    tools = output / "tools"
+    if os.name == "nt":
+        result = subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(tools), str(outside)],
+                                capture_output=True, check=False)
+        if result.returncode != 0:
+            pytest.skip("junction creation unavailable")
+    else:
+        tools.symlink_to(outside, target_is_directory=True)
+
+    assert storage.maintain_storage(output, apply=True).candidates == 0
+    receipt, = (output / "reports/storage").glob("*/results.json")
+    result = json.loads(receipt.read_text(encoding="utf-8"))
+    assert result["before"]["tools"]["links"] == 1
+    assert result["retainedTools"] == {"state": "unavailable", "families": {}, "managedRuntimeStages": []}
+    assert file.read_bytes() == b"private"

@@ -1409,17 +1409,36 @@ def invoke_rust_release_package(
 _LIBTEST_SUMMARY = re.compile(r"^test result: (?:ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored;")
 
 
+def validate_rust_test_target(
+    test_target: str | None, packages: tuple[str, ...], *, library_only: bool, affected_since: str | None,
+    ignored_only: bool = False, test_filter: str | None = None,
+) -> None:
+    """Require an exact integration target and a single explicit Cargo package."""
+    if ignored_only and (test_target is None or not test_filter or not test_filter.strip()):
+        raise ValueError("--ignored requires --test-target and a non-empty exact --filter.")
+    if test_target is None:
+        return
+    if library_only or affected_since is not None:
+        raise ValueError("--test-target cannot be combined with --lib or --affected-since.")
+    if len(packages) != 1 or not packages[0] or any(char in packages[0] for char in "*?[]"):
+        raise ValueError("--test-target requires exactly one explicit --package.")
+    if re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", test_target) is None:
+        raise ValueError("--test-target requires an exact Cargo integration target name.")
+
+
 def invoke_rust_unit_tests(
     layout: WorkspaceLayout, *, packages: tuple[str, ...] = (), library_only: bool = False,
     refresh_workspace_lock: bool = False,
     features: tuple[str, ...] = (), test_filter: str | None = None, nocapture: bool = False,
-    affected_since: str | None = None,
+    affected_since: str | None = None, test_target: str | None = None, ignored_only: bool = False,
 ) -> None:
     """Run Rust tests with per-run scratch, preserving it only for diagnosis."""
     from uuid import uuid4
     from .storage import remove_storage_tree
     from .workstreams import _safe_path
 
+    validate_rust_test_target(test_target, packages, library_only=library_only, affected_since=affected_since,
+                              ignored_only=ignored_only, test_filter=test_filter)
     if affected_since is not None and (packages or refresh_workspace_lock):
         raise ValueError("--affected-since cannot be combined with --package or --refresh-workspace-lock.")
     extra_args = []
@@ -1429,6 +1448,8 @@ def invoke_rust_unit_tests(
         extra_args.append("--")
         if nocapture:
             extra_args.append("--nocapture")
+        if ignored_only:
+            extra_args.extend(("--ignored", "--exact"))
         if test_filter is not None:
             # Keep the filter literal and outside Cargo/libtest option parsing.
             extra_args.extend(["--", test_filter])
@@ -1437,7 +1458,8 @@ def invoke_rust_unit_tests(
     def observe_test_summary(line: str) -> None:
         nonlocal matched_filter
         if summary := _LIBTEST_SUMMARY.match(line):
-            matched_filter |= any(int(count) for count in summary.groups())
+            counts = summary.groups()[:2] if ignored_only else summary.groups()
+            matched_filter |= any(int(count) for count in counts)
 
     marker = None
     try:
@@ -1477,6 +1499,8 @@ def invoke_rust_unit_tests(
                 print("Running library unit tests for developer feedback.", flush=True)
             args.extend([argument for name in selected_packages for argument in ("-p", name)]
                         if selected_packages else ["--workspace"])
+            if test_target is not None:
+                args.extend(["--test", test_target])
             ensure_rust_source_cache(layout, prefetch=True)
             run_native(
                 [*args, *extra_args],
@@ -1486,6 +1510,8 @@ def invoke_rust_unit_tests(
                 stdout_line=observe_test_summary if test_filter is not None else None,
             )
             if test_filter is not None and not matched_filter:
+                if ignored_only:
+                    raise RuntimeError(f"Rust test filter {test_filter!r} did not execute an ignored test.")
                 raise RuntimeError(f"Rust test filter {test_filter!r} matched no tests.")
     except BaseException:
         if marker is not None:

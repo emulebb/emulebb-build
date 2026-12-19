@@ -494,10 +494,13 @@ def test_gradle_preflight_never_compiles_native_or_claims_an_apk(tmp_path, monke
     source = "a" * 40
     version = "0.1.0-beta.2.nightly.20261113.gaaaaaaa"
     monkeypatch.setattr(apk.release, "_emulebb_rust_package_provenance", lambda *_args:
-                        {"source": {"emulebbRust": {"commit": source}}})
+                        {"source": {"emulebbRust": {"commit": source}},
+                         "origin": "github-actions" if production else "local-development"})
     monkeypatch.setattr(apk.release, "_assert_emulebb_rust_package_provenance", lambda *_args: None)
     monkeypatch.setattr(apk.release, "_emulebb_rust_native_source_roots", lambda *_args: (mini, pcp))
-    monkeypatch.setattr(apk, "prepare_toolchain", lambda *_args, **_kwargs: None)
+    def prepare_toolchain(_layout, *, wsl_distro, x86_diagnostic, hosted):
+        assert wsl_distro == "Ubuntu" and not x86_diagnostic and hosted is production
+    monkeypatch.setattr(apk, "prepare_toolchain", prepare_toolchain)
     monkeypatch.setattr(apk, "_builder_user", lambda _docker: user)
     if production:
         monkeypatch.setattr(apk, "signing_inputs", lambda _environment: None)

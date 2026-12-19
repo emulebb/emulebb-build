@@ -1,4 +1,5 @@
-FROM docker.io/library/rust:1.98.1-bookworm@sha256:93ce27a88655056a51dbdd8f5f2d7ddc071c7b0070fb288a37b5a285fc83971e
+ARG RUST_IMAGE=docker.io/library/rust:1.98.1-bookworm@sha256:93ce27a88655056a51dbdd8f5f2d7ddc071c7b0070fb288a37b5a285fc83971e
+FROM ${RUST_IMAGE}
 RUN apt-get update && apt-get install --no-install-recommends -y python3 unzip ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 COPY emule_workspace/__init__.py emule_workspace/python_runtime.py \

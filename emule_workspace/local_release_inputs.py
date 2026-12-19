@@ -24,6 +24,7 @@ import yaml
 
 from . import android_apk, android_package, prepared_native_ci
 from .android_release_contract import _resolve_literal, check_apk_manifest_contract
+from .ci_linux_tools import check_frontend_versions
 from .git_environment import git_environment
 from .image_security import _material_commits
 from .local_release_assembly import candidate_inventory, candidate_notes
@@ -36,7 +37,8 @@ from .release_candidate import (
     verify_local_windows_package,
 )
 from .release_workflow_contract import (
-    check_nightly, check_workflow, has_apk_schema_preflight, has_release_preflight, has_stable_rehearsal,
+    check_coordinated_provider_refresh, check_nightly, check_workflow, has_apk_schema_preflight,
+    has_release_preflight, has_stable_rehearsal,
 )
 from .workstreams import CORE_REPOSITORY_FIELDS, _safe_path
 
@@ -346,6 +348,8 @@ def _check_inputs(workspace: Path, output: Path, rust_sha: str, *, local_image: 
         failures.append("Release requires the exact prepared Builder image digest")
     else:
         builder_sha = pins["EMULEBB_BUILD_REF"]
+        builder_tools = json.loads(_git(builder, "show", f"{builder_sha}:emule_workspace/release_assets/ci_linux/toolchain.json"))
+        check_frontend_versions(toolchain, builder_tools)
         try:
             if local_image is None:
                 attestation = prepared_native_ci.verify_attestation(image, builder_sha)
@@ -454,8 +458,28 @@ def _documentation_path(path: str) -> bool:
     return path in {"AGENTS.md", "README.md", "CONTRIBUTING.md"} or (path.startswith("docs/") and path.endswith(".md"))
 
 
+def _coordinated_refresh(rust: Path, rust_sha: str, expected: tuple[str, str, str]) -> dict:
+    builder, harness, image = expected
+    if (any(not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{40}", value)
+            for value in (builder, harness)) or not isinstance(image, str)
+            or not re.fullmatch(re.escape(prepared_native_ci.PREPARED) + r"@sha256:[0-9a-f]{64}", image)):
+        raise ValueError("Coordinated refresh requires full Builder and Harness SHAs and the immutable prepared image")
+    callers = {name: _git(rust, "show", f"{rust_sha}:.github/workflows/{name}")
+               for name in ("release.yml", "release-fedora.yml")}
+    try:
+        release, fedora = (yaml.safe_load(content) for content in callers.values())
+    except yaml.YAMLError as error:
+        raise RuntimeError("Coordinated refresh requires valid release caller YAML") from error
+    if not isinstance(release, dict) or not isinstance(fedora, dict):
+        raise RuntimeError("Coordinated refresh requires two release caller workflows")
+    check_coordinated_provider_refresh(release, fedora, builder=builder, harness=harness, image=image)
+    return {"expected": list(expected), "callerSha256": {
+        name: hashlib.sha256(content).hexdigest() for name, content in callers.items()
+    }}
+
+
 def plan_release_checks(workspace: Path, rust_sha: str, *, proposals: dict[str, Path] | None = None,
-                        verify_remote: bool = False) -> dict:
+                        verify_remote: bool = False, coordinated_refresh: tuple[str, str, str] | None = None) -> dict:
     """Select affected release evidence from the exact proposed change range."""
     if not re.fullmatch(r"[0-9a-f]{40}", rust_sha):
         raise ValueError("Pass the proposed Rust commit as a full lowercase SHA")
@@ -478,8 +502,11 @@ def plan_release_checks(workspace: Path, rust_sha: str, *, proposals: dict[str, 
     if any(not _documentation_path(path) for name, proposal in batch.items() if name != "emulebb-rust"
            for path in proposal["changedPaths"]):
         evidence.update(FULL_RELEASE_EVIDENCE)
-    return {"rustSha": rust_sha, "baseSha": base, "changedPaths": paths, "proposals": batch,
+    plan = {"rustSha": rust_sha, "baseSha": base, "changedPaths": paths, "proposals": batch,
             "requiredEvidence": sorted(evidence)}
+    if coordinated_refresh is not None:
+        plan["coordinatedRefresh"] = _coordinated_refresh(rust, rust_sha, coordinated_refresh)
+    return plan
 
 
 def _plan_digest(plan: dict) -> str:
@@ -506,7 +533,8 @@ def check_inputs(workspace: Path, output: Path, rust_sha: str, *,
                  oci_archives: tuple[tuple[str, Path], ...] = (),
                  oci_reports: tuple[tuple[str, str, Path], ...] = (),
                  policy: Path | None = None, proposals: dict[str, Path] | None = None,
-                 local_prepared_image: Path | None = None, local_apk_signer: str | None = None) -> Path:
+                 local_prepared_image: Path | None = None, local_apk_signer: str | None = None,
+                 coordinated_refresh: tuple[str, str, str] | None = None) -> Path:
     """Record every requested check and issue a pass only after all have succeeded."""
     if not re.fullmatch(r"[0-9a-f]{40}", rust_sha):
         raise ValueError("Pass the proposed Rust commit as a full lowercase SHA")
@@ -518,7 +546,10 @@ def check_inputs(workspace: Path, output: Path, rust_sha: str, *,
     if oci_requested and not (oci_archives and oci_reports and (native_release_dir is not None or native_platform_dirs)):
         raise ValueError("Local OCI images require both archives, their native reports and the exact native package inventory")
     rust = workspace / "repos/emulebb-rust"
-    batch_plan = _plan_digest(plan_release_checks(workspace, rust_sha, proposals=proposals)) if proposals else None
+    plan = None
+    if proposals or coordinated_refresh is not None:
+        plan = plan_release_checks(workspace, rust_sha, proposals=proposals, coordinated_refresh=coordinated_refresh)
+    batch_plan = _plan_digest(plan) if plan is not None else None
     report = output / "reports" / "local-release-inputs" / f"{rust_sha[:12]}-{uuid4().hex[:12]}" / "report.json"
     report.parent.mkdir(parents=True)
     identity = _identity(rust, rust_sha, policy)
@@ -573,6 +604,8 @@ def check_inputs(workspace: Path, output: Path, rust_sha: str, *,
         "proposalPlanSha256": batch_plan,
         "stages": {name: {"status": "pending"} for name in stages},
     }
+    if plan is not None and "coordinatedRefresh" in plan:
+        receipt["coordinatedRefresh"] = plan["coordinatedRefresh"]
     for name, run in stages.items():
         receipt["stages"][name] = {"status": "running"}
         _write_receipt(report, receipt)
@@ -592,9 +625,10 @@ def check_inputs(workspace: Path, output: Path, rust_sha: str, *,
         receipt["stages"][name] = {
             "status": "passed", "seconds": round(perf_counter() - started, 3), "evidence": evidence,
         }
-    if proposals:
+    if plan is not None:
         try:
-            if _plan_digest(plan_release_checks(workspace, rust_sha, proposals=proposals)) != batch_plan:
+            current = plan_release_checks(workspace, rust_sha, proposals=proposals, coordinated_refresh=coordinated_refresh)
+            if _plan_digest(current) != batch_plan:
                 raise RuntimeError("Local release batch changed during qualification")
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
             receipt["status"] = "stale"
@@ -608,7 +642,8 @@ def check_inputs(workspace: Path, output: Path, rust_sha: str, *,
 def verify_receipt(workspace: Path, output: Path, rust_sha: str, report: Path, policy: Path, *,
                    require_windows: bool = False, require_apk: bool = False, for_pr: bool = False,
                    require_full_candidate: bool = False,
-                   proposals: dict[str, Path] | None = None) -> dict | None:
+                   proposals: dict[str, Path] | None = None,
+                   coordinated_refresh: tuple[str, str, str] | None = None) -> dict | None:
     """Fail if a requested local proof is stale, incomplete or has changed bytes."""
     if not re.fullmatch(r"[0-9a-f]{40}", rust_sha):
         raise ValueError("Pass the proposed Rust commit as a full lowercase SHA")
@@ -625,10 +660,21 @@ def verify_receipt(workspace: Path, output: Path, rust_sha: str, report: Path, p
         raise RuntimeError("Local release receipt is stale or has the wrong identity")
     if receipt.get("status") != "passed":
         raise RuntimeError("Local release receipt did not pass all its requested stages")
+    retained_refresh = receipt.get("coordinatedRefresh")
+    if "coordinatedRefresh" in receipt or coordinated_refresh is not None:
+        expected = retained_refresh.get("expected") if isinstance(retained_refresh, dict) else None
+        if not isinstance(expected, list) or len(expected) != 3 or not all(isinstance(value, str) for value in expected):
+            raise RuntimeError("Local release receipt lacks the selected coordinated refresh intent")
+        if coordinated_refresh is not None and list(coordinated_refresh) != expected:
+            raise RuntimeError("Local release receipt does not match the selected coordinated refresh intent")
+        coordinated_refresh = tuple(expected)
     plan = None
-    if for_pr or require_full_candidate:
-        plan = plan_release_checks(workspace, rust_sha, proposals=proposals, verify_remote=True)
-        if proposals and receipt.get("proposalPlanSha256") != _plan_digest(plan):
+    if for_pr or require_full_candidate or coordinated_refresh is not None:
+        plan = plan_release_checks(workspace, rust_sha, proposals=proposals,
+                                   verify_remote=for_pr or require_full_candidate, coordinated_refresh=coordinated_refresh)
+        if coordinated_refresh is not None and retained_refresh != plan.get("coordinatedRefresh"):
+            raise RuntimeError("Local release receipt does not match the exact coordinated caller inputs")
+        if (proposals or coordinated_refresh is not None) and receipt.get("proposalPlanSha256") != _plan_digest(plan):
             raise RuntimeError("Local release receipt does not match the selected batch revisions")
     # The checked head itself is the integration tree only when it contains the
     # selected base. Do not transfer evidence from a divergent topic.
@@ -776,7 +822,8 @@ def verify_receipt(workspace: Path, output: Path, rust_sha: str, report: Path, p
 
 
 def create_release_pull_request(layout, *, repository: str, approved_head: str, rust_sha: str,
-                                receipt: Path, title: str, body: Path, draft: bool) -> str:
+                                receipt: Path, title: str, body: Path, draft: bool,
+                                coordinated_refresh: tuple[str, str, str] | None = None) -> str:
     """Open one approved release batch PR after verifying its original evidence."""
     proposals = release_proposal_checkouts(layout)
     if "emulebb-rust" not in proposals or repository not in proposals:
@@ -786,9 +833,10 @@ def create_release_pull_request(layout, *, repository: str, approved_head: str, 
         raise ValueError("Pass the full approved repository head SHA")
     if _git(checkout, "rev-parse", "HEAD").decode().strip() != approved_head:
         raise RuntimeError("Target checkout differs from the approved PR head")
+    refresh_options = {"coordinated_refresh": coordinated_refresh} if coordinated_refresh is not None else {}
     plan = verify_receipt(layout.emule_workspace_root, layout.output_root, rust_sha, receipt,
                           layout.tooling_repo_root / "docs/reference/DELIVERY-POLICY.md",
-                          for_pr=True, proposals=proposals)
+                          for_pr=True, proposals=proposals, **refresh_options)
     if plan is None or plan["proposals"][repository]["headSha"] != approved_head:
         raise RuntimeError("Verified release evidence differs from the approved PR head")
     sources = plan["proposals"]

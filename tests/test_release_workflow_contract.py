@@ -1,7 +1,10 @@
 from copy import deepcopy
+import os
 from pathlib import Path
 import re
 import shlex
+import subprocess
+import sys
 
 import pytest
 import yaml
@@ -9,6 +12,7 @@ import yaml
 from emule_workspace.release_candidate import _DISTRIBUTION_HARNESS
 from emule_workspace.bsd_candidate import native_bsd_release_lanes
 from emule_workspace.qnap_native import QDK_REVISION
+from emule_workspace.rust_release_version import matches_rust_nightly
 from emule_workspace.release_workflow_contract import (
     APK_PREFLIGHT_ARGUMENTS, APK_PREFLIGHT_CHECKOUTS, CHECKOUTS, RELEASE_PREFLIGHT_CHECKOUTS, RELEASE_PREFLIGHT_COMMAND,
     RELEASE_BASE_INPUTS, RELEASE_READBACK_JOB, REQUIRED_DEPENDENCIES,
@@ -34,13 +38,80 @@ def test_release_guest_setup_uses_only_the_signed_ubuntu_sources(workflow):
         assert "Dir::Etc::sourceparts=-" in command
 
 
-def test_native_bsd_workflow_limits_openbsd_arm64_deferral_to_010():
+def test_native_bsd_workflow_matches_explicit_openbsd_arm64_deferrals():
     workflow = Path(__file__).resolve().parents[1] / ".github/workflows/rust-bsd-stable-candidates.yml"
     jobs = yaml.safe_load(workflow.read_bytes())["jobs"]
-    lanes = native_bsd_release_lanes("0.1.1")
+    lanes = native_bsd_release_lanes("0.1.2")
     assert {lane for lane in lanes if "if" in jobs[lane]} == {"openbsd-arm64"}
-    assert jobs["openbsd-arm64"]["if"] == "inputs.release_version != '0.1.0'"
-    assert set(lanes) - set(native_bsd_release_lanes("0.1.0")) == {"openbsd-arm64"}
+    clauses = jobs["openbsd-arm64"]["if"].split(" && ")
+    versions = []
+    for clause in clauses:
+        match = re.fullmatch(r"inputs\.release_version != '([0-9]+\.[0-9]+\.[0-9]+)'", clause)
+        assert match is not None
+        versions.append(match[1])
+    assert versions == ["0.1.0"]
+    assert native_bsd_release_lanes("0.1.1") == lanes
+    for version in versions:
+        assert set(lanes) - set(native_bsd_release_lanes(version)) == {"openbsd-arm64"}
+
+
+@pytest.mark.parametrize(("platform", "workflow", "job", "artifacts"), [
+    ("openbsd", "rust-openbsd-install.yml", "install",
+     {"installed-guest", "native-toolchain", "guest-failure", "native-package"}),
+    ("netbsd", "rust-netbsd-toolchain.yml", "native",
+     {"kvm-no-serial", "native-toolchain", "native-package", "failure"}),
+    ("dragonfly", "rust-dragonfly-toolchain.yml", "native", {"native-toolchain", "native-package"}),
+])
+def test_native_bsd_baseline_artifacts_preserve_both_numeric_ids(platform, workflow, job, artifacts):
+    root = Path(__file__).resolve().parents[1] / ".github/workflows"
+    calls = yaml.safe_load((root / "rust-bsd-stable-candidates.yml").read_bytes())["jobs"]
+    worker = yaml.safe_load((root / workflow).read_bytes())
+    lane = f"{platform}-x64"
+    baseline = calls[f"{lane}-baseline"]
+    selected = calls[lane]
+    assert baseline["uses"] == selected["uses"] == f"./.github/workflows/{workflow}"
+    assert baseline["with"]["schema147_baseline"] is True
+    assert "schema147_baseline" not in selected["with"]
+    assert selected["with"]["baseline_artifact_id"] == (
+        "${{ needs." + lane + "-baseline.outputs.package_artifact_id }}")
+    assert worker[True]["workflow_call"]["outputs"]["package_artifact_id"]["value"] == (
+        "${{ jobs." + job + ".outputs.package_artifact_id }}")
+    assert worker["jobs"][job]["outputs"]["package_artifact_id"] == "${{ steps.native-artifact.outputs.artifact-id }}"
+
+    role = "${{ inputs.schema147_baseline && '-baseline' || '' }}"
+    attempt = "${{ github.run_attempt }}"
+    names = set()
+    for step in worker["jobs"][job]["steps"]:
+        if not step.get("uses", "").startswith("actions/upload-artifact@"):
+            continue
+        name = step["with"]["name"].replace("${{ inputs.architecture }}", "x64")
+        if name == "openbsd-arm64-compile-host-" + attempt:
+            assert step["if"] == "${{ !cancelled() && inputs.compile_probe }}"
+            continue
+        if name.startswith("netbsd-arm64-build-scratch"):
+            assert role not in name
+            continue
+        names.add(name)
+    assert names == {f"{lane}-{artifact}{role}-{attempt}" for artifact in artifacts}
+
+    def latest_ids(entries):
+        # download-artifact's ID path lists latest: true before matching IDs.
+        # The toolkit deduplicates by name after sorting descending numeric ID.
+        latest = {}
+        for identifier, name in sorted(entries, reverse=True):
+            latest.setdefault(name, identifier)
+        return set(latest.values())
+
+    selected_id, baseline_id = 17055224593, 17055278997
+    common = next(name for name in names if "-native-package" in name).replace(attempt, "1")
+    selected_name = common.replace(role, "")
+    baseline_name = common.replace(role, "-baseline")
+    legacy = [(selected_id, selected_name), (baseline_id, selected_name)]
+    repaired = [(selected_id, selected_name), (baseline_id, baseline_name)]
+    for entries in (legacy, list(reversed(legacy))):
+        assert latest_ids(entries) == {baseline_id}
+    for entries in (repaired, list(reversed(repaired))):
+        assert latest_ids(entries) == {selected_id, baseline_id}
 
 
 def test_openbsd_compiler_preparation_checks_the_pinned_builder_checkout():
@@ -54,6 +125,20 @@ def test_openbsd_compiler_preparation_checks_the_pinned_builder_checkout():
     assert 'test "$(git rev-parse HEAD)" = "$BUILDER_SHA"' in preparation["run"].splitlines()
 
 
+@pytest.mark.parametrize(("workflow", "job"), [
+    ("rust-openbsd-install.yml", "install"),
+    ("rust-freebsd-arm64-diagnostic.yml", "native-package"),
+])
+def test_bsd_producers_admit_trusted_cache_scope_before_starting_a_runner(workflow, job):
+    root = Path(__file__).resolve().parents[1] / ".github/workflows"
+    admission = yaml.safe_load((root / workflow).read_bytes())["jobs"][job]["if"]
+    assert "github.event_name == 'workflow_dispatch'" in admission
+    assert "github.ref_name != github.event.repository.default_branch" in admission
+    assert "github.repository == 'emulebb/emulebb-build' && inputs.builder_sha == ''" in admission
+    assert "github.repository == 'emulebb/emulebb-rust' && inputs.builder_sha != ''" in admission
+    assert "github.workflow_ref == 'emulebb/emulebb-rust/.github/workflows/release.yml@refs/heads/main'" in admission
+
+
 def test_openbsd_full_arm64_guest_uses_the_hosted_budget_with_cleanup_time():
     workflow = Path(__file__).resolve().parents[1] / ".github/workflows/rust-openbsd-install.yml"
     job = yaml.safe_load(workflow.read_bytes())["jobs"]["install"]
@@ -63,6 +148,49 @@ def test_openbsd_full_arm64_guest_uses_the_hosted_budget_with_cleanup_time():
     assert "inputs.architecture == 'arm64' && 360 || 140" in job["timeout-minutes"]
     assert 'if [[ "$OPENBSD_ARCH" == arm64 ]]; then deadline=20700; fi' in guest
     assert "deadline=3600" in guest
+
+
+def test_openbsd_arm64_capacity_is_admitted_before_checkouts_and_used_at_guest_boot():
+    workflow = Path(__file__).resolve().parents[1] / ".github/workflows/rust-openbsd-install.yml"
+    steps = yaml.safe_load(workflow.read_bytes())["jobs"]["install"]["steps"]
+    capacity = next(step for step in steps if step.get("id") == "arm64-build-capacity")
+    assert capacity["if"] == "inputs.architecture == 'arm64' && inputs.source_sha != ''"
+    assert steps[0]["id"] == "authority"
+    assert steps.index(capacity) < next(i for i, step in enumerate(steps) if step.get("uses"))
+    assert 'host_cpus < guest_cpus || host_memory_kib <= guest_memory_kib' in capacity["run"]
+    assert 'printf \'guest_cpus=%s\\n\'' in capacity["run"]
+    guest = next(step for step in steps if step.get("id") == "guest")
+    assert guest["env"]["ADMITTED_GUEST_CPUS"] == "${{ steps.arm64-build-capacity.outputs.guest_cpus }}"
+    assert '--compile-probe "$ADMITTED_GUEST_CPUS"' in guest["run"]
+    assert '--package-cpus "$ADMITTED_GUEST_CPUS"' in guest["run"]
+
+
+def test_openbsd_self_hosted_budget_is_selected_only_by_the_protected_stable_arm64_call():
+    root = Path(__file__).resolve().parents[1] / ".github/workflows"
+    stable = yaml.safe_load((root / "rust-bsd-stable-candidates.yml").read_bytes())["jobs"]
+    assert stable["openbsd-arm64"]["with"]["trusted_self_hosted"] == (
+        "${{ vars.EMULEBB_OPENBSD_ARM64_SELF_HOSTED == 'true' }}")
+    assert all("trusted_self_hosted" not in job["with"] for name, job in stable.items() if name != "openbsd-arm64")
+    workflow = yaml.safe_load((root / "rust-openbsd-install.yml").read_bytes())
+    assert workflow[True]["workflow_call"]["inputs"]["trusted_self_hosted"]["default"] is False
+    job = workflow["jobs"]["install"]
+    assert '"group":"rust-release-openbsd-arm64"' in job["runs-on"]
+    assert "inputs.architecture == 'arm64' && inputs.release_channel == 'stable'" in job["if"]
+    assert "!inputs.compile_probe && !inputs.schema147_baseline" in job["if"]
+    steps = {step["name"]: step for step in job["steps"]}
+    hosted_tools = steps["Install QEMU from the signed Ubuntu package repositories"]
+    assert hosted_tools["if"] == "${{ !inputs.trusted_self_hosted }}"
+    assert "sudo apt-get" in hosted_tools["run"]
+    runner_tools = steps["Verify the dedicated ARM64 guest runner tools"]
+    assert runner_tools["if"] == "${{ inputs.trusted_self_hosted }}"
+    assert "sudo" not in runner_tools["run"]
+    assert '"$(id -u)" == 0' in runner_tools["run"]
+    assert "qemu-system-aarch64 qemu-img signify-openbsd" in runner_tools["run"]
+    assert 'python -m venv "$RUNNER_TEMP/openbsd-venv"' in runner_tools["run"]
+    guest = next(step for step in job["steps"] if step.get("id") == "guest")
+    assert guest["env"]["RUNNER_ENVIRONMENT"] == "${{ runner.environment }}"
+    assert 'qemu="$(command -v "qemu-system-$guest_cpu")"' in guest["run"]
+    assert "--trusted-release-budget" in guest["run"] and "deadline=32400" in guest["run"]
 
 
 def test_netbsd_full_arm64_guest_leaves_twenty_minutes_for_host_staging_and_readback():
@@ -84,14 +212,20 @@ def test_bsd_source_admission_is_a_read_only_dependency_for_source_diagnostics()
     assert "github.ref_name != github.event.repository.default_branch" in check["if"]
     assert "inputs.freebsd_arm64_source_sha != ''" in check["if"]
     assert "inputs.freebsd_diagnostic_architecture != 'netbsd-arm64-scratch'" in check["if"]
+    assert "inputs.freebsd_diagnostic_architecture != 'netbsd-arm64-scratch-toolchain'" in check["if"]
     step, = check["steps"]
     assert "uses" not in step
     assert step["env"]["SOURCE_SHA"] == "${{ inputs.freebsd_arm64_source_sha }}"
     run = step["run"]
-    assert run.count("gh api --method GET") == 2
+    assert run.count("gh api --method GET") == 3
     assert '"$repository/git/ref/heads/$branch"' in run
     assert '"$repository/compare/$SOURCE_SHA...$tip?per_page=1"' in run
     assert ".behind_by == 0" in run and ".merge_base_commit.sha == $source" in run
+    assert run.index(".merge_base_commit.sha == $source") < run.index(
+        'if [[ "$OPENBSD_DIAGNOSTIC" == true ]]'
+    ) < run.index('"$repository/contents/Cargo.toml?ref=$SOURCE_SHA"')
+    assert step["env"]["OPENBSD_DIAGNOSTIC"] == "${{ inputs.openbsd_harness_sha != '' }}"
+    assert step["env"]["RELEASE_VERSION"] == "${{ inputs.release_version }}"
     assert {name for name, job in jobs.items() if job.get("needs") == "bsd-source-admission"} == {
         "openbsd-install", "netbsd-toolchain",
     }
@@ -101,6 +235,30 @@ def test_bsd_source_admission_is_a_read_only_dependency_for_source_diagnostics()
         assert "github.ref_name != github.event.repository.default_branch" in condition
         assert "inputs.freebsd_arm64_source_sha == '' || needs.bsd-source-admission.result == 'success'" in condition
     assert "inputs.freebsd_diagnostic_architecture == 'netbsd-arm64-scratch' ||" in jobs["netbsd-toolchain"]["if"]
+    assert "inputs.freebsd_diagnostic_architecture == 'netbsd-arm64-scratch-toolchain' ||" in jobs["netbsd-toolchain"]["if"]
+
+
+@pytest.mark.parametrize(("cargo_version", "version", "accepted"), [
+    ("0.1.0", "0.1.0-nightly.20261217.g12345678", True),
+    ("0.1.0-beta.2", "0.1.0-beta.2.nightly.20261217.g12345678", True),
+    ("0.1.0", "0.1.0-beta.2.nightly.20261217.g12345678", False),
+    ("0.1.0-beta.2", "0.1.0-nightly.20261217.g12345678", False),
+    ("0.1.0", "0.1.0.nightly.20261217.g12345678", False),
+    ("0.1.0", "0.1.0-nightly.20261217.g12345679", False),
+    ("0.1.0", "0.1.0-nightly.202612.g12345678", False),
+    ("0.1.0", "0.1.0", False),
+])
+def test_openbsd_diagnostic_preflight_checks_the_exact_cargo_nightly_identity(
+    tmp_path, cargo_version, version, accepted,
+):
+    workflow = Path(__file__).resolve().parents[1] / ".github/workflows/rust-distribution-candidates.yml"
+    run = yaml.safe_load(workflow.read_bytes())["jobs"]["bsd-source-admission"]["steps"][0]["run"]
+    script = run.split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+    cargo = tmp_path / "Cargo.toml"
+    cargo.write_text(f'[workspace.package]\nversion = "{cargo_version}"\n', encoding="utf-8")
+    source = "12345678" + "0" * 32
+    result = subprocess.run([sys.executable, "-c", script, str(cargo), source, version], capture_output=True)
+    assert (result.returncode == 0) == accepted == matches_rust_nightly(version, base=cargo_version, source=source)
 
 
 def test_netbsd_release_sized_scratch_probe_is_only_available_on_nondefault_diagnostics():
@@ -135,6 +293,7 @@ def test_netbsd_release_sized_scratch_probe_is_only_available_on_nondefault_diag
     guest_step = next(step for step in steps if step.get("id") == "native-guest")
     assert " ".join(guest_step["name"].split()) == (
         "${{ inputs.scratch_only && 'Verify the release-sized NetBSD ARM64 scratch disk' "
+        "|| inputs.scratch_toolchain && 'Verify the release-sized NetBSD ARM64 scratch disk and pinned toolchain' "
         "|| 'Install and run the pinned compiler on the isolated native guest' }}"
     )
     guest = guest_step["run"]
@@ -154,6 +313,54 @@ def test_netbsd_release_sized_scratch_probe_is_only_available_on_nondefault_diag
     assert native_artifact["if"] == "inputs.source_sha != ''"
     failure = next(step for step in steps if step.get("name") == "Retain bounded guest failure stages")
     assert failure["with"]["path"].endswith("/native/failure.json")
+
+
+def test_netbsd_scratch_toolchain_diagnostic_admits_only_tcg_native_toolchain_proof():
+    root = Path(__file__).resolve().parents[1] / ".github/workflows"
+    dispatch = yaml.safe_load((root / "rust-distribution-candidates.yml").read_bytes())
+    choices = dispatch[True]["workflow_dispatch"]["inputs"]["freebsd_diagnostic_architecture"]["options"]
+    caller = dispatch["jobs"]["netbsd-toolchain"]
+    stable = yaml.safe_load((root / "rust-bsd-stable-candidates.yml").read_bytes())
+    assert "netbsd-arm64-scratch-toolchain" in choices
+    assert caller["with"]["scratch_toolchain"] == (
+        "${{ inputs.freebsd_diagnostic_architecture == 'netbsd-arm64-scratch-toolchain' }}"
+    )
+    assert "inputs.freebsd_diagnostic_architecture != 'netbsd-arm64-scratch-toolchain'" in caller["with"]["release_version"]
+    assert all("scratch_toolchain" not in job.get("with", {}) for job in stable["jobs"].values())
+
+    callee = yaml.safe_load((root / "rust-netbsd-toolchain.yml").read_bytes())
+    assert callee[True]["workflow_call"]["inputs"]["scratch_toolchain"]["default"] is False
+    native = callee["jobs"]["native"]
+    assert native["env"]["SCRATCH_TOOLCHAIN"] == "${{ inputs.scratch_toolchain }}"
+    steps = native["steps"]
+    guard = steps[0]["run"]
+    assert 'if [[ "$SCRATCH_ONLY" == true || "$SCRATCH_TOOLCHAIN" == true ]]; then' in guard
+    assert 'test "$SCRATCH_ONLY:$SCRATCH_TOOLCHAIN" != true:true' in guard
+    assert 'test "$BUILDER_SHA" = "$RESOLVED_BUILDER"' in guard
+    assert any('git merge-base --is-ancestor "$HARNESS_SHA" FETCH_HEAD' in step.get("run", "") for step in steps)
+    guest = next(step["run"] for step in steps if step.get("id") == "native-guest")
+    combined = guest.split('if [[ "$SCRATCH_TOOLCHAIN" == true ]]; then\n', 1)[1].split("\nfi\n", 1)[0]
+    assert guest.index(combined) < guest.index("/dev/kvm")
+    assert '--rust-input-dir "$root/rust"' in guest
+    assert 'pkgsrc_manifest="$root/pkgsrc/toolchain.json"' in guest
+    assert 'pkgsrc_sha="$(hash "$pkgsrc_manifest")"' in guest
+    assert '--pkgsrc "$pkgsrc_manifest" "$pkgsrc_sha"' in guest
+    assert 'jq -e --arg pkgsrc "$pkgsrc_sha"' in combined
+    assert 'run_native tcg --probe-build-scratch-with-toolchain "${toolchain_inputs[@]}"' in combined
+    assert "source_inputs" not in combined and "exit 0" in combined
+    for condition in (
+        '.scratch.capacityBytes == 34359738368', '.scratch.unmounted == true',
+        '.nativeRust.host == "aarch64-unknown-netbsd"', '.nativeRust.nativeLinkAndExecution == true',
+        '.nativeRust.pkgsrc.inputsSha256 == $pkgsrc', '.nativeRust.pkgsrc.dependencyImportsVerified == true',
+        '.publicationEligible == false', 'has("nativePackage") | not',
+    ):
+        assert condition in combined
+    proof = next(step for step in steps if step.get("name") == "Retain the release-sized scratch and toolchain validation")
+    assert proof["if"] == "${{ inputs.scratch_toolchain }}"
+    assert proof["with"]["name"] == "netbsd-arm64-build-scratch-toolchain-${{ github.run_attempt }}"
+    assert proof["with"]["path"].endswith("/native/validation.json")
+    ordinary = next(step for step in steps if "-native-toolchain" in step.get("with", {}).get("name", ""))
+    assert ordinary["if"] == "${{ !inputs.scratch_only && !inputs.scratch_toolchain }}"
 
 
 def draft_release():
@@ -717,12 +924,96 @@ def test_retained_loongarch_intake_is_main_only_and_keeps_media_signature_gates(
     assert 'media_member = "retained-media.json"' in readback["run"] and "verify-loongarch-guest.py" in readback["run"]
 
 
+GNU_PACKAGE_ONLY_TARGETS = {
+    "armv7-package": "armv7-unknown-linux-gnueabihf",
+    "i686-package": "i686-unknown-linux-gnu",
+    "ppc64le-package": "powerpc64le-unknown-linux-gnu",
+    "riscv64-package": "riscv64gc-unknown-linux-gnu",
+}
+GNU_DIAGNOSTIC_TARGETS = {
+    **GNU_PACKAGE_ONLY_TARGETS,
+    "armv7-runtime": GNU_PACKAGE_ONLY_TARGETS["armv7-package"],
+    "riscv64-runtime": GNU_PACKAGE_ONLY_TARGETS["riscv64-package"],
+    "i686-runtime": GNU_PACKAGE_ONLY_TARGETS["i686-package"],
+    "ppc64le-runtime": GNU_PACKAGE_ONLY_TARGETS["ppc64le-package"],
+}
+
+
+@pytest.mark.parametrize(("base", "suffix", "on_branch", "accepted"), [
+    ("0.1.1", "-nightly.20261218.g{source}", True, True),
+    ("0.1.1-beta.2", ".nightly.20261218.g{source}", True, True),
+    ("0.1.1", ".nightly.20261218.g{source}", True, False),
+    ("0.1.1-beta.2", "-nightly.20261218.g{source}", True, False),
+    ("0.1.1", "-nightly.20261218.g{wrong_source}", True, False),
+    ("0.1.1", "-nightly.20261218.g{source}", False, False),
+])
+def test_arch_arm_preview_binds_the_topic_ancestor_and_nightly_version(
+    tmp_path, base, suffix, on_branch, accepted,
+):
+    workflows = Path(__file__).resolve().parents[1] / ".github/workflows"
+    jobs = yaml.safe_load((workflows / "rust-distribution-candidates.yml").read_bytes())["jobs"]
+    producer = jobs["arch-arm-musl"]
+    for guard in ("github.repository == 'emulebb/emulebb-build'", "github.ref_type == 'branch'",
+                  "github.ref != 'refs/heads/main'", "github.ref_name != github.event.repository.default_branch"):
+        assert guard in producer["if"]
+    checkout = next(step for step in producer["steps"] if step.get("with", {}).get("path") == "repos/emulebb-rust")
+    assert checkout["with"]["ref"] == "${{ github.ref }}"
+    assert checkout["with"]["fetch-depth"] == 0
+    builder_checkout = next(step for step in producer["steps"] if step.get("with", {}).get("path") == "repos/emulebb-build")
+    assert builder_checkout["with"]["ref"] == "${{ github.sha }}"
+    assert 'test "$GITHUB_SHA" = "$GITHUB_WORKFLOW_SHA"' in producer["steps"][0]["run"]
+    assert '[[ "$RUST_SHA" =~ ^[0-9a-f]{40}$ ]]' in producer["steps"][0]["run"]
+    package = next(step["run"] for step in producer["steps"] if step.get("id") == "package")
+    assert ".source.emulebbBuild.commit == $builder and .workflow.workflowSha == $builder" in package
+    bind = next(step["run"] for step in producer["steps"] if step.get("id") == "source")
+
+    def git(*arguments):
+        return subprocess.check_output(
+            ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", *arguments],
+            cwd=tmp_path, text=True,
+        ).strip()
+
+    cargo = tmp_path / "Cargo.toml"
+    cargo.write_text(f'[workspace.package]\nversion = "{base}"\n', encoding="utf-8")
+    release = tmp_path / ".github/workflows/release.yml"
+    release.parent.mkdir(parents=True)
+    release.write_text(yaml.safe_dump({"env": {key: "a" * 40 for key in (
+        "EMULEBB_TOOLING_REF", "MINIUPNP_REF", "PCPNATPMP_REF",
+    )}}), encoding="utf-8")
+    git("init", "--quiet", "--initial-branch=feature/next-cycle")
+    git("add", ".")
+    git("commit", "--quiet", "-m", "Candidate")
+    source = git("rev-parse", "HEAD")
+    git("commit", "--quiet", "--allow-empty", "-m", "Topic tip")
+    if not on_branch:
+        git("checkout", "--quiet", "--detach", source)
+        git("commit", "--quiet", "--allow-empty", "-m", "Off-topic candidate")
+        source = git("rev-parse", "HEAD")
+        git("checkout", "--quiet", "feature/next-cycle")
+
+    version = base + suffix.format(source=source[:8], wrong_source=source[:7] + ("0" if source[7] != "0" else "1"))
+    output = tmp_path / "output"
+    result = subprocess.run([sys.executable, "-B", "-c", bind], cwd=tmp_path, capture_output=True, text=True,
+                            env={**os.environ, "RUST_SHA": source, "RELEASE_VERSION": version, "GITHUB_OUTPUT": str(output)})
+    assert (result.returncode == 0) == accepted, result.stderr
+    assert output.is_file() == accepted
+    if accepted:
+        expected_pins = [f"{name}={'a' * 40}" for name in ("tooling", "miniupnp", "pcp")]
+        assert output.read_text(encoding="utf-8").splitlines() == expected_pins
+
+    qualification = yaml.safe_load((workflows / "rust-distribution-qualification.yml").read_bytes())["jobs"]
+    admission = next(step for step in qualification["select-release"]["steps"] if step.get("id") == "diagnostic")
+    version_pattern = next(line for line in admission["run"].splitlines() if line.startswith('[[ "$VERSION" =~ '))
+    shape = re.fullmatch(version_pattern.removeprefix('[[ "$VERSION" =~ ').removesuffix(" ]]"), version)
+    assert bool(shape and version.endswith(f".g{source[:8]}") and on_branch) == accepted
+
+
 def test_gnu_readiness_dispatch_keeps_media_and_package_independent():
     root = Path(__file__).resolve().parents[1] / ".github/workflows"
     preflight = yaml.safe_load((root / "rust-distribution-candidates.yml").read_text(encoding="utf-8"))
     assert preflight["permissions"] == {"actions": "read", "contents": "read"}
     assert preflight[True]["workflow_dispatch"]["inputs"]["gnu_port_preflight"]["options"] == [
-        "none", "ibm-z", "loongarch64",
+        "none", "ibm-z", "loongarch64", "riscv64", "armv7", *GNU_DIAGNOSTIC_TARGETS,
     ]
     for job in ("ibm-z-diagnostic", "loongarch-install", "arch-arm-musl", "qualify"):
         assert "inputs.gnu_port_preflight == 'none'" in preflight["jobs"][job]["if"]
@@ -742,6 +1033,190 @@ def test_gnu_readiness_dispatch_keeps_media_and_package_independent():
     restore = next(step for step in ibm_z["guest"]["steps"] if step.get("name") == "Restore verified IBM Z media")
     assert restore["with"]["artifact-ids"] == "${{ needs.media.outputs.artifact_id }}"
     assert restore["with"]["digest-mismatch"] == "error"
+
+
+def test_gnu_package_diagnostic_reuses_the_existing_producer_without_enabling_release():
+    root = Path(__file__).resolve().parents[1] / ".github/workflows"
+    workflow = yaml.safe_load((root / "rust-distribution-candidates.yml").read_bytes())
+    assert set(workflow[True]) == {"workflow_dispatch"}
+    assert len(workflow[True]["workflow_dispatch"]["inputs"]) == 25
+    jobs = workflow["jobs"]
+    admission, call = (jobs[name] for name in ("gnu-package-admission", "gnu-package"))
+    assert admission["permissions"] == {"contents": "read"}
+    assert admission["if"].startswith(
+        "(endsWith(inputs.gnu_port_preflight, '-package') || endsWith(inputs.gnu_port_preflight, '-runtime')) &&"
+    )
+    assert "github.repository == 'emulebb/emulebb-build'" in admission["if"]
+    assert "github.ref_type == 'branch'" in admission["if"]
+    assert "github.ref != 'refs/heads/main'" in admission["if"]
+    assert "github.ref_name != github.event.repository.default_branch" in admission["if"]
+    assert call["needs"] == "gnu-package-admission"
+    assert "if" not in call
+    assert call["uses"] == "./.github/workflows/rust-gnu-port-diagnostic-package.yml"
+    assert call["with"] == {
+        "source_sha": "${{ needs.gnu-package-admission.outputs.source_sha }}",
+        "release_version": "${{ needs.gnu-package-admission.outputs.release_version }}",
+        "release_channel": "nightly",
+        "target": "${{ needs.gnu-package-admission.outputs.target }}",
+        "exclusive": True,
+    }
+    for name, other in jobs.items():
+        if name not in {"gnu-package-admission", "gnu-package", "gnu-runtime", "verify-gnu-runtime"}:
+            assert re.search(
+                r"inputs\.gnu_port_preflight\s*==\s*'(none|ibm-z|loongarch64|riscv64|armv7)'"
+                r"|!endsWith\(inputs\.gnu_port_preflight, '-package'\)", other["if"],
+            ), name
+    for name in ("freebsd-upgrade-baseline", "freebsd-arm64-diagnostic"):
+        assert "!endsWith(inputs.gnu_port_preflight, '-package')" in jobs[name]["if"]
+        assert "!endsWith(inputs.gnu_port_preflight, '-runtime')" in jobs[name]["if"]
+    producer = yaml.safe_load((root / "rust-gnu-port-diagnostic-package.yml").read_bytes())
+    step = next(item for item in producer["jobs"]["package"]["steps"] if item.get("id") == "target")
+    assert "github.repository == 'emulebb/emulebb-build'" in step["env"]["DIAGNOSTIC"]
+    assert "inputs.exclusive" in step["env"]["DIAGNOSTIC"]
+    guard = step["run"].split("select_archive_diagnostic() {", 1)[1].split("\n}", 1)[0]
+    assert 'if [[ "$mode" != diagnostic ||' in guard
+    assert '"$GITHUB_WORKFLOW_REF" != "emulebb/emulebb-build/.github/workflows/rust-distribution-candidates.yml@$GITHUB_REF"' in guard
+    assert 'local selector="${cpu}-package"' in guard
+    assert '[[ ( "$cpu" == armv7 || "$cpu" == riscv64 || "$cpu" == i686 || "$cpu" == ppc64le ) &&' in guard
+    assert '"$GNU_PACKAGE_SELECTION" == "${cpu}-runtime" ]]' in guard
+    assert '"$GNU_PACKAGE_SELECTION" != "$selector"' in guard
+    assert '"$GNU_PACKAGE_REQUEST" != "$RELEASE_VERSION@$SOURCE_SHA"' in guard
+    assert "exit 1" in guard
+    for selector, target in GNU_PACKAGE_ONLY_TARGETS.items():
+        assert f"{target}) select_archive_diagnostic {selector.removesuffix('-package')} ;;" in step["run"]
+    assert "s390x-unknown-linux-gnu) cpu=s390x; lane=ibm-z ;;" in step["run"]
+    assert "loongarch64-unknown-linux-gnu) cpu=loong64; lane=loongarch ;;" in step["run"]
+
+
+@pytest.mark.parametrize(("overrides", "source", "version", "expected_error"), [
+    *(({"gnu_port_preflight": selector}, "a" * 40, "0.1.1-nightly.20261218.gaaaaaaaa", None)
+      for selector in GNU_DIAGNOSTIC_TARGETS),
+    ({"freebsd_diagnostic_architecture": "arm64", "nas_only": "false", "ibm_z_source_sha": ""},
+     "a" * 40, "0.1.0-beta.2.nightly.20261218.gaaaaaaaa", None),
+    ({"target": "riscv64gc-unknown-linux-gnu"}, "a" * 40, "0.1.1-nightly.20261218.gaaaaaaaa", "defaults"),
+    ({"gnu_port_preflight": "armv7"}, "a" * 40, "0.1.1-nightly.20261218.gaaaaaaaa", "supported GNU package"),
+    ({"gnu_port_preflight": "loongarch64-package"}, "a" * 40, "0.1.1-nightly.20261218.gaaaaaaaa", "supported GNU package"),
+    ({"freebsd_diagnostic_architecture": "x64-upgrade-rebuild"}, "a" * 40, "0.1.1-nightly.20261218.gaaaaaaaa", "defaults"),
+    ({"freebsd_arm64_source_sha": "b" * 40}, "a" * 40, "0.1.1-nightly.20261218.gaaaaaaaa", "defaults"),
+    ({"freebsd_arm64_prepare_only": "true"}, "a" * 40, "0.1.1-nightly.20261218.gaaaaaaaa", "defaults"),
+    ({"gnu_port_preflight": "armv7-runtime", "freebsd_arm64_prepare_only": "true"},
+     "a" * 40, "0.1.1-nightly.20261218.gaaaaaaaa", "defaults"),
+    ({"gnu_port_preflight": "riscv64-runtime", "nas_only": "true"},
+     "a" * 40, "0.1.1-nightly.20261218.gaaaaaaaa", "defaults"),
+    ({"gnu_port_preflight": "i686-runtime", "nas_only": "true"},
+     "a" * 40, "0.1.1-nightly.20261218.gaaaaaaaa", "defaults"),
+    ({"gnu_port_preflight": "s390x-runtime"},
+     "a" * 40, "0.1.1-nightly.20261218.gaaaaaaaa", "supported GNU package"),
+    ({"nas_only": True}, "a" * 40, "0.1.1-nightly.20261218.gaaaaaaaa", "defaults"),
+    ({}, "short", "0.1.1-nightly.20261218.gaaaaaaaa", "full lowercase"),
+    ({}, "a" * 40, "0.1.1-nightly.20261218.gbbbbbbbb", "exact Rust source"),
+])
+def test_gnu_exclusive_dispatch_rejects_wrong_target_mixed_and_mismatched_inputs(
+    tmp_path, overrides, source, version, expected_error,
+):
+    import json
+    import os
+
+    workflow = Path(__file__).resolve().parents[1] / ".github/workflows/rust-distribution-candidates.yml"
+    step = yaml.safe_load(workflow.read_bytes())["jobs"]["gnu-package-admission"]["steps"][0]
+    assert step["shell"] == "python"
+    inputs = {"gnu_port_preflight": "armv7-package", "release_version": f"{version}@{source}", **overrides}
+    event = tmp_path / "event.json"
+    event.write_text(json.dumps({"inputs": inputs}), encoding="utf-8")
+    output = tmp_path / "output"
+    result = subprocess.run([sys.executable, "-B", "-c", step["run"]], capture_output=True, text=True,
+                            env={**os.environ, "GITHUB_EVENT_PATH": str(event), "GITHUB_OUTPUT": str(output)})
+    if expected_error:
+        assert result.returncode == 1 and expected_error in result.stderr
+        assert not output.exists()
+    else:
+        assert result.returncode == 0, result.stderr
+        selector = inputs["gnu_port_preflight"]
+        target = GNU_DIAGNOSTIC_TARGETS[selector]
+        runtime_port = selector.removesuffix("-runtime") if selector.endswith("-runtime") else ""
+        assert output.read_text(encoding="utf-8") == (
+            f"source_sha={source}\nrelease_version={version}\ntarget={target}\nruntime_port={runtime_port}\n"
+        )
+
+
+def test_gnu_runtime_is_opt_in_and_independently_reads_back_same_attempt_artifacts():
+    workflow = Path(__file__).resolve().parents[1] / ".github/workflows/rust-distribution-candidates.yml"
+    jobs = yaml.safe_load(workflow.read_bytes())["jobs"]
+    runtime, readback = jobs["gnu-runtime"], jobs["verify-gnu-runtime"]
+    assert runtime["needs"] == ["gnu-package-admission", "gnu-package"]
+    assert readback["needs"] == ["gnu-package-admission", "gnu-package", "gnu-runtime"]
+    for job in (runtime, readback):
+        assert job["if"] == "endsWith(inputs.gnu_port_preflight, '-runtime')"
+        assert job["env"]["GNU_RUNTIME_PORT"] == "${{ needs.gnu-package-admission.outputs.runtime_port }}"
+        assert job["permissions"] == {"actions": "read", "contents": "read"}
+        for checkout in (step for step in job["steps"] if step.get("uses", "").startswith("actions/checkout@")):
+            assert checkout["with"]["persist-credentials"] is False
+    assert runtime["env"]["ARMV7_HARNESS_SHA"] == "33392060d59f8d93d7507b8e4203ace3e0776458"
+    assert re.fullmatch(r"[0-9a-f]{40}", runtime["env"]["RISCV64_HARNESS_SHA"])
+    assert re.fullmatch(r"[0-9a-f]{40}", runtime["env"]["I686_HARNESS_SHA"])
+    assert re.fullmatch(r"[0-9a-f]{40}", runtime["env"]["POWER_HARNESS_SHA"])
+    assert readback["env"]["HARNESS_SHA"] == "${{ needs.gnu-runtime.outputs.harness_sha }}"
+    assert readback["env"]["BASE_SHA"] == "${{ needs.gnu-runtime.outputs.base_sha }}"
+    assert readback["env"]["GUEST_DIGEST"] == "${{ needs.gnu-runtime.outputs.artifact_digest }}"
+    steps = {step["name"]: step for step in runtime["steps"] if "name" in step}
+    authority = steps["Admit the exact diagnostic and immutable replay authorities"]["run"]
+    assert 'test "$GITHUB_SHA" = "$GITHUB_WORKFLOW_SHA"' in authority
+    assert 'test "$ARTIFACT_NAME" = "$GNU_RUNTIME_PORT-diagnostic-package-$GITHUB_RUN_ATTEMPT"' in authority
+    artifact_name = "Verify the exact Actions archive and package against this run"
+    assert list(steps).index(artifact_name) < list(steps).index("Prepare QEMU and filesystem tools from signed Ubuntu repositories")
+    artifact = steps[artifact_name]["run"]
+    for fragment in (".workflow_run.head_sha == $builder", "$ARTIFACT_DIGEST",
+                     "sha256sum --check --strict", ".cargoLockSha256 == $cargo", 'publicationEligible:false'):
+        assert fragment in artifact
+    staging = steps["Assemble the signed GNU replay inputs"]["run"]
+    assert "riscv64_media --retain-boot-firmware" in staging
+    assert "riscv64_media --stage-storage-kernel" in staging
+    assert "riscv64_media --stage-runtime-packages" in staging
+    assert 'ubuntu_qemu_firmware "$port" --output "$root/firmware"' in staging
+    replay = steps["Seal the GNU replay media and verify the full packaged lifecycle"]["run"]
+    assert "armv7_package_media --mode full-smoke" in replay
+    assert "riscv64_package_media" in replay
+    assert '--hosted-storage-evidence-dir "$root/evidence/storage-proof"' in replay
+    assert 'portable_guest_replay "$port"' in replay
+    assert '--local-riscv64-diagnostic-receipt' not in replay
+    assert 'pack-objects --stdout --revs' in replay and '--thin' not in replay
+    assert 'signed_gnu_package_media "$port"' in replay
+    assert '--hosted-signed-gnu-receipt "$media"' in replay
+    assert '--firmware-receipt "$firmware_receipt"' in replay
+    assert 'chmod a-w "$base"' in replay
+    assert '--work-dir "$root/overlay" --output-dir "$root/evidence/runtime"' in replay
+    verify = next(step["run"] for step in readback["steps"] if step.get("shell") == "python")
+    assert 'package_name = f"{port}-diagnostic-package-{attempt}"' in verify
+    assert 'download("GUEST", f"{port}-diagnostic-guest-{attempt}")' in verify
+    assert 'verify_hosted_gnu_package(' in verify
+    assert 'cargo_lock_sha256=hashlib.sha256(cargo).hexdigest()' in verify
+    assert 'openapi_sha256=config["openapi_sha256"]' in verify
+
+
+@pytest.mark.parametrize(("target", "package"), [("riscv64", "qemu-system-misc"), ("armv7", "qemu-system-arm")])
+def test_small_port_readiness_has_no_candidate_source_or_publish_path(target, package):
+    root = Path(__file__).resolve().parents[1] / ".github/workflows"
+    jobs = yaml.safe_load((root / "rust-distribution-candidates.yml").read_bytes())["jobs"]
+    lane = jobs[f"{target}-readiness"]
+    condition = lane["if"]
+    assert condition.startswith(f"inputs.gnu_port_preflight == '{target}' &&")
+    assert "github.ref_name != github.event.repository.default_branch" in condition
+    assert "inputs.openbsd_harness_sha == ''" in condition
+    assert "inputs.freebsd_arm64_source_sha == ''" in condition
+    assert lane["permissions"] == {"contents": "read"}
+    assert lane["env"] == {"GNU_MEDIA_TARGET": target}
+    assert "needs" not in lane
+    admission, checkout, install, verify, retain = lane["steps"]
+    assert 'test "$GITHUB_EVENT_NAME" = workflow_dispatch' in admission["run"]
+    assert 'test "$GITHUB_REF_NAME" != "$DEFAULT_BRANCH"' in admission["run"]
+    assert '.release_version == "unused"' in admission["run"]
+    assert checkout["with"] == {"ref": "${{ github.sha }}", "persist-credentials": False}
+    assert "/etc/apt/sources.list.d/ubuntu.sources" in install["run"]
+    assert f"{target}) package={package} ;;" in install["run"]
+    assert '-m "emule_workspace.${GNU_MEDIA_TARGET}_media"' in verify["run"]
+    assert retain["with"]["path"].endswith("/${{ env.GNU_MEDIA_TARGET }}-media-preflight.json")
+    for name in ("freebsd-upgrade-baseline", "freebsd-arm64-diagnostic"):
+        assert f"inputs.gnu_port_preflight != '{target}'" in jobs[name]["if"]
 
 
 def test_manual_chocolatey_qualification_reuses_one_catalog_on_both_native_runners():
