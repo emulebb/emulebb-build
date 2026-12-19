@@ -45,7 +45,7 @@ on:
         description: Native BSD package, compiler and upgrade diagnostics
         type: choice
         options: [arm64, x64, x64-upgrade, x64-upgrade-rebuild, netbsd-x64, netbsd-arm64, netbsd-arm64-scratch, netbsd-arm64-scratch-toolchain, dragonfly-x64,
-          bsd-openbsd-upgrade, bsd-netbsd-upgrade, bsd-dragonfly-upgrade, bsd-dragonfly-baseline]
+          bsd-openbsd-upgrade, bsd-netbsd-upgrade, bsd-dragonfly-upgrade, bsd-dragonfly-baseline, bsd-cross-probe]
         default: arm64
       openbsd_harness_sha:
         description: OpenBSD Harness SHA, arm64:<SHA>, arm64-probe:<SHA> / arm64-probe-4:<SHA> for Cargo, or arm64-kvm-probe for runner capability
@@ -99,6 +99,62 @@ permissions:
   actions: read
   contents: read
 jobs:
+  bsd-cross-probe:
+    name: Cross-link a Rust and C probe for ${{ matrix.target }}
+    if: >-
+      github.repository == 'emulebb/emulebb-build' && github.ref_type == 'branch' &&
+      github.ref != 'refs/heads/main' && github.ref_name != github.event.repository.default_branch &&
+      inputs.freebsd_diagnostic_architecture == 'bsd-cross-probe' && inputs.gnu_port_preflight == 'none' &&
+      !inputs.freebsd_arm64_prepare_only && inputs.freebsd_arm64_source_sha == '' &&
+      inputs.freebsd_arm64_harness_sha == '' && inputs.openbsd_harness_sha == ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [x86_64-unknown-netbsd, aarch64-unknown-netbsd, x86_64-unknown-openbsd, aarch64-unknown-openbsd, x86_64-unknown-dragonfly]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version-file: .python-version
+      - name: Install host diagnostic tools
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.98.1 --profile minimal --no-self-update
+          python -m pip install click==8.5.1 pydantic==2.14.4 PyYAML==6.0.5
+          packages=()
+          case "$TARGET" in
+            *-openbsd) packages+=(signify-openbsd) ;;
+            *-dragonfly) packages+=(xorriso) ;;
+          esac
+          if ! command -v clang || ! command -v llvm-ar || ! command -v ld.lld; then
+            packages+=(clang llvm lld)
+          fi
+          if (( ${#packages[@]} )); then
+            sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources \
+              -o Dir::Etc::sourceparts=- -o APT::Update::Error-Mode=any update
+            sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources \
+              -o Dir::Etc::sourceparts=- install -y --no-install-recommends "${packages[@]}"
+          fi
+      - name: Compile and verify a BSD ELF without a guest
+        env:
+          TARGET: ${{ matrix.target }}
+        run: python -B -m emule_workspace.bsd_cross_probe "$TARGET" --report "$RUNNER_TEMP/bsd-cross-probe/report.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: bsd-cross-probe-${{ matrix.target }}
+          path: ${{ runner.temp }}/bsd-cross-probe/*
+          if-no-files-found: warn
+
   bsd-source-admission:
     name: Check the diagnostic Rust source branch
     if: >-
