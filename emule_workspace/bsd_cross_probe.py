@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import bz2
+import gzip
 import hashlib
 import json
 import os
@@ -86,7 +87,9 @@ def vendor_std(work: Path, target: str, cpu: str, os_name: str) -> Path:
 def clip_std(archive: Path, sysroot: Path, target: str) -> None:
     libraries = sysroot / "lib" / "rustlib" / target / "lib"
     libraries.mkdir(parents=True)
-    with tarfile.open(archive, "r|*") as stream:
+    # The OpenBSD package can span concatenated gzip members.
+    opener, mode = (gzip.open, "r|") if archive.suffix == ".tgz" else (Path.open, "r|*")
+    with opener(archive, "rb") as contents, tarfile.open(fileobj=contents, mode=mode) as stream:
         for member in stream:
             path = PurePosixPath(member.name)
             if (member.isfile() and path.parent.parts[-3:] == ("rustlib", target, "lib")
