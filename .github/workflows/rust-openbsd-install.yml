@@ -144,9 +144,11 @@ jobs:
           if [[ "$RELEASE_CHANNEL" = nightly && -n "$SOURCE_SHA" ]]; then
             [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
           fi
-          printf 'HARNESS_SHA=%s\n' "$harness_sha" >> "$GITHUB_ENV"
-          printf 'EMULEBB_WORKSPACE_OUTPUT_ROOT=%s\n' "$RUNNER_TEMP/openbsd-install" >> "$GITHUB_ENV"
-          printf 'EMULEBB_MECHANICAL_VOLUME_ROOT=%s\n' "$RUNNER_TEMP/openbsd-install/guest-volume" >> "$GITHUB_ENV"
+          {
+            printf 'HARNESS_SHA=%s\n' "$harness_sha"
+            printf 'EMULEBB_WORKSPACE_OUTPUT_ROOT=%s\n' "$RUNNER_TEMP/openbsd-install"
+            printf 'EMULEBB_MECHANICAL_VOLUME_ROOT=%s\n' "$RUNNER_TEMP/openbsd-install/guest-volume"
+          } >> "$GITHUB_ENV"
       - name: Admit runner capacity for the native ARM64 build
         id: arm64-build-capacity
         if: inputs.architecture == 'arm64' && inputs.source_sha != ''
