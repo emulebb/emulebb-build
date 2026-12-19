@@ -224,6 +224,17 @@ def test_attestation_failure_starts_no_docker_or_product(host, monkeypatch):
     assert not host.calls and not host.executed
 
 
+def test_frontend_mismatch_reports_both_versions_before_attestation(host):
+    rust_tools = host.workspace / "tools/ci-toolchain.json"
+    rust_tools.write_text(json.dumps({"node": "1.2.3", "npm": "4.5.6", "python": "3.15.3"}), encoding="utf-8")
+    image_tools = prepared.tool_inputs()
+    with pytest.raises(RuntimeError, match="Prepared Linux frontend mismatch") as error:
+        prepared.package(image=host.image, release_version="synthetic", target_platform="x64")
+    assert f"node requires '1.2.3', Builder provides {image_tools['node']['version']!r}" in str(error.value)
+    assert f"npm requires '4.5.6', Builder provides {image_tools['npm']['version']!r}" in str(error.value)
+    assert not host.calls and not host.executed
+
+
 def test_report_reparse_ancestor_is_rejected_before_write(host, tmp_path, monkeypatch):
     outside = tmp_path / "outside"
     outside.mkdir()

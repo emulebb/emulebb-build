@@ -23,6 +23,18 @@ def tool_inputs() -> dict:
     return json.loads(CONFIG.read_text(encoding="utf-8"))
 
 
+def check_frontend_versions(rust_tools: dict, image_tools: dict) -> None:
+    """Require the exact Rust frontend versions in the selected image recipe."""
+    mismatches = []
+    for name in ("node", "npm"):
+        expected = rust_tools.get(name)
+        provided = image_tools[name]["version"]
+        if expected != provided:
+            mismatches.append(f"{name} requires {expected!r}, Builder provides {provided!r}")
+    if mismatches:
+        raise RuntimeError("Prepared Linux frontend mismatch: " + ", ".join(mismatches))
+
+
 def install(destination: Path, *, downloader=download_verified, runner=subprocess.run) -> dict:
     """Install only hash-pinned archives and requirements; never run product code."""
     arch = {"x86_64": "x86_64", "aarch64": "aarch64"}.get(platform.machine().lower())

@@ -18,7 +18,7 @@ from uuid import uuid4
 from .ci_linux_images import (
     DIGEST, PREPARED, RECIPE, ROOT, material_hashes, public_index, public_blob, cpu_descriptors, public_metadata_bytes,
 )
-from .ci_linux_tools import tool_inputs, RUNTIME
+from .ci_linux_tools import check_frontend_versions, tool_inputs, RUNTIME
 from .config import resolve_required_workspace_roots, resolve_required_cargo_target_dir
 from .git_environment import git_environment
 from .linux_containers import LinuxDocker, _builder_user, report_linux_cargo_progress, run_owned_container
@@ -324,12 +324,11 @@ def package(*, image: str, release_version: str, target_platform: str) -> Path:
     sources = snapshot(roots, deadline=deadline)
     if sources["rust"] != os.environ.get("GITHUB_WORKFLOW_SHA") or sources["rust"] != os.environ.get("EMULEBB_SOURCE_REVISION"):
         raise RuntimeError("Prepared source must match the actual Rust workflow source revision")
-    inputs = tool_inputs()
     product_tools = json.loads((roots["rust"] / "tools/ci-toolchain.json").read_text(encoding="utf-8"))
+    check_frontend_versions(product_tools, tool_inputs())
     rust_channel = tomllib.loads((roots["rust"] / "rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"]
-    if (any(product_tools.get(name) != inputs[name]["version"] for name in ("node", "npm"))
-            or product_tools.get("python") != "3.15.3" or rust_channel != "1.98.1"):
-        raise RuntimeError("Prepared frontend pins differ from the selected Rust toolchain")
+    if product_tools.get("python") != "3.15.3" or rust_channel != "1.98.1":
+        raise RuntimeError("Prepared Python or Rust pins differ from the selected Rust toolchain")
     producer = verify_attestation(image, sources["build"], timeout=budget(180))
     descriptor, manifest, configuration = native_image_graph(image, architecture, deadline=deadline - 90)
     execution_image = PREPARED + "@" + descriptor["digest"]

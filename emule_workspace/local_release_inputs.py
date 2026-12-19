@@ -24,6 +24,7 @@ import yaml
 
 from . import android_apk, android_package, prepared_native_ci
 from .android_release_contract import _resolve_literal, check_apk_manifest_contract
+from .ci_linux_tools import check_frontend_versions
 from .git_environment import git_environment
 from .image_security import _material_commits
 from .local_release_assembly import candidate_inventory, candidate_notes
@@ -347,6 +348,8 @@ def _check_inputs(workspace: Path, output: Path, rust_sha: str, *, local_image: 
         failures.append("Release requires the exact prepared Builder image digest")
     else:
         builder_sha = pins["EMULEBB_BUILD_REF"]
+        builder_tools = json.loads(_git(builder, "show", f"{builder_sha}:emule_workspace/release_assets/ci_linux/toolchain.json"))
+        check_frontend_versions(toolchain, builder_tools)
         try:
             if local_image is None:
                 attestation = prepared_native_ci.verify_attestation(image, builder_sha)
