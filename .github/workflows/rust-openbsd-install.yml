@@ -220,6 +220,7 @@ jobs:
         with:
           python-version: '3.15.3'
       - name: Install QEMU from the signed Ubuntu package repositories
+        if: ${{ !inputs.trusted_self_hosted }}
         run: |
           set -euo pipefail
           test -s /etc/apt/sources.list.d/ubuntu.sources
@@ -229,6 +230,31 @@ jobs:
           if [[ "$OPENBSD_ARCH" == arm64 ]]; then qemu_packages=(qemu-system-arm qemu-efi-aarch64); fi
           sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources \
             -o Dir::Etc::sourceparts=- install -y --no-install-recommends "${qemu_packages[@]}" qemu-utils signify-openbsd
+      - name: Verify the dedicated ARM64 guest runner tools
+        if: ${{ inputs.trusted_self_hosted }}
+        run: |
+          set -euo pipefail
+          if [[ "$(id -u)" == 0 ]]; then
+            echo '::error::The dedicated OpenBSD release runner must launch under an unprivileged account.'
+            exit 1
+          fi
+          for tool in qemu-system-aarch64 qemu-img signify-openbsd; do
+            if ! command -v "$tool" >/dev/null; then
+              echo "::error::Provision $tool on the dedicated OpenBSD release runner before starting the job."
+              exit 1
+            fi
+          done
+          for firmware in /usr/share/AAVMF/AAVMF_CODE.fd /usr/share/AAVMF/AAVMF_VARS.fd; do
+            if ! test -s "$firmware" || ! test -r "$firmware"; then
+              echo "::error::Provision readable firmware at $firmware before starting the job."
+              exit 1
+            fi
+          done
+          python -m venv "$RUNNER_TEMP/openbsd-venv"
+          printf '%s\n' "$RUNNER_TEMP/openbsd-venv/bin" >> "$GITHUB_PATH"
+      - name: Prepare guest scratch and install the pinned ISO writer
+        run: |
+          set -euo pipefail
           mkdir -p "$EMULEBB_MECHANICAL_VOLUME_ROOT"
           printf '%s\n' 'pycdlib==1.14.0 --hash=sha256:a905827335f0066af3fd416c5cf9b1f29dffaf4d0914b714555213d1809f38d4' > "$RUNNER_TEMP/openbsd-requirements.txt"
           python -m pip install --require-hashes -r "$RUNNER_TEMP/openbsd-requirements.txt"

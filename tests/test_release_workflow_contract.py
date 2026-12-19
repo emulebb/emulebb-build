@@ -177,6 +177,16 @@ def test_openbsd_self_hosted_budget_is_selected_only_by_the_protected_stable_arm
     assert '"group":"rust-release-openbsd-arm64"' in job["runs-on"]
     assert "inputs.architecture == 'arm64' && inputs.release_channel == 'stable'" in job["if"]
     assert "!inputs.compile_probe && !inputs.schema147_baseline" in job["if"]
+    steps = {step["name"]: step for step in job["steps"]}
+    hosted_tools = steps["Install QEMU from the signed Ubuntu package repositories"]
+    assert hosted_tools["if"] == "${{ !inputs.trusted_self_hosted }}"
+    assert "sudo apt-get" in hosted_tools["run"]
+    runner_tools = steps["Verify the dedicated ARM64 guest runner tools"]
+    assert runner_tools["if"] == "${{ inputs.trusted_self_hosted }}"
+    assert "sudo" not in runner_tools["run"]
+    assert '"$(id -u)" == 0' in runner_tools["run"]
+    assert "qemu-system-aarch64 qemu-img signify-openbsd" in runner_tools["run"]
+    assert 'python -m venv "$RUNNER_TEMP/openbsd-venv"' in runner_tools["run"]
     guest = next(step for step in job["steps"] if step.get("id") == "guest")
     assert guest["env"]["RUNNER_ENVIRONMENT"] == "${{ runner.environment }}"
     assert 'qemu="$(command -v "qemu-system-$guest_cpu")"' in guest["run"]
