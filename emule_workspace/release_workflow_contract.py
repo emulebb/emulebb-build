@@ -62,10 +62,13 @@ _PORT_MODE = "needs.prepare.outputs.port_mode"
 _LOONG_ISO = "needs.prepare.outputs.loongarch_iso_sha256"
 STABLE_WINDOWS_X86_CANDIDATE_CONDITION = (
     "!inputs.android_api28_candidate && needs.prepare.outputs.platform_profile == 'full' && "
-    f"({_PORT_MODE} == 'full' || (inputs.channel == 'nightly' && (inputs.publish || inputs.rehearse_optional_distributions)))"
+    f"({_PORT_MODE} == 'full' || "
+    f"(needs.prepare.outputs.channel == 'stable' && {_PORT_MODE} == 'rehearsal') || "
+    "(inputs.channel == 'nightly' && (inputs.publish || inputs.rehearse_optional_distributions)))"
 )
 STABLE_WINDOWS_X86_GUEST_CONDITION = (
     f"github.repository == 'emulebb/emulebb-rust' && {_PORT_MODE} == 'full' && "
+    "github.workflow_ref == 'emulebb/emulebb-rust/.github/workflows/release.yml@refs/heads/main' && "
     "needs.prepare.outputs.source_sha == github.sha"
 )
 SMOKE = {".ci/emulebb-build-tests": HARNESS, ".ci/emulebb-tooling": TOOLING}
@@ -248,6 +251,12 @@ def _check_distribution_jobs(jobs: dict, validator: str | None, harness: str | N
                 or set(job.get("needs", ())) != {"prepare", "verify-source"} or _condition(job) != guard):
             errors.append("bsd-packages: require the pinned read-only exact-source Stable native BSD producer")
         bsd = "(needs.prepare.outputs.channel != 'stable' || needs.bsd-packages.result == 'success') && "
+        if stable_ports:
+            bsd = ("(needs.prepare.outputs.channel != 'stable' || "
+                   "(needs.bsd-packages.result == 'success' && "
+                   "needs.optional-windows-x86-package.result == 'success')) && ")
+            if WINDOWS_X86_CANDIDATE_JOB not in seal.get("needs", ()):
+                errors.append("seal-distributions: Stable requires the exact Windows x86 build")
     gluetun = "needs.gluetun-controlled.result == 'success' && " if split_oci else ""
     ports = ""
     if gnu_ports:
@@ -492,7 +501,10 @@ def check_workflow(workflow: dict, *, require_apk_admission: bool = False,
         }}
         steps = [step for step in prepare.get("steps", ()) if step.get("id") == "ports"]
         source_checks = (
-            '"$GITHUB_REF" != refs/heads/main || "$GITHUB_EVENT_NAME" != workflow_dispatch',
+            'test "$GITHUB_EVENT_NAME" = workflow_dispatch',
+            'test "$GITHUB_REF_TYPE" = branch',
+            'if [[ "$VALIDATED_PUBLISH" == true ]]; then\n    test "$GITHUB_REF" = refs/heads/main',
+            '"$STABLE_REHEARSAL" != true || "$APPROVED_SOURCE" != "$SOURCE_SHA"',
             '"$APPROVED_SOURCE" != "$SOURCE_SHA"',
             'fetch --no-tags origin "refs/tags/$STABLE_TAG"',
             'rev-parse \'FETCH_HEAD^{commit}\')" != "$SOURCE_SHA"',
@@ -508,6 +520,7 @@ def check_workflow(workflow: dict, *, require_apk_admission: bool = False,
                 or '--stable-tag "$STABLE_TAG"' not in identity.get("run", "")
                 or len(steps) != 1 or any(steps[0].get("env", {}).get(name) != expected for name, expected in {
                     "STABLE_TAG": "${{ inputs.publish_stable }}", "APPROVED_SOURCE": "${{ inputs.ref }}",
+                    "STABLE_REHEARSAL": "${{ inputs.stable_rehearsal || false }}",
                 }.items())):
             errors.append("prepare: main Stable publication requires the explicit tag and source inputs")
     if WINDOWS_X86_GUEST_JOB in jobs or "require_phase3_ports" in call_inputs:
@@ -534,6 +547,8 @@ def check_workflow(workflow: dict, *, require_apk_admission: bool = False,
                 or x86_candidate.get("env", {}).get(PRODUCER[1]) != x86_producer
                 or x86_candidate.get("env", {}).get("NATIVE_PAYLOAD_PREFIX") != "emulebb-rust-port-candidate"
                 or x86_candidate.get("strategy", {}).get("matrix") != matrix
+                or (stable_ports and x86_candidate.get("continue-on-error") !=
+                    "${{ needs.prepare.outputs.channel != 'stable' }}")
                 or _condition(x86_candidate) != (STABLE_WINDOWS_X86_CANDIDATE_CONDITION if stable_ports else WINDOWS_X86_CANDIDATE_CONDITION)):
             errors.append(f"{WINDOWS_X86_CANDIDATE_JOB}: require the pinned distribution producer and isolated Windows x86 candidate")
     sealed = "seal-distributions" in jobs
@@ -721,9 +736,11 @@ def check_workflow(workflow: dict, *, require_apk_admission: bool = False,
     for name, condition in publication_conditions.items():
         if _condition(jobs.get(name, {})) != condition:
             errors.append(f"{name}: publication condition differs from the reviewed release condition")
-    push_tag = "rust-v*-beta.*" if stable_on_main else "rust-v*"
-    if events.get("push") != {"tags": [push_tag]}:
-        errors.append(f"release push trigger must be limited to {push_tag} tags")
+    if stable_on_main:
+        if "push" in events:
+            errors.append("numbered Stable release must be dispatched explicitly from main")
+    elif events.get("push") != {"tags": ["rust-v*"]}:
+        errors.append("release push trigger must be limited to rust-v* tags")
     if errors:
         raise RuntimeError("Release workflow contract failed:\n" + "\n".join(errors))
 

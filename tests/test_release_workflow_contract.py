@@ -157,7 +157,8 @@ def test_bsd_producers_admit_trusted_cache_scope_before_starting_a_runner(workfl
     assert "github.ref_name != github.event.repository.default_branch" in admission
     assert "github.repository == 'emulebb/emulebb-build' && inputs.builder_sha == ''" in admission
     assert "github.repository == 'emulebb/emulebb-rust' && inputs.builder_sha != ''" in admission
-    assert "github.workflow_ref == 'emulebb/emulebb-rust/.github/workflows/release.yml@refs/heads/main'" in admission
+    assert "github.workflow_ref == format('emulebb/emulebb-rust/.github/workflows/release.yml@{0}', github.ref)" in admission
+    assert "(github.ref == 'refs/heads/main' || github.event.inputs.stable_rehearsal == 'true')" in admission
 
 
 def test_openbsd_full_arm64_guest_uses_the_hosted_budget_with_cleanup_time():
@@ -190,7 +191,8 @@ def test_openbsd_self_hosted_budget_is_selected_only_by_the_protected_stable_arm
     root = Path(__file__).resolve().parents[1] / ".github/workflows"
     stable = yaml.safe_load((root / "rust-bsd-stable-candidates.yml").read_bytes())["jobs"]
     assert stable["openbsd-arm64"]["with"]["trusted_self_hosted"] == (
-        "${{ vars.EMULEBB_OPENBSD_ARM64_SELF_HOSTED == 'true' }}")
+        "${{ github.workflow_ref == 'emulebb/emulebb-rust/.github/workflows/release.yml@refs/heads/main' && "
+        "vars.EMULEBB_OPENBSD_ARM64_SELF_HOSTED == 'true' }}")
     assert all("trusted_self_hosted" not in job["with"] for name, job in stable.items() if name != "openbsd-arm64")
     workflow = yaml.safe_load((root / "rust-openbsd-install.yml").read_bytes())
     assert workflow[True]["workflow_call"]["inputs"]["trusted_self_hosted"]["default"] is False
@@ -198,6 +200,8 @@ def test_openbsd_self_hosted_budget_is_selected_only_by_the_protected_stable_arm
     assert '"group":"rust-release-openbsd-arm64"' in job["runs-on"]
     assert "inputs.architecture == 'arm64' && inputs.release_channel == 'stable'" in job["if"]
     assert "!inputs.compile_probe && !inputs.schema147_baseline" in job["if"]
+    assert "!inputs.trusted_self_hosted || (github.ref == 'refs/heads/main'" in job["if"]
+    assert "github.workflow_ref == 'emulebb/emulebb-rust/.github/workflows/release.yml@refs/heads/main'" in job["if"]
     steps = {step["name"]: step for step in job["steps"]}
     hosted_tools = steps["Install QEMU from the signed Ubuntu package repositories"]
     assert hosted_tools["if"] == "${{ !inputs.trusted_self_hosted }}"
@@ -419,6 +423,15 @@ def test_workflow_cross_checks_effective_artifact_roles_and_gates():
     assert "missing dependencies android-apk-package" in str(error.value)
     assert "expected every Android API" in str(error.value)
     assert "publish-native: publication condition" in str(error.value)
+
+
+def test_numbered_stable_rejects_automatic_tag_publication():
+    workflow = draft_release()
+    events = workflow["on"]
+    events["workflow_dispatch"] = {"inputs": {"publish_stable": {"type": "string"}}}
+    events["push"]["tags"] = ["rust-v*-beta.*"]
+    with pytest.raises(RuntimeError, match="numbered Stable release must be dispatched explicitly from main"):
+        check_workflow(workflow)
 
 
 def test_release_readback_binds_the_final_candidate_and_isolates_permissions():
