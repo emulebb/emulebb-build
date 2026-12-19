@@ -44,7 +44,7 @@ def digest(path: Path, algorithm: str) -> str:
 
 
 def fetch(path: Path, url: str, expected: str, limit: int = 384 * 1024**2) -> Path:
-    _copy_asset(path, url, limit=limit)
+    _copy_asset(path, url, limit=limit, cache=None)
     algorithm = "sha256" if len(expected) == 64 else "sha512"
     if digest(path, algorithm) != expected:
         raise RuntimeError(f"Checksum mismatch for {path.name}")
@@ -59,7 +59,7 @@ def signed_openbsd_index(work: Path, root: str, kind: str) -> tuple[Path, Path]:
         key_sha = "fd6c45a7d0ff1755b56cb4964464ea8a8368523da0025e875c4cfe4e46c0fdd3"
     key = fetch(work / f"openbsd-{kind}.pub", key_url, key_sha, limit=4096)
     signature = work / f"openbsd-{kind}.sig"
-    _copy_asset(signature, f"{root}/SHA256.sig", limit=4 * 1024**2)
+    _copy_asset(signature, f"{root}/SHA256.sig", limit=4 * 1024**2, cache=None)
     return key, signature
 
 
@@ -110,12 +110,12 @@ def os_sysroot(work: Path, cpu: str, os_name: str) -> Path:
         names = ("base80.tgz", "comp80.tgz")
         archives = [work / name for name in names]
         for archive in archives:
-            _copy_asset(archive, f"{root}/{archive.name}", limit=512 * 1024**2)
+            _copy_asset(archive, f"{root}/{archive.name}", limit=512 * 1024**2, cache=None)
         run("signify-openbsd", "-C", "-p", key, "-x", signature, *names, cwd=work)
     else:
         compressed = work / "dragonfly.iso.bz2"
         _copy_asset(compressed, "https://mirror-master.dragonflybsd.org/iso-images/dfly-x86_64-6.4.2_REL.iso.bz2",
-                    limit=320 * 1024**2)
+                    limit=320 * 1024**2, cache=None)
         iso = work / "dragonfly.iso"
         with bz2.open(compressed, "rb") as source, iso.open("xb") as output:
             shutil.copyfileobj(source, output)
