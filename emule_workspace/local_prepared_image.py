@@ -59,7 +59,8 @@ def build_local_prepared_image(output: Path, checkout: Path, source_sha: str) ->
         raise RuntimeError("Local prepared image requires a supported native CPU")
     metadata = report / "buildx.json"
     materials = images.material_hashes()
-    bases = images.prepared_bases()
+    # WHY: A proposal can select new upstream digests before protected main mirrors them.
+    bases = images.prepared_bases(use_mirrors=False)
     builder = "emulebb-local-prepared-" + report.name[:12]
     tag = f"local/emulebb-prepared:{source_sha}-{architecture}-{report.name[:12]}"
 
@@ -71,7 +72,7 @@ def build_local_prepared_image(output: Path, checkout: Path, source_sha: str) ->
             raise RuntimeError("Local prepared image requires Buildx v0.39.1")
         context = docker.path(checkout).rstrip("/")
         result_path = docker.path(report).rstrip("/") + "/" + metadata.name
-        args = images.native_build_arguments(architecture, metadata, source_sha)[1:]
+        args = images.native_build_arguments(architecture, metadata, source_sha, use_mirrors=False)[1:]
         args[args.index("--file") + 1] = context + "/" + images.RECIPE
         args[args.index("--metadata-file") + 1] = result_path
         docker.run("buildx", "create", "--name", builder, "--driver", "docker-container",
@@ -135,8 +136,11 @@ def _read_local_prepared_image(output: Path, receipt_path: Path, *, source_sha: 
         )).hexdigest() for name in materials}
     _fields(evidence, {"schema": "emulebb.local-prepared-image/1", "origin": "local-development",
                        "publicationEligible": False, "status": "passed", "builderSha": source_sha,
-                       "architecture": architecture, "bases": images.prepared_bases(), "materials": materials,
+                       "architecture": architecture, "materials": materials,
                        "buildkitImage": BUILDKIT_IMAGE, "buildx": "v0.39.1", "docker": "29.10.2"}, "Local prepared image receipt")
+    # WHY: Earlier local proofs used the complete digest-identical mirror set.
+    if evidence.get("bases") not in (images.prepared_bases(use_mirrors=False), images.prepared_bases()):
+        raise RuntimeError("Local prepared image receipt does not match the reviewed base image set")
     if "workflow" not in evidence or evidence["workflow"] is not None:
         raise RuntimeError("Local prepared image receipt requires explicit unpublished provenance")
     result = _read(_safe_path(path.parent, path.parent / "buildx.json"))

@@ -20,7 +20,8 @@ def test_local_prepared_image_uses_the_real_recipe_and_exact_loaded_id(tmp_path,
     manifest = "sha256:" + "d" * 64
     descriptor = {"digest": manifest, "mediaType": "application/vnd.oci.image.manifest.v1+json", "size": 2590,
                   "platform": {"architecture": "amd64", "os": "linux"}}
-    bases = {"RUST_IMAGE": "rust@sha256:" + "e" * 64}
+    bases = local.images.prepared_bases(use_mirrors=False)
+    mirrors = local.images.prepared_bases()
     calls = []
     checked = []
 
@@ -49,7 +50,10 @@ def test_local_prepared_image_uses_the_real_recipe_and_exact_loaded_id(tmp_path,
                 assert kwargs.get("timeout") is None
                 assert "--progress=plain" in args
                 assert "--load" in args and not any("push" in flag for flag in args)
-                assert "RUST_IMAGE=" + bases["RUST_IMAGE"] in args
+                for name, base in bases.items():
+                    assert f"{name}={base}" in args
+                    assert f"{name}={mirrors[name]}" not in args
+                    assert base.rsplit("@", 1)[1] == mirrors[name].rsplit("@", 1)[1]
                 assert args[args.index("--file") + 1] == (checkout / local.images.RECIPE).as_posix()
                 metadata = Path(args[args.index("--metadata-file") + 1])
                 metadata.write_text(json.dumps({"containerimage.descriptor": descriptor,
@@ -72,7 +76,6 @@ def test_local_prepared_image_uses_the_real_recipe_and_exact_loaded_id(tmp_path,
     monkeypatch.setattr(local, "run_owned_container", probe)
     monkeypatch.setattr(local.images, "ROOT", checkout)
     monkeypatch.setattr(local.images, "material_hashes", lambda: {local.images.RECIPE: recipe})
-    monkeypatch.setattr(local.images, "prepared_bases", lambda **_: bases)
     monkeypatch.setattr(local.platform, "machine", lambda: "AMD64")
 
     if fault is not None:
@@ -84,11 +87,19 @@ def test_local_prepared_image_uses_the_real_recipe_and_exact_loaded_id(tmp_path,
         receipt = json.loads(path.read_bytes())
         assert receipt["builderSha"] == source and receipt["image"]["executionId"] == manifest
         assert receipt["publicationEligible"] is False and receipt["workflow"] is None
+        assert receipt["bases"] == bases
         assert checked == [(checkout, source), (checkout, source)]
         verified = local.verify_local_prepared_image(Docker(), output, path, source_sha=source, architecture="amd64")
         assert verified["image"] == receipt["image"] and verified["path"].endswith("/image.json")
         with pytest.raises(RuntimeError, match="Local prepared image receipt does not match"):
             local.verify_local_prepared_image(Docker(), output, path, source_sha=source, architecture="arm64")
+        receipt["bases"] = mirrors
+        path.write_text(json.dumps(receipt), encoding="utf-8")
+        local.verify_local_prepared_image(Docker(), output, path, source_sha=source, architecture="amd64")
+        receipt["bases"] = bases | {"RUST_IMAGE": mirrors["RUST_IMAGE"]}
+        path.write_text(json.dumps(receipt), encoding="utf-8")
+        with pytest.raises(RuntimeError, match="Local prepared image receipt does not match"):
+            local.verify_local_prepared_image(Docker(), output, path, source_sha=source, architecture="amd64")
     if fault != "wrong-cpu":
         assert ("image", "inspect", "--platform", "linux/amd64", manifest) in calls or fault is not None
         assert any(call[:2] == ("buildx", "rm") for call in calls)
