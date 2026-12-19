@@ -72,7 +72,7 @@ def test_local_prepared_image_uses_the_real_recipe_and_exact_loaded_id(tmp_path,
     monkeypatch.setattr(local, "run_owned_container", probe)
     monkeypatch.setattr(local.images, "ROOT", checkout)
     monkeypatch.setattr(local.images, "material_hashes", lambda: {local.images.RECIPE: recipe})
-    monkeypatch.setattr(local.images, "prepared_bases", lambda: bases)
+    monkeypatch.setattr(local.images, "prepared_bases", lambda **_: bases)
     monkeypatch.setattr(local.platform, "machine", lambda: "AMD64")
 
     if fault is not None:

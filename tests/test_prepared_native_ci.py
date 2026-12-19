@@ -460,8 +460,11 @@ def test_producer_upstream_authority_cannot_recursively_become_a_consumer_mirror
 
 def docker_conformance(architecture: str, report: Path) -> None:
     """Opt-in hosted Docker proof; ordinary pytest remains entirely mock-only."""
-    from emule_workspace.ci_image_sources import UPSTREAM_ALPINE, select_image
-    image = select_image("alpine-runtime", UPSTREAM_ALPINE, True)
+    from emule_workspace.ci_image_sources import NAMESPACE
+    # The containerd fixture is already mirrored on both CPUs. It must be
+    # available to this job before any new release mirror can be populated.
+    image = (f"{NAMESPACE}/alpine-runtime@"
+             "sha256:3f4d6b32e26703c6082839234f43769d5046b3ac7c910033911d1e71d8cd630a")
     if (not report.is_absolute() or report.is_symlink()
             or report.resolve().is_relative_to(prepared.ROOT)):
         raise RuntimeError("Docker conformance evidence must stay outside the source checkout")

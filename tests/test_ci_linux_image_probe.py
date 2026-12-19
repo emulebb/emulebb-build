@@ -96,16 +96,19 @@ def docker_conformance(architecture: str, report: Path) -> None:
     sources = prepared.snapshot({"build": images.ROOT})
     source_sha = sources["build"]
     image = "emulebb-prepared-conformance:" + source_sha + "-" + architecture
+    # Conformance runs before the protected mirror job can replicate refreshed pins.
+    bases = images.prepared_bases(use_mirrors=False)
     value = {"schema": "emulebb.prepared-image-conformance/1", "status": "running",
              "sourceSha": source_sha, "architecture": architecture, "localImage": image,
-             "materials": images.material_hashes(), "bases": images.prepared_bases()}
+             "materials": images.material_hashes(), "bases": bases}
     try:
         with LinuxDocker() as docker:
             server = json.loads(docker.run("version", "--format", "{{json .Server}}", capture=True, timeout=30).stdout)
             value["docker"] = {name: server.get(name) for name in ("Version", "Arch", "Os")}
             if value["docker"] != {"Version": "29.10.2", "Arch": architecture, "Os": "linux"}:
                 raise RuntimeError("Prepared AppImage conformance requires pinned native Linux Docker 29.10.2")
-            arguments = images.native_build_arguments(architecture, report.with_suffix(".buildx.json"), source_sha)
+            arguments = images.native_build_arguments(architecture, report.with_suffix(".buildx.json"), source_sha,
+                                                       use_mirrors=False)
             # Local loading is a recipe conformance proof, never a producer or
             # attestation. Only the trusted-main publisher selects registry output.
             docker.run(*arguments[1:], "--provenance=false", "--load", "--tag", image, str(images.ROOT))
@@ -172,6 +175,10 @@ def test_hosted_conformance_loads_local_recipe_and_requires_actual_nonroot_probe
     assert "--load" in build and "--provenance=false" in build and "--push" not in build
     assert not any("push-by-digest" in item for item in build)
     assert build[build.index("--tag") + 1] == "emulebb-prepared-conformance:" + "a" * 40 + "-amd64"
+    for name, mirror in images.prepared_bases().items():
+        upstream = value["bases"][name]
+        assert upstream.startswith("docker.io/") and upstream.rsplit("@", 1)[1] == mirror.rsplit("@", 1)[1]
+        assert f"{name}={upstream}" in build
     assert build_options.get("timeout") is None
     assert "--progress=plain" in build
     native, options = calls[2]

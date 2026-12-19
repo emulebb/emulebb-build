@@ -201,15 +201,16 @@ def material_hashes() -> dict[str, str]:
     return {name: hashlib.sha256((ROOT / name).read_bytes()).hexdigest() for name in paths}
 
 
-def prepared_bases() -> dict[str, str]:
-    """Use the exact replicated source identities, never moving mirror tags."""
-    return {"UBUNTU_IMAGE": NAMESPACE + "/ubuntu-builder-base@" + UBUNTU_BUILDER.rsplit("@", 1)[1],
-            "RUST_IMAGE": NAMESPACE + "/rust-gnu@" + UPSTREAM_RUST["gnu"].rsplit("@", 1)[1],
-            "PYTHON_IMAGE": NAMESPACE + "/python-toolchain@" + PYTHON_IMAGE.rsplit("@", 1)[1],
-            "NODE_IMAGE": NAMESPACE + "/node-toolchain@" + tool_inputs()["node"]["image"].rsplit("@", 1)[1]}
+def prepared_bases(*, use_mirrors: bool = True) -> dict[str, str]:
+    """Select immutable upstream references or their byte-identical mirrors."""
+    roles = {"UBUNTU_IMAGE": "ubuntu-builder-base", "RUST_IMAGE": "rust-gnu",
+             "PYTHON_IMAGE": "python-toolchain", "NODE_IMAGE": "node-toolchain"}
+    if not use_mirrors:
+        return {name: SOURCES[role] for name, role in roles.items()}
+    return {name: f"{NAMESPACE}/{role}@{SOURCES[role].rsplit('@', 1)[1]}" for name, role in roles.items()}
 
 
-def native_build_arguments(arch: str, metadata: Path, source_sha: str) -> list[str]:
+def native_build_arguments(arch: str, metadata: Path, source_sha: str, *, use_mirrors: bool = True) -> list[str]:
     """Share the exact recipe, source labels and pinned bases without selecting publication."""
     if (arch not in {"amd64", "arm64"} or not isinstance(source_sha, str)
             or not re.fullmatch(r"[0-9a-f]{40}", source_sha)):
@@ -220,7 +221,7 @@ def native_build_arguments(arch: str, metadata: Path, source_sha: str) -> list[s
                "--label", "org.opencontainers.image.source=https://github.com/emulebb/emulebb-build",
                "--label", "org.opencontainers.image.revision=" + source_sha,
                "--label", "io.emulebb.ci.recipe-sha256=" + materials[RECIPE]]
-    for name, value in prepared_bases().items():
+    for name, value in prepared_bases(use_mirrors=use_mirrors).items():
         command += ["--build-arg", name + "=" + value]
     return command
 
