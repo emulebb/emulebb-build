@@ -5,6 +5,10 @@ on:
       compile_probe:
         type: boolean
         default: false
+      trusted_self_hosted:
+        description: Use the restricted release runner for the Stable ARM64 package
+        type: boolean
+        default: false
       schema147_baseline:
         type: boolean
         default: false
@@ -44,14 +48,28 @@ permissions:
   actions: read
 jobs:
   install:
+    # WHY: caller-selected diagnostic sources must stay outside protected cache scope.
+    if: >-
+      github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' && (
+        (github.repository == 'emulebb/emulebb-build' && inputs.builder_sha == '' &&
+          github.ref != 'refs/heads/main' && github.ref_name != github.event.repository.default_branch &&
+          inputs.release_channel == 'nightly') ||
+        (github.repository == 'emulebb/emulebb-rust' && inputs.builder_sha != '' &&
+          github.ref == 'refs/heads/main' &&
+          github.workflow_ref == 'emulebb/emulebb-rust/.github/workflows/release.yml@refs/heads/main')) &&
+      (!inputs.trusted_self_hosted || (github.repository == 'emulebb/emulebb-rust' &&
+        inputs.builder_sha != '' && inputs.architecture == 'arm64' && inputs.release_channel == 'stable' &&
+        inputs.source_sha == github.sha && !inputs.compile_probe && !inputs.schema147_baseline &&
+        inputs.baseline_artifact_id == '' && inputs.baseline_source_sha == '' && inputs.baseline_version == ''))
     name: Install OpenBSD 8.0 and boot its ${{ inputs.architecture }} disk
-    runs-on: ${{ inputs.architecture == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
-    timeout-minutes: ${{ inputs.compile_probe && 75 || inputs.source_sha == '' && 40 || (inputs.architecture == 'arm64' && 360 || 140) }}
+    runs-on: ${{ inputs.trusted_self_hosted && fromJSON('{"group":"rust-release-openbsd-arm64","labels":["self-hosted","linux","x64"]}') || (inputs.architecture == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04') }}
+    timeout-minutes: ${{ inputs.trusted_self_hosted && 600 || inputs.compile_probe && 75 || inputs.source_sha == '' && 40 || (inputs.architecture == 'arm64' && 360 || 140) }}
     outputs:
       package_artifact_id: ${{ steps.native-artifact.outputs.artifact-id }}
     env:
       BUILDER_SHA: ${{ inputs.builder_sha || github.workflow_sha }}
       COMPILE_PROBE: ${{ inputs.compile_probe }}
+      TRUSTED_SELF_HOSTED: ${{ inputs.trusted_self_hosted }}
       RELEASE_CHANNEL: ${{ inputs.release_channel }}
       HARNESS_SELECTION: ${{ inputs.harness_sha }}
       OPENBSD_ARCH: ${{ inputs.architecture }}
@@ -68,12 +86,17 @@ jobs:
           BASELINE_ID: ${{ inputs.baseline_artifact_id }}
           BASELINE_SOURCE: ${{ inputs.baseline_source_sha }}
           BASELINE_VERSION: ${{ inputs.baseline_version }}
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: |
           set -euo pipefail
           test "$GITHUB_EVENT_NAME" = workflow_dispatch
           test "$GITHUB_REF_TYPE" = branch
           [[ "$BUILDER_SHA" =~ ^[0-9a-f]{40}$ ]]
           test "$BUILDER_SHA" = "$RESOLVED_BUILDER"
+          if [[ "$TRUSTED_SELF_HOSTED" == true ]]; then
+            test "$RUNNER_ENVIRONMENT" = self-hosted
+            test "$RUNNER_OS:$RUNNER_ARCH" = Linux:X64
+          fi
           if [[ -z "$REQUESTED_BUILDER" ]]; then
             case "$GITHUB_WORKFLOW_REF" in
               "emulebb/emulebb-build/.github/workflows/rust-distribution-candidates.yml@$GITHUB_REF" | \
@@ -106,9 +129,8 @@ jobs:
           if [[ "$BASELINE_BUILD" == true || -n "$BASELINE_ID" ]]; then
             test "$OPENBSD_ARCH" = x64
             test -n "$SOURCE_SHA"
-            [[ "$BASELINE_SOURCE" =~ ^[0-9a-f]{40}$ ]]
-            [[ "$BASELINE_VERSION" =~ ^0\.1\.0-beta\.2\.nightly\.[0-9]{8}\.g[0-9a-f]{8}$ ]]
-            [[ "$BASELINE_VERSION" == *".g${BASELINE_SOURCE:0:8}" ]]
+            test "$BASELINE_SOURCE" = 1279550349faca5fbad70d7273a91a7de556f700
+            test "$BASELINE_VERSION" = 0.1.0-beta.2.nightly.20261213.g12795503
             if [[ "$BASELINE_BUILD" == true ]]; then
               test -z "$BASELINE_ID"
               test "$SOURCE_SHA:$RELEASE_VERSION:$RELEASE_CHANNEL" = "$BASELINE_SOURCE:$BASELINE_VERSION:nightly"
@@ -251,11 +273,14 @@ jobs:
         working-directory: harness
         env:
           ADMITTED_GUEST_CPUS: ${{ steps.arm64-build-capacity.outputs.guest_cpus }}
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: |
           set -euo pipefail
           root="$EMULEBB_WORKSPACE_OUTPUT_ROOT"
           hash() { sha256sum "$1" | cut -d ' ' -f 1; }
-          qemu="$(command -v "qemu-system-$(uname -m)")"
+          guest_cpu=x86_64
+          if [[ "$OPENBSD_ARCH" == arm64 ]]; then guest_cpu=aarch64; fi
+          qemu="$(command -v "qemu-system-$guest_cpu")"
           img="$(command -v qemu-img)"
           options=(--architecture "$OPENBSD_ARCH" --qemu "$qemu" "$(hash "$qemu")" --qemu-img "$img" "$(hash "$img")")
           if [[ "$OPENBSD_ARCH" == arm64 ]]; then
@@ -281,7 +306,10 @@ jobs:
             disk_capacity=64
           fi
           build_mode=()
-          if [[ "$COMPILE_PROBE" == true ]]; then
+          if [[ "$TRUSTED_SELF_HOSTED" == true ]]; then
+            build_mode=(--package-cpus "$ADMITTED_GUEST_CPUS" --trusted-release-budget)
+            deadline=32400
+          elif [[ "$COMPILE_PROBE" == true ]]; then
             [[ "$OPENBSD_ARCH" == arm64 && -n "$SOURCE_SHA" && "$RELEASE_CHANNEL" == nightly ]]
             build_mode=(--compile-probe "$ADMITTED_GUEST_CPUS")
             deadline=3600

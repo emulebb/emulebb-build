@@ -12,6 +12,13 @@ from emule_workspace import local_package_install
 from emule_workspace import suite_installer
 
 
+def test_port_probe_rejects_an_alias_for_the_wildcard_address(monkeypatch):
+    monkeypatch.setattr(local_package_install.socket, "gethostbyname", lambda _host: "0.0.0.0")
+    monkeypatch.setattr(local_package_install.socket, "socket", lambda *_: pytest.fail("wildcard reached socket probe"))
+    with pytest.raises(ValueError, match="one explicit interface"):
+        local_package_install.choose_free_tcp_ports(1, host="0")
+
+
 def _write_live_wire(path: Path, target: Path, **local_overrides: object) -> None:
     local_config = {
         "target_path": str(target),

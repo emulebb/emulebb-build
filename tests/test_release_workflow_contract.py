@@ -125,6 +125,20 @@ def test_openbsd_compiler_preparation_checks_the_pinned_builder_checkout():
     assert 'test "$(git rev-parse HEAD)" = "$BUILDER_SHA"' in preparation["run"].splitlines()
 
 
+@pytest.mark.parametrize(("workflow", "job"), [
+    ("rust-openbsd-install.yml", "install"),
+    ("rust-freebsd-arm64-diagnostic.yml", "native-package"),
+])
+def test_bsd_producers_admit_trusted_cache_scope_before_starting_a_runner(workflow, job):
+    root = Path(__file__).resolve().parents[1] / ".github/workflows"
+    admission = yaml.safe_load((root / workflow).read_bytes())["jobs"][job]["if"]
+    assert "github.event_name == 'workflow_dispatch'" in admission
+    assert "github.ref_name != github.event.repository.default_branch" in admission
+    assert "github.repository == 'emulebb/emulebb-build' && inputs.builder_sha == ''" in admission
+    assert "github.repository == 'emulebb/emulebb-rust' && inputs.builder_sha != ''" in admission
+    assert "github.workflow_ref == 'emulebb/emulebb-rust/.github/workflows/release.yml@refs/heads/main'" in admission
+
+
 def test_openbsd_full_arm64_guest_uses_the_hosted_budget_with_cleanup_time():
     workflow = Path(__file__).resolve().parents[1] / ".github/workflows/rust-openbsd-install.yml"
     job = yaml.safe_load(workflow.read_bytes())["jobs"]["install"]
@@ -149,6 +163,24 @@ def test_openbsd_arm64_capacity_is_admitted_before_checkouts_and_used_at_guest_b
     assert guest["env"]["ADMITTED_GUEST_CPUS"] == "${{ steps.arm64-build-capacity.outputs.guest_cpus }}"
     assert '--compile-probe "$ADMITTED_GUEST_CPUS"' in guest["run"]
     assert '--package-cpus "$ADMITTED_GUEST_CPUS"' in guest["run"]
+
+
+def test_openbsd_self_hosted_budget_is_selected_only_by_the_protected_stable_arm64_call():
+    root = Path(__file__).resolve().parents[1] / ".github/workflows"
+    stable = yaml.safe_load((root / "rust-bsd-stable-candidates.yml").read_bytes())["jobs"]
+    assert stable["openbsd-arm64"]["with"]["trusted_self_hosted"] == (
+        "${{ vars.EMULEBB_OPENBSD_ARM64_SELF_HOSTED == 'true' }}")
+    assert all("trusted_self_hosted" not in job["with"] for name, job in stable.items() if name != "openbsd-arm64")
+    workflow = yaml.safe_load((root / "rust-openbsd-install.yml").read_bytes())
+    assert workflow[True]["workflow_call"]["inputs"]["trusted_self_hosted"]["default"] is False
+    job = workflow["jobs"]["install"]
+    assert '"group":"rust-release-openbsd-arm64"' in job["runs-on"]
+    assert "inputs.architecture == 'arm64' && inputs.release_channel == 'stable'" in job["if"]
+    assert "!inputs.compile_probe && !inputs.schema147_baseline" in job["if"]
+    guest = next(step for step in job["steps"] if step.get("id") == "guest")
+    assert guest["env"]["RUNNER_ENVIRONMENT"] == "${{ runner.environment }}"
+    assert 'qemu="$(command -v "qemu-system-$guest_cpu")"' in guest["run"]
+    assert "--trusted-release-budget" in guest["run"] and "deadline=32400" in guest["run"]
 
 
 def test_netbsd_full_arm64_guest_leaves_twenty_minutes_for_host_staging_and_readback():

@@ -406,8 +406,12 @@ def build_suite_installer_options(
 def choose_free_tcp_ports(count: int, *, host: str = "127.0.0.1") -> tuple[int, ...]:
     """Reserves and returns one contiguous Dynamic/Private TCP port block."""
 
-    bind_host = host.strip()
-    if bind_host in {"", "0.0.0.0", "::", "[::]"}:
+    requested_host = host.strip()
+    if requested_host in {"", "0.0.0.0", "::", "[::]"}:
+        raise ValueError("test install port probes must bind to one explicit interface")
+    # WHY: IPv4 aliases can resolve to the wildcard even when the input is nonempty.
+    bind_host = socket.gethostbyname(requested_host)
+    if bind_host == "0.0.0.0":
         raise ValueError("test install port probes must bind to one explicit interface")
 
     sockets: list[socket.socket] = []
@@ -417,8 +421,8 @@ def choose_free_tcp_ports(count: int, *, host: str = "127.0.0.1") -> tuple[int, 
             try:
                 for port in range(base_port, base_port + count):
                     probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                    probe.bind((bind_host, port))
                     block_sockets.append(probe)
+                    probe.bind((bind_host, port))
                 sockets.extend(block_sockets)
                 return tuple(range(base_port, base_port + count))
             except OSError:

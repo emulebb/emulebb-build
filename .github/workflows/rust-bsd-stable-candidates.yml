@@ -104,6 +104,7 @@ jobs:
       release_version: ${{ inputs.release_version }}
       release_channel: stable
       architecture: arm64
+      trusted_self_hosted: ${{ vars.EMULEBB_OPENBSD_ARM64_SELF_HOSTED == 'true' }}
   netbsd-x64-baseline:
     uses: ./.github/workflows/rust-netbsd-toolchain.yml
     with:
