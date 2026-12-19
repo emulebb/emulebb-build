@@ -175,9 +175,10 @@ def test_hosted_conformance_loads_local_recipe_and_requires_actual_nonroot_probe
     assert "--load" in build and "--provenance=false" in build and "--push" not in build
     assert not any("push-by-digest" in item for item in build)
     assert build[build.index("--tag") + 1] == "emulebb-prepared-conformance:" + "a" * 40 + "-amd64"
+    assert value["bases"] == images.prepared_bases(use_mirrors=False)
     for name, mirror in images.prepared_bases().items():
         upstream = value["bases"][name]
-        assert upstream.startswith("docker.io/") and upstream.rsplit("@", 1)[1] == mirror.rsplit("@", 1)[1]
+        assert upstream.rsplit("@", 1)[1] == mirror.rsplit("@", 1)[1]
         assert f"{name}={upstream}" in build
     assert build_options.get("timeout") is None
     assert "--progress=plain" in build

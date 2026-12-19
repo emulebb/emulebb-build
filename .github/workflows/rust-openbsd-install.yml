@@ -145,7 +145,6 @@ jobs:
             [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
           fi
           printf 'HARNESS_SHA=%s\n' "$harness_sha" >> "$GITHUB_ENV"
-          printf 'sha=%s\n' "$harness_sha" >> "$GITHUB_OUTPUT"
           printf 'EMULEBB_WORKSPACE_OUTPUT_ROOT=%s\n' "$RUNNER_TEMP/openbsd-install" >> "$GITHUB_ENV"
           printf 'EMULEBB_MECHANICAL_VOLUME_ROOT=%s\n' "$RUNNER_TEMP/openbsd-install/guest-volume" >> "$GITHUB_ENV"
       - name: Admit runner capacity for the native ARM64 build
@@ -177,20 +176,40 @@ jobs:
             exit 1
           fi
           printf 'guest_cpus=%s\n' "$guest_cpus" >> "$GITHUB_OUTPUT"
-      - name: Checkout the exact Harness
+      - name: Checkout the trusted Harness history
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: emulebb/emulebb-build-tests
-          ref: ${{ steps.authority.outputs.sha }}
+          ref: refs/heads/main
           path: harness
+          fetch-depth: 0
           persist-credentials: false
       - name: Checkout the workflow-bound Builder
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: emulebb/emulebb-build
-          ref: ${{ env.BUILDER_SHA }}
+          ref: ${{ github.repository == 'emulebb/emulebb-build' && github.sha || 'refs/heads/main' }}
           path: builder
+          fetch-depth: 0
           persist-credentials: false
+      - name: Select the admitted Builder and Harness revisions
+        run: |
+          set -euo pipefail
+          # Release inputs must belong to trusted main history. Diagnostics may
+          # select an ancestor of the corresponding Harness topic branch.
+          git -C builder merge-base --is-ancestor "$BUILDER_SHA" HEAD
+          git -C builder checkout --detach --quiet "$BUILDER_SHA"
+          test "$(git -C builder rev-parse HEAD)" = "$BUILDER_SHA"
+          test -z "$(git -C builder status --porcelain)"
+          if [[ "$GITHUB_REPOSITORY" == emulebb/emulebb-build ]]; then
+            git -C harness fetch --no-tags origin "refs/heads/$GITHUB_REF_NAME"
+            git -C harness merge-base --is-ancestor "$HARNESS_SHA" FETCH_HEAD
+          else
+            git -C harness merge-base --is-ancestor "$HARNESS_SHA" HEAD
+          fi
+          git -C harness checkout --detach --quiet "$HARNESS_SHA"
+          test "$(git -C harness rev-parse HEAD)" = "$HARNESS_SHA"
+          test -z "$(git -C harness status --porcelain)"
       - name: Validate the Nightly identity using the pinned Builder
         if: inputs.release_channel == 'nightly' && inputs.source_sha != ''
         working-directory: builder
@@ -207,14 +226,6 @@ jobs:
           if not version.endswith(f".g{source[:8]}") or not matches_rust_nightly(version, source=source):
               raise SystemExit("The Nightly package version must identify the exact Rust revision.")
           PY
-      - name: Verify the Harness revision belongs to the topic branch
-        working-directory: harness
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$HARNESS_SHA"
-          git fetch --no-tags --unshallow origin "refs/heads/$GITHUB_REF_NAME"
-          git merge-base --is-ancestor "$HARNESS_SHA" FETCH_HEAD
-          test -z "$(git status --porcelain)"
       - name: Set up pinned Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:

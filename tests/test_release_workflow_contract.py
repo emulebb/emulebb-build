@@ -117,10 +117,31 @@ def test_native_bsd_baseline_artifacts_preserve_both_numeric_ids(platform, workf
 def test_openbsd_compiler_preparation_checks_the_pinned_builder_checkout():
     workflow = Path(__file__).resolve().parents[1] / ".github/workflows/rust-openbsd-install.yml"
     steps = yaml.safe_load(workflow.read_bytes())["jobs"]["install"]["steps"]
-    checkout = next(step for step in steps if step.get("with", {}).get("path") == "builder")
+    builder = next(step for step in steps if step.get("with", {}).get("path") == "builder")
+    harness = next(step for step in steps if step.get("with", {}).get("path") == "harness")
+    selection = next(step for step in steps if step["name"] == "Select the admitted Builder and Harness revisions")
     preparation = next(step for step in steps if "emule_workspace.openbsd_native_inputs" in step.get("run", ""))
 
-    assert checkout["with"]["ref"] == "${{ env.BUILDER_SHA }}"
+    assert builder["with"]["ref"] == (
+        "${{ github.repository == 'emulebb/emulebb-build' && github.sha || 'refs/heads/main' }}")
+    assert harness["with"]["ref"] == "refs/heads/main"
+    for checkout in (builder, harness):
+        assert checkout["with"]["fetch-depth"] == 0
+        assert checkout["with"]["persist-credentials"] is False
+        assert steps.index(checkout) < steps.index(selection)
+    assert steps.index(selection) < steps.index(preparation)
+    admission = steps[0]["run"]
+    assert 'test "$BUILDER_SHA" = "$RESOLVED_BUILDER"' in admission
+    script = selection["run"]
+    builder_checkout = script.index('git -C builder checkout --detach --quiet "$BUILDER_SHA"')
+    assert script.index('git -C builder merge-base --is-ancestor "$BUILDER_SHA" HEAD') < builder_checkout
+    assert script.index('test "$(git -C builder rev-parse HEAD)" = "$BUILDER_SHA"') > builder_checkout
+    harness_checkout = script.index('git -C harness checkout --detach --quiet "$HARNESS_SHA"')
+    assert script.index('if [[ "$GITHUB_REPOSITORY" == emulebb/emulebb-build ]]') < script.index(
+        'git -C harness fetch --no-tags origin "refs/heads/$GITHUB_REF_NAME"') < script.index(
+        'git -C harness merge-base --is-ancestor "$HARNESS_SHA" FETCH_HEAD') < harness_checkout
+    assert script.index('git -C harness merge-base --is-ancestor "$HARNESS_SHA" HEAD') < harness_checkout
+    assert script.index('test "$(git -C harness rev-parse HEAD)" = "$HARNESS_SHA"') > harness_checkout
     assert preparation["working-directory"] == "builder"
     assert 'test "$(git rev-parse HEAD)" = "$BUILDER_SHA"' in preparation["run"].splitlines()
 
@@ -1162,6 +1183,13 @@ def test_gnu_runtime_is_opt_in_and_independently_reads_back_same_attempt_artifac
     authority = steps["Admit the exact diagnostic and immutable replay authorities"]["run"]
     assert 'test "$GITHUB_SHA" = "$GITHUB_WORKFLOW_SHA"' in authority
     assert 'test "$ARTIFACT_NAME" = "$GNU_RUNTIME_PORT-diagnostic-package-$GITHUB_RUN_ATTEMPT"' in authority
+    checkout = steps["Checkout the trusted Harness history"]["with"]
+    assert checkout["ref"] == "refs/heads/main" and checkout["fetch-depth"] == 0
+    selection = steps["Verify the pinned checkouts, Harness ancestry, and producer materials"]["run"]
+    detach = selection.index('git -C harness checkout --detach --quiet "$HARNESS_SHA"')
+    assert selection.index('git -C harness merge-base --is-ancestor "$HARNESS_SHA" refs/remotes/origin/main') < detach
+    assert selection.index('git -C harness merge-base --is-ancestor "$HARNESS_SHA" FETCH_HEAD') < detach
+    assert selection.index('check_head harness "$HARNESS_SHA"') > detach
     artifact_name = "Verify the exact Actions archive and package against this run"
     assert list(steps).index(artifact_name) < list(steps).index("Prepare QEMU and filesystem tools from signed Ubuntu repositories")
     artifact = steps[artifact_name]["run"]

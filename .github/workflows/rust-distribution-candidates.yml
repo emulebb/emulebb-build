@@ -631,11 +631,11 @@ jobs:
           ref: ${{ env.SOURCE_SHA }}
           path: rust
           persist-credentials: false
-      - name: Checkout the exact reviewed Harness
+      - name: Checkout the trusted Harness history
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: emulebb/emulebb-build-tests
-          ref: ${{ steps.authority.outputs.harness_sha }}
+          ref: refs/heads/main
           path: harness
           fetch-depth: 0
           persist-credentials: false
@@ -655,12 +655,13 @@ jobs:
           }
           check_head builder "$BUILDER_SHA"
           check_head rust "$SOURCE_SHA"
-          check_head harness "$HARNESS_SHA"
           check_head tooling "$TOOLING_SHA"
           if ! git -C harness merge-base --is-ancestor "$HARNESS_SHA" refs/remotes/origin/main; then
             git -C harness fetch --no-tags origin "$GITHUB_REF"
             git -C harness merge-base --is-ancestor "$HARNESS_SHA" FETCH_HEAD
           fi
+          git -C harness checkout --detach --quiet "$HARNESS_SHA"
+          check_head harness "$HARNESS_SHA"
           jq -e --arg tooling "$TOOLING_SHA" --arg miniupnp "$MINIUPNP_SHA" --arg pcp "$PCP_SHA" --arg openapi "$OPENAPI_SHA" '
             .openapi_sha256 == $openapi and .inputs["emulebb-tooling"] == $tooling and
             .inputs["emulebb-miniupnp"] == $miniupnp and .inputs["emulebb-libpcpnatpmp"] == $pcp
