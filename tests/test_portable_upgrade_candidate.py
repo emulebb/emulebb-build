@@ -4,16 +4,28 @@ import json
 
 import pytest
 
-from emule_workspace.portable_upgrade_candidate import _BASELINE_SOURCE, _BASELINE_VERSION, _ROUTES, verify_portable_upgrades
+from emule_workspace.portable_upgrade_candidate import _ROUTES, verify_portable_upgrades
 from emule_workspace.release import _sha256
 from emule_workspace.release_candidate import CandidateContext, public_names
 
 
-def _write_migration_receipts(tmp_path, fault=None, *, version="0.1.0"):
+BASELINE = {
+    "version": "0.1.0",
+    "sourceSha": "9604c770b010a95cebc90a3b7a083ab62f69fb23",
+    "schema": 150,
+    "desktop": {
+        "windows-x64": "22389c04ef2c783fd601595a2a3df55540d2002172c409a0390a6bc527661fd2",
+        "linux-amd64-musl": "1cfd7e5571d0f36a54a401604e7d57ade06369ec683ffdea7faba367dafe0ecc",
+    },
+}
+
+
+def _write_migration_receipts(tmp_path, fault=None, *, version="0.1.2", target=151):
     context = CandidateContext(version, "stable", {"emulebbRust": "a" * 40, "emulebbBuildTests": "b" * 40},
                                {"repository": "emulebb/emulebb-rust", "runId": "123", "runAttempt": "1",
-                                "workflowSha": "a" * 40})
-    for system, (name, suffix, platform, _, baseline_digest) in _ROUTES.items():
+                                "workflowSha": "a" * 40}, stable_profile_baseline=BASELINE,
+                               profile_target_schema=target)
+    for system, (name, suffix, platform, _, _) in _ROUTES.items():
         asset = tmp_path / f"{context.stem}-{suffix}"
         asset.write_bytes(b"portable package")
         job = {"windows": "native-package-smoke", "linux": "linux-profile-upgrade"}[system]
@@ -28,10 +40,11 @@ def _write_migration_receipts(tmp_path, fault=None, *, version="0.1.0"):
             "asset": asset.name, "assetSha256": _sha256(asset), "sourceSha": context.source["emulebbRust"],
             "appVersion": context.version, "appChannel": context.channel, "appSourceRevision": context.source["emulebbRust"],
             "status": "passed", "upgrade": {
-                "baseline": {"version": _BASELINE_VERSION, "sourceRevision": _BASELINE_SOURCE,
-                             "assetSha256": baseline_digest, "schema": 147},
-                "targetSchema": 150, "sameProfile": True, "backupBeforeMigration": True, "bootstrapBytesPreserved": True,
-                "savedOverridesPreserved": True, "manualRestore": True, "gracefulShutdown": True,
+                "baseline": {"version": BASELINE["version"], "sourceRevision": BASELINE["sourceSha"],
+                             "assetSha256": BASELINE["desktop"][{"windows": "windows-x64", "linux": "linux-amd64-musl"}[system]],
+                             "schema": 150, "channel": "stable", "build": "release", "platform": "x64"},
+                "targetSchema": target, "sameProfile": True, "backupBeforeMigration": True, "bootstrapBytesPreserved": True,
+                "savedOverridesPreserved": True, "gracefulShutdown": True,
                 "targetDefaults": ["transfers.maxConcurrentDownloads", "transfers.maxSourcesPerFile"],
                 "automaticConcurrency": {"mode": "automatic", "configuredLimit": None, "target": 4},
                 "profileOwnership": [{"profileBusy": True, "exitCode": 1} for _ in range(4)],
@@ -52,8 +65,8 @@ def _write_migration_receipts(tmp_path, fault=None, *, version="0.1.0"):
                 report["harnessSha"] = "d" * 40
             if fault == "before":
                 result["upgrade"]["partialDownload"]["after"]["verifiedBytes"] = 201
-            if fault == "restore":
-                result["upgrade"]["manualRestore"] = False
+            if fault == "backup":
+                result["upgrade"]["backupBeforeMigration"] = False
             if fault == "producer-job":
                 report["job"] = "musl-package"
         report["results"] = [result]
@@ -62,7 +75,7 @@ def _write_migration_receipts(tmp_path, fault=None, *, version="0.1.0"):
     return context
 
 
-@pytest.mark.parametrize("fault", [None, "missing", "package", "harness", "before", "restore", "producer-job"])
+@pytest.mark.parametrize("fault", [None, "missing", "package", "harness", "before", "backup", "producer-job"])
 def test_stable_requires_both_exact_upgrade_receipts(tmp_path, fault):
     context = _write_migration_receipts(tmp_path, fault)
     if fault:
@@ -74,7 +87,7 @@ def test_stable_requires_both_exact_upgrade_receipts(tmp_path, fault):
 
 @pytest.fixture
 def stable_continuity(tmp_path):
-    context = _write_migration_receipts(tmp_path, version="0.1.1")
+    context = _write_migration_receipts(tmp_path, version="0.1.1", target=150)
     for system, (name, *_rest) in _ROUTES.items():
         path = tmp_path / name
         report = json.loads(path.read_bytes())
@@ -83,7 +96,6 @@ def stable_continuity(tmp_path):
         proof = result.pop("upgrade")
         result["continuity"] = proof
         proof.pop("backupBeforeMigration")
-        proof.pop("manualRestore")
         proof["migrationBackupAbsent"] = True
         proof["baseline"] = {
             "version": "0.1.0",
@@ -143,6 +155,6 @@ def test_stable_011_rejects_mismatched_continuity_receipts(tmp_path, stable_cont
 
 
 def test_stable_011_rejects_legacy_migration_report(tmp_path):
-    context = _write_migration_receipts(tmp_path, version="0.1.1")
+    context = _write_migration_receipts(tmp_path, version="0.1.1", target=150)
     with pytest.raises(RuntimeError, match="windows-x64-partial-upgrade"):
         verify_portable_upgrades(tmp_path, context)

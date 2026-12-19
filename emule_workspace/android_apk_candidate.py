@@ -140,6 +140,18 @@ def validate_guest_execution(receipt: dict, *, identity: dict, apk_sha256: str, 
                              signer_sha256: str, version_code: int, universal_api28: bool = False) -> None:
     """Verify the guest and lifecycle against independently admitted inputs."""
     scope = "apk-basic" if universal_api28 and api in OLDER_APIS else "apk-lifecycle"
+    validate_guest_identity(receipt, identity=identity, apk_sha256=apk_sha256, manifest_sha256=manifest_sha256,
+        api=api, source=source, signer_sha256=signer_sha256, version_code=version_code, scope=scope)
+    validate_recovery(receipt, api=api, universal_api28=universal_api28)
+    validate_runtime(_object(receipt.get("apk"), "APK guest execution"), api=api, identity=identity,
+        apk_sha256=apk_sha256, expected_cert_sha256=signer_sha256, version_code=version_code, contract=contract,
+        universal_api28=universal_api28)
+
+
+def validate_guest_identity(receipt: dict, *, identity: dict, apk_sha256: str, manifest_sha256: str,
+                            api: int, source: ApkSourceContext, signer_sha256: str,
+                            version_code: int, scope: str) -> None:
+    """Verify a guest receipt's exact APK, executor, inputs, and API identity."""
     _fields(receipt, {"schema": "emulebb.android.guest-validation/1", "status": "passed",
         "scope": scope, "applicationQualification": scope, "selectedGuest": "apk" + str(api),
         "apkSha256": apk_sha256, "apkManifestSha256": manifest_sha256,
@@ -152,10 +164,6 @@ def validate_guest_execution(receipt: dict, *, identity: dict, apk_sha256: str, 
         raise RuntimeError("APK guest receipt requires its actual prepared image identity")
     _same(receipt.get("guest"), {"sdk": api, "codename": "REL", "machine": "x86_64",
           "pageSize": 16384 if api == 37 else 4096, "emulator": True}, "APK actual guest facts")
-    validate_recovery(receipt, api=api, universal_api28=universal_api28)
-    validate_runtime(_object(receipt.get("apk"), "APK guest execution"), api=api, identity=identity,
-        apk_sha256=apk_sha256, expected_cert_sha256=signer_sha256, version_code=version_code, contract=contract,
-        universal_api28=universal_api28)
 
 
 def _sbom(sbom: dict, metadata: dict, context: CandidateContext, apk_hash: str) -> None:

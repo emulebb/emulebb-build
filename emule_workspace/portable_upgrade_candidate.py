@@ -8,13 +8,6 @@ from .release_candidate import CandidateContext, HASH, _fields, _hosted, _object
 
 _BASELINE_SOURCE = "808e0c0191e73ca32bcb9abedbdd37c747152968"
 _BASELINE_VERSION = "0.1.0-beta.2.nightly.20261210.g808e0c01"
-_CONTINUITY_BASELINE_SOURCE = "9604c770b010a95cebc90a3b7a083ab62f69fb23"
-_CONTINUITY_BASELINE_VERSION = "0.1.0"
-_CONTINUITY_SCHEMA = 150
-_CONTINUITY_BASELINE_DIGESTS = {
-    "windows": "22389c04ef2c783fd601595a2a3df55540d2002172c409a0390a6bc527661fd2",
-    "linux": "1cfd7e5571d0f36a54a401604e7d57ade06369ec683ffdea7faba367dafe0ecc",
-}
 _ROUTES = {
     "windows": ("windows-x64-partial-upgrade.json", "windows-x64.zip", "windows-x64", "native-package-smoke",
                 "6f18e29887bf850e260698fdddba3da4c7c01977f119ed95e37490b0ae234b8c"),
@@ -39,18 +32,22 @@ def verify_profile_upgrade(upgrade: dict, label: str, *,
     return target_schema
 
 
-def _verify_stable_continuity(continuity: dict, label: str, *, baseline_digest: str) -> int:
-    """Require the exact numbered baseline and unchanged schema, with no migration claims."""
-    _fields(_object(continuity.get("baseline"), label), {
-        "version": _CONTINUITY_BASELINE_VERSION, "sourceRevision": _CONTINUITY_BASELINE_SOURCE,
-        "assetSha256": baseline_digest, "schema": _CONTINUITY_SCHEMA,
+def _verify_stable_profile(proof: dict, label: str, *, baseline: dict, digest: str,
+                           target_schema: int, continuity: bool) -> None:
+    """Bind the witness to the preceding numbered package and target schema."""
+    _fields(_object(proof.get("baseline"), label), {
+        "version": baseline["version"], "sourceRevision": baseline["sourceSha"],
+        "assetSha256": digest, "schema": baseline["schema"],
         "build": "release", "platform": "x64", "channel": "stable",
     }, label)
-    _fields(continuity, {"migrationBackupAbsent": True, "targetSchema": _CONTINUITY_SCHEMA}, label)
-    if "backupBeforeMigration" in continuity or "manualRestore" in continuity:
-        raise RuntimeError(f"{label} mixes continuity and migration evidence")
-    _verify_profile_preservation(continuity, label)
-    return _CONTINUITY_SCHEMA
+    _fields(proof, {"targetSchema": target_schema}, label)
+    if continuity:
+        _fields(proof, {"migrationBackupAbsent": True}, label)
+        if "backupBeforeMigration" in proof or "manualRestore" in proof:
+            raise RuntimeError(f"{label} mixes continuity and migration evidence")
+    else:
+        _fields(proof, {"backupBeforeMigration": True}, label)
+    _verify_profile_preservation(proof, label)
 
 
 def _verify_profile_preservation(proof: dict, label: str) -> None:
@@ -86,7 +83,14 @@ def _verify_profile_preservation(proof: dict, label: str) -> None:
 
 def verify_portable_upgrades(root: Path, context: CandidateContext) -> dict:
     """Verify each retained witness against its workflow, old package and selected release asset."""
-    continuity = context.channel == "stable" and context.version == "0.1.1"
+    baseline = context.stable_profile_baseline
+    if not isinstance(baseline, dict) or type(context.profile_target_schema) is not int:
+        raise RuntimeError("Stable portable upgrades require the pinned profile baseline and target schema")
+    target_schema = context.profile_target_schema
+    source_schema = _positive(baseline.get("schema"), "Stable baseline schema")
+    if target_schema < source_schema:
+        raise RuntimeError("Stable portable upgrades cannot downgrade profile schemas")
+    continuity = target_schema == source_schema
     proof_type = "continuity" if continuity else "upgrade"
     verified = {}
     for system, (report_name, suffix, platform, job, old_digest) in _ROUTES.items():
@@ -108,16 +112,12 @@ def verify_portable_upgrades(root: Path, context: CandidateContext) -> dict:
                          "appVersion": context.version, "appChannel": context.channel,
                          "appSourceRevision": context.source["emulebbRust"], "status": "passed"}, report_name)
         proof = _object(result.get(proof_type), report_name)
-        if continuity:
-            if "upgrade" in result:
-                raise RuntimeError(f"{report_name} mixes continuity and migration evidence")
-            old_digest = _CONTINUITY_BASELINE_DIGESTS[system]
-            target_schema = _verify_stable_continuity(proof, report_name, baseline_digest=old_digest)
-        else:
-            target_schema = verify_profile_upgrade(
-                proof, report_name, baseline_source=_BASELINE_SOURCE, baseline_version=_BASELINE_VERSION,
-                baseline_digest=old_digest,
-            )
+        if ("upgrade" if continuity else "continuity") in result:
+            raise RuntimeError(f"{report_name} mixes continuity and migration evidence")
+        key = {"windows": "windows-x64", "linux": "linux-amd64-musl"}[system]
+        old_digest = baseline["desktop"][key]
+        _verify_stable_profile(proof, report_name, baseline=baseline, digest=old_digest,
+                               target_schema=target_schema, continuity=continuity)
         verified[platform] = {"asset": asset, "assetSha256": result["assetSha256"],
                               "receipt": report_name, "receiptSha256": _sha256(receipt),
                               "baselineSha256": old_digest, "targetSchema": target_schema}
