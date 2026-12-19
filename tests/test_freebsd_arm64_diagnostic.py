@@ -305,14 +305,16 @@ def test_manual_freebsd_dispatch_is_exclusive_and_admits_the_returned_package():
     assert "startsWith(inputs.freebsd_diagnostic_architecture, 'netbsd-')" in wrapper["jobs"]["netbsd-toolchain"]["if"]
     assert "inputs.freebsd_diagnostic_architecture == 'dragonfly-x64'" in wrapper["jobs"]["dragonfly-toolchain"]["if"]
     assert "startsWith(inputs.freebsd_diagnostic_architecture, 'bsd-')" in wrapper["jobs"]["bsd-native-upgrade"]["if"]
-    for name in ("openbsd-install", "netbsd-toolchain", "dragonfly-toolchain", "bsd-native-upgrade",
+    for name in ("openbsd-install", "openbsd-arm64-kvm-probe", "netbsd-toolchain", "dragonfly-toolchain", "bsd-native-upgrade",
                  "freebsd-upgrade-baseline", "freebsd-arm64-diagnostic"):
         assert "github.ref_type == 'branch' && github.ref != 'refs/heads/main'" in wrapper["jobs"][name]["if"]
         assert "github.ref_name != github.event.repository.default_branch" in wrapper["jobs"][name]["if"]
+    assert "gnu-package-admission" in wrapper["jobs"]["gnu-runtime"]["needs"]
+    assert "gnu-package-admission" in wrapper["jobs"]["verify-gnu-runtime"]["needs"]
     for name, other in wrapper["jobs"].items():
-        # The GNU package admission script rejects mixed inputs before its dependent producer.
+        # GNU package admission rejects mixed inputs before its build and replay jobs.
         if name in {"freebsd-arm64-diagnostic", "freebsd-upgrade-baseline", "openbsd-install", "bsd-source-admission",
-                    "gnu-package-admission", "gnu-package"}:
+                    "gnu-package-admission", "gnu-package", "gnu-runtime", "verify-gnu-runtime"}:
             continue
         if name not in {"netbsd-toolchain", "dragonfly-toolchain", "bsd-native-upgrade"}:
             assert "inputs.freebsd_arm64_source_sha == ''" in other["if"]

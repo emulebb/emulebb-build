@@ -4,7 +4,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import tarfile
 import zipfile
 
@@ -300,16 +300,27 @@ def _assert_hosted_python_pins(builder):
         for path in (root / ".github/workflows").glob("*.yml"):
             document = yaml.safe_load(path.read_text(encoding="utf-8"))
             for job in document.get("jobs", {}).values():
-                for step in job.get("steps", []):
+                steps = job.get("steps", [])
+                for index, step in enumerate(steps):
                     if not step.get("uses", "").startswith("actions/setup-python@"):
                         continue
                     inputs = step.get("with", {})
                     selectors = {"python-version", "python-version-file"}.intersection(inputs)
                     assert len(selectors) == 1, f"ambiguous or missing Python selector: {path}"
                     if "python-version-file" in selectors:
-                        assert inputs["python-version-file"] == ".python-version", str(path)
-                        selected = (root / ".python-version").read_text().strip()
-                        assert selected == version, str(path)
+                        selected = inputs["python-version-file"]
+                        if selected == ".python-version":
+                            assert (root / selected).read_text().strip() == version, str(path)
+                            continue
+                        pin = PurePosixPath(selected)
+                        assert pin.name == ".python-version" and not pin.is_absolute() and ".." not in pin.parts, str(path)
+                        checkout = next((item for item in reversed(steps[:index])
+                                         if item.get("uses", "").startswith("actions/checkout@")
+                                         and item.get("with", {}).get("path") == pin.parent.as_posix()), {})
+                        # The hosted job reads the version from its selected Builder revision.
+                        provider = checkout.get("with", {})
+                        assert provider.get("repository") == "emulebb/emulebb-build" and provider.get("ref"), str(path)
+                        assert not checkout.get("if") or checkout["if"] == step.get("if"), str(path)
                         continue
                     else:
                         selected = inputs["python-version"]
@@ -326,14 +337,14 @@ def test_hosted_python_pins_match_the_workspace_runtime():
     _assert_hosted_python_pins(Path(__file__).resolve().parents[1])
 
 
-def _python_pin_workflow(builder, inputs, default="3.15.3"):
+def _python_pin_workflow(builder, inputs, default="3.15.3", setup_before=()):
     import yaml
 
     path = builder / ".github/workflows/pin.yml"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(yaml.safe_dump({
         True: {"workflow_call": {"inputs": {"python_version": {"default": default}}}},
-        "jobs": {"check": {"steps": [{"uses": "actions/setup-python@synthetic", "with": inputs}]}},
+        "jobs": {"check": {"steps": [*setup_before, {"uses": "actions/setup-python@synthetic", "with": inputs}]}},
     }), encoding="utf-8")
 
 
@@ -346,6 +357,20 @@ def test_hosted_pin_scanner_accepts_only_bound_supported_forms(installation, inp
     _, builder, _ = installation
     _python_pin_workflow(builder, inputs)
     _assert_hosted_python_pins(builder)
+
+
+@pytest.mark.parametrize("checkout_path", [".ci/builder", ".ci/other"])
+def test_hosted_pin_scanner_resolves_provider_file_to_its_checkout(installation, checkout_path):
+    _, builder, _ = installation
+    provider = {"uses": "actions/checkout@synthetic", "with": {
+        "repository": "emulebb/emulebb-build", "ref": "a" * 40, "path": checkout_path,
+    }}
+    _python_pin_workflow(builder, {"python-version-file": ".ci/builder/.python-version"}, setup_before=[provider])
+    if checkout_path == ".ci/builder":
+        _assert_hosted_python_pins(builder)
+    else:
+        with pytest.raises(AssertionError):
+            _assert_hosted_python_pins(builder)
 
 
 @pytest.mark.parametrize("inputs", [

@@ -180,6 +180,7 @@ jobs:
       github.repository == 'emulebb/emulebb-build' && github.ref_type == 'branch' &&
       github.ref != 'refs/heads/main' && github.ref_name != github.event.repository.default_branch &&
       inputs.openbsd_harness_sha == 'arm64-kvm-probe' && inputs.gnu_port_preflight == 'none' &&
+      !inputs.freebsd_arm64_prepare_only && inputs.freebsd_diagnostic_architecture == 'arm64' &&
       inputs.freebsd_arm64_source_sha == '' && inputs.freebsd_arm64_harness_sha == ''
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 10
