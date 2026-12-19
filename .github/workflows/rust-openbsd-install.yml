@@ -285,6 +285,29 @@ jobs:
             [[ "$OPENBSD_ARCH" == arm64 && -n "$SOURCE_SHA" && "$RELEASE_CHANNEL" == nightly ]]
             build_mode=(--compile-probe "$ADMITTED_GUEST_CPUS")
             deadline=3600
+            host_report="$root/compile-host-cpu.log"
+            cgroup="/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)"
+            host_snapshot() {
+              printf '\n%s %s\n' "$(date -u +%FT%TZ)" "$1"
+              for metric in cpu.max cpu.stat memory.events; do
+                if [[ -r "$cgroup/$metric" ]]; then
+                  printf '%s\n' "$metric"
+                  cat "$cgroup/$metric"
+                fi
+              done
+              awk '$1 == "cpu"' /proc/stat
+            }
+            host_snapshot start > "$host_report"
+            vmstat -w -t 15 > "$root/compile-host-vmstat.log" &
+            vmstat_pid=$!
+            finish_host_probe() {
+              status=$?
+              host_snapshot end >> "$host_report" || true
+              kill "$vmstat_pid" 2>/dev/null || true
+              wait "$vmstat_pid" 2>/dev/null || true
+              return "$status"
+            }
+            trap finish_host_probe EXIT
           elif [[ "$OPENBSD_ARCH" == arm64 && -n "$SOURCE_SHA" ]]; then
             build_mode=(--package-cpus "$ADMITTED_GUEST_CPUS")
           fi
@@ -338,6 +361,14 @@ jobs:
           name: openbsd-${{ inputs.architecture }}-guest-failure${{ inputs.schema147_baseline && '-baseline' || '' }}-${{ github.run_attempt }}
           path: ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/*/failure.json
           if-no-files-found: ignore
+          retention-days: 7
+      - name: Retain OpenBSD compiler probe host measurements
+        if: ${{ !cancelled() && inputs.compile_probe }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: openbsd-arm64-compile-host-${{ github.run_attempt }}
+          path: ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/compile-host-*.log
+          if-no-files-found: warn
           retention-days: 7
       - name: Retain the independently selected baseline source
         if: inputs.schema147_baseline

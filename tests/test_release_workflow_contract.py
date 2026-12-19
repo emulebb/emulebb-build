@@ -85,6 +85,9 @@ def test_native_bsd_baseline_artifacts_preserve_both_numeric_ids(platform, workf
         if not step.get("uses", "").startswith("actions/upload-artifact@"):
             continue
         name = step["with"]["name"].replace("${{ inputs.architecture }}", "x64")
+        if name == "openbsd-arm64-compile-host-" + attempt:
+            assert step["if"] == "${{ !cancelled() && inputs.compile_probe }}"
+            continue
         if name.startswith("netbsd-arm64-build-scratch"):
             assert role not in name
             continue
