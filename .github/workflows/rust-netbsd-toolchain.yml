@@ -71,6 +71,7 @@ jobs:
         env:
           REQUESTED_BUILDER: ${{ inputs.builder_sha }}
           RESOLVED_BUILDER: ${{ fromJSON(toJSON(job)).workflow_sha }}
+          STABLE_REHEARSAL: ${{ github.event.inputs.stable_rehearsal }}
           BASELINE_BUILD: ${{ inputs.schema147_baseline }}
           BASELINE_ID: ${{ inputs.baseline_artifact_id }}
           BASELINE_SOURCE: ${{ inputs.baseline_source_sha }}
@@ -91,7 +92,7 @@ jobs:
             test "$RELEASE_CHANNEL" = nightly
           else
             test "$GITHUB_WORKFLOW_REF" = "emulebb/emulebb-rust/.github/workflows/release.yml@$GITHUB_REF"
-            test "$GITHUB_REF" = refs/heads/main
+            [[ "$GITHUB_REF" == refs/heads/main || "$STABLE_REHEARSAL" == true ]]
             if [[ "$BASELINE_BUILD" == false ]]; then
               test "$SOURCE_SHA" = "$GITHUB_SHA"
               test "$RELEASE_CHANNEL" = stable
@@ -148,12 +149,14 @@ jobs:
           fetch-depth: 0
           path: harness
           persist-credentials: false
-      - name: Require the Harness revision from the selected topic branch
+      - name: Verify the exact Harness revision and ancestry
         working-directory: harness
+        env:
+          HARNESS_HISTORY_REF: ${{ inputs.builder_sha != '' && 'refs/heads/main' || github.ref }}
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$HARNESS_SHA"
-          git fetch --no-tags origin "$GITHUB_REF"
+          git fetch --no-tags origin "$HARNESS_HISTORY_REF"
           git merge-base --is-ancestor "$HARNESS_SHA" FETCH_HEAD
           test -z "$(git status --porcelain)"
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0

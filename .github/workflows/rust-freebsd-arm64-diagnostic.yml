@@ -59,8 +59,8 @@ jobs:
           github.ref != 'refs/heads/main' && github.ref_name != github.event.repository.default_branch &&
           inputs.release_channel == 'nightly') ||
         (github.repository == 'emulebb/emulebb-rust' && inputs.builder_sha != '' &&
-          github.ref == 'refs/heads/main' &&
-          github.workflow_ref == 'emulebb/emulebb-rust/.github/workflows/release.yml@refs/heads/main'))
+          github.workflow_ref == format('emulebb/emulebb-rust/.github/workflows/release.yml@{0}', github.ref) &&
+          (github.ref == 'refs/heads/main' || github.event.inputs.stable_rehearsal == 'true')))
     runs-on: ${{ inputs.architecture == 'x64' && 'ubuntu-24.04' || 'ubuntu-24.04-arm' }}
     # Cold compilation, verified media transfers and native replay share the hosted job allowance.
     timeout-minutes: 360
@@ -88,6 +88,7 @@ jobs:
           BASELINE_ARTIFACT_ID: ${{ inputs.baseline_artifact_id }}
           REQUESTED_BUILDER: ${{ inputs.builder_sha }}
           RESOLVED_BUILDER: ${{ fromJSON(toJSON(job)).workflow_sha }}
+          STABLE_REHEARSAL: ${{ github.event.inputs.stable_rehearsal }}
         run: |
           set -euo pipefail
           test "$EXCLUSIVE" = true
@@ -101,7 +102,7 @@ jobs:
             test "$RELEASE_CHANNEL" = nightly
           else
             test "$GITHUB_WORKFLOW_REF" = "emulebb/emulebb-rust/.github/workflows/release.yml@$GITHUB_REF"
-            test "$GITHUB_REF" = refs/heads/main
+            [[ "$GITHUB_REF" == refs/heads/main || "$STABLE_REHEARSAL" == true ]]
             test "$PREPARE_ONLY" = false
             if [[ "$FREEBSD_UPGRADE" == true ]]; then
               [[ "$BASELINE_ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]
@@ -149,13 +150,18 @@ jobs:
           path: harness
           fetch-depth: 0
           persist-credentials: false
-      - name: Verify that Rust and Harness inputs belong to the selected topic branch
+      - name: Verify Rust source and Harness ancestry
+        env:
+          HARNESS_HISTORY_REF: ${{ inputs.builder_sha != '' && 'refs/heads/main' || github.ref }}
         run: |
           set -euo pipefail
           for checkout in rust harness; do
-            case "$checkout" in rust) selected="$SOURCE_SHA" ;; harness) selected="$HARNESS_SHA" ;; esac
+            case "$checkout" in
+              rust) selected="$SOURCE_SHA"; selected_ref="$GITHUB_REF" ;;
+              harness) selected="$HARNESS_SHA"; selected_ref="$HARNESS_HISTORY_REF" ;;
+            esac
             test "$(git -C "$checkout" rev-parse HEAD)" = "$selected"
-            git -C "$checkout" fetch --no-tags origin "$GITHUB_REF"
+            git -C "$checkout" fetch --no-tags origin "$selected_ref"
             git -C "$checkout" merge-base --is-ancestor "$selected" FETCH_HEAD
           done
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0

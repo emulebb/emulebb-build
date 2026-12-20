@@ -866,7 +866,8 @@ def _apk_evidence_output(path, destination, name):
 @click.option("--peer-artifacts", type=click.Path(path_type=Path, exists=True, file_okay=False))
 @click.option("--peer-build-ref")
 @click.option("--soak-seconds", default=0, show_default=True, type=click.IntRange(0, 7 * 86400))
-@click.option("--profile-upgrade", is_flag=True, help="Exercise a signed upgrade from the published schema-147 APK.")
+@click.option("--profile-upgrade", is_flag=True, help="Exercise an in-place update from the published signed APK.")
+@click.option("--stable-profile-baseline", type=click.Path(path_type=Path, exists=True, dir_okay=False))
 @_apk_evidence_options
 def qualify_rust_android_apk_ci(**values) -> None:
     """Qualify one exact signed APK on one pinned API through the existing guest owner."""
@@ -875,7 +876,8 @@ def qualify_rust_android_apk_ci(**values) -> None:
     def probe(**kwargs):
         report = qualify(kwargs["layout"], **_apk_evidence_arguments(values), image=values["image"],
             peer_artifacts=values["peer_artifacts"], peer_build_ref=values["peer_build_ref"],
-            soak_seconds=values["soak_seconds"], profile_upgrade=values["profile_upgrade"])
+            soak_seconds=values["soak_seconds"], profile_upgrade=values["profile_upgrade"],
+            stable_baseline=values["stable_profile_baseline"])
         _apk_evidence_output(report, values["github_output"], "qualification_path")
     _locked("qualify-rust-android-apk-ci", probe)(workspace_options=options, layout=layout)
 
@@ -929,6 +931,8 @@ def diagnose_rust_android_apk_ci(**values) -> None:
 @main.command("assemble-rust-android-apk-evidence-ci")
 @click.option("--evidence-dir", required=True, type=click.Path(path_type=Path, exists=True, file_okay=False))
 @click.option("--release-dir", required=True, type=click.Path(path_type=Path, file_okay=False))
+@click.option("--profile-upgrade-evidence", type=click.Path(path_type=Path, exists=True, file_okay=True, dir_okay=False))
+@click.option("--stable-profile-baseline", type=click.Path(path_type=Path, exists=True, file_okay=True, dir_okay=False))
 @_apk_evidence_options
 def assemble_rust_android_apk_evidence_ci(**values) -> None:
     """Bind the selected API receipts into the single canonical public APK proof."""
@@ -936,7 +940,8 @@ def assemble_rust_android_apk_evidence_ci(**values) -> None:
     options, layout = _apk_evidence_layout()
     def combine(**kwargs):
         report = assemble(kwargs["layout"], **_apk_evidence_arguments(values),
-            evidence_dir=values["evidence_dir"], release_dir=values["release_dir"])
+            evidence_dir=values["evidence_dir"], release_dir=values["release_dir"],
+            profile_upgrade_evidence=values["profile_upgrade_evidence"], stable_baseline=values["stable_profile_baseline"])
         _apk_evidence_output(report, values["github_output"], "qualification_path")
     _locked("assemble-rust-android-apk-evidence-ci", combine)(workspace_options=options, layout=layout)
 

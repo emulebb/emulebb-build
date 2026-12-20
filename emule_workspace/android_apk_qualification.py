@@ -16,7 +16,7 @@ import zipfile
 
 from . import android_package, release
 from .android_apk import APK_PACKAGE_SCHEMA, MIN_SDK, UNIVERSAL_API28_ABIS, public_names
-from .android_apk_candidate import OLDER_APIS, apk_contract, qualification_apis, validate_guest
+from .android_apk_candidate import OLDER_APIS, apk_contract, qualification_apis, validate_guest, validate_guest_identity
 from .android_inputs import APK_IMAGES, tool_inputs
 from .android_validation import MIN_API, TARGETS
 from .image_security import _material_commits
@@ -36,16 +36,38 @@ PROFILE_BASELINE = {
     "manifestSha256": "15cc11c1bb21f29f62758f479f9515830ae813d8639121be70770f32af355496",
     "apkSha256": "5f707fd9aae6091f034da60e4308090005c6ac98f55d1528fa5f4d617d0e839d",
     "versionCode": 219106218,
+    "channel": "nightly",
+    "schema": 147,
 }
 
 
-def profile_upgrade_baseline(output: Path, signer: str, *, payload: Path | None = None) -> dict:
-    """Admit the published schema-147 APK and receipt against independently pinned hashes."""
-    names = public_names(PROFILE_BASELINE["version"])
+def stable_profile_baseline(path: Path, candidate_version: str, signer: str) -> dict:
+    """Read the Stable Android inputs from the coordinated Rust release baseline."""
+    value = _read(path)
+    version = value.get("version")
+    source = value.get("sourceSha")
+    schema = value.get("schema")
+    android = value.get("android")
+    if (not isinstance(version, str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version)
+            or tuple(map(int, version.split("."))) >= tuple(map(int, candidate_version.split(".")))
+            or not isinstance(source, str) or not re.fullmatch(r"[0-9a-f]{40}", source)
+            or type(schema) is not int or schema <= 0 or not isinstance(android, dict)
+            or android.get("signerSha256") != signer
+            or any(not isinstance(android.get(key), str) or not re.fullmatch(r"[0-9a-f]{64}", android[key])
+                   for key in ("manifestSha256", "apkSha256"))
+            or type(android.get("versionCode")) is not int or android["versionCode"] <= 0):
+        raise RuntimeError("Invalid preceding Stable Android profile baseline")
+    return {"version": version, "sourceSha": source, "channel": "stable", "schema": schema,
+            **{key: android[key] for key in ("manifestSha256", "apkSha256", "versionCode")}}
+
+
+def profile_upgrade_baseline(output: Path, signer: str, selected: dict, *, payload: Path | None = None) -> dict:
+    """Admit the selected published APK and receipt against independently pinned hashes."""
+    names = public_names(selected["version"])
     if payload is None:
         payload = output / "packages/android-apk-upgrade" / uuid4().hex
         payload.mkdir(parents=True)
-        subprocess.run(["gh", "release", "download", "rust-v" + PROFILE_BASELINE["version"],
+        subprocess.run(["gh", "release", "download", "rust-v" + selected["version"],
             "--repo", "emulebb/emulebb-rust", "--dir", str(payload),
             "--pattern", names["apk"], "--pattern", names["manifest"]], check=True, timeout=300)
     if (payload.is_symlink() or not payload.resolve().is_relative_to(output.resolve())
@@ -54,33 +76,34 @@ def profile_upgrade_baseline(output: Path, signer: str, *, payload: Path | None 
     manifest, apk = payload / names["manifest"], payload / names["apk"]
     for path, key, bound in ((manifest, "manifestSha256", 1024**2), (apk, "apkSha256", 512 * 1024**2)):
         if (not path.is_file() or path.is_symlink() or not 0 < path.stat().st_size <= bound
-                or release._sha256(path) != PROFILE_BASELINE[key]):
+                or release._sha256(path) != selected[key]):
             raise RuntimeError("Android profile baseline differs from the pinned published bytes")
     value = _read(manifest)
     _fields(value, {"schema": APK_PACKAGE_SCHEMA, "status": "passed", "debug": False, "sourceDirty": False,
-        "minSdk": MIN_API, "signerSha256": signer, "versionCode": PROFILE_BASELINE["versionCode"],
-        "buildIdentity": {"version": PROFILE_BASELINE["version"], "channel": "nightly",
-                          "sourceRevision": PROFILE_BASELINE["sourceSha"]},
-        "apk": {"path": names["apk"], "sha256": PROFILE_BASELINE["apkSha256"], "sizeBytes": apk.stat().st_size}},
+        "minSdk": MIN_API, "signerSha256": signer, "versionCode": selected["versionCode"],
+        "buildIdentity": {"version": selected["version"], "channel": selected["channel"],
+                          "sourceRevision": selected["sourceSha"]},
+        "apk": {"path": names["apk"], "sha256": selected["apkSha256"], "sizeBytes": apk.stat().st_size}},
         "Android profile baseline receipt")
-    return {**PROFILE_BASELINE, "manifestName": names["manifest"], "payload": payload}
+    return {**selected, "manifestName": names["manifest"], "payload": payload}
 
 
-def validate_profile_upgrade(proof: dict, candidate: dict) -> None:
-    """Verify the exact signed pair and the allowlisted migration and delivery evidence."""
+def validate_profile_upgrade(proof: dict, candidate: dict, baseline: dict, target_schema: int) -> None:
+    """Verify the exact signed pair and require continuity or migration evidence as appropriate."""
+    backup_field = "migrationBackupAbsent" if target_schema == baseline["schema"] else "backupVerified"
     expected = {
-        "schema": "emulebb.android.apk-profile-upgrade/1", "status": "passed", "baselineSchema": 147,
-        "baselineApkSha256": PROFILE_BASELINE["apkSha256"], "candidateApkSha256": candidate["apk"]["sha256"],
-        "baselineVersionCode": PROFILE_BASELINE["versionCode"], "candidateVersionCode": candidate["versionCode"],
+        "schema": "emulebb.android.apk-profile-upgrade/2", "status": "passed",
+        "baselineSchema": baseline["schema"], "targetSchema": target_schema,
+        "baselineApkSha256": baseline["apkSha256"], "candidateApkSha256": candidate["apk"]["sha256"],
+        "baselineVersionCode": baseline["versionCode"], "candidateVersionCode": candidate["versionCode"],
         "signerSha256": candidate["signerSha256"], "targetDefaults": ["maxConcurrentDownloads", "maxSourcesPerFile"],
-        **dict.fromkeys(("backupVerified", "manualRestore", "sameProfile", "bootstrapPreserved",
+        **dict.fromkeys((backup_field, "sameProfile", "bootstrapPreserved",
                          "exclusiveProfileOwner", "verifiedPartialBytesPreserved", "gracefulShutdown"), True),
     }
     if (not isinstance(proof, dict)
-            or set(proof) != (expected.keys() | {"targetSchema", "completedHistory", "verifiedPartial", "delivered"})
-            or any(type(proof[key]) is not type(value) or proof[key] != value for key, value in expected.items())
-            or type(proof["targetSchema"]) is not int or proof["targetSchema"] <= 147):
-        raise RuntimeError("Android guest did not establish the exact signed upgrade and restore")
+            or set(proof) != (expected.keys() | {"completedHistory", "verifiedPartial", "delivered"})
+            or any(type(proof[key]) is not type(value) or proof[key] != value for key, value in expected.items())):
+        raise RuntimeError("Android guest did not establish the exact signed profile transition")
     for key, size in (("completedHistory", 128 * 1024), ("delivered", 12 * 1024**2)):
         item = proof[key]
         if (not isinstance(item, dict) or set(item) != {"id", "sha256", "sizeBytes", "state"}
@@ -95,6 +118,14 @@ def validate_profile_upgrade(proof: dict, candidate: dict) -> None:
             for part, size in enumerate((9_728_000, 12 * 1024**2 - 9_728_000)))
             or proof["delivered"]["id"] == proof["completedHistory"]["id"]):
         raise RuntimeError("Android guest did not prove the separate stopped transfer with a verified eD2k part")
+
+
+def _target_profile_schema(rust: Path) -> int:
+    path = rust / "crates/emulebb-metadata/src/schema.rs"
+    declaration = re.search(r"^pub const SCHEMA_VERSION: i64 = ([0-9]+);$", path.read_text(encoding="utf-8"), re.M)
+    if declaration is None:
+        raise RuntimeError("Missing exact Rust profile schema declaration")
+    return int(declaration[1])
 
 
 def qualification_context(layout, *, version: str, source_sha: str, signer_sha256: str,
@@ -487,7 +518,7 @@ def qualify(layout, *, image: str, payload: Path, manifest_name: str, manifest_s
             source_sha: str, signer_sha256: str, version_code: int, version: str,
             peer_artifacts: Path | None, peer_build_ref: str | None, build_ref: str, harness_ref: str,
             soak_seconds: int = 0, universal_api28: bool = False, channel: str = "nightly",
-            profile_upgrade: bool = False) -> Path:
+            profile_upgrade: bool = False, stable_baseline: Path | None = None) -> Path:
     from .android_apk_fresh_guest import enabled
     from .android_toolchain import probe_emulator_guest
     if image not in {"apk" + str(api) for api in qualification_apis(universal_api28)}:
@@ -504,11 +535,19 @@ def qualify(layout, *, image: str, payload: Path, manifest_name: str, manifest_s
         channel=channel)
     metadata = admitted_apk(payload, manifest_name=manifest_name, manifest_sha256=manifest_sha256, context=context)
     baseline_inputs = {}
+    if (stable_baseline is not None) != (profile_upgrade and channel == "stable"):
+        raise ValueError("Stable Android profile qualification requires the explicit preceding Stable baseline")
     if profile_upgrade:
-        if (image != "apk34" or not universal_api28 or soak_seconds or version_code <= PROFILE_BASELINE["versionCode"]
-                or source_sha == PROFILE_BASELINE["sourceSha"]):
+        selected = (stable_profile_baseline(stable_baseline, version, signer_sha256)
+                    if stable_baseline is not None else PROFILE_BASELINE)
+        target_schema = _target_profile_schema(layout.emulebb_rust_repo_root)
+        if (image != "apk34" or not universal_api28 or soak_seconds or version_code <= selected["versionCode"]
+                or source_sha == selected["sourceSha"] or target_schema < selected["schema"]):
             raise RuntimeError("Android profile upgrade requires the API 34 guest and a newer signed universal APK")
-        baseline_inputs["upgradeBaseline"] = profile_upgrade_baseline(layout.output_root.resolve(), signer_sha256)
+        baseline_inputs = {
+            "upgradeBaseline": profile_upgrade_baseline(layout.output_root.resolve(), signer_sha256, selected),
+            "upgradeTargetSchema": target_schema,
+        }
     peer_inputs = {}
     if not older_guest:
         if channel == "stable" and peer_build_ref != context.apk_sources.build_sha:
@@ -525,11 +564,29 @@ def qualify(layout, *, image: str, payload: Path, manifest_name: str, manifest_s
 
 def assemble(layout, *, payload: Path, manifest_name: str, manifest_sha256: str, evidence_dir: Path,
              release_dir: Path, source_sha: str, signer_sha256: str, version_code: int, version: str,
-             build_ref: str, harness_ref: str, universal_api28: bool = False, channel: str = "nightly") -> Path:
+             build_ref: str, harness_ref: str, universal_api28: bool = False, channel: str = "nightly",
+             profile_upgrade_evidence: Path | None = None, stable_baseline: Path | None = None) -> Path:
     context = qualification_context(layout, version=version, source_sha=source_sha, signer_sha256=signer_sha256,
         version_code=version_code, build_ref=build_ref, harness_ref=harness_ref, universal_api28=universal_api28,
         channel=channel)
     metadata = admitted_apk(payload, manifest_name=manifest_name, manifest_sha256=manifest_sha256, context=context)
+    if channel == "stable" or profile_upgrade_evidence is not None or stable_baseline is not None:
+        if (channel != "stable" or profile_upgrade_evidence is None or stable_baseline is None
+                or not universal_api28 or profile_upgrade_evidence.is_symlink()
+                or not profile_upgrade_evidence.resolve().is_relative_to(layout.output_root.resolve())):
+            raise RuntimeError("Stable APK assembly requires a hosted upgrade receipt and the selected baseline")
+        baseline = stable_profile_baseline(stable_baseline, version, signer_sha256)
+        target_schema = _target_profile_schema(layout.emulebb_rust_repo_root)
+        if target_schema < baseline["schema"]:
+            raise RuntimeError("Stable Android profile target is below the previous release schema")
+        receipt = _read(profile_upgrade_evidence)
+        _hosted(receipt, context, "APK profile upgrade guest receipt")
+        validate_guest_identity(receipt, identity=metadata["buildIdentity"], apk_sha256=metadata["apk"]["sha256"],
+            manifest_sha256=manifest_sha256, api=34, source=context.apk_sources, signer_sha256=signer_sha256,
+            version_code=version_code, scope="apk-profile-upgrade")
+        _same(receipt.get("baseline"), {**baseline, "manifestName": public_names(baseline["version"])["manifest"]},
+              "APK profile upgrade baseline")
+        validate_profile_upgrade(receipt.get("profileUpgrade"), metadata, baseline, target_schema)
     contract = apk_contract(context)
     apis = qualification_apis(universal_api28)
     paths = sorted(evidence_dir.rglob("validation.json"))

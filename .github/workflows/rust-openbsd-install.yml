@@ -55,9 +55,10 @@ jobs:
           github.ref != 'refs/heads/main' && github.ref_name != github.event.repository.default_branch &&
           inputs.release_channel == 'nightly') ||
         (github.repository == 'emulebb/emulebb-rust' && inputs.builder_sha != '' &&
-          github.ref == 'refs/heads/main' &&
-          github.workflow_ref == 'emulebb/emulebb-rust/.github/workflows/release.yml@refs/heads/main')) &&
-      (!inputs.trusted_self_hosted || (github.repository == 'emulebb/emulebb-rust' &&
+          github.workflow_ref == format('emulebb/emulebb-rust/.github/workflows/release.yml@{0}', github.ref) &&
+          (github.ref == 'refs/heads/main' || github.event.inputs.stable_rehearsal == 'true'))) &&
+      (!inputs.trusted_self_hosted || (github.ref == 'refs/heads/main' &&
+        github.workflow_ref == 'emulebb/emulebb-rust/.github/workflows/release.yml@refs/heads/main' &&
         inputs.builder_sha != '' && inputs.architecture == 'arm64' && inputs.release_channel == 'stable' &&
         inputs.source_sha == github.sha && !inputs.compile_probe && !inputs.schema147_baseline &&
         inputs.baseline_artifact_id == '' && inputs.baseline_source_sha == '' && inputs.baseline_version == ''))
@@ -87,6 +88,7 @@ jobs:
           BASELINE_SOURCE: ${{ inputs.baseline_source_sha }}
           BASELINE_VERSION: ${{ inputs.baseline_version }}
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          STABLE_REHEARSAL: ${{ github.event.inputs.stable_rehearsal }}
         run: |
           set -euo pipefail
           test "$GITHUB_EVENT_NAME" = workflow_dispatch
@@ -94,6 +96,7 @@ jobs:
           [[ "$BUILDER_SHA" =~ ^[0-9a-f]{40}$ ]]
           test "$BUILDER_SHA" = "$RESOLVED_BUILDER"
           if [[ "$TRUSTED_SELF_HOSTED" == true ]]; then
+            test "$GITHUB_WORKFLOW_REF" = emulebb/emulebb-rust/.github/workflows/release.yml@refs/heads/main
             test "$RUNNER_ENVIRONMENT" = self-hosted
             test "$RUNNER_OS:$RUNNER_ARCH" = Linux:X64
           fi
@@ -107,7 +110,7 @@ jobs:
             test "$RELEASE_CHANNEL" = nightly
           else
             test "$GITHUB_WORKFLOW_REF" = "emulebb/emulebb-rust/.github/workflows/release.yml@$GITHUB_REF"
-            test "$GITHUB_REF" = refs/heads/main
+            [[ "$GITHUB_REF" == refs/heads/main || "$STABLE_REHEARSAL" == true ]]
             if [[ "$BASELINE_BUILD" == false ]]; then
               test "$SOURCE_SHA" = "$GITHUB_SHA"
               test "$RELEASE_CHANNEL" = stable
