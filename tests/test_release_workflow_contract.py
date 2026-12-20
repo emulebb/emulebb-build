@@ -1,8 +1,10 @@
 from copy import deepcopy
+import json
 import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 
@@ -36,6 +38,53 @@ def test_release_guest_setup_uses_only_the_signed_ubuntu_sources(workflow):
     for command in commands:
         assert "Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources" in command
         assert "Dir::Etc::sourceparts=-" in command
+
+
+@pytest.mark.parametrize("baseline", [False, True])
+def test_bsd_freeze_selects_only_the_admitted_source_tools(tmp_path, baseline):
+    builder = Path(__file__).resolve().parents[1]
+    action = builder / ".github/actions/freeze-bsd-source/action.yml"
+    steps = yaml.safe_load(action.read_bytes())["runs"]["steps"]
+    selector = next(step for step in steps if step.get("id") == "tools")
+    assert selector["shell"] == "python"
+    assert selector["env"]["SCHEMA147_BASELINE"] == "${{ inputs.schema147_baseline }}"
+    assert selector["env"]["SOURCE_SHA"] == "${{ inputs.source_sha }}"
+    pin = "1279550349faca5fbad70d7273a91a7de556f700"
+    source = tmp_path / "rust/tools/ci-toolchain.json"
+    source.parent.mkdir(parents=True)
+    output = tmp_path / "outputs"
+    current = json.loads((builder / "emule_workspace/release_assets/ci_linux/toolchain.json").read_bytes())
+    tools = {"python": (builder / ".python-version").read_text().strip(),
+             "node": current["node"]["version"], "npm": current["npm"]["version"]}
+    previous = {"python": "3.15.2", "node": "26.13.0", "npm": "11.20.0"}
+    expected, other = (previous, tools) if baseline else (tools, previous)
+
+    def select(pins, sha):
+        source.write_text(json.dumps(pins), encoding="utf-8")
+        output.write_text("", encoding="utf-8")
+        return subprocess.run([sys.executable, "-B", "-c", selector["run"]], cwd=tmp_path, capture_output=True,
+                              env={**os.environ, "GITHUB_ACTION_PATH": str(action.parent), "GITHUB_OUTPUT": str(output),
+                                   "SCHEMA147_BASELINE": str(baseline).lower(), "SOURCE_SHA": sha})
+
+    sha = pin if baseline else "b" * 40
+    result = select(expected, sha)
+    assert result.returncode == 0, result.stderr
+    assert dict(line.split("=", 1) for line in output.read_text().splitlines()) == expected
+    for key in expected:
+        assert select({**expected, key: other[key]}, sha).returncode != 0
+        assert not output.read_text()
+    if baseline:
+        assert select(expected, "b" * 40).returncode != 0
+    python = next(step for step in steps if step.get("id") == "baseline-python")
+    assert python["if"] == "inputs.schema147_baseline == 'true'"
+    assert python["with"] == {"python-version": "${{ steps.tools.outputs.python }}", "update-environment": False}
+    node = next(step for step in steps if step.get("uses", "").startswith("actions/setup-node@"))
+    assert node["with"]["node-version"] == "${{ steps.tools.outputs.node }}"
+    prepare = steps[-1]
+    assert prepare["env"]["SOURCE_PYTHON"] == "${{ steps.baseline-python.outputs.python-path }}"
+    assert prepare["env"]["NPM_VERSION"] == "${{ steps.tools.outputs.npm }}"
+    assert 'npm install --global "npm@$NPM_VERSION"' in prepare["run"]
+    assert '"$SOURCE_PYTHON" -B -m emule_workspace.bsd_native_source prepare' in prepare["run"]
 
 
 def test_native_bsd_workflow_matches_explicit_openbsd_arm64_deferrals():
@@ -185,6 +234,38 @@ def test_openbsd_arm64_capacity_is_admitted_before_checkouts_and_used_at_guest_b
     assert guest["env"]["ADMITTED_GUEST_CPUS"] == "${{ steps.arm64-build-capacity.outputs.guest_cpus }}"
     assert '--compile-probe "$ADMITTED_GUEST_CPUS"' in guest["run"]
     assert '--package-cpus "$ADMITTED_GUEST_CPUS"' in guest["run"]
+
+
+@pytest.mark.parametrize(("trusted", "probe", "cpus", "memory_gib", "expected"), [
+    (True, False, 8, 38, 6),
+    (True, False, 7, 38, 4),
+    (True, False, 8, 16, 4),
+    (False, False, 8, 38, 4),
+    (False, True, 8, 38, 3),
+    (True, False, 3, 38, None),
+    (True, False, 8, 10, None),
+])
+def test_openbsd_arm64_guest_profile_reserves_host_capacity(tmp_path, trusted, probe, cpus, memory_gib, expected):
+    bash = shutil.which("bash")
+    if not bash or (os.name == "nt" and not Path(bash).with_name("sh.exe").exists()):
+        pytest.skip("requires Bash on the test host")
+    workflow = Path(__file__).resolve().parents[1] / ".github/workflows/rust-openbsd-install.yml"
+    steps = yaml.safe_load(workflow.read_bytes())["jobs"]["install"]["steps"]
+    capacity = next(step for step in steps if step.get("id") == "arm64-build-capacity")
+    script = capacity["run"].replace('host_cpus="$(nproc)"', f"host_cpus={cpus}")
+    script, replaced = re.subn(r"(?m)^host_memory_kib=.*$", f"host_memory_kib={memory_gib * 1024**2}", script)
+    assert replaced == 1 and "nproc" not in script
+    env = {**os.environ, "RUNNER_TEMP": ".", "GITHUB_OUTPUT": "capacity", "TRUSTED_SELF_HOSTED": str(trusted).lower(),
+           "COMPILE_PROBE": str(probe).lower(), "HARNESS_SELECTION": "arm64-probe:fixture" if probe else "fixture"}
+    result = subprocess.run([bash, "-c", script], env=env, cwd=tmp_path, capture_output=True, text=True)
+    if expected is None:
+        assert result.returncode != 0 and "requires its requested CPU" in result.stdout
+        assert not (tmp_path / "capacity").exists()
+    else:
+        assert result.returncode == 0, result.stderr
+        assert (tmp_path / "capacity").read_text().strip() == f"guest_cpus={expected}"
+        guest_gib = 14 if expected == 6 else 10
+        assert f"memory KiB={guest_gib * 1024**2}" in result.stdout
 
 
 def test_openbsd_self_hosted_budget_is_selected_only_by_the_protected_stable_arm64_call():
