@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 
@@ -233,6 +234,38 @@ def test_openbsd_arm64_capacity_is_admitted_before_checkouts_and_used_at_guest_b
     assert guest["env"]["ADMITTED_GUEST_CPUS"] == "${{ steps.arm64-build-capacity.outputs.guest_cpus }}"
     assert '--compile-probe "$ADMITTED_GUEST_CPUS"' in guest["run"]
     assert '--package-cpus "$ADMITTED_GUEST_CPUS"' in guest["run"]
+
+
+@pytest.mark.parametrize(("trusted", "probe", "cpus", "memory_gib", "expected"), [
+    (True, False, 8, 38, 6),
+    (True, False, 7, 38, 4),
+    (True, False, 8, 16, 4),
+    (False, False, 8, 38, 4),
+    (False, True, 8, 38, 3),
+    (True, False, 3, 38, None),
+    (True, False, 8, 10, None),
+])
+def test_openbsd_arm64_guest_profile_reserves_host_capacity(tmp_path, trusted, probe, cpus, memory_gib, expected):
+    bash = shutil.which("bash")
+    if not bash or (os.name == "nt" and not Path(bash).with_name("sh.exe").exists()):
+        pytest.skip("requires Bash on the test host")
+    workflow = Path(__file__).resolve().parents[1] / ".github/workflows/rust-openbsd-install.yml"
+    steps = yaml.safe_load(workflow.read_bytes())["jobs"]["install"]["steps"]
+    capacity = next(step for step in steps if step.get("id") == "arm64-build-capacity")
+    script = capacity["run"].replace('host_cpus="$(nproc)"', f"host_cpus={cpus}")
+    script, replaced = re.subn(r"(?m)^host_memory_kib=.*$", f"host_memory_kib={memory_gib * 1024**2}", script)
+    assert replaced == 1 and "nproc" not in script
+    env = {**os.environ, "RUNNER_TEMP": ".", "GITHUB_OUTPUT": "capacity", "TRUSTED_SELF_HOSTED": str(trusted).lower(),
+           "COMPILE_PROBE": str(probe).lower(), "HARNESS_SELECTION": "arm64-probe:fixture" if probe else "fixture"}
+    result = subprocess.run([bash, "-c", script], env=env, cwd=tmp_path, capture_output=True, text=True)
+    if expected is None:
+        assert result.returncode != 0 and "requires its requested CPU" in result.stdout
+        assert not (tmp_path / "capacity").exists()
+    else:
+        assert result.returncode == 0, result.stderr
+        assert (tmp_path / "capacity").read_text().strip() == f"guest_cpus={expected}"
+        guest_gib = 14 if expected == 6 else 10
+        assert f"memory KiB={guest_gib * 1024**2}" in result.stdout
 
 
 def test_openbsd_self_hosted_budget_is_selected_only_by_the_protected_stable_arm64_call():

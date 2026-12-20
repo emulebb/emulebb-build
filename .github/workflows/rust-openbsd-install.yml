@@ -161,7 +161,7 @@ jobs:
           if [[ "$COMPILE_PROBE" == true && "$HARNESS_SELECTION" == arm64-probe:* ]]; then
             guest_cpus=3
           fi
-          # The Harness ARM64 package and probe profiles use a 10 GiB guest.
+          # The hosted ARM64 package and probe profiles use a 10 GiB guest.
           guest_memory_kib=$((10240 * 1024))
           host_cpus="$(nproc)"
           host_memory_kib="$(awk '$1 == "MemAvailable:" { print $2 }' /proc/meminfo)"
@@ -169,6 +169,11 @@ jobs:
           if ! [[ "$host_cpus" =~ ^[1-9][0-9]*$ && "$host_memory_kib" =~ ^[1-9][0-9]*$ && "$runner_free_kib" =~ ^[0-9]+$ ]]; then
             echo '::error::Could not measure the ARM64 runner CPU, memory, or scratch capacity.'
             exit 1
+          fi
+          # Match the qualified local six-CPU guest, leaving two CPUs and 4 GiB for the host.
+          if [[ "$TRUSTED_SELF_HOSTED" == true && "$COMPILE_PROBE" == false ]] && (( host_cpus >= 8 && host_memory_kib >= 18 * 1024 * 1024 )); then
+            guest_cpus=6
+            guest_memory_kib=$((14336 * 1024))
           fi
           printf 'OpenBSD ARM64 capacity: host CPUs=%s, available KiB=%s, scratch free KiB=%s; guest CPUs=%s, memory KiB=%s\n' \
             "$host_cpus" "$host_memory_kib" "$runner_free_kib" "$guest_cpus" "$guest_memory_kib"
