@@ -1218,7 +1218,9 @@ def probe_emulator_guest(layout, *, image: str, wsl_distro: str = "Ubuntu", tls_
                 *(["--apk34-rollback-preflight"] if rollback_preflight else []),
                 *(["--upgrade-baseline-source-sha", upgrade_baseline["sourceSha"],
                    "--upgrade-baseline-manifest-sha256", upgrade_baseline["manifestSha256"],
-                   "--upgrade-baseline-manifest-name", upgrade_baseline["manifestName"]] if upgrade_baseline is not None else []),
+                   "--upgrade-baseline-manifest-name", upgrade_baseline["manifestName"],
+                   "--upgrade-baseline-schema", str(upgrade_baseline["schema"]),
+                   "--upgrade-target-schema", str(apk_payload["upgradeTargetSchema"])] if upgrade_baseline is not None else []),
                 *(["--apk-peer-manifest-sha256", apk_inputs["peerManifestSha256"], "--apk-rust-source", "/rust-source",
                    "--apk-soak-seconds", str(apk_inputs["soakSeconds"])] if has_apk and not older_basic else [])],
                 directory / "container.log", timeout=(1800 + apk_inputs["soakSeconds"]) if has_apk else 900 if tls_startup else 480,
@@ -1306,8 +1308,9 @@ def probe_emulator_guest(layout, *, image: str, wsl_distro: str = "Ubuntu", tls_
                 from .android_apk_qualification import profile_upgrade_baseline, validate_profile_upgrade
 
                 proof = (guest.get("apk") or {}).get("profileUpgrade")
-                validate_profile_upgrade(proof, metadata)
-                if profile_upgrade_baseline(output, signer_sha256, payload=upgrade_baseline["payload"]) != upgrade_baseline:
+                validate_profile_upgrade(proof, metadata, upgrade_baseline, apk_payload["upgradeTargetSchema"])
+                pins = {key: item for key, item in upgrade_baseline.items() if key not in {"payload", "manifestName"}}
+                if profile_upgrade_baseline(output, signer_sha256, pins, payload=upgrade_baseline["payload"]) != upgrade_baseline:
                     raise RuntimeError("Android profile baseline changed during qualification")
                 value.pop("apk")
                 value["profileUpgrade"] = proof

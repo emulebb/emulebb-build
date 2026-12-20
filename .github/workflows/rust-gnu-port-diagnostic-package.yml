@@ -93,9 +93,9 @@ jobs:
                 startsWith(github.workflow_ref, 'emulebb/emulebb-rust/.github/workflows/nightly.yml@refs/heads/') }}
           STABLE: >-
             ${{ github.repository == 'emulebb/emulebb-rust' && !inputs.exclusive &&
-                startsWith(github.workflow_ref, 'emulebb/emulebb-rust/.github/workflows/release.yml@') &&
-                ((github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch') ||
-                 (github.ref_type == 'tag' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch'))) }}
+                github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' &&
+                github.workflow_ref == format('emulebb/emulebb-rust/.github/workflows/release.yml@{0}', github.ref) &&
+                (github.ref == 'refs/heads/main' || github.event.inputs.stable_rehearsal == 'true') }}
           BUILDER_PIN: ${{ inputs.builder_sha }}
           HARNESS_PIN: ${{ inputs.harness_sha }}
           GNU_PACKAGE_SELECTION: ${{ github.event.inputs.gnu_port_preflight }}

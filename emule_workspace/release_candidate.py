@@ -156,6 +156,8 @@ class CandidateContext:
     producer_build_root: Path | None = None
     apk_universal_api28: bool = False
     oci_builder_sha: str | None = None
+    stable_profile_baseline: dict | None = None
+    profile_target_schema: int | None = None
 
     def checked(self, *, require_stable_apk: bool = False) -> CandidateContext:
         if not isinstance(self.version, str) or not _is_release_version(self.version):
