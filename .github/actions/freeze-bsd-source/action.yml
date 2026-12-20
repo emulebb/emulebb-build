@@ -46,6 +46,33 @@ runs:
           [[ "$pin" =~ ^[0-9a-f]{40}$ ]]
           printf '%s=%s\n' "$repo" "$pin" >> "$GITHUB_OUTPUT"
         done
+    - name: Select the WebUI tools admitted for this source
+      id: tools
+      shell: python
+      env:
+        SOURCE_SHA: ${{ inputs.source_sha }}
+        SCHEMA147_BASELINE: ${{ inputs.schema147_baseline }}
+      run: |
+        import json
+        import os
+        from pathlib import Path
+
+        builder = Path(os.environ["GITHUB_ACTION_PATH"]).parents[2]
+        source = json.loads(Path("rust/tools/ci-toolchain.json").read_bytes())
+        if os.environ["SCHEMA147_BASELINE"] == "true":
+            if os.environ["SOURCE_SHA"] != "1279550349faca5fbad70d7273a91a7de556f700":
+                raise SystemExit("Unexpected schema-147 source")
+            tools = {"python": "3.15.2", "node": "26.13.0", "npm": "11.20.0"}
+        else:
+            current = json.loads((builder / "emule_workspace/release_assets/ci_linux/toolchain.json").read_bytes())
+            tools = {"python": (builder / ".python-version").read_text().strip(),
+                     "node": current["node"]["version"], "npm": current["npm"]["version"]}
+        for name, version in tools.items():
+            if source.get(name) != version:
+                raise SystemExit(f"BSD source requires a different {name} from the admitted {version}")
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+            for name, version in tools.items():
+                print(f"{name}={version}", file=output)
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: emulebb/emulebb-tooling
@@ -64,14 +91,24 @@ runs:
         ref: ${{ steps.pins.outputs.emulebb-libpcpnatpmp }}
         path: pcpnatpmp
         persist-credentials: false
+    - name: Install the historical source interpreter without changing the guest harness
+      id: baseline-python
+      if: inputs.schema147_baseline == 'true'
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      with:
+        python-version: ${{ steps.tools.outputs.python }}
+        update-environment: false
     - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
       with:
-        node-version: '26.15.0'
+        node-version: ${{ steps.tools.outputs.node }}
         package-manager-cache: false
     - name: Freeze the exact sources, WebUI and Cargo dependencies
       shell: bash
       working-directory: builder
       env:
+        SOURCE_PYTHON: ${{ steps.baseline-python.outputs.python-path }}
+        NPM_VERSION: ${{ steps.tools.outputs.npm }}
+        SCHEMA147_BASELINE: ${{ inputs.schema147_baseline }}
         SOURCE_SHA: ${{ inputs.source_sha }}
         RELEASE_VERSION: ${{ inputs.release_version }}
         RELEASE_CHANNEL: ${{ inputs.release_channel }}
@@ -82,10 +119,17 @@ runs:
         set -euo pipefail
         root="$EMULEBB_WORKSPACE_OUTPUT_ROOT"
         test "$(git rev-parse HEAD)" = "$BUILDER_SHA"
-        python -m pip install click==8.5.1 pydantic==2.14.4
-        npm install --global npm@12.2.3
+        if [[ "$SCHEMA147_BASELINE" == true ]]; then
+          test -x "$SOURCE_PYTHON"
+          # The caller exports its own libpython directory for the same Python minor.
+          export LD_LIBRARY_PATH="${SOURCE_PYTHON%/bin/*}/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+        else
+          SOURCE_PYTHON=python
+        fi
+        "$SOURCE_PYTHON" -m pip install click==8.5.1 pydantic==2.14.4
+        npm install --global "npm@$NPM_VERSION"
         rustup toolchain install 1.98.1 --profile minimal
-        python -B -m emule_workspace.bsd_native_source prepare --version "$RELEASE_VERSION" --channel "$RELEASE_CHANNEL" \
+        "$SOURCE_PYTHON" -B -m emule_workspace.bsd_native_source prepare --version "$RELEASE_VERSION" --channel "$RELEASE_CHANNEL" \
           --repository emulebbRust=../rust --material-sha "emulebbRust=$SOURCE_SHA" \
           --repository emulebbBuild=. --material-sha "emulebbBuild=$BUILDER_SHA" \
           --repository emulebbTooling=../tooling --material-sha "emulebbTooling=$TOOLING_SHA" \

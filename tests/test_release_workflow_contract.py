@@ -1,4 +1,5 @@
 from copy import deepcopy
+import json
 import os
 from pathlib import Path
 import re
@@ -36,6 +37,53 @@ def test_release_guest_setup_uses_only_the_signed_ubuntu_sources(workflow):
     for command in commands:
         assert "Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources" in command
         assert "Dir::Etc::sourceparts=-" in command
+
+
+@pytest.mark.parametrize("baseline", [False, True])
+def test_bsd_freeze_selects_only_the_admitted_source_tools(tmp_path, baseline):
+    builder = Path(__file__).resolve().parents[1]
+    action = builder / ".github/actions/freeze-bsd-source/action.yml"
+    steps = yaml.safe_load(action.read_bytes())["runs"]["steps"]
+    selector = next(step for step in steps if step.get("id") == "tools")
+    assert selector["shell"] == "python"
+    assert selector["env"]["SCHEMA147_BASELINE"] == "${{ inputs.schema147_baseline }}"
+    assert selector["env"]["SOURCE_SHA"] == "${{ inputs.source_sha }}"
+    pin = "1279550349faca5fbad70d7273a91a7de556f700"
+    source = tmp_path / "rust/tools/ci-toolchain.json"
+    source.parent.mkdir(parents=True)
+    output = tmp_path / "outputs"
+    current = json.loads((builder / "emule_workspace/release_assets/ci_linux/toolchain.json").read_bytes())
+    tools = {"python": (builder / ".python-version").read_text().strip(),
+             "node": current["node"]["version"], "npm": current["npm"]["version"]}
+    previous = {"python": "3.15.2", "node": "26.13.0", "npm": "11.20.0"}
+    expected, other = (previous, tools) if baseline else (tools, previous)
+
+    def select(pins, sha):
+        source.write_text(json.dumps(pins), encoding="utf-8")
+        output.write_text("", encoding="utf-8")
+        return subprocess.run([sys.executable, "-B", "-c", selector["run"]], cwd=tmp_path, capture_output=True,
+                              env={**os.environ, "GITHUB_ACTION_PATH": str(action.parent), "GITHUB_OUTPUT": str(output),
+                                   "SCHEMA147_BASELINE": str(baseline).lower(), "SOURCE_SHA": sha})
+
+    sha = pin if baseline else "b" * 40
+    result = select(expected, sha)
+    assert result.returncode == 0, result.stderr
+    assert dict(line.split("=", 1) for line in output.read_text().splitlines()) == expected
+    for key in expected:
+        assert select({**expected, key: other[key]}, sha).returncode != 0
+        assert not output.read_text()
+    if baseline:
+        assert select(expected, "b" * 40).returncode != 0
+    python = next(step for step in steps if step.get("id") == "baseline-python")
+    assert python["if"] == "inputs.schema147_baseline == 'true'"
+    assert python["with"] == {"python-version": "${{ steps.tools.outputs.python }}", "update-environment": False}
+    node = next(step for step in steps if step.get("uses", "").startswith("actions/setup-node@"))
+    assert node["with"]["node-version"] == "${{ steps.tools.outputs.node }}"
+    prepare = steps[-1]
+    assert prepare["env"]["SOURCE_PYTHON"] == "${{ steps.baseline-python.outputs.python-path }}"
+    assert prepare["env"]["NPM_VERSION"] == "${{ steps.tools.outputs.npm }}"
+    assert 'npm install --global "npm@$NPM_VERSION"' in prepare["run"]
+    assert '"$SOURCE_PYTHON" -B -m emule_workspace.bsd_native_source prepare' in prepare["run"]
 
 
 def test_native_bsd_workflow_matches_explicit_openbsd_arm64_deferrals():
