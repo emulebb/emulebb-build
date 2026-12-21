@@ -378,6 +378,30 @@ def _open_pull_requests(entry: dict[str, Any]) -> list[dict[str, Any]]:
     return json.loads(result.stdout)
 
 
+def _check_checkout_root(path: Path) -> None:
+    """Probe Windows delete sharing without marking the directory for deletion."""
+    if os.name != "nt":
+        return
+    import _winapi
+
+    # WHY: Git can erase files and worktree administration before discovering
+    # a shell holds the root. Request DELETE on the directory before retiring
+    # anything, allowing all sharing and closing the probe immediately.
+    delete_access = 0x00010000
+    share_read_write_delete = 0x7
+    file_flag_backup_semantics = 0x02000000
+    try:
+        handle = _winapi.CreateFile(str(path), delete_access, share_read_write_delete, 0,
+                                    _winapi.OPEN_EXISTING, file_flag_backup_semantics, 0)
+        _winapi.CloseHandle(handle)
+    except OSError as exc:
+        raise RuntimeError(
+            f"Cannot obtain delete access to checkout root {path}. "
+            f"Change any shell's working directory out of this checkout, close open handles, "
+            f"check permissions and retry. {exc}"
+        ) from exc
+
+
 def _removal_preflight(entry: dict[str, Any], *, abandoned: bool = False,
                        checkout_present: bool = True) -> str:
     """Verify cleanup eligibility without discarding a branch or checkout."""
@@ -441,6 +465,7 @@ def _check_removal_snapshot(layout, registration: dict[str, Any], heads: dict[st
         if (_git(path, "status", "--porcelain", "--ignored")
                 or _git(path, "rev-parse", "HEAD") != heads[name]):
             raise RuntimeError("Checkout changed during removal preflight")
+        _check_checkout_root(path)
 
 
 def _retirement_identity(layout, registration: dict[str, Any], name: str,
@@ -523,6 +548,8 @@ def _remove_repository(layout, workstream_id: str, name: str, owner: str, *, ret
     head = _removal_preflight(entry, checkout_present=present)
     if journal is not None and head != journal["head"]:
         raise RuntimeError("Retained branch changed during repository retirement")
+    if present:
+        _check_checkout_root(Path(entry["path"]))
     retire_runtime()
     if journal is None:
         journal = {"repository": name, "entry": dict(entry), "head": head}

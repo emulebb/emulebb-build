@@ -20,7 +20,6 @@ env:
 jobs:
   stage:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
     outputs:
       homebrew: ${{ steps.homebrew.outputs.artifact-id }}
       aur: ${{ steps.aur.outputs.artifact-id }}
@@ -105,7 +104,6 @@ jobs:
             machine: arm64
             digest: 39217571cebc6c353dc888dced7e5d2ec71dfd1a86fad5cbaaf573990a57ec6b
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -190,7 +188,6 @@ jobs:
   aur:
     needs: stage
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
     env:
       ARCH_IMAGE: archlinux@sha256:949ecb1661609ab7e8f6854ba03efd62792e7a796313738e94b040c095c20d91
     steps:

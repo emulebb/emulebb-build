@@ -96,7 +96,6 @@ jobs:
       actions: read
       contents: read
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 16
     strategy:
       fail-fast: false
       matrix:
@@ -196,7 +195,6 @@ jobs:
     if: ${{ !inputs.chocolatey_only && !inputs.arch_arm_only && github.repository == 'emulebb/emulebb-build' &&
       github.event_name == 'workflow_dispatch' && inputs.servercore_x64_baseline }}
     runs-on: windows-2025
-    timeout-minutes: 25
     permissions:
       actions: read
       contents: read
@@ -223,7 +221,6 @@ jobs:
     if: ${{ inputs.arch_arm_only || inputs.chocolatey_only || inputs.chocolatey_update_rollback ||
       (!inputs.retained_linux_smoke && !inputs.servercore_x64_baseline) }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
     continue-on-error: ${{ inputs.base_candidate_artifact_id != '' }}
     permissions:
       actions: read
@@ -433,7 +430,6 @@ jobs:
     needs: select-release
     continue-on-error: ${{ inputs.builder_ref != '' }}
     runs-on: windows-latest
-    timeout-minutes: 12
     outputs:
       chocolatey_id: ${{ steps.chocolatey.outputs.artifact-id }}
       chocolatey_catalog_sha256: ${{ steps.chocolatey-inputs.outputs.catalog_sha256 }}
@@ -558,7 +554,6 @@ jobs:
           - arch: arm64
             runner: windows-11-arm
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
     env:
       RELEASE_VERSION: ${{ needs.select-release.outputs.version }}
       SOURCE_SHA: ${{ needs.select-release.outputs.source }}
@@ -824,7 +819,7 @@ jobs:
                           "--expected-payload-sha256", initial.expected_payload_sha256, "--expected-source-sha", initial.expected_source_sha,
                           "--platform", arch, "--release-dir", str(initial.release_dir), "--release-version", initial.release_version,
                           "--rust-repo", str(initial.rust_repo), "--report-path", str(report), *fixture_args],
-                         env={**env, "EMULEBB_REST_OPENAPI_CONTRACT_PATH": str(contract)}, check=True, timeout=1440)
+                         env={**env, "EMULEBB_REST_OPENAPI_CONTRACT_PATH": str(contract)}, check=True)
           proof = json.loads(report.read_bytes())
           expected = {"schema": "emulebb.rust.chocolatey-smoke/1", "status": "passed", "phase": "complete",
                       "sourceSha": initial.expected_source_sha, "harnessSha": env["HARNESS_SHA"], "platform": arch,
@@ -871,7 +866,6 @@ jobs:
             machine: aarch64
             deb: arm64
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 20
     steps:
       - *local-builder
       - *rust-builder
@@ -923,7 +917,6 @@ jobs:
           - runner: ubuntu-24.04-arm
             deb: arm64
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -1004,7 +997,6 @@ jobs:
           (inputs.openwrt_arm64_replay || needs.openwrt-arm64-recipe.result == 'success') }}
     continue-on-error: ${{ inputs.builder_ref != '' }}
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 25
     permissions:
       actions: read
       contents: read
@@ -1188,7 +1180,6 @@ jobs:
           inputs.base_candidate_artifact_id == '' &&
           ',{"lane":"fdroid","runner":"ubuntu-24.04"}' || '')) }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: ${{ matrix.lane == 'arch-arm' && 80 || matrix.lane == 'fdroid' && 25 || 40 }}
     steps: &recipe-steps
       - *local-builder
       - *rust-builder
@@ -1932,7 +1923,6 @@ jobs:
             runner: ubuntu-24.04
             pattern: "*linux-arm64-musl.tar.zst*"
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 40
     steps: *recipe-steps
 
   macos-universal2:
@@ -1942,7 +1932,6 @@ jobs:
     needs: select-release
     continue-on-error: ${{ inputs.builder_ref != '' }}
     runs-on: macos-15
-    timeout-minutes: 18
     outputs:
       artifact_id: ${{ steps.retain.outputs.artifact-id }}
       source: ${{ needs.select-release.outputs.source }}
@@ -2021,7 +2010,6 @@ jobs:
           - runner: macos-15
             arch: ARM64
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 12
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -2066,7 +2054,6 @@ jobs:
     if: ${{ !inputs.arch_arm_only && inputs.base_candidate_artifact_id != '' && needs.select-release.outputs.macos_input != '' }}
     continue-on-error: true
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
     env:
       RELEASE_VERSION: ${{ needs.select-release.outputs.version }}
       EXPECTED_SOURCE: ${{ needs.select-release.outputs.source }}
@@ -2110,7 +2097,6 @@ jobs:
     needs: select-release
     continue-on-error: ${{ inputs.builder_ref != '' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
     outputs:
       artifact_id: ${{ steps.retain.outputs.artifact-id }}
       image: ${{ steps.template.outputs.image }}
@@ -2163,7 +2149,6 @@ jobs:
           - runner: ubuntu-24.04-arm
             platform: arm64
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:

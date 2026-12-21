@@ -15,7 +15,6 @@ jobs:
   unsigned:
     if: github.repository == 'emulebb/emulebb-build'
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
     env:
       QUALIFIED_APK_BUILDERS: >-
         341a5f6f69fd511d3b070df1eac7112ba6e637b8

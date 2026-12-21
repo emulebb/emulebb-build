@@ -183,7 +183,7 @@ def assemble_apk(
         run(abi + "-jni", [
             "cargo", "build", "--locked", "--offline", "--release",
             "--manifest-path", manifest_path, "--target", triple, "-p", "emulebb-android",
-        ], environment=environment)
+        ], environment=environment, timeout=None)
         library = target_dir / triple / "release/libemulebb_android.so"
         audit = audit_android_elf(library, abi, shared_library=True)
         symbols = run(
@@ -503,9 +503,11 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
                     "toolchainImage": image, "cargoTarget": "fresh", "cargoHome": "fresh",
                     "gradleUserHome": "fresh", "gradleBuildCache": "disabled",
                 }
-            def execute(label, command, *, extra=(), network="none", capture=False, log_label=None):
+            # WHY: A cold compile can exceed the tool timeout even while progressing.
+            # Only build steps opt out so network fetches and inspections stay bounded.
+            def execute(label, command, *, extra=(), network="none", capture=False, log_label=None, timeout=3600):
                 result = run_owned_container(docker, [*base, *extra, "--network", network, image, *command],
-                    report_root / ((log_label or label) + ".log"), timeout=3600, capture=capture)
+                    report_root / ((log_label or label) + ".log"), timeout=timeout, capture=capture)
                 report["checks"].append({"name": label, "status": "passed"})
                 return result
             native = scratch / "native"
@@ -542,15 +544,15 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
                         universal_api28=universal_api28, x86_diagnostic=x86_diagnostic,
                     )
                     if author_gradle_verification:
-                        execute(label, command, network="bridge")
+                        execute(label, command, network="bridge", timeout=None)
                     else:
                         def run(log_label, use_mirror):
                             if not use_mirror:
-                                return execute(label, command, network="bridge", log_label=log_label)
+                                return execute(label, command, network="bridge", log_label=log_label, timeout=None)
                             init_script = "/emulebb-maven-central-mirror.init.gradle"
                             mount = ("--mount", f"type=bind,source={docker.path(MAVEN_MIRROR_INIT)},target={init_script},readonly")
                             return execute(label, [command[0], "--init-script", init_script, *command[1:]], extra=mount,
-                                           network="bridge", log_label=log_label)
+                                           network="bridge", log_label=log_label, timeout=None)
 
                         use_maven_mirror = run_verified_gradle(report_root, label, run, use_mirror=use_maven_mirror)
                 finally:
@@ -607,8 +609,8 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
                         "image": image, "inputs": tool_inputs(),
                         "cargoHome": env["CARGO_HOME"], "targetDirectory": env["CARGO_TARGET_DIR"],
                     })
-            def run_apk_command(label, command, *, environment=None, capture=False):
-                return execute(label, command, extra=_container_environment(environment or {}), capture=capture)
+            def run_apk_command(label, command, *, environment=None, **options):
+                return execute(label, command, extra=_container_environment(environment or {}), **options)
 
             report["native"] = {}
             unsigned = assemble_apk(

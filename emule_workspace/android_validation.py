@@ -419,7 +419,8 @@ def validate_android(layout, *, abis: tuple[str, ...] = ("arm64-v8a", "x86_64"),
                              image, "cargo", *command]
                 print(f"Android {label}; log: {log}", flush=True)
                 try:
-                    result = run_owned_container(docker, arguments, log, timeout=3600, **({"capture": True} if capture else {}))
+                    result = run_owned_container(docker, arguments, log, timeout=3600 if command[0] == "fetch" else None,
+                                                 **({"capture": True} if capture else {}))
                     check_value["status"] = "passed"
                     return result
                 finally:

@@ -938,9 +938,9 @@ def smoke_linux_archive(layout, *, archive: Path, libc: str, architecture: str, 
                    "--linux-libc", libc, "--expected-source-sha", source_sha,
                    *(["--expected-channel", expected_channel] if expected_channel is not None else []),
                    "--rust-repo", "/workspace/repos/emulebb-rust", "--report-path", f"/output/{relative}/package-smoke.json"]
-        # WHY: the paced transfer proof alone permits 1,144 seconds. Let its
-        # bounded guard report failure before the outer container cleanup guard.
-        run_owned_container(docker, command, reports / "runtime.log", timeout=30 * 60)
+        # WHY: A slow earlier scenario can exhaust a shared timer before the paced
+        # transfer reaches its own guard. Let the harness time each scenario.
+        run_owned_container(docker, command, reports / "runtime.log", timeout=None)
         if (git_output(layout.tooling_repo_root, "rev-parse", "HEAD").strip() != tooling_revision
                 or git_output(layout.tooling_repo_root, "status", "--porcelain").strip()):
             raise RuntimeError("Selected OpenAPI contract changed during runtime validation")
@@ -1795,7 +1795,7 @@ def _package_gnu_deb(layout, docker, *, root: Path, stage: Path, version: str, a
     run_owned_container(docker, ["--rm", "--platform", f"linux/{build_arch}", "--user", user,
                                  "--cap-drop", "ALL", "--security-opt", "no-new-privileges", *mounts,
                                  "--tmpfs", f"{native}:rw,exec,nosuid,nodev,size=256m,uid={uid},gid={gid},mode=0700",
-                                 builder, "sh", "-ec", script], log_root / "deb.log", timeout=300)
+                                 builder, "sh", "-ec", script], log_root / "deb.log", timeout=None)
     deb_manifest = {**manifest, "asset": deb.name, "sha256": release._sha256(deb),
                     "sbom": sbom.name, "sbomSha256": release._sha256(sbom),
                     "executable": "/usr/lib/emulebb-rust/emulebb-rust",

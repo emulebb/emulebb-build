@@ -32,7 +32,7 @@ def main() -> None:
     # Reuse the same checked WebUI bytes for both libc packages and fail before Cargo.
     webui_dist = Path(report_path).with_name("linux-webui-dist")
     subprocess.run([sys.executable, "-B", str(layout.emulebb_rust_repo_root / "tools/build_webui.py"),
-                    "--stage-dir", str(webui_dist)], check=True, timeout=600)
+                    "--stage-dir", str(webui_dist)], check=True)
     artifacts = []
     for libc in ("gnu", "musl"):
         archive = build_linux_artifacts(layout, libc=libc, architecture=architecture,

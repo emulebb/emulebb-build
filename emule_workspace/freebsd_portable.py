@@ -103,7 +103,7 @@ def _write_package(layout: WorkspaceLayout, *, scratch: Path, rust: Path,
 
 
 def build_freebsd_port(layout: WorkspaceLayout, *, architecture: str, version: str,
-                       expected_source_sha: str, destination: Path, hosted_job: bool = False) -> Path:
+                       expected_source_sha: str, destination: Path) -> Path:
     """Cross-build and stage a FreeBSD archive below the inherited output root."""
     if sys.platform != "linux" or architecture not in FREEBSD_PORTS:
         raise RuntimeError("FreeBSD cross-build requires a Linux host and a supported target")
@@ -137,16 +137,12 @@ def build_freebsd_port(layout: WorkspaceLayout, *, architecture: str, version: s
                       base, pinned_digest, progress_label="FreeBSD sysroot")
     destination.parent.mkdir(parents=True, exist_ok=True)
 
-    def build_timeout(local_seconds: int) -> int | None:
-        # The reusable Actions job bounds extraction, compilation and packaging together.
-        return None if hosted_job else local_seconds
-
     with TemporaryDirectory(prefix=".freebsd-port-", dir=destination.parent) as temporary:
         scratch = Path(temporary)
         sysroot = scratch / "sysroot"
         sysroot.mkdir()
         subprocess.run(["tar", "-xJf", str(base), "-C", str(sysroot), "--no-same-owner", "--no-same-permissions"],
-                       check=True, timeout=build_timeout(180))
+                       check=True)
         linker = scratch / "freebsd-clang"
         command = shlex.join([clang, f"--target={target}{FREEBSD_VERSION}", f"--sysroot={sysroot}", "-fuse-ld=lld"])
         linker.write_text(f'#!/bin/sh\nexec {command} "$@"\n', encoding="utf-8", newline="\n")
@@ -158,19 +154,17 @@ def build_freebsd_port(layout: WorkspaceLayout, *, architecture: str, version: s
                        "EMULEBB_RELEASE_VERSION": version, "EMULEBB_RELEASE_CHANNEL": channel,
                        "EMULEBB_SOURCE_REVISION": expected_source_sha}
         subprocess.run(["rustup", "toolchain", "install", toolchain, "--profile", "minimal", "--target", target],
-                       check=True, timeout=build_timeout(600))
+                       check=True)
         cargo = ["cargo", f"+{toolchain}"]
         # Cross-compilation also builds host-side scripts and proc macros.
-        subprocess.run([*cargo, "fetch", "--locked"],
-                       cwd=rust, env=environment, check=True, timeout=build_timeout(900))
+        subprocess.run([*cargo, "fetch", "--locked"], cwd=rust, env=environment, check=True)
         build_target = scratch / "cargo-target"
         subprocess.run([*cargo, "build", "--offline", "--locked", "--release", "--jobs", "2",
                         "--target", target, "--target-dir", str(build_target), "-p", "emulebb-daemon",
-                        "--bin", "emulebb-rust"], cwd=rust, env=environment, check=True, timeout=build_timeout(5400))
+                        "--bin", "emulebb-rust"], cwd=rust, env=environment, check=True)
         webui = scratch / "webui"
         subprocess.run([sys.executable, "-B", str(rust / "tools/build_webui.py"), "--stage-dir", str(webui),
-                        "--output-root", str(scratch)],
-                       cwd=rust, check=True, timeout=build_timeout(900))
+                        "--output-root", str(scratch)], cwd=rust, check=True)
         archive = _write_package(
             layout, scratch=scratch, rust=rust, daemon=build_target / target / "release/emulebb-rust",
             webui=webui, architecture=architecture, version=version, channel=channel,

@@ -101,14 +101,16 @@ def test_local_prepared_linux_checks_and_packages_only_the_exact_native_image(in
         calls.append("local-image")
         return local_proof
 
-    def run_container(docker, arguments, log, *, timeout, capture=False):
+    def run_container(docker, arguments, log, *, timeout, capture=False, observe=None):
         assert arguments[arguments.index("--user") + 1] == "1000:1000"
         assert "--read-only" in arguments and execution in arguments
         if capture:
+            assert timeout == 180 and observe is None
             calls.append("probe")
             assert "emule_workspace.ci_linux_image_probe" in arguments and "none" in arguments
             return json.dumps({"status": "passed", "architecture": "amd64", "uid": 1000})
         calls.append("package")
+        assert timeout is None and observe is prepared._package_progress
         driver = "local_release_prepared_linux_driver.py"
         assert arguments[-5:] == ["python3", "-B", "/controls/" + driver, version, "x64"]
         assert f"EMULEBB_RELEASE_VERSION={version}" in arguments and "EMULEBB_RELEASE_CHANNEL=nightly" in arguments

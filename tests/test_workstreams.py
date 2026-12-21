@@ -597,6 +597,49 @@ def test_retirement_refuses_unsafe_target_without_changing_registration(layout, 
     assert target.exists() and manifest.read_bytes() == before
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows denies deletion of a process working directory")
+@pytest.mark.parametrize("mode", ["whole", "abandoned", "single"])
+def test_retirement_preserves_all_checkouts_when_last_root_is_held(layout, monkeypatch, mode):
+    from emule_workspace import rust_runtime_stage
+
+    create(layout, repositories=("emulebb-build", "emulebb-rust"))
+    root, output = layout.emule_workspace_root, layout.output_root
+    before = ws._read(root, output, "alpha")
+    paths = [Path(entry["path"]) for entry in before["repositories"].values()]
+    held = paths[-1]
+    retired = []
+
+    @contextmanager
+    def retirement(*_args, **_kwargs):
+        yield lambda: retired.append(True)
+
+    monkeypatch.setattr(rust_runtime_stage, "runtime_stage_retirement", retirement)
+
+    def remove():
+        if mode == "single":
+            ws.remove_repository(layout, "alpha", held.name, "parent")
+        else:
+            ws.remove_workstream(layout, "alpha", "parent", abandoned=mode == "abandoned")
+
+    child = [sys.executable, "-B", "-c", "import sys; print('ready', flush=True); sys.stdin.read()"]
+    with subprocess.Popen(child, cwd=held, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as process:
+        assert process.stdout.readline().strip() == "ready"
+        with pytest.raises(RuntimeError, match="checkout root.*retry") as error:
+            remove()
+        assert str(held) in str(error.value)
+        assert not retired
+        assert ws._read(root, output, "alpha") == before
+        for path in paths:
+            assert (path / "sample.txt").read_text(encoding="utf-8") == "base\n"
+            assert ws._git(path, "status", "--porcelain") == ""
+            assert not ws._git(path, "for-each-ref", "refs/recovery/abandoned/alpha/")
+    assert process.returncode == 0
+    remove()
+    assert retired == [True]
+    assert not held.exists()
+    assert paths[0].exists() == (mode == "single")
+
+
 def test_retirement_refuses_last_repository_and_checkout_cwd(layout, monkeypatch):
     registration = create(layout)
     with pytest.raises(RuntimeError, match="last repository.*workstream remove"):

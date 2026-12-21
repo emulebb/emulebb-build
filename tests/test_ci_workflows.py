@@ -14,6 +14,27 @@ def _repo_root() -> Path:
     return Path(__file__).resolve().parents[1]
 
 
+@pytest.mark.parametrize("workflow_name", [
+    "android-debug-apk-smoke", "android-guest", "android-unsigned-apk-reproduction",
+    "baseline", "ci-linux-images", "release-scoop", "reusable-android-native-unsigned",
+    "rust-distribution-candidates", "rust-distribution-qualification", "rust-gnu-port-diagnostic-package",
+    "rust-ibm-z-diagnostic", "rust-loongarch-install", "rust-loongarch-media-intake",
+    "rust-nas-candidate", "rust-phase2-catalog-smoke", "rust-netbsd-toolchain",
+    "rust-dragonfly-toolchain", "rust-freebsd-arm64-diagnostic",
+])
+def test_build_and_validation_jobs_use_full_runner_allowance(workflow_name):
+    import yaml
+
+    path = _repo_root() / ".github/workflows" / f"{workflow_name}.yml"
+    for name, job in yaml.safe_load(path.read_bytes())["jobs"].items():
+        if "runs-on" not in job:
+            continue
+        runner = job["runs-on"]
+        self_hosted = isinstance(runner, dict) and "self-hosted" in runner.get("labels", [])
+        assert job.get("timeout-minutes", 360) == (7200 if self_hosted else 360), name
+        assert all("timeout-minutes" not in step for step in job["steps"]), name
+
+
 def test_android_guest_proof_uploads_only_public_construction_and_sanitized_results():
     import yaml
 
@@ -46,7 +67,7 @@ def test_android_tls_runtime_is_additional_pinned_source_bound_guest_proof():
     assert workflow["permissions"] == {"contents": "read"}
     assert set(workflow["jobs"]["boot"]["strategy"]["matrix"]["image"]) == {"min", "current", "apk31", "apk32", "apk33", "apk34", "apk35", "apk36", "apk37"}
     job = workflow["jobs"]["tls-runtime"]
-    assert job["runs-on"] == "ubuntu-24.04" and job["timeout-minutes"] == 60
+    assert job["runs-on"] == "ubuntu-24.04" and job["timeout-minutes"] == 360
     checkouts = {step["with"]["repository"]: step["with"] for step in job["steps"]
                  if step.get("uses", "").startswith("actions/checkout@") and "repository" in step["with"]}
     assert {name: value["ref"] for name, value in checkouts.items()} == {

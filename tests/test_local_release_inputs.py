@@ -9,6 +9,40 @@ from emule_workspace import local_release_inputs as local
 from emule_workspace.android_release_contract import _apk_manifest_schemas, _harness_schema, check_apk_manifest_contract
 
 
+@pytest.mark.parametrize("windows", [False, True])
+def test_local_release_drivers_wait_for_the_producer_and_propagate_failure(tmp_path, monkeypatch, windows):
+    from emule_workspace import config
+
+    source = "a" * 40
+    rust, output = tmp_path / "rust", tmp_path / "output"
+    rust.mkdir()
+    (rust / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.98.1"\n')
+    inputs = {"pins": dict.fromkeys(local.PIN_REPOS, "b" * 40), "openapiSha256": "c" * 64}
+    monkeypatch.setattr(local, "_git", lambda repo, action, *_: source.encode() if action == "rev-parse" else b"")
+    monkeypatch.setattr(local, "_checkout", lambda *args, **options: None)
+    monkeypatch.setattr(local, "_file_sha256", lambda _path: inputs["openapiSha256"])
+    monkeypatch.setattr(local, "_local_release_version", lambda *_: "1.0.0")
+    monkeypatch.setattr(config, "resolve_required_cargo_target_dir", lambda root: root)
+    monkeypatch.setattr(local.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(local.platform, "machine", lambda: "AMD64")
+    calls = []
+
+    def run(command, **options):
+        assert options["check"] and options.get("timeout") is None
+        calls.append(Path(command[2]).name)
+        if calls[-1] != "local_release_native_driver.py":
+            raise local.subprocess.CalledProcessError(1, command)
+
+    monkeypatch.setattr(local.subprocess, "run", run)
+    with pytest.raises(local.subprocess.CalledProcessError):
+        if windows:
+            local.qualify_windows(tmp_path, output, output / "report.json", inputs, source, "workspace", rust)
+        else:
+            local.build_local_linux(tmp_path, output, inputs, source, "workspace", rust)
+    assert calls == (["local_release_native_driver.py", "smoke-rust-release-package.py"] if windows else
+                     ["local_release_linux_driver.py"])
+
+
 @pytest.fixture
 def coordinated_callers():
     builder, harness = (digit * 40 for digit in "ab")

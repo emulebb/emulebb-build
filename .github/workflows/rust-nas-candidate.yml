@@ -52,7 +52,6 @@ jobs:
   stage:
     name: Stage exact ${{ inputs.distribution }} inputs
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
     continue-on-error: ${{ inputs.distribution != 'gluetun' }}
     outputs:
       input_id: ${{ steps.retain.outputs.artifact-id }}
@@ -135,7 +134,6 @@ jobs:
           - runner: ubuntu-24.04-arm
             arch: arm64
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: ${{ inputs.distribution == 'gluetun' && 35 || 25 }}
     continue-on-error: ${{ inputs.distribution != 'gluetun' }}
     env:
       NAS_ARCH: ${{ matrix.arch }}
@@ -206,7 +204,6 @@ jobs:
     needs: [stage, native]
     if: ${{ !cancelled() && inputs.distribution == 'gluetun' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
     steps:
       - name: Require successful staging and the complete native matrix
         env:
@@ -243,7 +240,6 @@ jobs:
     # an exact real-provider receipt before anything enters public sealing.
     if: ${{ !cancelled() && inputs.distribution != 'gluetun' && needs.stage.outputs.input_id != '' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
     continue-on-error: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
