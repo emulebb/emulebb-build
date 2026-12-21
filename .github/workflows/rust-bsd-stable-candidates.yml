@@ -105,6 +105,12 @@ jobs:
       release_channel: stable
       architecture: arm64
       trusted_self_hosted: ${{ github.workflow_ref == 'emulebb/emulebb-rust/.github/workflows/release.yml@refs/heads/main' && vars.EMULEBB_OPENBSD_ARM64_SELF_HOSTED == 'true' }}
+      # A maintained repository variable admits one reviewed topic revision. No match uses GitHub hosting.
+      rehearsal_self_hosted: >-
+        ${{ github.ref != 'refs/heads/main' && github.event_name == 'workflow_dispatch' &&
+            github.event.inputs.stable_rehearsal == 'true' && github.event.inputs.platform_profile == 'full' &&
+            github.event.inputs.ref == github.sha && inputs.source_sha == github.sha &&
+            vars.EMULEBB_OPENBSD_ARM64_REHEARSAL == format('{0}@{1}', github.ref, github.sha) }}
   netbsd-x64-baseline:
     uses: ./.github/workflows/rust-netbsd-toolchain.yml
     with:
