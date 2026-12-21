@@ -84,6 +84,10 @@ def test_bsd_freeze_selects_only_the_admitted_source_tools(tmp_path, baseline):
     assert prepare["env"]["SOURCE_PYTHON"] == "${{ steps.baseline-python.outputs.python-path }}"
     assert prepare["env"]["NPM_VERSION"] == "${{ steps.tools.outputs.npm }}"
     assert 'npm install --global "npm@$NPM_VERSION"' in prepare["run"]
+    installs = [shlex.split(line) for line in prepare["run"].splitlines()
+                if line.strip().startswith("rustup toolchain install ")]
+    assert len(installs) == 1
+    assert "--no-self-update" in installs[0]
     assert '"$SOURCE_PYTHON" -B -m emule_workspace.bsd_native_source prepare' in prepare["run"]
 
 
