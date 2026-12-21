@@ -63,7 +63,8 @@ jobs:
         inputs.source_sha == github.sha && !inputs.compile_probe && !inputs.schema147_baseline &&
         inputs.baseline_artifact_id == '' && inputs.baseline_source_sha == '' && inputs.baseline_version == ''))
     name: Install OpenBSD 8.0 and boot its ${{ inputs.architecture }} disk
-    runs-on: ${{ inputs.trusted_self_hosted && fromJSON('{"group":"rust-release-openbsd-arm64","labels":["self-hosted","linux","x64"]}') || (inputs.architecture == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04') }}
+    # Match the x64 control host only for the standalone Builder comparison.
+    runs-on: ${{ inputs.trusted_self_hosted && fromJSON('{"group":"rust-release-openbsd-arm64","labels":["self-hosted","linux","x64"]}') || (inputs.architecture == 'arm64' && github.repository != 'emulebb/emulebb-build' && 'ubuntu-24.04-arm' || 'ubuntu-24.04') }}
     timeout-minutes: ${{ inputs.trusted_self_hosted && 600 || inputs.compile_probe && 75 || inputs.source_sha == '' && 40 || (inputs.architecture == 'arm64' && 360 || 140) }}
     outputs:
       package_artifact_id: ${{ steps.native-artifact.outputs.artifact-id }}
