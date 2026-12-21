@@ -63,8 +63,7 @@ jobs:
         inputs.source_sha == github.sha && !inputs.compile_probe && !inputs.schema147_baseline &&
         inputs.baseline_artifact_id == '' && inputs.baseline_source_sha == '' && inputs.baseline_version == ''))
     name: Install OpenBSD 8.0 and boot its ${{ inputs.architecture }} disk
-    # Compare TCG host architectures only for the standalone Builder diagnostic.
-    runs-on: ${{ inputs.trusted_self_hosted && fromJSON('{"group":"rust-release-openbsd-arm64","labels":["self-hosted","linux","x64"]}') || (inputs.architecture == 'arm64' && github.repository != 'emulebb/emulebb-build' && 'ubuntu-24.04-arm' || 'ubuntu-24.04') }}
+    runs-on: ${{ inputs.trusted_self_hosted && fromJSON('{"group":"rust-release-openbsd-arm64","labels":["self-hosted","linux","x64"]}') || (inputs.architecture == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04') }}
     timeout-minutes: ${{ inputs.trusted_self_hosted && 600 || inputs.compile_probe && 75 || inputs.source_sha == '' && 40 || (inputs.architecture == 'arm64' && 360 || 140) }}
     outputs:
       package_artifact_id: ${{ steps.native-artifact.outputs.artifact-id }}
@@ -361,6 +360,10 @@ jobs:
             [[ "$OPENBSD_ARCH" == arm64 && -n "$SOURCE_SHA" && "$RELEASE_CHANNEL" == nightly ]]
             build_mode=(--compile-probe "$ADMITTED_GUEST_CPUS")
             deadline=3600
+          elif [[ "$OPENBSD_ARCH" == arm64 && -n "$SOURCE_SHA" ]]; then
+            build_mode=(--package-cpus "$ADMITTED_GUEST_CPUS")
+          fi
+          if [[ "$COMPILE_PROBE" == true || ( "$GITHUB_REPOSITORY" == emulebb/emulebb-build && "$OPENBSD_ARCH" == arm64 && -n "$SOURCE_SHA" ) ]]; then
             host_report="$root/compile-host-cpu.log"
             cgroup="/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)"
             host_snapshot() {
@@ -384,8 +387,6 @@ jobs:
               return "$status"
             }
             trap finish_host_probe EXIT
-          elif [[ "$OPENBSD_ARCH" == arm64 && -n "$SOURCE_SHA" ]]; then
-            build_mode=(--package-cpus "$ADMITTED_GUEST_CPUS")
           fi
           python -B -m emule_test_harness.openbsd_toolchain_media --inputs "$inputs" "$(hash "$inputs")" \
             --output "$input_cd" --receipt "$root/toolchain-media.json" "${source_inputs[@]}"
@@ -439,7 +440,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
       - name: Retain OpenBSD compiler probe host measurements
-        if: ${{ !cancelled() && inputs.compile_probe }}
+        if: ${{ !cancelled() && (inputs.compile_probe || (github.repository == 'emulebb/emulebb-build' && inputs.architecture == 'arm64' && inputs.source_sha != '')) }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: openbsd-arm64-compile-host-${{ github.run_attempt }}

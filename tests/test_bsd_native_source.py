@@ -23,6 +23,24 @@ def test_native_guest_commands_import_without_site_packages():
     )
 
 
+@pytest.mark.parametrize(("target", "channel", "trial"), [
+    ("aarch64-unknown-openbsd", "nightly", True),
+    ("aarch64-unknown-openbsd", "stable", False),
+    ("x86_64-unknown-openbsd", "nightly", False),
+])
+def test_openbsd_profile_trial_is_unpublished_only(tmp_path, monkeypatch, target, channel, trial):
+    for setting in ("CARGO_PROFILE_RELEASE_OPT_LEVEL", "CARGO_PROFILE_RELEASE_LTO"):
+        monkeypatch.delenv(setting, raising=False)
+    env = source._build_environment(
+        tools={tool: tmp_path / tool for tool in source.TOOLS},
+        sources={"emulebbMiniupnp": tmp_path / "mini", "emulebbLibpcpnatpmp": tmp_path / "pcp"},
+        cargo_home=tmp_path, version="0.1.1", channel=channel, source="f" * 40, target=target,
+    )
+    assert env.get("CARGO_PROFILE_RELEASE_OPT_LEVEL") == ("2" if trial else None)
+    assert env.get("CARGO_PROFILE_RELEASE_LTO") == ("off" if trial else None)
+    assert env["CARGO_INCREMENTAL"] == "0"
+
+
 def test_netbsd_arm64_linker_drops_only_pkgsrc_libatomic_search_arguments(tmp_path):
     shell = shutil.which("sh")
     if shell is None:
@@ -411,6 +429,37 @@ def test_openbsd_cargo_live_sample_counts_only_observed_cpu_advances(monkeypatch
         "EMULEBB_BSD_CARGO_SAMPLE 24 101 1 0\n"
         "EMULEBB_BSD_CARGO_SAMPLE 25 301 1 1\n"
     )
+
+
+def test_openbsd_late_cargo_sample_emits_only_bounded_active_workers(monkeypatch, capsys, tmp_path):
+    activity = iter(((299, 12), (300, 20)))
+    monkeypatch.setattr(source, "_openbsd_rustc_cpu_times", lambda group: {("12", "one"): 1})
+    monkeypatch.setattr(source, "_openbsd_cargo_log_activity", lambda path: next(activity))
+    snapshots = []
+
+    def workers(group):
+        snapshots.append(group)
+        return ["EMULEBB_BSD_CARGO_WORKER rustc emulebb_daemon R 10:03.22"]
+
+    monkeypatch.setattr(source, "_openbsd_cargo_workers", workers)
+
+    class Stop:
+        intervals = iter((False, False, True))
+
+        def wait(self, seconds):
+            assert seconds == 300
+            return next(self.intervals)
+
+        def is_set(self):
+            return False
+
+    source._sample_openbsd_cargo(91, tmp_path / "private.log", Stop())
+    assert snapshots == [91]
+    assert capsys.readouterr().out.splitlines() == [
+        "EMULEBB_BSD_CARGO_SAMPLE 299 12 1 0",
+        "EMULEBB_BSD_CARGO_SAMPLE 300 20 1 0",
+        "EMULEBB_BSD_CARGO_ACTIVE rustc emulebb_daemon R 10:03.22",
+    ]
 
 
 def test_openbsd_cargo_timeout_observes_workers_before_group_cleanup(tmp_path, monkeypatch, capsys):
