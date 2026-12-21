@@ -12,7 +12,7 @@ import pytest
 import yaml
 
 from emule_workspace.release_candidate import _DISTRIBUTION_HARNESS
-from emule_workspace.bsd_candidate import native_bsd_release_lanes
+from emule_workspace.bsd_candidate import _verify_openbsd_arm64_profile, native_bsd_release_lanes
 from emule_workspace.qnap_native import QDK_REVISION
 from emule_workspace.rust_release_version import matches_rust_nightly
 from emule_workspace.release_workflow_contract import (
@@ -263,7 +263,10 @@ def test_openbsd_arm64_guest_profile_reserves_host_capacity(tmp_path, trusted, p
         assert not (tmp_path / "capacity").exists()
     else:
         assert result.returncode == 0, result.stderr
-        assert (tmp_path / "capacity").read_text().strip() == f"guest_cpus={expected}"
+        admission = (tmp_path / "capacity").read_text().strip()
+        assert admission == f"guest_cpus={expected}"
+        if not probe:
+            _verify_openbsd_arm64_profile({"kernel": "GENERIC.MP", "onlineCpus": int(admission.split("=")[1])})
         guest_gib = 14 if expected == 6 else 10
         assert f"memory KiB={guest_gib * 1024**2}" in result.stdout
 
