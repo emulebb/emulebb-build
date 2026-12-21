@@ -1027,7 +1027,7 @@ def build_local_linux(workspace: Path, output: Path, evidence: dict,
                            TMP=temporary, TEMP=temporary, TMPDIR=temporary)
         subprocess.run([sys.executable, "-B", str(Path(__file__).with_name("local_release_linux_driver.py")),
                         str(root / "builder"), str(root / "harness"), version, workspace_name, str(artifact_paths)],
-                       cwd=root / "builder", env=environment, check=True, timeout=14400)
+                       cwd=root / "builder", env=environment, check=True)
         return tuple((Path(archive), Path(smoke)) for archive, smoke in json.loads(artifact_paths.read_bytes()))
 
 
@@ -1145,14 +1145,14 @@ def qualify_windows(workspace: Path, output: Path, report: Path, evidence: dict,
         subprocess.run(
             [sys.executable, "-B", str(Path(__file__).with_name("local_release_native_driver.py")),
              str(root / "builder"), version, workspace_name],
-            cwd=root / "builder", env=environment, check=True, timeout=3600,
+            cwd=root / "builder", env=environment, check=True,
         )
         subprocess.run(
             [sys.executable, "-B", str(root / "harness/scripts/smoke-rust-release-package.py"),
              "--release-dir", str(release_dir), "--release-version", version, "--rust-repo", str(rust),
              "--expected-source-sha", rust_sha, "--expected-channel", "nightly", "--target-os", "windows",
              "--platform", "x64", "--verify-profile-ownership", "--render-webui", "--report-path", str(smoke_receipt)],
-            cwd=root / "harness", env=environment, stdout=subprocess.DEVNULL, check=True, timeout=1800,
+            cwd=root / "harness", env=environment, stdout=subprocess.DEVNULL, check=True,
         )
         return _windows_package_evidence(output, release_dir, smoke_receipt, version, rust_sha, pins)
 

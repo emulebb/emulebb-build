@@ -437,7 +437,7 @@ def prepare_apk_toolchain(layout, *, wsl_distro: str = "Ubuntu", x86_diagnostic:
         arguments = ["--platform", "linux/amd64", "--build-context", f"android-inputs={docker.path(cache)}",
             "--file", context + "/emule_workspace/release_assets/android/Dockerfile.apk",
             *stage, "--tag", image, context]
-        _build_compiler_image(docker, arguments, report, "Android APK toolchain", hosted=hosted, local_timeout=1800)
+        _build_compiler_image(docker, arguments, report, "Android APK toolchain", hosted=hosted)
         user = _builder_user(docker)
         if user.split(":")[0] == "0":
             raise RuntimeError("Run APK tool validation as a non-root Linux/WSL operator")
@@ -486,7 +486,7 @@ def prepare_toolchain(layout, *, wsl_distro: str = "Ubuntu", hosted: bool = Fals
             arguments.extend(("--build-arg", f"RUST_IMAGE={base}"))
         arguments.extend(("--file", context + "/emule_workspace/release_assets/android/Dockerfile",
                           "--tag", image, context))
-        _build_compiler_image(docker, arguments, report, "Android native toolchain", hosted=hosted, local_timeout=1200)
+        _build_compiler_image(docker, arguments, report, "Android native toolchain", hosted=hosted)
         run_owned_container(docker, ["--rm", "--platform", "linux/amd64", "--user", user,
                              "--network", "none", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
                              # The pinned CLI unpacks its embedded JVM here;
@@ -501,14 +501,13 @@ def prepare_toolchain(layout, *, wsl_distro: str = "Ubuntu", hosted: bool = Fals
     return report
 
 
-def _build_compiler_image(docker, arguments: list[str], report: Path, label: str, *,
-                          hosted: bool, local_timeout: int) -> None:
+def _build_compiler_image(docker, arguments: list[str], report: Path, label: str, *, hosted: bool) -> None:
     if hosted:
         log = report.with_name("build.log")
         print(f"Building {label}; log: {log}", flush=True)
         _build_android_image([*docker.prefix, "docker", "build", "--progress=plain", *arguments], log, label=label)
     else:
-        docker.run("build", *arguments, timeout=local_timeout)
+        docker.run("build", *arguments)
 
 
 class _AndroidImageBuildError(RuntimeError):
@@ -1253,7 +1252,7 @@ def probe_emulator_guest(layout, *, image: str, wsl_distro: str = "Ubuntu", tls_
                    "--upgrade-target-schema", str(apk_payload["upgradeTargetSchema"])] if upgrade_baseline is not None else []),
                 *(["--apk-peer-manifest-sha256", apk_inputs["peerManifestSha256"], "--apk-rust-source", "/rust-source",
                    "--apk-soak-seconds", str(apk_inputs["soakSeconds"])] if has_apk and not older_basic else [])],
-                directory / "container.log", timeout=(1800 + apk_inputs["soakSeconds"]) if has_apk else 900 if tls_startup else 480,
+                directory / "container.log", timeout=None if has_apk else 900 if tls_startup else 480,
                 **({"ownership": ownership} if ownership is not None else {}))
 
     try:

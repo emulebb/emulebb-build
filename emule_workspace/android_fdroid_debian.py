@@ -121,7 +121,7 @@ def rehearse(
     with log.open("xb") as stream:
         subprocess.run(
             [*FDROID_BUILD, f"{APPLICATION_ID}:{version_code}"], cwd=run, env=env, stdout=stream,
-            stderr=subprocess.STDOUT, check=True, timeout=3600,
+            stderr=subprocess.STDOUT, check=True,
         )
     messages = log.read_text(encoding="utf-8", errors="replace")
     if any(marker not in messages for marker in ("Scanning source for common problems", "Scanning APK with dexdump")):

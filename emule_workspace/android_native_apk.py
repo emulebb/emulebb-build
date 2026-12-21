@@ -146,7 +146,7 @@ def build_native_apk(
     webui = webui_work / "webui"
     inventory = output / "runtime-inventory"
 
-    def execute(command, log, *, environment=None, capture=False):
+    def execute(command, log, *, environment=None, capture=False, timeout=3600):
         command = list(command)
         if command[0] == "cargo":
             command[0] = str(rust_toolchain / "bin/cargo")
@@ -154,7 +154,7 @@ def build_native_apk(
                 command.extend(["--target-dir", str(paths["target"])])
         with log.open("xb") as stream:
             subprocess.run(command, cwd=source, env={**env, **(environment or {})},
-                           stdout=stream, stderr=subprocess.STDOUT, check=True, timeout=3600)
+                           stdout=stream, stderr=subprocess.STDOUT, check=True, timeout=timeout)
         if capture:
             with log.open("rb") as stream:
                 data = stream.read(MAX_DIAGNOSTIC_BYTES + 1)
@@ -163,8 +163,8 @@ def build_native_apk(
             return data.decode("utf-8")
         return ""
 
-    def run(label, command, *, environment=None, capture=False):
-        result = execute(command, paths["logs"] / f"{label}.log", environment=environment, capture=capture)
+    def run(label, command, **options):
+        result = execute(command, paths["logs"] / f"{label}.log", **options)
         report["checks"].append(label)
         return result
 
@@ -178,16 +178,16 @@ def build_native_apk(
         )
         if label == "kotlin-preflight":
             run_kotlin_preflight(paths["logs"], lambda log_label: execute(
-                command, paths["logs"] / f"{log_label}.log",
+                command, paths["logs"] / f"{log_label}.log", timeout=None,
             ))
             report["checks"].append(label)
         else:
-            run(label, command)
+            run(label, command, timeout=None)
 
     try:
         report["toolchain"] = _check_tools(source, tools, tool_cache, rust_toolchain, env)
         run("webui-source-build", [sys.executable, "-B", str(source / "tools/build_webui.py"),
-                                  "--output-root", str(webui_work), "--stage-dir", str(webui)])
+                                  "--output-root", str(webui_work), "--stage-dir", str(webui)], timeout=None)
         gradle("compileReleaseKotlin", "kotlin-preflight")
         report["runtimeClasspath"] = prepare_apk_notices(
             source=source, miniupnp=mini, pcpnatpmp=pcp, notices=paths["notices"], runtime_inventory=inventory,

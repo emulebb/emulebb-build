@@ -109,7 +109,7 @@ def build_dragonfly_native(*, payload: Path, build_receipt: Path, expected_recei
         manifest = scratch / "+MANIFEST"
         manifest.write_text(json.dumps({**identity, "files": files}, indent=2) + "\n", encoding="utf-8", newline="\n")
         subprocess.run([str(pkg), "create", "-n", "-f", "txz", "-M", str(manifest), "-r", str(stage), "-o", str(output)],
-                       check=True, timeout=300)
+                       check=True)
         bsd.checked_hash(pkg, pkg_sha256, "DragonFly pkg tool")
         member = output / f"emulebb-rust-{native_version}.pkg"
         _verify_package(member, identity, installed)

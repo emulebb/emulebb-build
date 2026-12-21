@@ -247,6 +247,7 @@ def test_apk_image_is_probed_after_registration_as_nonroot_and_readonly(tmp_path
     monkeypatch.setattr(linux_containers, "LinuxDocker", lambda distro: docker)
     monkeypatch.setattr(linux_containers, "_builder_user", lambda docker: "1000:1000")
     def execute(docker, arguments, log, **kwargs):
+        assert kwargs["timeout"] == 300
         assert arguments[-1] == "--apk"
         assert "local/emulebb-android-apk-toolchain:reviewed" in arguments
         assert "--read-only" in arguments and "none" in arguments and "1000:1000" in arguments
@@ -265,11 +266,12 @@ def test_apk_image_is_probed_after_registration_as_nonroot_and_readonly(tmp_path
         assert log == report.with_name("build.log")
     else:
         build.assert_not_called()
-        assert docker.run.call_args.kwargs == {"timeout": 1800}
+        assert docker.run.call_args.args[0] == "build"
+        assert docker.run.call_args.kwargs.get("timeout") is None
 
 
 @pytest.mark.parametrize(("hosted", "use_mirror"), [(False, False), (True, False), (True, True)])
-def test_native_image_build_uses_hosted_budget_only_with_explicit_hosted_provenance(
+def test_native_image_build_streams_progress_only_with_explicit_hosted_provenance(
         tmp_path, monkeypatch, hosted, use_mirror):
     from emule_workspace import ci_image_sources, linux_containers
     monkeypatch.setenv("GITHUB_ACTIONS", "true")
@@ -313,7 +315,8 @@ def test_native_image_build_uses_hosted_budget_only_with_explicit_hosted_provena
             assert "--build-arg" not in command
     else:
         build.assert_not_called()
-        assert docker.run.call_args.kwargs == {"timeout": 1200}
+        assert docker.run.call_args.args[0] == "build"
+        assert docker.run.call_args.kwargs.get("timeout") is None
         assert "--build-arg" not in docker.run.call_args.args
 
 

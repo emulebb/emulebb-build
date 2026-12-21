@@ -80,6 +80,7 @@ def test_chocolatey_pack_readback_locks_the_recipe_and_exact_candidate(
     name = f"emulebb-rust.{VERSION}.nupkg"
 
     def pack(command, **kwargs):
+        assert kwargs["check"] and kwargs.get("timeout") is None
         folder = kwargs["cwd"]
         assert command == ["choco", "pack", "emulebb-rust.nuspec", "--output-directory", str(folder)]
         if fault == "missing":
@@ -114,6 +115,24 @@ def test_chocolatey_pack_readback_locks_the_recipe_and_exact_candidate(
         assert report["status"] == "candidate" and report["chocolateyPacked"] is True
         assert report["chocolatey"] == {"name": name, "sizeBytes": package.stat().st_size,
                                         "sha256": hashlib.sha256(package.read_bytes()).hexdigest()}
+
+
+def test_rpm_build_has_no_elapsed_limit_and_propagates_failure(tmp_path, monkeypatch):
+    tree = tmp_path / "payload"
+    (tree / "usr").mkdir(parents=True)
+    (tree / "usr/example").write_bytes(b"payload")
+    monkeypatch.setattr(rust_distribution.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(rust_distribution.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(rust_distribution.shutil, "which", lambda name: name)
+
+    def build(command, **options):
+        assert command[:2] == ["rpmbuild", "-bb"]
+        assert options["check"] and options.get("timeout") is None
+        raise rust_distribution.subprocess.CalledProcessError(1, command)
+
+    monkeypatch.setattr(rust_distribution.subprocess, "run", build)
+    with pytest.raises(rust_distribution.subprocess.CalledProcessError):
+        rust_distribution.build_rpm(tree, tmp_path / "candidate.rpm", version="0.1.0", arch="x86_64")
 
 
 def test_linux_candidate_versions_and_nas_digest(tmp_path):

@@ -230,7 +230,7 @@ def _pins(release: dict) -> dict[str, str]:
 def _invoke(checkout: Path, environment: dict[str, str], phase: str, *arguments: str | Path) -> None:
     result = subprocess.run(
         [sys.executable, "-B", *map(str, arguments)], cwd=checkout, env=environment,
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace", timeout=300,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace",
     )
     if result.returncode:
         raise RuntimeError(f"{phase} failed:\n" + "\n".join(result.stdout.splitlines()[-12:]))

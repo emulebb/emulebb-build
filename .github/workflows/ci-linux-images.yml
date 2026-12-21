@@ -58,7 +58,6 @@ jobs:
       fail-fast: false
       matrix:
         runner: [ubuntu-24.04, ubuntu-24.04-arm]
-    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -219,7 +218,6 @@ jobs:
     needs: [mirrors, native]
     if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.repository == 'emulebb/emulebb-build' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
     permissions:
       contents: read
       packages: write

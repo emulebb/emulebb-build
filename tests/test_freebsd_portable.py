@@ -14,8 +14,8 @@ from emule_workspace.layout import build_ci_layout
 
 
 @pytest.mark.parametrize("architecture", ["x64", "arm64"])
-@pytest.mark.parametrize("hosted_job", [False, True])
-def test_freebsd_cross_build_stages_audited_archive(tmp_path, monkeypatch, architecture, hosted_job):
+@pytest.mark.parametrize(("origin", "channel"), [("local-development", "development"), ("github-actions", "stable")])
+def test_freebsd_cross_build_stages_audited_archive(tmp_path, monkeypatch, architecture, origin, channel):
     workspace = tmp_path / "workspace"
     rust, tooling, miniupnp, pcpnatpmp = (
         workspace / name for name in ("rust", "tooling", "miniupnp", "pcpnatpmp")
@@ -38,7 +38,8 @@ def test_freebsd_cross_build_stages_audited_archive(tmp_path, monkeypatch, archi
     layout = replace(build_ci_layout(output_root=output), emule_workspace_root=workspace,
                      emulebb_rust_repo_root=rust, tooling_repo_root=tooling)
     source = "a" * 40
-    provenance = {"source": {"emulebbRust": {"commit": source}}, "origin": "local-development"}
+    provenance = {"source": {"emulebbRust": {"commit": source}}, "origin": origin}
+    monkeypatch.setenv("RELEASE_CHANNEL", "stable")
     monkeypatch.setattr(freebsd.sys, "platform", "linux")
     monkeypatch.setattr(freebsd.shutil, "which", lambda name: f"/toolchain/{name}")
     monkeypatch.setattr(freebsd.release, "_emulebb_rust_package_provenance", lambda *_: provenance)
@@ -57,7 +58,7 @@ def test_freebsd_cross_build_stages_audited_archive(tmp_path, monkeypatch, archi
         destination.write_bytes(b"verified test media")
         calls.append("verified sysroot")
 
-    def run(command, *, check, timeout, cwd=None, env=None):
+    def run(command, *, check, timeout=None, cwd=None, env=None):
         assert check
         timeouts.append(timeout)
         if command[0] == "tar":
@@ -72,7 +73,7 @@ def test_freebsd_cross_build_stages_audited_archive(tmp_path, monkeypatch, archi
         elif command[:3] == ["cargo", "+1.98.1", "build"]:
             assert {"--locked", "--offline", target} <= set(command)
             assert env["EMULEBB_SOURCE_REVISION"] == source
-            assert env["EMULEBB_RELEASE_CHANNEL"] == "development"
+            assert env["EMULEBB_RELEASE_CHANNEL"] == channel
             linker = Path(env[f"CARGO_TARGET_{target.replace('-', '_').upper()}_LINKER"])
             assert f"--target={target}15.1" in linker.read_text(encoding="utf-8")
             daemon = Path(command[command.index("--target-dir") + 1]) / target / "release" / "emulebb-rust"
@@ -96,17 +97,16 @@ def test_freebsd_cross_build_stages_audited_archive(tmp_path, monkeypatch, archi
                         "[Requesting program interpreter: /libexec/ld-elf.so.1]\n (NEEDED) [libc.so.7]")
     monkeypatch.setattr(freebsd.release, "_assert_emulebb_rust_package_provenance",
                         lambda *a: calls.append("source rechecked"))
-    options = {"hosted_job": True} if hosted_job else {}
     archive = freebsd.build_freebsd_port(layout, architecture=architecture, version="0.1.0",
-                                        expected_source_sha=source, destination=destination, **options)
+                                        expected_source_sha=source, destination=destination)
 
     assert calls == ["verified sysroot", "extracted", "toolchain", "fetch", "build", "webui", "source rechecked"]
-    assert timeouts == ([None] * 5 if hosted_job else [180, 600, 900, 5400, 900])
+    assert timeouts == [None] * 5
     assert archive.name == f"emulebb-rust-v0.1.0-freebsd-{architecture}.tar.zst"
     manifest = json.loads(archive.with_name(archive.name + ".manifest.json").read_text(encoding="utf-8"))
     assert manifest["target"] == target and manifest["sysrootSha256"] == sysroot_sha256
     assert manifest["sha256"] == freebsd.release._sha256(archive)
-    assert manifest["source"] == provenance["source"] and manifest["channel"] == "development"
+    assert manifest["source"] == provenance["source"] and manifest["channel"] == channel
     with tarfile.open(archive, "r:zst") as bundle:
         assert bundle.getmember("emulebb-rust/emulebb-rust").mode == 0o755
         assert bundle.getmember("emulebb-rust/emulebb-rust-settings.toml").mode == 0o600
@@ -162,8 +162,7 @@ def test_hosted_port_commands_require_exact_source_and_use_selected_layout(
         assert arguments["expected_source_sha"] == source
         assert arguments["destination"] == archive.parent
         assert arguments[option.removeprefix("--")] == target
-        if module is freebsd:
-            assert arguments["hosted_job"] is True
+        assert "hosted_job" not in arguments
         calls.append("produced")
         return archive
 

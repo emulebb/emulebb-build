@@ -41,7 +41,6 @@ permissions:
 jobs:
   native:
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ inputs.source_sha != '' && 135 || 35 }}
     outputs:
       package_artifact_id: ${{ steps.native-artifact.outputs.artifact-id }}
     env:
@@ -204,6 +203,7 @@ jobs:
             accelerator=kvm
           fi
           source_inputs=()
+          # Source packaging runs after the boot handshake without a compiler deadline.
           deadline=840
           if [[ -n "$SOURCE_SHA" ]]; then
             source_inputs+=(--builder "$root/builder.tar" "$(hash "$root/builder.tar")")
@@ -212,7 +212,6 @@ jobs:
             if [[ -f "$root/upgrade/upgrade-baseline.json" ]]; then
               source_inputs+=(--upgrade-inputs "$root/upgrade/upgrade-baseline.json" "$(hash "$root/upgrade/upgrade-baseline.json")")
             fi
-            deadline=6000
           fi
           python -B -m emule_test_harness.dragonfly_guest_boot --accelerator "$accelerator" \
             --qemu "$qemu" "$(hash "$qemu")" --scratch-qemu-img "$image" "$(hash "$image")" \

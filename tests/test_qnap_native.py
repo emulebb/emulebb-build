@@ -39,6 +39,30 @@ def test_pinned_qdk_rejects_dirty_and_unselected_config(tmp_path, monkeypatch):
         qnap_native._verified_qdk(checkout)
 
 
+def test_qpkg_build_waits_for_tools_but_bounds_script_checks(tmp_path, monkeypatch):
+    monkeypatch.setattr(qnap_native, "_verified_qdk", lambda root: (root / "qbuild", {}))
+    monkeypatch.setattr(qnap_native, "_stage_qbuild", lambda source, destination: destination)
+    monkeypatch.setattr(qnap_native.shutil, "copyfile", lambda *args: None)
+    payload = tmp_path / "payload"
+    payload.mkdir()
+    calls = []
+
+    def run(command, **options):
+        assert options["check"]
+        calls.append(Path(command[0]).name)
+        if command[:2] == ["/bin/sh", "-n"]:
+            assert options["timeout"] == 20
+            return
+        assert options.get("timeout") is None
+        if "--build-arch" in command:
+            raise subprocess.CalledProcessError(1, command)
+
+    monkeypatch.setattr(qnap_native.subprocess, "run", run)
+    with pytest.raises(subprocess.CalledProcessError):
+        qnap_native._build_qpkg(tmp_path, payload, tmp_path / "sdk", "0.1.0", "x86_64")
+    assert calls[0] == "cc" and "sh" in calls and calls[-1] == "qbuild"
+
+
 def test_qpkg_payload_readback_rejects_changed_bytes_modes_and_links(tmp_path):
     data = b"static daemon"
     archive = tmp_path / "data.tar.gz"

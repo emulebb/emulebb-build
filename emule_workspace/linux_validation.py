@@ -83,7 +83,7 @@ def validate_linux(layout, *, scope: str) -> Path:
         webui = root / "webui"
         with (root / "webui-build.log").open("w", encoding="utf-8") as log:
             subprocess.run([sys.executable, "-B", str(rust / "tools/build_webui.py"), "--stage-dir", str(webui)],
-                           stdout=log, stderr=subprocess.STDOUT, check=True, timeout=600)
+                           stdout=log, stderr=subprocess.STDOUT, check=True)
         for target in plan:
             entry = {**target, "build": "delegated" if not target["buildAvailable"] else "running"}
             report["targets"].append(entry)

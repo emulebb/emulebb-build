@@ -323,6 +323,7 @@ def test_prefetch_covers_host_dependencies_and_failures_never_report_success(tmp
     commands = []
     def execute(docker, arguments, log, **kwargs):
         commands.append(arguments)
+        assert kwargs["timeout"] == 3600
         log.write_text("public diagnostic")
         if fail:
             raise RuntimeError("prefetch failed")
@@ -380,6 +381,7 @@ def test_android_release_build_receives_identity_before_fresh_link(tmp_path, mon
         assert "EMULEBB_RELEASE_VERSION="+version in arguments
         assert "EMULEBB_RELEASE_CHANNEL="+channel in arguments
         if arguments[-2:] == ["build", "--release"]:
+            assert kwargs["timeout"] is None
             assert not binary.exists()
             binary.write_bytes(b"new nightly binary")
     monkeypatch.setattr(android, "run_owned_container", execute)

@@ -311,7 +311,7 @@ def build_freebsd_native(*, archive: Path, expected_manifest_sha256: str, expect
         output = scratch / "package"
         output.mkdir()
         subprocess.run([str(pkg), "create", "-n", "-f", "tzst", "-M", str(stage_manifest.with_name("+MANIFEST")),
-                        "-r", str(stage_manifest.with_name("stage")), "-o", str(output)], check=True, timeout=300)
+                        "-r", str(stage_manifest.with_name("stage")), "-o", str(output)], check=True)
         native_pkg = output / staged["nativeFilename"]
         if native_pkg.is_symlink() or not native_pkg.is_file():
             raise RuntimeError("pkg create did not produce the expected native package")

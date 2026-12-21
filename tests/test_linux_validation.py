@@ -51,6 +51,7 @@ def batch(tmp_path, monkeypatch):
             raise RuntimeError("target failed")
         return layout.output_root / f'{kwargs["libc"]}-{kwargs["architecture"]}.tar.zst'
     def webui(command, **kwargs):
+        assert kwargs["check"] and kwargs.get("timeout") is None
         calls.append(("webui", command))
         if "webui" in failures:
             raise RuntimeError("UI failed")

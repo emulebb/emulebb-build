@@ -183,10 +183,8 @@ def test_vendored_crate_requires_locked_checksum(tmp_path, material_repositories
         source._vendor_lockfiles(repo, vendor)
 
 
-@pytest.mark.parametrize(("slug", "cargo_timeout"), [
-    ("openbsd-arm64", None), ("openbsd-x64", 5_400), ("netbsd-arm64", None), ("netbsd-x64", 5_400),
-])
-def test_frozen_source_emits_existing_native_receipt(tmp_path, source_bundle, monkeypatch, slug, cargo_timeout):
+@pytest.mark.parametrize("slug", sorted(source.PORTS))
+def test_frozen_source_emits_existing_native_receipt(tmp_path, source_bundle, monkeypatch, slug):
     archive = source_bundle / "source-bundle.tar.gz"
     manifest = source_bundle / "source-bundle.json"
     bundle = source._read(manifest)
@@ -211,7 +209,7 @@ def test_frozen_source_emits_existing_native_receipt(tmp_path, source_bundle, mo
 
     def build(command, *, env, cwd, timeout, openbsd_cargo, **_kwargs):
         assert command[1:6] == ["build", "--offline", "--locked", "--release", "--target"]
-        assert timeout == cargo_timeout
+        assert timeout is None
         assert openbsd_cargo == (slug == "openbsd-arm64")
         cargo_config = Path(env["CARGO_HOME"]) / "config.toml"
         assert 'replace-with = "vendored-sources"' in cargo_config.read_text(encoding="utf-8")

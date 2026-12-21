@@ -74,7 +74,6 @@ jobs:
   media:
     name: Prepare and verify IBM Z guest inputs
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
     outputs:
       artifact_id: ${{ steps.upload.outputs.artifact-id }}
     steps:
@@ -131,7 +130,6 @@ jobs:
     name: Replay the same IBM Z package in full-system QEMU
     needs: [media, package]
     runs-on: ubuntu-24.04
-    timeout-minutes: 95
     outputs:
       artifact_id: ${{ steps.evidence.outputs.artifact-id }}
       artifact_digest: ${{ steps.evidence.outputs.artifact-digest }}
@@ -278,7 +276,6 @@ jobs:
     name: Verify IBM Z package and guest independently
     needs: [package, guest]
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
     outputs:
       artifact_id: ${{ steps.upload.outputs.artifact-id }}
       artifact_digest: ${{ steps.upload.outputs.artifact-digest }}

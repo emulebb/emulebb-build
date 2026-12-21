@@ -41,8 +41,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: android-guest-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # Preserve guest evidence when a newer revision starts on the same PR.
+  group: android-guest-${{ github.workflow }}-${{ github.ref }}-${{ github.sha }}
+  cancel-in-progress: false
 
 jobs:
   change-scope:
@@ -53,7 +54,6 @@ jobs:
       (github.event_name == 'pull_request' && github.base_ref == 'main' &&
       github.event.pull_request.base.repo.full_name == github.repository))
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
     outputs:
       freebsd-only-sha: ${{ steps.classify.outputs.freebsd_only_sha }}
     steps:
@@ -156,7 +156,7 @@ jobs:
     if: ${{ !cancelled() && needs.change-scope.outputs.freebsd-only-sha != github.sha }}
     name: Android TLS startup (API 37, x86_64, 16 KiB)
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 360
     env:
       EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
       EMULEBB_RUST_REPO: ${{ github.workspace }}/repos/emulebb-rust

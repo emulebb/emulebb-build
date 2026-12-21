@@ -93,9 +93,9 @@ def test_native_package_owns_only_application_files(native_inputs, monkeypatch):
     architecture = native_inputs["architecture"]
     abi = {"x64": "FreeBSD:15:amd64", "arm64": "FreeBSD:15:aarch64"}[architecture]
 
-    def create(command, *, check, timeout):
+    def create(command, *, check):
         assert command[:6] == [str(native_inputs["pkg"]), "create", "-n", "-f", "tzst", "-M"]
-        assert check and timeout == 300
+        assert check
         manifest = json.loads(Path(command[6]).read_bytes())
         assert manifest["abi"] == abi and manifest["version"] == "0.1.0"
         assert "scripts" not in manifest

@@ -141,6 +141,7 @@ def test_run_checks_harness_receipts_and_writes_local_replay_index(media, tmp_pa
         return mirror
 
     def run(command, **kwargs):
+        assert kwargs.get("timeout") is None
         report = Path(command[command.index("--report-path") + 1])
         bundle = Path(command[4])
         with ZipFile(bundle) as zipped:

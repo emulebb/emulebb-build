@@ -174,10 +174,11 @@ def test_apk_assembly_audits_each_jni_library_before_gradle(tmp_path, monkeypatc
         assert path == binary(abi) and shared_library
         return audit
 
-    def run(label, argv, *, environment=None, capture=False):
+    def run(label, argv, *, environment=None, capture=False, timeout=3600):
         abi, stage = label.split("-jni", 1)
         triple = triples[abis.index(abi)]
         if stage == "":
+            assert timeout is None
             events.append((abi, "cargo"))
             assert argv == ["cargo", "build", "--locked", "--offline", "--release",
                             "--manifest-path", "/srv/fdroid/source/Cargo.toml",
@@ -192,7 +193,7 @@ def test_apk_assembly_audits_each_jni_library_before_gradle(tmp_path, monkeypatc
             library.write_bytes(abi.encode())
             return ""
         events.append((abi, "exports"))
-        assert environment is None and capture
+        assert environment is None and capture and timeout == 3600
         assert argv == ["/srv/fdroid/ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf",
                         "--dyn-syms", "--wide", f"/build/target/{triple}/release/libemulebb_android.so"]
         return "" if missing_export and abi == abis[-1] else (
@@ -520,6 +521,7 @@ def test_gradle_preflight_never_compiles_native_or_claims_an_apk(tmp_path, monke
     monkeypatch.setattr(apk, "LinuxDocker", Docker)
     calls = []
     def execute(_docker, arguments, log, **_kwargs):
+        assert _kwargs["timeout"] is None
         previous_calls = len(calls)
         calls.append(arguments)
         assert "cargo" not in arguments

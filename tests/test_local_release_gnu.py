@@ -31,11 +31,14 @@ def test_local_gnu_smoke_isolates_inputs_and_retains_only_verified_lifecycle(tmp
 
         def run(self, action, *arguments, **options):
             if action == "version":
+                assert options["timeout"] == 30
                 return SimpleNamespace(stdout="amd64\n")
             assert action == "build" and "linux/amd64" in arguments
+            assert options.get("timeout") is None
             assert arguments[-1].startswith(sources["build"].as_posix())
 
     def smoke(docker, command, log, *, timeout):
+        assert timeout is None
         mounts = [command[index + 1] for index, value in enumerate(command) if value == "--mount"]
         assert mounts[0] == f"type=bind,source={log.parent.as_posix()}/output,target=/output"
         assert all(mount.endswith(",readonly") for mount in mounts[1:])

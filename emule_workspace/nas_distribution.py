@@ -438,7 +438,7 @@ def provider(inputs: Path, archives: Path, harness: Path, arch: str, proof: Path
                 "--compose-dns", expected["dnsEndpoint"], "--release-proof-authority", str(authority),
                 "--public-proof", str(staged_proof),
             ], stdout=log, stderr=subprocess.STDOUT, env={**os.environ, "EMULEBB_WEBUI_BIND": "127.0.0.1"},
-                check=True, timeout=3600)
+                check=True)
         _verify_provider(staged_proof, context, identity, bundle, templates, args.base_digest)
         with proof.open("xb") as target:
             target.write(staged_proof.read_bytes())
@@ -493,8 +493,8 @@ def native(inputs: Path, archives: Path, harness: Path, arch: str, report: Path,
                     # Each invocation provisions its own Compose project and profile.
                     try:
                         subprocess.run([*command, "--vpn-guard-mode", mode, "--report-path", str(mode_report)],
-                                       check=True, timeout=720)
-                    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                                       check=True)
+                    except subprocess.CalledProcessError:
                         if mode_report.is_file():
                             modes[mode] = _read(mode_report)
                         report.write_text(json.dumps({"status": "failed", "guardModes": modes}, indent=2) + "\n",
@@ -504,7 +504,7 @@ def native(inputs: Path, archives: Path, harness: Path, arch: str, report: Path,
                 raw = {key: modes["off"].get(key) for key in GLUETUN_BOUND_FIELDS}
                 raw.update({"schema": GLUETUN_CONTROLLED_MATRIX, "gluetunImage": GLUETUN_IMAGE, "guardModes": modes})
             else:
-                subprocess.run([*command, "--report-path", str(report)], check=True, timeout=720)
+                subprocess.run([*command, "--report-path", str(report)], check=True)
                 raw = _read(report)
     raw.update({
         "origin": "github-actions", "workflow": context.workflow, "sourceSha": args.source,

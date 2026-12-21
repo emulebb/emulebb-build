@@ -81,7 +81,8 @@ jobs:
       ${{ inputs.trusted_self_hosted && fromJSON('{"group":"rust-release-openbsd-arm64","labels":["self-hosted","linux","x64"]}') ||
           inputs.rehearsal_self_hosted && fromJSON('{"group":"rust-rehearsal-openbsd-arm64","labels":["self-hosted","linux","x64"]}') ||
           (inputs.architecture == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04') }}
-    timeout-minutes: ${{ (inputs.trusted_self_hosted || inputs.rehearsal_self_hosted) && 600 || inputs.compile_probe && 75 || inputs.source_sha == '' && 40 || (inputs.architecture == 'arm64' && 360 || 140) }}
+    # GitHub defaults both runner types to six hours. Allow its full five days on our workers.
+    timeout-minutes: ${{ (inputs.trusted_self_hosted || inputs.rehearsal_self_hosted) && 7200 || 360 }}
     outputs:
       package_artifact_id: ${{ steps.native-artifact.outputs.artifact-id }}
     env:
@@ -376,6 +377,7 @@ jobs:
           inputs="$root/toolchain/toolchain-inputs.json"
           input_cd="$EMULEBB_MECHANICAL_VOLUME_ROOT/toolchain.iso"
           source_inputs=()
+          # The first-boot prompt check ends before the source toolchain or native build starts.
           deadline=900
           disk_capacity=32
           if [[ -n "$SOURCE_SHA" ]]; then
@@ -385,15 +387,11 @@ jobs:
             if [[ -f "$root/upgrade/upgrade-baseline.json" ]]; then
               source_inputs+=(--upgrade-inputs "$root/upgrade/upgrade-baseline.json" "$(hash "$root/upgrade/upgrade-baseline.json")")
             fi
-            deadline=6000
-            # Leave 15 minutes of the hosted window for setup, cold install and evidence upload.
-            if [[ "$OPENBSD_ARCH" == arm64 ]]; then deadline=20700; fi
             disk_capacity=64
           fi
           build_mode=()
           if [[ "$TRUSTED_SELF_HOSTED" == true ]]; then
             build_mode=(--package-cpus "$ADMITTED_GUEST_CPUS" --trusted-release-budget)
-            deadline=32400
           elif [[ "$COMPILE_PROBE" == true ]]; then
             [[ "$OPENBSD_ARCH" == arm64 && -n "$SOURCE_SHA" && "$RELEASE_CHANNEL" == nightly ]]
             build_mode=(--compile-probe "$ADMITTED_GUEST_CPUS")

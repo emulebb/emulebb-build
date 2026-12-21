@@ -114,7 +114,7 @@ def _build_qpkg(work: Path, payload: Path, qdk_repo: Path, version: str, archite
     sdk_bin.mkdir()
     checksum_tool = sdk_bin / "qpkg_encrypt"
     subprocess.run(["cc", "-O2", "-o", str(checksum_tool), str(qdk_repo / "src" / "qpkg_encrypt.c")],
-                   check=True, timeout=60)
+                   check=True)
     environment["PATH"] = os.pathsep.join((str(sdk_bin), environment.get("PATH", os.defpath)))
     for name in _SCRIPTS + ("README.txt",):
         shutil.copyfile(_ASSETS / name, payload / name)
@@ -133,7 +133,7 @@ def _build_qpkg(work: Path, payload: Path, qdk_repo: Path, version: str, archite
         subprocess.run(["/bin/sh", "-n", str(script)], check=True, timeout=20)
     expected = _payload_inventory(payload)
     subprocess.run([str(qbuild), "--build-arch", architecture, "--build-dir", "built"],
-                   check=True, cwd=work, env=environment, timeout=300)
+                   check=True, cwd=work, env=environment)
     name = f"{_PACKAGE}_{version}_{architecture}.qpkg"
     package = _regular_artifact(work / "built", name)
     package_digest = release._sha256(package)

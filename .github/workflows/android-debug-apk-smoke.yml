@@ -57,7 +57,6 @@ jobs:
     if: ${{ github.repository == 'emulebb/emulebb-build' && contains(fromJSON('["stock-probe","stock-box","stock-unsigned"]'), inputs.fdroid_recipe) }}
     # WHY: Noble dropped the distribution Vagrant and libvirt plugin packages.
     runs-on: ubuntu-22.04
-    timeout-minutes: ${{ inputs.fdroid_recipe == 'stock-unsigned' && 245 || inputs.fdroid_recipe == 'stock-box' && 120 || 15 }}
     permissions:
       contents: read
     env:
@@ -183,7 +182,6 @@ jobs:
       - name: Provision the stock checksummed Trixie libvirt box
         id: stock_box
         if: inputs.fdroid_recipe == 'stock-box' || inputs.fdroid_recipe == 'stock-unsigned'
-        timeout-minutes: 100
         shell: bash
         run: |
           set -euo pipefail
@@ -272,7 +270,6 @@ jobs:
       - name: Stage the pinned Android recipe inputs and run the stock build and scans
         if: inputs.fdroid_recipe == 'stock-unsigned'
         working-directory: repos/emulebb-build
-        timeout-minutes: 125
         shell: bash
         env:
           RECIPE_BUILDER_SHA: ${{ inputs.stock_recipe_builder_sha }}
@@ -339,7 +336,6 @@ jobs:
     name: Admit retained universal debug APK replay
     if: inputs.fdroid_recipe == 'false' && inputs.native_version_code == '' && (inputs.replay_run_id != '' || inputs.replay_run_attempt != '' || inputs.replay_artifact_id != '' || inputs.replay_manifest_sha256 != '' || inputs.replay_signer_sha256 != '' || inputs.replay_workflow_sha != '')
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
     outputs:
       artifact_id: ${{ steps.producer.outputs.artifact_id }}
       artifact_digest: ${{ steps.producer.outputs.artifact_digest }}
@@ -398,7 +394,6 @@ jobs:
     name: Build debug APK
     if: inputs.fdroid_recipe == 'false' && inputs.native_version_code == '' && (github.ref == 'refs/heads/main' || (inputs.tv_development && github.ref == 'refs/heads/feature/distribution-phase-1')) && inputs.replay_run_id == '' && inputs.replay_run_attempt == '' && inputs.replay_artifact_id == '' && inputs.replay_manifest_sha256 == '' && inputs.replay_signer_sha256 == '' && inputs.replay_workflow_sha == ''
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
     outputs:
       artifact_id: ${{ steps.retain.outputs.artifact-id }}
       manifest: ${{ steps.package.outputs.manifest }}
@@ -506,7 +501,6 @@ jobs:
       matrix:
         image: ${{ fromJSON(needs.replay.result == 'success' && '["min","apk29","tv36"]' || inputs.tv_development && '["min","apk29","apk30","tv36"]' || '["apk37"]') }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
     env:
       EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
     steps:
