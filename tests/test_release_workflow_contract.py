@@ -271,35 +271,141 @@ def test_openbsd_arm64_guest_profile_reserves_host_capacity(tmp_path, trusted, p
         assert f"memory KiB={guest_gib * 1024**2}" in result.stdout
 
 
-def test_openbsd_self_hosted_budget_is_selected_only_by_the_protected_stable_arm64_call():
+def test_openbsd_self_hosted_runners_are_opt_in_only_for_stable_arm64():
     root = Path(__file__).resolve().parents[1] / ".github/workflows"
     stable = yaml.safe_load((root / "rust-bsd-stable-candidates.yml").read_bytes())["jobs"]
-    assert stable["openbsd-arm64"]["with"]["trusted_self_hosted"] == (
+    arm64 = stable["openbsd-arm64"]["with"]
+    assert arm64["architecture"] == "arm64" and arm64["release_channel"] == "stable"
+    assert arm64["source_sha"] == "${{ inputs.source_sha }}"
+    assert arm64["trusted_self_hosted"] == (
         "${{ github.workflow_ref == 'emulebb/emulebb-rust/.github/workflows/release.yml@refs/heads/main' && "
         "vars.EMULEBB_OPENBSD_ARM64_SELF_HOSTED == 'true' }}")
-    assert all("trusted_self_hosted" not in job["with"] for name, job in stable.items() if name != "openbsd-arm64")
+    reviewed = "vars.EMULEBB_OPENBSD_ARM64_REHEARSAL == format('{0}@{1}', github.ref, github.sha)"
+    assert " ".join(arm64["rehearsal_self_hosted"].split()) == (
+        "${{ github.ref != 'refs/heads/main' && github.event_name == 'workflow_dispatch' && "
+        "github.event.inputs.stable_rehearsal == 'true' && github.event.inputs.platform_profile == 'full' && "
+        "github.event.inputs.ref == github.sha && inputs.source_sha == github.sha && " + reviewed + " }}")
     workflow = yaml.safe_load((root / "rust-openbsd-install.yml").read_bytes())
-    assert workflow[True]["workflow_call"]["inputs"]["trusted_self_hosted"]["default"] is False
+    for flag in ("trusted_self_hosted", "rehearsal_self_hosted"):
+        assert all(flag not in job["with"] for name, job in stable.items() if name != "openbsd-arm64")
+        option = workflow[True]["workflow_call"]["inputs"][flag]
+        assert option["type"] == "boolean" and option["default"] is False
     job = workflow["jobs"]["install"]
-    assert '"group":"rust-release-openbsd-arm64"' in job["runs-on"]
-    assert "inputs.architecture == 'arm64' && inputs.release_channel == 'stable'" in job["if"]
-    assert "!inputs.compile_probe && !inputs.schema147_baseline" in job["if"]
-    assert "!inputs.trusted_self_hosted || (github.ref == 'refs/heads/main'" in job["if"]
-    assert "github.workflow_ref == 'emulebb/emulebb-rust/.github/workflows/release.yml@refs/heads/main'" in job["if"]
+    for flag, group in (("trusted_self_hosted", "rust-release-openbsd-arm64"),
+                        ("rehearsal_self_hosted", "rust-rehearsal-openbsd-arm64")):
+        runner = json.dumps({"group": group, "labels": ["self-hosted", "linux", "x64"]}, separators=(",", ":"))
+        assert f"inputs.{flag} && fromJSON('{runner}')" in job["runs-on"]
+    assert "inputs.architecture == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04'" in job["runs-on"]
+    # The job gate must reject an ineligible request before a dedicated worker is allocated.
+    assert " ".join(job["if"].split()).endswith(
+        "&& (!inputs.trusted_self_hosted || (github.ref == 'refs/heads/main' && "
+        "github.workflow_ref == 'emulebb/emulebb-rust/.github/workflows/release.yml@refs/heads/main' && "
+        "github.ref_protected && !inputs.rehearsal_self_hosted)) && "
+        "(!inputs.rehearsal_self_hosted || ( !inputs.trusted_self_hosted && github.repository == 'emulebb/emulebb-rust' && "
+        "(startsWith(github.ref, 'refs/heads/chore/') || startsWith(github.ref, 'refs/heads/feature/') || "
+        "startsWith(github.ref, 'refs/heads/fix/')) && " + reviewed + " && "
+        "github.event.inputs.ref == github.sha && github.event.inputs.stable_rehearsal == 'true' && "
+        "github.event.inputs.platform_profile == 'full' && github.event.inputs.publish_stable == '' && "
+        "github.event.inputs.branch_diagnostic_version == '')) && "
+        "(!(inputs.trusted_self_hosted || inputs.rehearsal_self_hosted) || ( inputs.builder_sha != '' && "
+        "inputs.architecture == 'arm64' && inputs.release_channel == 'stable' && inputs.source_sha == github.sha && "
+        "!inputs.compile_probe && !inputs.schema147_baseline && inputs.baseline_artifact_id == '' && "
+        "inputs.baseline_source_sha == '' && inputs.baseline_version == ''))")
+    authority = job["steps"][0]["env"]
+    assert authority["REHEARSAL_RUNNER"] == "${{ inputs.rehearsal_self_hosted }}"
+    assert authority["REVIEWED_SOURCE"] == "${{ vars.EMULEBB_OPENBSD_ARM64_REHEARSAL }}"
+    for variable, field in (("DISPATCH_SOURCE", "ref"), ("PLATFORM_PROFILE", "platform_profile"),
+                            ("STABLE_REHEARSAL", "stable_rehearsal"), ("PUBLISH_STABLE", "publish_stable"),
+                            ("DIAGNOSTIC_VERSION", "branch_diagnostic_version")):
+        assert authority[variable] == "${{ github.event.inputs." + field + " }}"
+
+
+@pytest.mark.parametrize(("branch", "overrides", "allowed"), [
+    ("chore/guest", {}, True),
+    ("feature/guest", {}, True),
+    ("fix/guest", {}, True),
+    ("fix/guest", {"REMOTE_HEAD": "b" * 40}, False),
+    ("fix/nested/guest", {}, False),
+    ("fix/.guest", {}, False),
+    ("fix/guest.lock", {}, False),
+    ("chore/guest", {"REVIEWED_SOURCE": "refs/heads/chore/Guest@" + "a" * 40}, False),
+    ("main", {}, False),
+    ("main", {"REHEARSAL_RUNNER": "false", "STABLE_REHEARSAL": "false", "PUBLISH_STABLE": "rust-v0.1.1"}, True),
+    ("fix/guest", {"REHEARSAL_RUNNER": "false"}, False),
+    ("fix/guest", {"REVIEWED_SOURCE": "refs/heads/chore/guest@" + "a" * 40}, False),
+    ("fix/guest", {"REVIEWED_SOURCE": "refs/heads/fix/guest@" + "e" * 40}, False),
+    ("fix/guest", {"DISPATCH_SOURCE": "d" * 40}, False),
+    ("fix/guest", {"PLATFORM_PROFILE": "windows-linux"}, False),
+    ("fix/guest", {"PUBLISH_STABLE": "rust-v0.1.1"}, False),
+    ("fix/guest", {"DIAGNOSTIC_VERSION": "nightly"}, False),
+    ("other/guest", {}, False),
+    ("fix/guest", {"STABLE_REHEARSAL": "false"}, False),
+    ("fix/guest", {"SOURCE_SHA": "e" * 40}, False),
+    ("fix/guest", {"GITHUB_WORKFLOW_REF": "emulebb/emulebb-rust/.github/workflows/ci.yml@refs/heads/fix/guest"}, False),
+    ("fix/guest", {"RUNNER_ENVIRONMENT": "github-hosted"}, False),
+])
+def test_openbsd_rehearsal_authority_before_checkout(tmp_path, branch, overrides, allowed):
+    bash = shutil.which("bash")
+    if not bash or (os.name == "nt" and not Path(bash).with_name("sh.exe").exists()):
+        pytest.skip("requires Bash on the test host")
+    workflow = Path(__file__).resolve().parents[1] / ".github/workflows/rust-openbsd-install.yml"
+    authority = yaml.safe_load(workflow.read_bytes())["jobs"]["install"]["steps"][0]
+    assert authority["id"] == "authority"
+    ref, source, builder, harness = f"refs/heads/{branch}", "a" * 40, "b" * 40, "c" * 40
+    env = {
+        **os.environ, "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REF_TYPE": "branch",
+        "GITHUB_REF": ref, "GITHUB_REF_NAME": branch, "GITHUB_SHA": source, "GITHUB_ENV": "admitted",
+        "GITHUB_REPOSITORY": "emulebb/emulebb-rust",
+        "GITHUB_WORKFLOW_REF": f"emulebb/emulebb-rust/.github/workflows/release.yml@{ref}",
+        "RUNNER_TEMP": ".", "RUNNER_ENVIRONMENT": "self-hosted", "RUNNER_OS": "Linux", "RUNNER_ARCH": "X64",
+        "REQUESTED_BUILDER": builder, "RESOLVED_BUILDER": builder, "BUILDER_SHA": builder,
+        "HARNESS_SELECTION": harness, "TRUSTED_SELF_HOSTED": "true", "OPENBSD_ARCH": "arm64",
+        "RELEASE_CHANNEL": "stable", "RELEASE_VERSION": "0.1.1", "SOURCE_SHA": source, "STABLE_REHEARSAL": "true",
+        "COMPILE_PROBE": "false", "BASELINE_BUILD": "false", "BASELINE_VERSION": "", "BASELINE_SOURCE": "",
+        "BASELINE_ID": "", "REHEARSAL_RUNNER": "true", "REVIEWED_SOURCE": f"{ref}@{source}",
+        "DISPATCH_SOURCE": source, "PLATFORM_PROFILE": "full", "PUBLISH_STABLE": "", "DIAGNOSTIC_VERSION": "",
+        **overrides,
+    }
+    # Keep these fixtures offline while exercising the exact topic and remote-head comparison.
+    git = r"""
+    git() {
+        test "$*" = "ls-remote --exit-code --refs https://github.com/emulebb/emulebb-rust.git $GITHUB_REF" || return 1
+        printf '%s\t%s\n' "${REMOTE_HEAD:-$GITHUB_SHA}" "$GITHUB_REF"
+    }
+    """
+    result = subprocess.run([bash, "-c", git + authority["run"]], env=env, cwd=tmp_path, capture_output=True, text=True)
+    if allowed:
+        assert result.returncode == 0, result.stderr
+        assert f"HARNESS_SHA={harness}" in (tmp_path / "admitted").read_text().splitlines()
+    else:
+        assert result.returncode != 0 and not (tmp_path / "admitted").exists()
+
+
+def test_openbsd_dedicated_runners_share_capacity_tools_and_guest_budget():
+    workflow = Path(__file__).resolve().parents[1] / ".github/workflows/rust-openbsd-install.yml"
+    job = yaml.safe_load(workflow.read_bytes())["jobs"]["install"]
+    assert job["env"]["TRUSTED_SELF_HOSTED"] == "${{ inputs.trusted_self_hosted || inputs.rehearsal_self_hosted }}"
+    assert "(inputs.trusted_self_hosted || inputs.rehearsal_self_hosted) && 600" in job["timeout-minutes"]
     steps = {step["name"]: step for step in job["steps"]}
     hosted_tools = steps["Install QEMU from the signed Ubuntu package repositories"]
-    assert hosted_tools["if"] == "${{ !inputs.trusted_self_hosted }}"
+    assert hosted_tools["if"] == "${{ !inputs.trusted_self_hosted && !inputs.rehearsal_self_hosted }}"
     assert "sudo apt-get" in hosted_tools["run"]
     runner_tools = steps["Verify the dedicated ARM64 guest runner tools"]
-    assert runner_tools["if"] == "${{ inputs.trusted_self_hosted }}"
+    assert runner_tools["if"] == job["env"]["TRUSTED_SELF_HOSTED"]
     assert "sudo" not in runner_tools["run"]
     assert '"$(id -u)" == 0' in runner_tools["run"]
-    assert "qemu-system-aarch64 qemu-img signify-openbsd" in runner_tools["run"]
+    assert "qemu-system-aarch64 qemu-img signify-openbsd jq rustup cargo git" in runner_tools["run"]
     assert 'python -m venv "$RUNNER_TEMP/openbsd-venv"' in runner_tools["run"]
     guest = next(step for step in job["steps"] if step.get("id") == "guest")
     assert guest["env"]["RUNNER_ENVIRONMENT"] == "${{ runner.environment }}"
+    key = "EMULEBB_OPENBSD_ARM64_REHEARSAL"
+    assert key not in job["env"]
+    assert [step for step in job["steps"] if key in step.get("env", {})] == [guest]
+    assert guest["env"][key] == "${{ inputs.rehearsal_self_hosted && vars.EMULEBB_OPENBSD_ARM64_REHEARSAL || '' }}"
     assert 'qemu="$(command -v "qemu-system-$guest_cpu")"' in guest["run"]
-    assert "--trusted-release-budget" in guest["run"] and "deadline=32400" in guest["run"]
+    assert ('if [[ "$TRUSTED_SELF_HOSTED" == true ]]; then '
+            'build_mode=(--package-cpus "$ADMITTED_GUEST_CPUS" --trusted-release-budget) '
+            'deadline=32400') in " ".join(guest["run"].split())
 
 
 def test_netbsd_full_arm64_guest_leaves_twenty_minutes_for_host_staging_and_readback():

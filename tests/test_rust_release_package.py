@@ -102,6 +102,20 @@ def test_missing_persisted_result_cannot_count_as_success(package_context, monke
         invoke(package_context)
 
 
+def test_numbered_stable_package_runs_with_strict_channel_and_source(package_context):
+    layout, release, snapshot, calls = package_context
+    test_runs.invoke_rust_release_package(
+        layout, SimpleNamespace(platform="x64"), release_dir=release, release_version="0.1.1",
+        target_os="windows", expected_channel="stable", verify_profile_ownership=True, render_webui=True,
+    )
+    (command, _), = calls
+    for flag, value in (("--release-version", "0.1.1"), ("--expected-channel", "stable"),
+                        ("--expected-source-sha", snapshot["emulebb-rust"]["revision"])):
+        assert command.count(flag) == 1
+        assert command[command.index(flag) + 1] == value
+    assert "--verify-profile-ownership" in command and "--render-webui" in command
+
+
 def test_invalid_identity_channel_is_rejected_before_launch(package_context):
     with pytest.raises(ValueError, match="supported expected channel"):
         invoke(package_context, expected_channel="invented")
