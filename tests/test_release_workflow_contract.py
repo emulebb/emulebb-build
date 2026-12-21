@@ -210,15 +210,15 @@ def test_bsd_producers_admit_trusted_cache_scope_before_starting_a_runner(workfl
     assert "(github.ref == 'refs/heads/main' || github.event.inputs.stable_rehearsal == 'true')" in admission
 
 
-def test_openbsd_full_arm64_guest_uses_the_hosted_budget_with_cleanup_time():
+def test_openbsd_jobs_use_platform_limits_and_only_sample_the_explicit_probe():
     workflow = Path(__file__).resolve().parents[1] / ".github/workflows/rust-openbsd-install.yml"
     job = yaml.safe_load(workflow.read_bytes())["jobs"]["install"]
     guest = next(step["run"] for step in job["steps"] if step.get("id") == "guest")
 
-    assert "inputs.compile_probe && 75 || inputs.source_sha == '' && 40" in job["timeout-minutes"]
-    assert "inputs.architecture == 'arm64' && 360 || 140" in job["timeout-minutes"]
-    assert 'if [[ "$OPENBSD_ARCH" == arm64 ]]; then deadline=20700; fi' in guest
-    assert "deadline=3600" in guest
+    assert job["timeout-minutes"] == "${{ (inputs.trusted_self_hosted || inputs.rehearsal_self_hosted) && 7200 || 360 }}"
+    assert all("timeout-minutes" not in step for step in job["steps"])
+    assert "deadline=32400" not in guest and "deadline=20700" not in guest
+    assert "deadline=3600" in guest.split('elif [[ "$COMPILE_PROBE" == true ]]; then', 1)[1]
 
 
 def test_openbsd_arm64_capacity_is_admitted_before_checkouts_and_used_at_guest_boot():
@@ -385,7 +385,7 @@ def test_openbsd_dedicated_runners_share_capacity_tools_and_guest_budget():
     workflow = Path(__file__).resolve().parents[1] / ".github/workflows/rust-openbsd-install.yml"
     job = yaml.safe_load(workflow.read_bytes())["jobs"]["install"]
     assert job["env"]["TRUSTED_SELF_HOSTED"] == "${{ inputs.trusted_self_hosted || inputs.rehearsal_self_hosted }}"
-    assert "(inputs.trusted_self_hosted || inputs.rehearsal_self_hosted) && 600" in job["timeout-minutes"]
+    assert "(inputs.trusted_self_hosted || inputs.rehearsal_self_hosted) && 7200" in job["timeout-minutes"]
     steps = {step["name"]: step for step in job["steps"]}
     hosted_tools = steps["Install QEMU from the signed Ubuntu package repositories"]
     assert hosted_tools["if"] == "${{ !inputs.trusted_self_hosted && !inputs.rehearsal_self_hosted }}"
@@ -405,18 +405,18 @@ def test_openbsd_dedicated_runners_share_capacity_tools_and_guest_budget():
     assert 'qemu="$(command -v "qemu-system-$guest_cpu")"' in guest["run"]
     assert ('if [[ "$TRUSTED_SELF_HOSTED" == true ]]; then '
             'build_mode=(--package-cpus "$ADMITTED_GUEST_CPUS" --trusted-release-budget) '
-            'deadline=32400') in " ".join(guest["run"].split())
+            'elif [[ "$COMPILE_PROBE" == true ]]') in " ".join(guest["run"].split())
 
 
-def test_netbsd_full_arm64_guest_leaves_twenty_minutes_for_host_staging_and_readback():
+def test_netbsd_full_build_uses_the_hosted_job_limit_and_preserves_boot_probe():
     workflow = Path(__file__).resolve().parents[1] / ".github/workflows/rust-netbsd-toolchain.yml"
     job = yaml.safe_load(workflow.read_bytes())["jobs"]["native"]
     guest = next(step["run"] for step in job["steps"] if step.get("id") == "native-guest")
 
-    assert "inputs.source_sha != '' && (inputs.architecture == 'arm64' && 355 || 135) || 40" in job["timeout-minutes"]
-    assert 'if [[ "$NETBSD_ARCH" == arm64 ]]; then deadline=20100; fi' in guest
+    assert job.get("timeout-minutes", 360) == 360
+    assert all("timeout-minutes" not in step for step in job["steps"])
     assert "deadline=850" in guest
-    assert "deadline=6000" in guest
+    assert "deadline=20100" not in guest
 
 
 def test_bsd_source_admission_is_a_read_only_dependency_for_source_diagnostics():

@@ -108,7 +108,6 @@ jobs:
       !inputs.freebsd_arm64_prepare_only && inputs.freebsd_arm64_source_sha == '' &&
       inputs.freebsd_arm64_harness_sha == '' && inputs.openbsd_harness_sha == ''
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
     permissions:
       contents: read
     strategy:
@@ -239,7 +238,6 @@ jobs:
       !inputs.freebsd_arm64_prepare_only && inputs.freebsd_diagnostic_architecture == 'arm64' &&
       inputs.freebsd_arm64_source_sha == '' && inputs.freebsd_arm64_harness_sha == ''
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 10
     permissions: {}
     steps:
       - name: Require QEMU hardware acceleration
@@ -1097,7 +1095,6 @@ jobs:
       inputs.loongarch_iso_sha256 == '' && inputs.loongarch_checksums_sha256 == '' &&
       inputs.loongarch_harness_sha == '' && inputs.loongarch_source_sha == ''
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 60
     outputs:
       id: ${{ steps.upload.outputs.artifact-id }}
       digest: ${{ steps.upload.outputs.artifact-digest }}

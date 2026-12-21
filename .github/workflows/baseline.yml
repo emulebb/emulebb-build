@@ -28,7 +28,6 @@ jobs:
   lifecycle-linux:
     name: Portable workstream lifecycle (Linux)
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
     defaults:
       run:
         shell: bash

@@ -528,14 +528,14 @@ def prepare_bsd_source_bundle(
         webui_output = scratch / "webui-output"
         webui_stage = webui_output / "stage"
         _run([sys.executable, "-B", str(rust / "tools/build_webui.py"), "--stage-dir", str(webui_stage),
-              "--output-root", str(webui_output)], cwd=rust, timeout=900, log=scratch / "webui.log")
+              "--output-root", str(webui_output)], cwd=rust, timeout=None, log=scratch / "webui.log")
         webui_stage.rename(content / "webui")
         webui = _inventory(content / "webui")
         if "index.html" not in webui or not any(name.startswith("assets/") for name in webui):
             raise RuntimeError("BSD source bundle requires a complete built WebUI")
         vendor = content / "vendor"
         _run(["cargo", f"+{pins['rust']}", "vendor", "--locked", "--versioned-dirs", str(vendor)],
-             cwd=rust, timeout=1800, log=scratch / "cargo-vendor.log")
+             cwd=rust, timeout=None, log=scratch / "cargo-vendor.log")
         cargo_lock = _vendor_lockfiles(rust, vendor)
         if cargo_lock != frozen_cargo_lock or release._sha256(rust / "webui/package-lock.json") != frozen_webui_lock:
             raise RuntimeError("The frozen Rust or WebUI lockfile changed during preparation")
@@ -787,13 +787,8 @@ def build_bsd_payload(
         )
         target_dir = stage / "target"
         cargo_log = stage / "cargo-build.log"
-        if compile_probe:
-            compile_timeout = 1_800
-        elif slug in {"netbsd-arm64", "openbsd-arm64"}:
-            # The guest deadline covers the source build and native package checks.
-            compile_timeout = None
-        else:
-            compile_timeout = 5_400
+        # Only the explicit nightly measurement is a timed sample.
+        compile_timeout = 1_800 if compile_probe else None
         progress("cargo")
         try:
             _run([str(native_tools["cargo"]), "build", "--offline", "--locked", "--release",

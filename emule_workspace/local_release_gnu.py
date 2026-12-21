@@ -88,7 +88,7 @@ def smoke_local_gnu(output: Path, release_dir: Path, sources: dict[str, Path], *
         recipe = docker.path(sources["build"] / "emule_workspace/release_assets/rust_linux")
         runtime = f"local/emulebb-rust-release-smoke:{engine}-{pins['EMULEBB_BUILD_REF'][:12]}"
         docker.run("build", "--platform", f"linux/{engine}", "--build-arg", f"BASE_IMAGE={RUNTIME_IMAGES['gnu']}",
-                   "--file", recipe + "/Dockerfile.runtime", "--tag", runtime, recipe, timeout=600)
+                   "--file", recipe + "/Dockerfile.runtime", "--tag", runtime, recipe)
         mounts = ["--mount", f"type=bind,source={docker.path(runtime_output)},target=/output",
                   "--mount", f"type=bind,source={docker.path(release_dir)},target=/input-release,readonly",
                   "--mount", f"type=bind,source={docker.path(controls)},target=/controls,readonly"]
@@ -108,7 +108,7 @@ def smoke_local_gnu(output: Path, release_dir: Path, sources: dict[str, Path], *
             "--target-os", "linux", "--platform", platform, "--expected-source-sha", rust_sha,
             "--expected-channel", "nightly", "--rust-repo", "/workspace/repos/emulebb-rust",
             "--verify-profile-ownership", "--report-path", "/output/package-smoke.json",
-        ], reports / "runtime.log", timeout=60 * 60)
+        ], reports / "runtime.log", timeout=None)
     check_sources()
     slug = "linux-x64" if engine == "amd64" else "linux-arm64"
     source = {**_release_materials(rust_sha, pins, "EMULEBB_BUILD_REF"), "emulebbBuildTests": harness_sha}

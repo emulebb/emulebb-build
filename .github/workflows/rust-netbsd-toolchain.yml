@@ -53,7 +53,6 @@ permissions:
 jobs:
   native:
     runs-on: ${{ inputs.architecture == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
-    timeout-minutes: ${{ inputs.source_sha != '' && (inputs.architecture == 'arm64' && 355 || 135) || 40 }}
     outputs:
       package_artifact_id: ${{ steps.native-artifact.outputs.artifact-id }}
     env:
@@ -287,6 +286,7 @@ jobs:
             vars=/usr/share/AAVMF/AAVMF_VARS.fd
             firmware=(--firmware-code "$code" "$(hash "$code")" --firmware-vars "$vars" "$(hash "$vars")")
           fi
+          # This bounds the guest boot handshake. Source builds wait for the native result.
           deadline=850
           run_native() {
             local mode="$1"
@@ -344,8 +344,6 @@ jobs:
             if [[ -f "$root/upgrade/upgrade-baseline.json" ]]; then
               source_inputs+=(--upgrade-inputs "$root/upgrade/upgrade-baseline.json" "$(hash "$root/upgrade/upgrade-baseline.json")")
             fi
-            deadline=6000
-            if [[ "$NETBSD_ARCH" == arm64 ]]; then deadline=20100; fi
           fi
           toolchain_inputs+=("${source_inputs[@]}")
           if run_native "$accelerator" "${toolchain_inputs[@]}"; then

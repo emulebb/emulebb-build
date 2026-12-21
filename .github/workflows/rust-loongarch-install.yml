@@ -92,7 +92,6 @@ jobs:
       ${{ (github.repository == 'emulebb/emulebb-build' && github.event_name == 'workflow_dispatch' && inputs.exclusive) ||
           (github.repository == 'emulebb/emulebb-rust' && inputs.source_sha != '') }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
     container:
       image: docker.io/library/debian@sha256:ab3b3c8c5159eebfca4376430132d53c4d425f869c765ecbe47177a030da575d
     defaults:
@@ -339,7 +338,6 @@ jobs:
            (github.repository == 'emulebb/emulebb-rust' && needs.package.result == 'success')) }}
     name: Install and replay the LoongArch guest
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ inputs.source_sha != '' && 210 || 110 }}
     container:
       image: docker.io/library/debian@sha256:ab3b3c8c5159eebfca4376430132d53c4d425f869c765ecbe47177a030da575d
     defaults:
@@ -493,7 +491,6 @@ jobs:
     if: github.repository == 'emulebb/emulebb-rust' && inputs.source_sha != '' && !inputs.preflight_only
     needs: [package, install]
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
     outputs:
       artifact_id: ${{ steps.upload.outputs.artifact-id }}
       artifact_digest: ${{ steps.upload.outputs.artifact-digest }}
@@ -641,7 +638,7 @@ jobs:
               "--installer-sha256", env["ISO_SHA"], "--installer-checksums-sha256", env["CHECKSUMS_SHA"],
               "--workflow", workflow["repository"], workflow["runId"], attempt, workflow["workflowSha"],
               "--receipt", str(receipt),
-          ], check=True, timeout=120)
+          ], check=True)
           with Path(env["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
               print(f"artifact_name={prefix}-verified-{attempt}", file=output)
               print(f"receipt_sha={hashlib.sha256(receipt.read_bytes()).hexdigest()}", file=output)

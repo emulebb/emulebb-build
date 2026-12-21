@@ -266,7 +266,8 @@ def package_local_prepared_linux(output: Path, sources: dict[str, Path], *, rust
         target = "x64" if architecture == "amd64" else "ARM64"
         package_arguments = [*common, *mounts, *forwarded, "--workdir", selected["build"], execution_image,
                              "python3", "-B", "/controls/" + driver, version, target]
-        run_owned_container(docker, package_arguments, report / "package.log", timeout=2100)
+        run_owned_container(docker, package_arguments, report / "package.log", timeout=None,
+                            observe=prepared._package_progress)
         if local_image_proof is not None and verify_local_prepared_image(
             docker, output, proof_path, source_sha=builder_sha, architecture=architecture, builder_repo=roots["build"],
         ) != local_image_proof:

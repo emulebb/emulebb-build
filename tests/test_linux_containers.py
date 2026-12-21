@@ -46,8 +46,10 @@ def test_gnu_toolchain_pins_base_suite_and_target(tmp_path, monkeypatch, target,
                              run=lambda *args, **kwargs: SimpleNamespace(
                                  stdout="amd64" if args[0] == "version" else "sha256:image"))
     commands = []
-    monkeypatch.setattr(linux_port_preflight.subprocess, "run",
-                        lambda command, **kwargs: commands.append(command))
+    def build(command, **kwargs):
+        assert kwargs["check"] and kwargs.get("timeout") is None
+        commands.append(command)
+    monkeypatch.setattr(linux_port_preflight.subprocess, "run", build)
     port = linux_port_preflight.PORTS[target]
     metadata = tmp_path / "image.json" if want_metadata else None
     assert linux_port_preflight._build_toolchain(
@@ -63,6 +65,42 @@ def test_gnu_toolchain_pins_base_suite_and_target(tmp_path, monkeypatch, target,
         assert f"RUST_IMAGE={linux_port_preflight.TOOLCHAIN_BASES['trixie']}" in command
     else:
         assert not any(argument.startswith("TOOLCHAIN_STAGE=") for argument in command)
+
+
+def test_linux_port_dependency_link_uses_cargo_progress_and_keeps_probes_bounded(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+
+    module = linux_port_preflight
+    rust = tmp_path / "rust"
+    rust.mkdir()
+    (rust / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.98.1"\n')
+    (rust / "Cargo.lock").write_text("locked")
+    layout = SimpleNamespace(output_root=tmp_path / "output", emulebb_rust_repo_root=rust)
+    docker = SimpleNamespace(prefix=[], path=lambda path: path.as_posix())
+    monkeypatch.setattr(module, "LinuxDocker", lambda: nullcontext(docker))
+    monkeypatch.setattr(module, "_emulebb_rust_native_source_roots", lambda _: (tmp_path / "mini", tmp_path / "pcp"))
+    monkeypatch.setattr(module, "_builder_user", lambda _: "1000:1000")
+    monkeypatch.setattr(module, "git_output", lambda _, action, *_args: "a" * 40 if action == "rev-parse" else "")
+    monkeypatch.setattr(module, "_build_toolchain", lambda *_: "image")
+    monkeypatch.setattr(module, "_audit_probe", lambda *_: "2.36")
+    monkeypatch.setattr(module.subprocess, "run", lambda *args, **kwargs: None)
+    calls = []
+
+    def run(_docker, command, log, *, timeout, observe=None):
+        calls.append(log.name)
+        if log.name == "dependencies.log":
+            assert timeout is None and callable(observe)
+            assert "test" in command and "--no-run" in command
+        else:
+            assert timeout > 0
+        if log.name == "link.log":
+            log.with_name("elf.txt").write_text("ELF")
+            log.with_name("abi-probe").write_bytes(b"probe")
+
+    monkeypatch.setattr(module, "run_owned_container", run)
+    monkeypatch.setattr(linux_containers, "run_owned_container", run)
+    module.preflight_linux_port(layout, target="i686-unknown-linux-gnu", build_dependencies=True)
+    assert calls == ["link.log", "cargo-fetch.log", "cargo-fetch-offline.log", "dependencies.log"]
 
 
 def test_gnu_toolchain_maps_existing_wsl_directory_for_new_metadata(tmp_path, monkeypatch):
@@ -271,7 +309,13 @@ def test_gnu_port_packages_with_guarded_local_or_fresh_target(tmp_path, monkeypa
     monkeypatch.setattr(module.release, "_emulebb_rust_workspace_version", lambda _rust: "0.1.1")
     monkeypatch.setattr(module.release, "_assert_emulebb_rust_package_provenance",
                         lambda *_args: calls.append(("provenance", _args[-1])))
-    monkeypatch.setattr(module.subprocess, "run", lambda *_args, **_fields: None)
+    def subprocess_run(command, **options):
+        if command[:3] == ["docker", "image", "rm"]:
+            assert options["timeout"] == 60
+        else:
+            assert command[2] == str(rust / "tools/build_webui.py")
+            assert options["check"] and options.get("timeout") is None
+    monkeypatch.setattr(module.subprocess, "run", subprocess_run)
 
     def toolchain(_docker, _target, _port, _image, _log, *, metadata):
         calls.append(("buildkit", metadata is not None))
@@ -740,7 +784,7 @@ def test_hosted_runtime_launch_receives_only_this_runs_public_identity(monkeypat
     monkeypatch.setattr(linux_containers, "LinuxDocker", Docker)
     monkeypatch.setattr(linux_containers.subprocess, "check_output", lambda *args, **kwargs: host_uid)
     def launch(docker, arguments, *args, **kwargs):
-        assert kwargs["timeout"] >= 20 * 60  # The paced proof's inner guard exceeds 19 minutes.
+        assert kwargs["timeout"] is None
         launches.append(arguments)
     monkeypatch.setattr(linux_containers, "run_owned_container", launch)
     if producer_run != "123":
@@ -1323,6 +1367,7 @@ def test_gnu_deb_uses_verified_linux_payload_and_private_native_modes(tmp_path, 
     deb.write_bytes(b"previous root-owned DEB")
     calls = []
     def package(docker, arguments, log, **kwargs):
+        assert kwargs["timeout"] is None
         calls.append(arguments)
         assert not deb.exists()
         deb.write_bytes(b"DEB fixture")

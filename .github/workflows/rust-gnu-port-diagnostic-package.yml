@@ -61,7 +61,6 @@ jobs:
   package:
     name: Build the exact portable GNU archive
     runs-on: ubuntu-24.04
-    timeout-minutes: 65
     outputs:
       artifact_id: ${{ steps.upload.outputs.artifact-id }}
       artifact_digest: ${{ steps.upload.outputs.artifact-digest }}

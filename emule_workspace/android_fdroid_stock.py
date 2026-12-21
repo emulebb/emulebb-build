@@ -161,7 +161,7 @@ def rehearse(
     log = evidence / "fdroid-build.log"
     with log.open("xb") as stream:
         subprocess.run(["sg", "libvirt", "-c", shlex.join(command)], cwd=project, env=env, stdout=stream,
-                       stderr=subprocess.STDOUT, check=True, timeout=6600)
+                       stderr=subprocess.STDOUT, check=True)
     messages = log.read_text(encoding="utf-8", errors="replace")
     if any(marker not in messages for marker in (
         "Scanning source for common problems", "Scanning APK with dexdump", "Retrieving build output",

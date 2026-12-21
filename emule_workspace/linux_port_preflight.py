@@ -1,4 +1,4 @@
-"""Bounded compile and link diagnostics for Debian GNU Linux ports."""
+"""Compile and link diagnostics for Debian GNU Linux ports."""
 
 from __future__ import annotations
 
@@ -145,7 +145,7 @@ def _build_toolchain(docker: LinuxDocker, target: str, port: LinuxPort, image: s
         command.extend(("--metadata-file", str(metadata_path)))
     command.append(docker.path(RECIPE.parent))
     with log.open("w", encoding="utf-8") as stream:
-        subprocess.run(command, stdout=stream, stderr=subprocess.STDOUT, check=True, timeout=1200)
+        subprocess.run(command, stdout=stream, stderr=subprocess.STDOUT, check=True)
     return docker.run("image", "inspect", "--format", "{{.Id}}", image, capture=True, timeout=30).stdout.strip()
 
 
@@ -344,11 +344,11 @@ def preflight_linux_port(layout, *, target: str, build_dependencies: bool, check
                     report["lockedCargoTargets"] = [target, "x86_64-unknown-linux-gnu"]
                     if build_dependencies:
                         # Core links SQLite and AWS-LC TLS. Include both native NAT crates explicitly.
-                        run_owned_container(
+                        run_linux_cargo_stage(
                             docker, ["--network", "none", *container, "test", "--offline", "--locked", "--no-run",
                                      "--lib", "--jobs", "2", "--target", target, "--target-dir", "/diagnostic/target",
                                      "-p", "emulebb-core", "-p", "emulebb-miniupnpc", "-p", "emulebb-pcpnatpmp"],
-                            scratch / "dependencies.log", timeout=900,
+                            scratch / "dependencies.log", lane=f"GNU {port.asset_arch}",
                         )
                         report["dependenciesLinked"] = ["SQLite (bundled)", "AWS-LC TLS", "MiniUPnPc", "libpcpnatpmp"]
             finally:
@@ -475,7 +475,7 @@ def package_linux_port(layout, *, target: str, version: str, expected_source_sha
         webui = scratch / "webui"
         with (report / "webui.log").open("w", encoding="utf-8") as log:
             subprocess.run([sys.executable, "-B", str(rust / "tools/build_webui.py"), "--stage-dir", str(webui)],
-                           stdout=log, stderr=subprocess.STDOUT, check=True, timeout=900)
+                           stdout=log, stderr=subprocess.STDOUT, check=True)
         stage = scratch / "staging" / "emulebb-rust"
         release._stage_emulebb_rust_linux_portable(
             layout, rust_root=rust, stage=stage, executable=target_directory / target / "release" / "emulebb-rust",
