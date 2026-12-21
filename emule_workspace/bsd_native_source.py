@@ -303,11 +303,6 @@ def _sample_openbsd_cargo(group: int, log: Path, done: Event) -> None:
                 advancing = sum(cpu > previous[worker] for worker, cpu in current.items() if worker in previous)
                 with suppress(OSError):
                     print(f"EMULEBB_BSD_CARGO_SAMPLE {artifacts} {idle} {len(current)} {advancing}", flush=True)
-                    if artifacts >= 300:
-                        for worker in _openbsd_cargo_workers(group):
-                            if done.is_set():
-                                break
-                            print(worker.replace("_WORKER ", "_ACTIVE ", 1), flush=True)
         previous = current
 
 
@@ -669,10 +664,6 @@ def _build_environment(*, tools: dict[str, Path], sources: dict[str, Path], carg
                        key not in discarded and not key.startswith(("CARGO_BUILD_", "CARGO_TARGET_", "CC_", "AR_"))
                    )}
     linker = tools["cc"]
-    if target == "aarch64-unknown-openbsd" and channel == "nightly":
-        # Branch-only native compiler trial. The Stable producer is unchanged.
-        environment["CARGO_PROFILE_RELEASE_OPT_LEVEL"] = "2"
-        environment["CARGO_PROFILE_RELEASE_LTO"] = "off"
     if target == "aarch64-unknown-netbsd":
         # The pkgsrc bootstrap compiler injects both arguments for PowerPC's libatomic symlinks.
         linker = cargo_home / "netbsd-arm64-linker"

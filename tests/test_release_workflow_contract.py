@@ -218,10 +218,27 @@ def test_openbsd_full_arm64_guest_uses_the_hosted_budget_with_cleanup_time():
     job = yaml.safe_load(workflow.read_bytes())["jobs"]["install"]
     guest = next(step["run"] for step in job["steps"] if step.get("id") == "guest")
 
-    assert "inputs.compile_probe && 75 || inputs.source_sha == '' && 40" in job["timeout-minutes"]
+    assert "inputs.compile_probe && 165 || inputs.source_sha == '' && 40" in job["timeout-minutes"]
     assert "inputs.architecture == 'arm64' && 360 || 140" in job["timeout-minutes"]
     assert 'if [[ "$OPENBSD_ARCH" == arm64 ]]; then deadline=20700; fi' in guest
     assert "deadline=3600" in guest
+
+
+def test_openbsd_emulator_comparison_is_a_two_sample_diagnostic_only():
+    workflow = Path(__file__).resolve().parents[1] / ".github/workflows/rust-openbsd-install.yml"
+    job = yaml.safe_load(workflow.read_bytes())["jobs"]["install"]
+    guest = next(step["run"] for step in job["steps"] if step.get("id") == "guest")
+    prepare = next(step for step in job["steps"] if "signed QEMU comparison" in step.get("name", ""))
+    assert prepare["if"] == "inputs.compile_probe && github.repository == 'emulebb/emulebb-build'"
+    assert 'test "$TRUSTED_SELF_HOSTED" = false' in prepare["run"]
+    assert 'test "$RUNNER_ENVIRONMENT" = github-hosted' in guest
+    assert "for variant in distro upstream" in guest and '.buildDiagnostic=="cargo timeout"' in guest
+    assert "compilerArtifactEvents" in guest
+    for step in job["steps"]:
+        if step.get("id") == "native-artifact" or step.get("name", "").startswith((
+            "Retain native compiler", "Bind the returned package"
+        )):
+            assert "!inputs.compile_probe" in step["if"]
 
 
 def test_openbsd_arm64_capacity_is_admitted_before_checkouts_and_used_at_guest_boot():

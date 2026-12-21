@@ -65,7 +65,7 @@ jobs:
     name: Install OpenBSD 8.0 and boot its ${{ inputs.architecture }} disk
     # Match the x64 control host only for the standalone Builder comparison.
     runs-on: ${{ inputs.trusted_self_hosted && fromJSON('{"group":"rust-release-openbsd-arm64","labels":["self-hosted","linux","x64"]}') || (inputs.architecture == 'arm64' && github.repository != 'emulebb/emulebb-build' && 'ubuntu-24.04-arm' || 'ubuntu-24.04') }}
-    timeout-minutes: ${{ inputs.trusted_self_hosted && 600 || inputs.compile_probe && 75 || inputs.source_sha == '' && 40 || (inputs.architecture == 'arm64' && 360 || 140) }}
+    timeout-minutes: ${{ inputs.trusted_self_hosted && 600 || inputs.compile_probe && 165 || inputs.source_sha == '' && 40 || (inputs.architecture == 'arm64' && 360 || 140) }}
     outputs:
       package_artifact_id: ${{ steps.native-artifact.outputs.artifact-id }}
     env:
@@ -316,6 +316,27 @@ jobs:
             --download "$root/baseline-download" --destination "$root/upgrade" \
             --lane openbsd-x64 --version "$BASELINE_VERSION" --source-sha "$BASELINE_SOURCE" \
             --builder-sha "$BUILDER_SHA" --harness-sha "$HARNESS_SHA"
+      - name: Build the signed QEMU comparison tool for hosted diagnostics only
+        if: inputs.compile_probe && github.repository == 'emulebb/emulebb-build'
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/chore/stable-011-dependencies-delivery
+          test "$RELEASE_CHANNEL" = nightly
+          test "$TRUSTED_SELF_HOSTED" = false
+          test "$HARNESS_SHA" = 17fdc786aa5c3587c1d86440f8a257a90540b138
+          test "$SOURCE_SHA" = 67c1e945dd96b4b27aa1e5473b5cfd1d4d471b30
+          test "$(uname -m)" = x86_64
+          ctx="$RUNNER_TEMP/qemu-source"
+          mkdir "$ctx"
+          # The parent verified this tarball against the upstream release key before pinning it.
+          curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --max-time 300 \
+            https://download.qemu.org/qemu-11.1.4.tar.xz -o "$ctx/qemu-11.1.4.tar.xz"
+          echo '2ec793f6eb71425797906837e05f7539df2ba580810d5bcfcbb06f2dc9b07458  qemu-11.1.4.tar.xz' | (cd "$ctx" && sha256sum -c -)
+          docker buildx build --progress=plain --output "type=local,dest=$RUNNER_TEMP/qemu-candidate" \
+            -f builder/scripts/openbsd-qemu-probe.Dockerfile "$ctx"
+          (cd "$RUNNER_TEMP/qemu-candidate" && sha256sum -c SHA256SUMS)
+          "$RUNNER_TEMP/qemu-candidate/bin/qemu-system-aarch64" --version
+          "$RUNNER_TEMP/qemu-candidate/bin/qemu-img" --version
       - name: Install from the verified ISO and run the native compiler in an isolated overlay
         id: guest
         working-directory: harness
@@ -400,6 +421,56 @@ jobs:
               printf tcg
             fi
           }
+          if [[ "$COMPILE_PROBE" == true ]]; then
+            # Both 30-minute probes use the same runner, source bundle and signed media.
+            # A probe can never supply a release artifact.
+            test "$GITHUB_REPOSITORY" = emulebb/emulebb-build
+            test "$RUNNER_ENVIRONMENT" = github-hosted
+            test "$TRUSTED_SELF_HOSTED" = false
+            test "$RELEASE_CHANNEL" = nightly
+            test "$OPENBSD_ARCH" = arm64
+            test "$ADMITTED_GUEST_CPUS" = 4
+            for variant in distro upstream; do
+              if [[ "$variant" == upstream ]]; then
+                qemu="$RUNNER_TEMP/qemu-candidate/bin/qemu-system-aarch64"
+                img="$RUNNER_TEMP/qemu-candidate/bin/qemu-img"
+              fi
+              probe=(--architecture arm64 --accelerator tcg --qemu "$qemu" "$(hash "$qemu")"
+                --qemu-img "$img" "$(hash "$img")" --firmware-code "$code" "$(hash "$code")"
+                --firmware-vars "$vars" "$(hash "$vars")")
+              "$qemu" --version
+              start=$SECONDS
+              python -B -m emule_test_harness.openbsd_installer "${probe[@]}" \
+                --media "$root/media-admission.json" "$(hash "$root/media-admission.json")" \
+                --install-disk "openbsd-80-arm64-$variant.qcow2" --install-capacity-gib 64 \
+                --report-dir "$root/install-$variant" --deadline-seconds 900
+              installed="$root/install-$variant/validation.json"
+              cold=$((SECONDS-start))
+              start=$SECONDS
+              status=0
+              python -B -m emule_test_harness.openbsd_installer "${probe[@]}" \
+                --installed "$installed" "$(hash "$installed")" \
+                --with-toolchain "$input_cd" "$(hash "$input_cd")" "$root/toolchain-media.json" "$(hash "$root/toolchain-media.json")" \
+                --report-dir "$root/probe-$variant" --deadline-seconds "$deadline" "${build_mode[@]}" || status=$?
+              test "$status" -ne 0
+              failure="$root/probe-$variant/failure.json"
+              # Accept only the deliberately bounded guest Cargo sample. Other failures stop the comparison.
+              jq -e '.schema=="emulebb.openbsd.guest-failure/1" and .status=="failed" and
+                 (.knownStages | .toolchain=="passed" and .buildStarted==true and .buildDiagnostic=="cargo timeout" and
+                 .onlineCpus==4 and .buildCpuAllocation=={"guestCpus":4,"cargoJobs":4} and
+                 (.cargoTimeoutProgress.compilerArtifactEvents | type=="number" and .>0))' "$failure"
+              jq -n --arg variant "$variant" --arg qemu "$(hash "$qemu")" --arg img "$(hash "$img")" \
+                --arg source "$SOURCE_SHA" --arg builder "$BUILDER_SHA" --arg harness "$HARNESS_SHA" \
+                --arg toolchain "$(hash "$input_cd")" --arg run "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" \
+                --argjson install "$cold" --argjson elapsed "$((SECONDS-start))" \
+                --slurpfile receipt "$failure" --slurpfile disk "$installed" \
+                '{variant:$variant, qemu:$qemu, qemuImg:$img, source:$source, builder:$builder, harness:$harness,
+                  toolchain:$toolchain, run:$run, attempt:$attempt, coldSeconds:$install, probeSeconds:$elapsed,
+                  guestCargoBudgetSeconds:1800, disk:$disk[0], sample:$receipt[0]}' \
+                > "$root/compile-host-$variant.log"
+            done
+            exit 0
+          fi
           python -B -m emule_test_harness.openbsd_installer --accelerator "$(select_accelerator)" "${options[@]}" \
             --media "$root/media-admission.json" "$(hash "$root/media-admission.json")" \
             --install-disk "openbsd-80-$OPENBSD_ARCH.qcow2" --install-capacity-gib "$disk_capacity" \
@@ -423,6 +494,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
       - name: Retain native compiler and first-boot evidence
+        if: ${{ !inputs.compile_probe }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: openbsd-${{ inputs.architecture }}-native-toolchain${{ inputs.schema147_baseline && '-baseline' || '' }}-${{ github.run_attempt }}
@@ -454,7 +526,7 @@ jobs:
           set -euo pipefail
           git -C rust archive --format=tar --output="$EMULEBB_WORKSPACE_OUTPUT_ROOT/first-boot/upgrade-rust.tar" "$SOURCE_SHA"
       - name: Bind the returned package proof to this hosted producer
-        if: ${{ inputs.source_sha != '' && success() }}
+        if: ${{ !inputs.compile_probe && inputs.source_sha != '' && success() }}
         run: |
           set -euo pipefail
           root="$EMULEBB_WORKSPACE_OUTPUT_ROOT"
@@ -467,7 +539,7 @@ jobs:
               workflow:{$repository,$runId,$runAttempt,$workflowSha}}' > "$root/first-boot/bsd-run.json"
       - name: Retain cold native package and source-bound lifecycle evidence
         id: native-artifact
-        if: inputs.source_sha != ''
+        if: ${{ !inputs.compile_probe && inputs.source_sha != '' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: openbsd-${{ inputs.architecture }}-native-package${{ inputs.schema147_baseline && '-baseline' || '' }}-${{ github.run_attempt }}
