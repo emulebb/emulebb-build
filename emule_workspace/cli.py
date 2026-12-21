@@ -74,6 +74,7 @@ from .release_campaign_runner import invoke_release_campaign
 from .setup_commands import run_compare, write_dependency_update_report, write_materialization_status
 from .status import write_dependency_status, write_workspace_repo_status, write_workspace_summary
 from .test_runs import (
+    RUST_PACKAGE_SMOKE_CHANNELS,
     invoke_builder_unit_tests,
     invoke_community_core_coverage,
     invoke_fake_kad_trust_soak,
@@ -2445,7 +2446,7 @@ def test_rust_windows_vpn(*, inputs: Path, transition_timeout: float, workspace_
 @click.option("--linux-install", type=click.Choice(["deb", "rpm"]), default=None)
 @click.option("--verify-profile-ownership", is_flag=True)
 @click.option("--render-webui", is_flag=True)
-@click.option("--expected-channel", type=click.Choice(["development", "candidate", "beta", "nightly", "stable"]), default=None)
+@click.option("--expected-channel", type=click.Choice(RUST_PACKAGE_SMOKE_CHANNELS), default=None)
 @click.option("--capture-public-webui", is_flag=True, help="Capture neutral Search/About from this fresh strict package proof.")
 def test_rust_release_package(*, release_dir, release_version, target_os, linux_libc, linux_install,
                               verify_profile_ownership, render_webui, expected_channel, capture_public_webui,
