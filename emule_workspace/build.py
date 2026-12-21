@@ -811,7 +811,7 @@ def _build_emulebb_rust_client(
                 f"cd {shlex.quote(wsl_repo)}", f"cargo {shlex.join(arguments)}"))
             return subprocess.run(["wsl.exe", "--", "bash", "-lc", script], env=env,
                                   text=True, capture_output=True, check=True,
-                                  timeout=600 if arguments[0] == "fetch" else 120).stdout
+                                  timeout=None if arguments[0] == "fetch" else 120).stdout
         ensure_rust_source_cache(session.layout, target=source_target_root, runner=cache_cargo,
                                  execution_source=wsl_repo, execution_target=wsl_target, prefetch=True)
     else:

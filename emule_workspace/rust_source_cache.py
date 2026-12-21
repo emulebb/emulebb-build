@@ -118,7 +118,7 @@ def _host_runner(source: Path, environment: dict[str, str]):
     def run(arguments: list[str]) -> str:
         completed = subprocess.run(
             ["cargo", *arguments], cwd=source, env=environment,
-            text=True, capture_output=True, timeout=600 if arguments[0] == "fetch" else 120, check=True,
+            text=True, capture_output=True, timeout=None if arguments[0] == "fetch" else 120, check=True,
         )
         if len(completed.stdout) > 8 * 1024 * 1024:
             raise RuntimeError("Cargo source-cache response exceeds its bound")

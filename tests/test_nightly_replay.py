@@ -64,6 +64,25 @@ def test_artifact_inventory_checks_all_pages_for_duplicate_rows(monkeypatch):
         replay._artifact_inventory(42)
 
 
+@pytest.mark.parametrize("download", [b"complete", b"trunc", b"modified"])
+def test_archive_waits_for_transfer_and_only_caches_matching_bytes(tmp_path, monkeypatch, download):
+    digest = hashlib.sha256(b"complete").hexdigest()
+    artifact = {"name": "payload", "id": 1, "digest": "sha256:" + digest, "size_in_bytes": 8}
+
+    def stream(command, **options):
+        assert command[-1].endswith("/artifacts/1/zip")
+        assert options["check"] and options.get("timeout") is None
+        options["stdout"].write(download)
+
+    monkeypatch.setattr(replay.subprocess, "run", stream)
+    if download == b"complete":
+        assert replay._archive(artifact, tmp_path).read_bytes() == download
+    else:
+        with pytest.raises(RuntimeError, match="GitHub SHA-256 or size"):
+            replay._archive(artifact, tmp_path)
+        assert not list(tmp_path.iterdir())
+
+
 def test_cached_artifact_must_match_github_digest(tmp_path):
     blob = b"original"
     digest = hashlib.sha256(blob).hexdigest()

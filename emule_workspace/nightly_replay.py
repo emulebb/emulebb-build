@@ -146,7 +146,7 @@ def _archive(artifact: dict, cache: Path) -> Path:
         with partial.open("xb") as stream:
             subprocess.run(
                 ["gh", "api", f"repos/{REPOSITORY}/actions/artifacts/{artifact['id']}/zip"],
-                stdout=stream, stderr=subprocess.PIPE, check=True, timeout=300,
+                stdout=stream, stderr=subprocess.PIPE, check=True,
             )
         verify(partial)
         partial.replace(path)
@@ -190,9 +190,9 @@ def _checkout(workspace: Path, repository: str, sha: str, destination: Path) -> 
     if not reachable:
         raise RuntimeError(f"{repository} does not have {sha} in its fetched origin history")
     subprocess.run(["git", "clone", "--quiet", "--shared", "--no-checkout", str(source), str(destination)],
-                   check=True, timeout=90)
+                   check=True)
     subprocess.run(["git", "-C", str(destination), "-c", "core.autocrlf=false", "checkout", "--detach", "--quiet", sha],
-                   check=True, timeout=90)
+                   check=True)
     return destination
 
 

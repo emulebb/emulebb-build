@@ -60,7 +60,7 @@ def test_native_unsigned_build_shares_android_and_webui_steps(inputs, monkeypatc
 
     def command(args, **kwargs):
         assert kwargs["cwd"] == dirs["rust"]
-        if args[1] == "fetch" or Path(args[0]).name in {"zipalign", "aapt2"}:
+        if Path(args[0]).name in {"zipalign", "aapt2"}:
             assert kwargs["timeout"] == 3600
         else:
             assert kwargs["timeout"] is None

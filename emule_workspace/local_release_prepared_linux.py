@@ -174,7 +174,7 @@ def _attested_execution(docker, source: Path, *, image: str, architecture: str, 
     descriptor, manifest, configuration = prepared.native_image_graph(image, architecture, deadline=time.monotonic() + 120)
     execution_image = prepared.PREPARED + "@" + descriptor["digest"]
     docker_platform = "linux/" + architecture
-    docker.run("pull", "--platform", docker_platform, execution_image, timeout=600)
+    docker.run("pull", "--platform", docker_platform, execution_image, timeout=None)
     raw = docker.run("image", "inspect", "--platform", docker_platform, execution_image,
                      "--format", "{{json .}}", capture=True, timeout=30).stdout
     if len(raw) > 2 * 1024 * 1024:

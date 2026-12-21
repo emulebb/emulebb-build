@@ -110,9 +110,9 @@ def _install_inputs(inputs: dict, layout: dict, cache: Path, destination: Path, 
         scratch.mkdir()
         try:
             if archive.name.endswith(".zip"):
-                subprocess.run(["unzip", "-q", str(archive), "-d", str(scratch)], check=True, timeout=300)
+                subprocess.run(["unzip", "-q", str(archive), "-d", str(scratch)], check=True)
             else:
-                subprocess.run(["tar", "-xzf", str(archive), "-C", str(scratch)], check=True, timeout=300)
+                subprocess.run(["tar", "-xzf", str(archive), "-C", str(scratch)], check=True)
             root, target = layout[role]
             installed = destination / target
             installed.parent.mkdir(parents=True, exist_ok=True)

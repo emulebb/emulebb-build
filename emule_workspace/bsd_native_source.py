@@ -504,7 +504,7 @@ def prepare_bsd_source_bundle(
         for name in bsd.SOURCES:
             _run(["git", "-c", "core.autocrlf=false", "-c", "core.eol=lf", "archive",
                   "--format=tar", "--output", str(archived_sources / f"{name}.tar"),
-                  expected_materials[name]], cwd=repositories[name], timeout=180)
+                  expected_materials[name]], cwd=repositories[name], timeout=None)
         rust = scratch / "rust"
         rust.mkdir()
         _extract(archived_sources / "emulebbRust.tar", rust)

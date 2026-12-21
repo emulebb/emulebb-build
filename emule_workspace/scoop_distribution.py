@@ -260,14 +260,14 @@ def _native_smoke(args, core, output, context, payloads):
             install = command + ["install", "--arch", SCOOP_ARCH[arch],
                                  "--no-cache", "--no-update-scoop", "emulebb-local/emulebb-rust"]
             rejected = subprocess.run(install, env=env, text=True, errors="replace",
-                                      capture_output=True, timeout=120)
+                                      capture_output=True)
             failure = (rejected.stdout + rejected.stderr).lower()
             # Scoop 0.6.0 can return zero after reporting an aborted checksum check.
             if (installed.exists() or "hash check failed!" not in failure
                     or payload["sha256"] not in failure or hashlib.sha256(BAD_ZIP).hexdigest() not in failure):
                 raise RuntimeError("Scoop did not reject the intentionally incorrect ZIP checksum")
             response["corrupt"] = False
-            subprocess.run(install, env=env, check=True, timeout=180)
+            subprocess.run(install, env=env, check=True)
         members = _archive_members(asset)
         for relative, expected in members.items():
             _same(_sha256(_regular_artifact(installed, relative)), expected, f"Scoop installed ZIP entry {relative}")
@@ -281,7 +281,7 @@ def _native_smoke(args, core, output, context, payloads):
         )
         profile = profile_root / "profile"
         before = {name: _sha256(_regular_artifact(profile, name)) for name in PROFILE_FILES}
-        subprocess.run(command + ["uninstall", "emulebb-rust"], env=env, check=True, timeout=120)
+        subprocess.run(command + ["uninstall", "emulebb-rust"], env=env, check=True)
         if installed.exists() or any(installed.parent.glob("*/emulebb-rust.exe")) or list(shims.glob("emulebb-rust.*")):
             raise RuntimeError("Scoop uninstall left an installed daemon or shim")
         after = {name: _sha256(_regular_artifact(profile, name)) for name in PROFILE_FILES}

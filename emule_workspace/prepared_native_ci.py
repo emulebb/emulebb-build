@@ -298,7 +298,7 @@ def package(*, image: str, release_version: str, target_platform: str) -> Path:
     if (os.environ.get("GITHUB_ACTIONS") != "true" or platform.system() != "Linux"
             or not re.fullmatch(re.escape(PREPARED) + r"@sha256:[0-9a-f]{64}", image)):
         raise RuntimeError("Prepared packaging requires native hosted Linux and an exact dedicated image digest")
-    # Bound admission and metadata calls. The hosted job owns the build lifetime.
+    # Bound pre-pull admission only. Inspection and probe budgets start after the image arrives.
     deadline = time.monotonic() + 2100
     def budget(cap):
         available = deadline - time.monotonic() - 90
@@ -343,9 +343,9 @@ def package(*, image: str, release_version: str, target_platform: str) -> Path:
         user = _builder_user(docker)
         if user.split(":")[0] == "0":
             raise RuntimeError("Prepared package must use the actual non-root runner UID")
-        docker.run("pull", "--platform", "linux/" + architecture, execution_image, timeout=budget(600))
+        docker.run("pull", "--platform", "linux/" + architecture, execution_image, timeout=None)
         raw = docker.run("image", "inspect", "--platform", "linux/" + architecture, execution_image,
-                         "--format", "{{json .}}", capture=True, timeout=budget(30)).stdout
+                         "--format", "{{json .}}", capture=True, timeout=30).stdout
         if len(raw) > 2 * 1024 * 1024:
             raise RuntimeError("Prepared image inspection exceeds its metadata bound")
         inspected = json.loads(raw)
@@ -366,7 +366,7 @@ def package(*, image: str, release_version: str, target_platform: str) -> Path:
         probe = json.loads(docker.run("run", *common, "--network", "none", "--env", "HOME=/tmp",
                                       "--env", "NPM_CONFIG_CACHE=/tmp/npm", execution_image,
                                       "python3", "-B", "-m", "emule_workspace.ci_linux_image_probe",
-                                      capture=True, timeout=budget(180)).stdout)
+                                      capture=True, timeout=180).stdout)
         if probe.get("status") != "passed" or probe.get("architecture") != architecture or probe.get("uid") != int(user.split(":")[0]):
             raise RuntimeError("Prepared environment failed the actual native non-root packaging probe")
         environment = {"schema": "emulebb.prepared-build-environment/1", "image": image,

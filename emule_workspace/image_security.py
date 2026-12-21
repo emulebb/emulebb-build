@@ -205,7 +205,7 @@ def validate_image(layout, *, archive: Path, image: str, architectures: tuple[st
                       "--user", f"{uid}:{gid}", "--env", "HOME=/tmp", "--env", "TRIVY_CACHE_DIR=/cache",
                       "--cap-drop", "ALL", "--security-opt", "no-new-privileges"]
             scanner = docker.run("run", "--rm", "--platform", f"linux/{host}", *mounts,
-                                 TRIVY_IMAGE, "--version", capture=True, timeout=180).stdout
+                                 TRIVY_IMAGE, "--version", capture=True).stdout
             if "Version: 0.75.0" not in scanner:
                 raise RuntimeError("Pinned Trivy image did not report the required version")
             (root / f"{stem}-{suffix}-scanner.txt").write_text(scanner, encoding="utf-8")
@@ -224,7 +224,7 @@ def validate_image(layout, *, archive: Path, image: str, architectures: tuple[st
                         raise RuntimeError(f"Loaded {platform} image does not match the verified OCI child")
                     exported = scratch / f"{arch}.tar"
                     docker.run("image", "save", "--platform", platform, "--output", docker.path(scratch) + f"/{arch}.tar",
-                               image, capture=True, timeout=180)
+                               image, capture=True)
                     verify_platform_export(exported, architecture=arch, expected_config=identities[platform]["imageConfigDigest"],
                                            expected_source=source_sha, expected_version=version, expected_variant=variant)
                     entry["scannerInputSha256"] = _sha256(exported)
@@ -235,12 +235,12 @@ def validate_image(layout, *, archive: Path, image: str, architectures: tuple[st
                     command = ["--rm", "--platform", f"linux/{host}", *mounts, TRIVY_IMAGE, "image", "--input", f"/scan/{arch}.tar",
                                "--platform", platform, "--no-progress"]
                     run_owned_container(docker, [*command, "--format", "spdx-json", "--output", f"/evidence/{sbom.name}"],
-                                         root / f"{stem}-{arch}-sbom.log", timeout=900)
+                                         root / f"{stem}-{arch}-sbom.log", timeout=None)
                     _verify_spdx_architecture(sbom, arch, variant)
                     vulnerabilities = root / f"{stem}-{arch}.vulnerabilities.txt"
                     run_owned_container(docker, [*command, "--scanners", "vuln", "--ignore-unfixed",
                                                  "--severity", "HIGH,CRITICAL", "--exit-code", "1"],
-                                         vulnerabilities, timeout=900)
+                                         vulnerabilities, timeout=None)
                     entry.update(status="passed", sbom=sbom.name, sbomSha256=_sha256(sbom),
                                  vulnerabilities=vulnerabilities.name, vulnerabilitiesSha256=_sha256(vulnerabilities))
                 except Exception as error:

@@ -16,6 +16,18 @@ from emule_workspace.git_environment import git_environment
 from emule_workspace.locks import WORKSPACE_LOCK_TOKEN_ENV, WorkspaceLock
 
 
+def test_host_fetch_leaves_metadata_timeout_intact(tmp_path, monkeypatch):
+    def cargo(command, **options):
+        assert options["check"]
+        assert options["timeout"] == (None if command[1] == "fetch" else 120)
+        return SimpleNamespace(stdout="")
+
+    monkeypatch.setattr(cache.subprocess, "run", cargo)
+    run = cache._host_runner(tmp_path, {})
+    run(["fetch", "--locked"])
+    run(["metadata", "--offline"])
+
+
 def git(root, *arguments):
     return subprocess.run(["git", "-C", str(root), *arguments], env=git_environment(),
                           capture_output=True, text=True, check=True).stdout

@@ -46,7 +46,10 @@ def test_registration_uses_pinned_cli_without_sdkmanager_bootstrap(installed, mo
     cache, tools, inputs = installed
     monkeypatch.setattr(sdk, "tool_inputs", lambda: inputs)
     calls = []
-    monkeypatch.setattr(sdk.subprocess, "run", lambda command, **kwargs: calls.append(command))
+    def install(command, **kwargs):
+        assert kwargs["check"] and kwargs.get("timeout") is None
+        calls.append(command)
+    monkeypatch.setattr(sdk.subprocess, "run", install)
     sdk.register_sdk(cache, tools)
     assert len(calls) == 1
     assert calls[0][0] == str(tools / "bin/android")

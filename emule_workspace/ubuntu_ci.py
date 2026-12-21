@@ -70,7 +70,7 @@ def _install_in_image(arguments: list[str]) -> subprocess.CompletedProcess[str]:
         return subprocess.CompletedProcess(arguments, process.wait(), stdout=tail)
 
 
-def provision_dependencies(*, profile: str, deadline_seconds: int = 300,
+def provision_dependencies(*, profile: str, deadline_seconds: int | None = None,
                            network_timeout_seconds: int = 20, attempts: int = 3,
                            runner=subprocess.run, clock=time.monotonic,
                            os_release=None, keyring: Path = KEYRING,
@@ -78,18 +78,19 @@ def provision_dependencies(*, profile: str, deadline_seconds: int = 300,
                            image_build: bool = False, image_installer=_install_in_image) -> dict:
     """Run signed Ubuntu-only APT operations with bounded attempts and network calls.
 
-    The private root image entrypoint leaves the install lifetime to Docker.
-    Ordinary provisioning retains the overall privileged process-group deadline.
+    Package transfers and installs wait for APT. An explicitly timed probe can
+    still request a process-group deadline for a diagnostic run.
     """
     if profile not in PROFILES:
         raise ValueError("Unknown Ubuntu provisioning profile")
-    if not 10 <= deadline_seconds <= 900 or not 1 <= network_timeout_seconds <= 60 or not 1 <= attempts <= 5:
-        raise ValueError("Provisioning requires bounded deadline, request timeout and attempts")
+    if ((deadline_seconds is not None and not 10 <= deadline_seconds <= 900)
+            or not 1 <= network_timeout_seconds <= 60 or not 1 <= attempts <= 5):
+        raise ValueError("Invalid Ubuntu provisioning probe limit, request timeout or attempts")
     release = platform.freedesktop_os_release() if os_release is None else os_release
     if release.get("ID") != "ubuntu" or not keyring.is_file():
         raise RuntimeError("Provisioning requires Ubuntu and its installed archive signing keyring")
     started = clock()
-    deadline = started + deadline_seconds
+    deadline = None if deadline_seconds is None else started + deadline_seconds
     receipt = {"schema": "emulebb.ubuntu-ci-dependencies/1", "status": "running", "profile": profile,
                "packages": list(PROFILES[profile]), "codename": release.get("VERSION_CODENAME", ""),
                "deadlineSeconds": deadline_seconds, "networkTimeoutSeconds": network_timeout_seconds,
@@ -101,19 +102,23 @@ def provision_dependencies(*, profile: str, deadline_seconds: int = 300,
         receipt["installDeadlineSeconds"] = None
 
     def command(arguments: list[str], *, elevated: bool = True, readback: bool = False):
-        remaining = 30 if image_build and readback else deadline - clock()
-        if remaining <= 4:
+        if deadline is None:
+            remaining = None if elevated else 30
+        else:
+            remaining = 30 if image_build and readback else deadline - clock()
+        if remaining is not None and remaining <= 4:
             raise ProvisioningError("Ubuntu provisioning exhausted its overall deadline", receipt)
-        # WHY: Python killing sudo alone can leave privileged APT children alive.
-        # Coreutils timeout owns the privileged process group and bounded cleanup.
         argv = ([] if root or not elevated else ["sudo", "--non-interactive", "--"])
-        argv += ["timeout", "--signal=TERM", "--kill-after=3s", f"{remaining - 3:.3f}s",
-                 "env", "DEBIAN_FRONTEND=noninteractive", "LC_ALL=C", *arguments]
+        if remaining is not None:
+            # WHY: A timed probe must also stop the privileged APT children of sudo.
+            argv += ["timeout", "--signal=TERM", "--kill-after=3s", f"{remaining - 3:.3f}s"]
+        argv += ["env", "DEBIAN_FRONTEND=noninteractive", "LC_ALL=C", *arguments]
         try:
             return runner(argv, check=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                           text=True, timeout=remaining)
         except subprocess.TimeoutExpired as error:
-            raise ProvisioningError("Ubuntu provisioning reached its overall deadline", receipt) from error
+            reason = "reached its overall deadline" if deadline is not None else "metadata check timed out"
+            raise ProvisioningError(f"Ubuntu provisioning {reason}", receipt) from error
 
     try:
         architecture = command(["dpkg", "--print-architecture"], elevated=False)
@@ -141,8 +146,8 @@ def provision_dependencies(*, profile: str, deadline_seconds: int = 300,
                 for attempt in range(1, attempts + 1):
                     if operation == "update":
                         # WHY: repeated DNS failure on one archive must not consume
-                        # every attempt. Replace all suites together, within the
-                        # original budget; installation retains the verified group.
+                        # every attempt. Replace all suites together and retain
+                        # the verified group for installation.
                         mirror = attempt > 1
                         sources = ubuntu_sources(receipt["codename"], architecture, keyring, mirror=mirror)
                         source_file.write_text(sources, encoding="utf-8")
@@ -200,7 +205,7 @@ def image_build_main(argv: list[str] | None = None) -> None:
     if os.geteuid() != 0:
         parser.error("Image construction requires the build container's root user")
     try:
-        receipt = provision_dependencies(profile="rust-prepared-builder", deadline_seconds=600, image_build=True)
+        receipt = provision_dependencies(profile="rust-prepared-builder", image_build=True)
     except ProvisioningError as error:
         # WHY: failed Docker layers disappear; emit their bounded public evidence
         # before preserving the original provisioning failure and nonzero exit.
