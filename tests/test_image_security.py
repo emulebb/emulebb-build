@@ -98,6 +98,8 @@ def scanner(tmp_path, monkeypatch, request, image_runtime_fields):
             return SimpleNamespace(stdout=json.dumps({"digest": "sha256:" + "c" * 64 if faults["stale_tag"] else identities[platform]["imageManifestDigest"]}))
     def run(docker, command, log, **kwargs):
         assert kwargs["timeout"] is None
+        assert command.count("--timeout") == 1
+        assert command[command.index("--timeout") + 1] == "9223372036854775807ns"
         calls.append(command)
         log.write_text("scanner evidence\n")
         if "--format" in command:

@@ -20,6 +20,9 @@ from .rust_images import archive_digest, smoke_image, verified_smoke_platforms, 
 from .git import git_output
 
 TRIVY_IMAGE = "docker.io/aquasec/trivy:0.75.0@sha256:af6acf9a6b85dfe389a1941505c0ce9efef52a4719635e1a962f022a3d855daa"
+# Trivy 0.75 uses context.WithTimeout even for zero. Use Go's largest
+# time.Duration so its five-minute default cannot interrupt either scan.
+_TRIVY_MAX_DURATION = f"{2**63 - 1}ns"
 
 
 @dataclass(frozen=True)
@@ -233,7 +236,7 @@ def validate_image(layout, *, archive: Path, image: str, architectures: tuple[st
                     # --platform selects ARM64. A verified single-CPU archive
                     # removes that ambiguity and requires no Docker socket.
                     command = ["--rm", "--platform", f"linux/{host}", *mounts, TRIVY_IMAGE, "image", "--input", f"/scan/{arch}.tar",
-                               "--platform", platform, "--no-progress"]
+                               "--platform", platform, "--no-progress", "--timeout", _TRIVY_MAX_DURATION]
                     run_owned_container(docker, [*command, "--format", "spdx-json", "--output", f"/evidence/{sbom.name}"],
                                          root / f"{stem}-{arch}-sbom.log", timeout=None)
                     _verify_spdx_architecture(sbom, arch, variant)
