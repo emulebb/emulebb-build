@@ -2,6 +2,7 @@
 import hashlib
 import json
 from pathlib import Path
+import subprocess
 import sys
 import tomllib
 import urllib.error
@@ -294,6 +295,59 @@ def test_actual_prepared_graph_matches_both_native_tested_outputs():
     assert set(result["platforms"]) == {"amd64", "arm64"}
     create = next(command for command in registry.commands if command[0] == "docker")
     assert create[-2:] == [images.PREPARED + "@" + record["digest"] for record in registry.records]
+
+
+@pytest.mark.parametrize("misses", [2, 5])
+def test_new_index_visibility_retries_only_manifest_head(monkeypatch, misses):
+    registry = PreparedRegistry()
+    delays = []
+    monkeypatch.setattr(images.time, "sleep", delays.append)
+    reference = images.PREPARED + ":run-123-attempt-1"
+    reads = []
+
+    def check_output(arguments, **kwargs):
+        if arguments[:3] == ["regctl", "image", "digest"]:
+            assert kwargs["stderr"] == subprocess.PIPE and kwargs["timeout"] == 20
+            reads.append(arguments[3])
+            if len(reads) <= misses:
+                message = f"failed to request manifest head {reference}: request failed: not found [http 404]:\n"
+                raise subprocess.CalledProcessError(1, arguments, stderr=message.encode())
+        value = registry.run(arguments)
+        return value.encode() if isinstance(value, str) else value
+
+    monkeypatch.setattr(images.subprocess, "check_output", check_output)
+    if misses == 5:
+        with pytest.raises(RuntimeError, match="remained unavailable"):
+            images.assemble_platforms(registry.records, registry.identity)
+    else:
+        result = images.assemble_platforms(registry.records, registry.identity)
+        assert result["digest"] == registry.index
+    assert reads == [reference] * min(misses + 1, 5)
+    assert delays == [1, 2, 4, 8][:misses]
+    assert sum(command[0] == "docker" for command in registry.commands) == 1
+
+
+@pytest.mark.parametrize("failure", ["unauthorized", "forbidden", "different-tag", "generic-404", "create", "graph"])
+def test_prepared_index_other_failures_are_immediate(monkeypatch, failure):
+    registry = PreparedRegistry()
+    monkeypatch.setattr(images.time, "sleep", lambda _: pytest.fail("Unexpected retry"))
+    reference = images.PREPARED + ":run-123-attempt-1"
+    target = {"create": ["docker", "buildx", "imagetools"], "graph": ["regctl", "manifest", "get"]}.get(
+        failure, ["regctl", "image", "digest"])
+
+    def client(arguments, **kwargs):
+        if arguments[:3] == target:
+            tag = reference + "-other" if failure == "different-tag" else reference
+            status = {"unauthorized": "unauthorized [http 401]", "forbidden": "forbidden [http 403]"}.get(
+                failure, "not found [http 404]")
+            message = f"failed to request manifest head {tag}: request failed: {status}:"
+            if failure == "generic-404":
+                message = "not found [http 404]:"
+            raise subprocess.CalledProcessError(1, arguments, stderr=message.encode())
+        return registry.run(arguments)
+
+    with pytest.raises(subprocess.CalledProcessError):
+        images.assemble_platforms(registry.records, registry.identity, client=client)
 
 
 def test_same_run_prior_native_attempts_are_preserved_on_public_gate_rerun():
