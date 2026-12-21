@@ -27,7 +27,7 @@ def test_stable_profile_baseline_binds_version_schema_and_signer(tmp_path):
             qualification.stable_profile_baseline(record, version, expected_signer)
 
 
-def test_admits_selected_published_stable_package_bytes(tmp_path):
+def test_admits_selected_published_stable_package_bytes(tmp_path, monkeypatch):
     layout = tmp_path / "apk"
     layout.mkdir()
     names = public_names("0.1.0")
@@ -43,7 +43,15 @@ def test_admits_selected_published_stable_package_bytes(tmp_path):
     }), encoding="utf-8")
     pin = {"version": "0.1.0", "sourceSha": source, "schema": 150, "channel": "stable", "versionCode": 21,
            "apkSha256": release._sha256(apk), "manifestSha256": release._sha256(receipt)}
-    assert qualification.profile_upgrade_baseline(tmp_path, signer, pin, payload=layout)["schema"] == 150
+    def download(command, **options):
+        assert command[:3] == ["gh", "release", "download"]
+        assert options["check"] and options.get("timeout") is None
+        destination = Path(command[command.index("--dir") + 1])
+        for item in (apk, receipt):
+            (destination / item.name).write_bytes(item.read_bytes())
+
+    monkeypatch.setattr(qualification.subprocess, "run", download)
+    assert qualification.profile_upgrade_baseline(tmp_path, signer, pin)["schema"] == 150
     apk.write_bytes(b"different package")
     with pytest.raises(RuntimeError, match="pinned published bytes"):
         qualification.profile_upgrade_baseline(tmp_path, signer, pin, payload=layout)

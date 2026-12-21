@@ -32,6 +32,25 @@ def test_queue_budget_and_missing_runtime_are_separate():
         plan.parse_queue(("shell=12",))
 
 
+@pytest.mark.parametrize("paired", [True, False])
+def test_unpaired_harness_blocks_only_native_tasks(readiness_inputs, monkeypatch, paired):
+    layout, registration = readiness_inputs
+    if not paired:
+        del registration["repositories"]["emulebb-build-tests"]
+    monkeypatch.setattr(plan, "_lan_problem", lambda **kwargs: None)
+    monkeypatch.setattr(plan, "_amule_stage_problem", lambda layout: None)
+    monkeypatch.setattr(plan, "_server_problem", lambda layout, server: None)
+    monkeypatch.setattr(plan, "git", lambda path, *args: "a" * 40 if args[0] == "rev-parse" else "")
+    monkeypatch.setattr(plan, "inspect_stage", lambda *args, **kwargs: {"files": {"regular": True, "diagnostics": True}})
+    tasks = [("stage-regular", 1), ("rest-openapi", 1), ("native-sx2", 1), ("native-browse", 1)]
+    result = plan.readiness(layout, OPTIONS, "fix-one", tasks, 420)
+    stage, rest, matrix, browse = result["queue"]
+    assert not result["blockers"] and stage["ready"] and rest["ready"]
+    assert matrix["ready"] is paired
+    for row in (matrix, browse):
+        assert any("same registered workstream" in reason for reason in row["blockers"]) is not paired
+
+
 def test_native_queue_requires_inherited_lan_input(monkeypatch):
     monkeypatch.delenv(plan.LAN_IP_ENV, raising=False)
     monkeypatch.delenv(plan.X_LOCAL_IP_ENV, raising=False)
@@ -94,11 +113,13 @@ def test_managed_server_preview_checks_recorded_revisions_and_digest(tmp_path, m
     assert "binary digest differs" in plan._server_problem(layout, server)
 
 
-def test_readiness_reports_dirty_companion_without_changing_worktrees(tmp_path, monkeypatch):
+@pytest.fixture
+def readiness_inputs(tmp_path, monkeypatch):
     values = {field: tmp_path / name for name, field in plan.CORE_REPOSITORY_FIELDS.items()}
     for path in values.values():
         path.mkdir()
-    layout = SimpleNamespace(emule_workspace_root=tmp_path, output_root=tmp_path / "output", **values)
+    layout = SimpleNamespace(emule_workspace_root=tmp_path, output_root=tmp_path / "output",
+                             output_tools_root=tmp_path / "output/tools", **values)
     registration = {"id": "fix-one", "repositories": {name: {} for name in plan.CORE_REPOSITORY_FIELDS}}
     monkeypatch.setattr(plan, "resolve_workstream", lambda *args, **kwargs: registration)
     monkeypatch.setattr(plan, "load_layout", lambda *args, **kwargs: layout)
@@ -108,6 +129,11 @@ def test_readiness_reports_dirty_companion_without_changing_worktrees(tmp_path, 
     monkeypatch.setattr(plan, "rust_validation_tools", lambda *args: {})
     monkeypatch.setattr(plan, "inspect_stage", lambda *args, **kwargs: {"state": "missing", "files": {}})
     monkeypatch.setattr(plan, "_lock_status", lambda *args: {"state": "no-owner-record"})
+    return layout, registration
+
+
+def test_readiness_reports_dirty_companion_without_changing_worktrees(readiness_inputs):
+    layout, _ = readiness_inputs
     result = plan.readiness(layout, OPTIONS, "fix-one", [("stage-regular", 30)], 420)
     assert result["sources"]["emulebb-build-tests"]["dirty"]
     assert result["queue"][0]["blockers"] == ["Selected repository has uncommitted changes: emulebb-build-tests."]

@@ -200,7 +200,7 @@ jobs:
               raise SystemExit("Retained media does not match the selected Builder artifact and attempt")
           path = root / "retained-media.zip"
           with path.open("xb") as stream:
-              response = subprocess.run(["gh", "api", f"{endpoint}/zip"], stdout=stream, stderr=subprocess.PIPE, timeout=720)
+              response = subprocess.run(["gh", "api", f"{endpoint}/zip"], stdout=stream, stderr=subprocess.PIPE)
           if response.returncode:
               raise SystemExit("Retained Builder artifact download failed. Check Builder Actions read access.")
           with path.open("rb") as stream:
@@ -233,7 +233,8 @@ jobs:
           chmod 700 "$root/gnupg"
           cd "$inputs"
           fetch() {
-            curl --fail --silent --show-error --location --retry 3 --max-time 720 \
+            curl --fail --silent --show-error --location --retry 3 --connect-timeout 20 \
+              --speed-limit 1 --speed-time 90 \
               --max-filesize "$3" --output "$2" "$1"
           }
           base=https://cdimage.debian.org/cdimage/weekly-builds/loong64/iso-cd
@@ -282,7 +283,8 @@ jobs:
           index="$root/forky-loong64-Packages.xz"
           plan="$root/evidence/tools-plan.json"
           fetch() {
-            curl --fail --silent --show-error --location --retry 3 --max-time 600 --max-filesize "$3" --output "$2" "$1"
+            curl --fail --silent --show-error --location --retry 3 --connect-timeout 20 \
+              --speed-limit 1 --speed-time 90 --max-filesize "$3" --output "$2" "$1"
           }
           fetch "${snapshot}dists/forky/InRelease" "$inrelease" 1048576
           fetch "${snapshot}dists/forky/main/binary-loong64/Packages.xz" "$index" "$(jq -er .indexBytes "$pins")"
@@ -574,7 +576,7 @@ jobs:
                   raise SystemExit(f"{role} artifact does not match this bounded run and attempt")
               path = root / f"{role.lower()}.zip"
               with path.open("xb") as stream:
-                  subprocess.run(["gh", "api", f"{endpoint}/zip"], stdout=stream, check=True, timeout=180)
+                  subprocess.run(["gh", "api", f"{endpoint}/zip"], stdout=stream, check=True)
               with path.open("rb") as stream:
                   if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
                       raise SystemExit(f"{role} artifact bytes differ from their selected digest")

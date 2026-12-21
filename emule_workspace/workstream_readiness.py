@@ -99,7 +99,7 @@ def _queue(tasks: list[tuple[str, int]], workstream: str, options, minutes: int,
            available: set[str], blockers: list[str], *, amule_problem: str | None = None,
            server: Path | None = None, archive: Path | None = None,
            server_problem: str | None = None, archive_problem: str | None = None,
-           uses_managed_server_stage: bool = False) -> list[dict]:
+           uses_managed_server_stage: bool = False, harness_registered: bool = True) -> list[dict]:
     """Preview dependencies and the time budget without invoking a campaign."""
     queue = []
     elapsed = 0
@@ -119,6 +119,8 @@ def _queue(tasks: list[tuple[str, int]], workstream: str, options, minutes: int,
         if task.startswith("native-browse") and browse_lan_problem:
             reasons.append(browse_lan_problem)
         if task.startswith("native-"):
+            if not harness_registered:
+                reasons.append("Native tasks require Rust and Harness in the same registered workstream.")
             if server_problem:
                 reasons.append("Wait for the earlier eD2K server staging task to pass."
                                if uses_managed_server_stage and "ed2k-server" in staged_in_plan else server_problem)
@@ -258,7 +260,8 @@ def readiness(layout, options, workstream_id: str, tasks: list[tuple[str, int]],
         "queue": _queue(tasks, workstream_id, options, minutes, available, blockers,
                         amule_problem=amule_problem, server=server, server_problem=server_problem,
                         archive=archive, archive_problem=archive_problem,
-                        uses_managed_server_stage=uses_managed_server_stage),
+                        uses_managed_server_stage=uses_managed_server_stage,
+                        harness_registered="emulebb-build-tests" in registration["repositories"]),
         "proofScope": "Local preview. The launch owners revalidate native clients, managed server and resource inputs.",
         "deliveryTools": {name: tool.report() for name, tool in tools.items()},
     }

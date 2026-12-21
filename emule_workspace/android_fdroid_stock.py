@@ -104,7 +104,7 @@ def _stage_vm(project: Path, work: Path, cache: Path, rust: Path, scanner_sdk: P
     # Preserving the installed prefix preserves Python and npm launchers and their links.
     roots = (python_prefix, node_prefix, rust, scanner_sdk)
     subprocess.run(["tar", "-czf", str(bundle), "-C", "/", *(str(path.relative_to("/")) for path in roots)],
-                   check=True, timeout=1200)
+                   check=True)
     dexdump, = scanner_sdk.glob("sdk/build-tools/*/dexdump")
     return {
         "FDROID_RUNTIME_BUNDLE": str(bundle), "FDROID_RUNTIME_CACHE": str(cache),

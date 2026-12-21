@@ -101,11 +101,14 @@ def host(tmp_path, monkeypatch):
             if args[0] == "version":
                 return SimpleNamespace(stdout="amd64")
             if args[0] == "pull":
-                clock[0] += 600
+                assert kwargs["timeout"] is None
+                clock[0] += 4000
                 return SimpleNamespace(stdout="")
             if args[0] == "image":
+                assert kwargs["timeout"] == 30
                 return SimpleNamespace(stdout=json.dumps(inspected))
             if args[0] == "run":
+                assert kwargs["timeout"] == 180
                 clock[0] += 180
                 return SimpleNamespace(stdout=json.dumps({"status": "passed", "architecture": "amd64", "uid": 1001}))
             pytest.fail(str(args))
@@ -261,7 +264,7 @@ def test_changed_source_invalidates_completed_package(host, monkeypatch):
         prepared.package(image=host.image, release_version="synthetic", target_platform="x64")
 
 
-def test_outer_deadline_is_shared_not_restarted_after_slow_pull(host, monkeypatch):
+def test_admission_deadline_is_shared_before_pull(host, monkeypatch):
     original = prepared.verify_attestation
     def slow(*args, **kwargs):
         value = original(*args, **kwargs)

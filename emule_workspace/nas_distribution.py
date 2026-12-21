@@ -342,7 +342,7 @@ def stage(base: Path, destination: Path, args: argparse.Namespace, lane: str = "
                 json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
-def _command(*arguments: str, timeout: int = 120) -> str:
+def _command(*arguments: str, timeout: int | None = 120) -> str:
     return subprocess.check_output(arguments, timeout=timeout, text=True).strip()
 
 
@@ -351,8 +351,9 @@ def _registry(*, preloaded_arm64: bool = False):
     """Expose a disposable Distribution registry only on an ephemeral IPv4 loopback port."""
     name = "emulebb-nas-registry-" + uuid4().hex
     options = ("--pull", "never", "--platform", "linux/arm64") if preloaded_arm64 else ()
+    # WHY: Docker may pull the pinned registry before the readiness check can start.
     container = _command("docker", "run", *options, "--detach", "--rm", "--name", name, "--publish",
-                         "127.0.0.1::5000", REGISTRY_IMAGE, timeout=180)
+                         "127.0.0.1::5000", REGISTRY_IMAGE, timeout=180 if preloaded_arm64 else None)
     try:
         address = _command("docker", "port", container, "5000/tcp")
         match = re.fullmatch(r"127\.0\.0\.1:([1-9][0-9]{0,4})", address)
@@ -392,7 +393,7 @@ def _checked_archive(inputs: Path, archives: Path, harness: Path, identity: dict
 def _mirror(address: str, archive: Path, index: str, *, executable: str = "regctl") -> str:
     target = f"{address}/{MIRROR_REPOSITORY}"
     client = (executable, "--host", f"reg={address},tls=disabled", "image")
-    _command(*client, "import", f"{target}:admitted", str(archive), timeout=300)
+    _command(*client, "import", f"{target}:admitted", str(archive), timeout=None)
     _same(_command(*client, "digest", f"{target}:admitted"), index, "Mirrored OCI index")
     return f"{target}@{index}"
 

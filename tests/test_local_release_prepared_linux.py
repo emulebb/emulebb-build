@@ -82,6 +82,7 @@ def test_local_prepared_linux_checks_and_packages_only_the_exact_native_image(in
             if arguments[0] == "version":
                 return SimpleNamespace(stdout="amd64\n")
             assert arguments[arguments.index("--platform") + 1] == "linux/amd64" and execution in arguments
+            assert options["timeout"] == (None if arguments[0] == "pull" else 30)
             return SimpleNamespace(stdout=json.dumps(inspected))
 
     def attest(reference, sha, *, timeout):

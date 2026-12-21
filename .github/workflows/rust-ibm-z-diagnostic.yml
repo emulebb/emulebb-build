@@ -375,7 +375,7 @@ jobs:
                   raise SystemExit(f"{role} artifact does not belong to this run and attempt")
               output = root / f"{role.lower()}.zip"
               with output.open("xb") as stream:
-                  subprocess.run(["gh", "api", f"{endpoint}/zip"], stdout=stream, check=True, timeout=180)
+                  subprocess.run(["gh", "api", f"{endpoint}/zip"], stdout=stream, check=True)
               with output.open("rb") as stream:
                   if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
                       raise SystemExit(f"{role} artifact bytes differ from the verified digest")

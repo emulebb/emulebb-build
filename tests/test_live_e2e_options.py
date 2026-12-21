@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -1305,6 +1306,95 @@ def test_live_e2e_retries_once_after_hide_me_upnp_recovery(tmp_path: Path, monke
 
     assert calls == 2
     assert len(recovery_inputs) == 1
+
+
+@pytest.mark.parametrize("selection", [
+    {"suites": ("multi-client-p2p-matrix",), "multi_client_native_sx2": "both", "test_network": "lan"},
+    {"suites": ("rest-api", "native-kad-target-correlation"), "test_network": "all"},
+    {"suites": ("native-kad-ingress-admission",)},
+    {"suites": ("native-ed2k-file-metadata",)},
+    {"suites": ("native-ed2k-legacy-offers",)},
+    {"suites": ("native-ed2k-buddy-callback",)},
+    {"suites": ("native-download-slot-recycle",)},
+    {"suites": ("deterministic-two-client-transfer",)},
+    *({"profile": profile} for profile in ("multi-client-p2p", "multi-client-p2p-required",
+                                           "protocol-parity", "release-expanded", "stabilization-stress")),
+])
+def test_live_rust_only_registration_stops_before_cleanup_or_staging(tmp_path, monkeypatch, selection):
+    from emule_workspace import workstreams
+
+    rust = tmp_path / "workspaces/agents/selected/emulebb-rust"
+    layout = replace(make_layout(tmp_path), emulebb_rust_repo_root=rust)
+
+    def registration(root, output, *, repo):
+        assert (root, output, repo) == (tmp_path, layout.output_root, rust)
+        return {"repositories": {"emulebb-rust": {"path": str(rust)}}}
+
+    monkeypatch.setattr(workstreams, "resolve_workstream", registration)
+    for operation in ("run_pre_test_cleanup", "current_multi_client_inputs", "materialize_test_local_install", "run_native"):
+        monkeypatch.setattr(test_runs, operation, lambda *args, **kwargs: pytest.fail("launched before pairing"))
+    with pytest.raises(RuntimeError, match="same registered workstream"):
+        test_runs.invoke_live_e2e_suite(layout, WorkspaceOptions(workspace_root=tmp_path, platform="x64"),
+                                        LiveE2eOptions(**selection, pre_run_cleanup=True, materialize_test_install=True))
+
+
+@pytest.mark.parametrize("wrong", ["emulebb-build-tests", "emulebb-rust", "stage", None])
+def test_live_native_validates_pair_and_diagnostics_before_launch(tmp_path, monkeypatch, wrong):
+    from emule_workspace import rust_runtime_stage, workstreams
+
+    root = tmp_path / "workspaces/agents/selected"
+    layout = replace(make_layout(tmp_path), emulebb_rust_repo_root=root / "emulebb-rust",
+                     tests_repo_root=root / "emulebb-build-tests")
+    script = layout.tests_repo_root / "scripts/run-live-e2e-suite.py"
+    script.parent.mkdir(parents=True)
+    script.touch()
+    repositories = {name: {"path": str((root.parent / "other" if name == wrong else root) / name)}
+                    for name in ("emulebb-rust", "emulebb-build-tests")}
+    monkeypatch.setattr(workstreams, "resolve_workstream", lambda *a, **kw: {"repositories": repositories})
+    events = []
+
+    def verify(selected, *, diagnostics):
+        assert selected == layout and diagnostics
+        events.append("verify")
+        if wrong == "stage":
+            raise RuntimeError("stale stage")
+
+    monkeypatch.setattr(rust_runtime_stage, "verify_stage", verify)
+    monkeypatch.setattr(test_runs, "run_native", lambda command, **kw: events.append("run"))
+    options = WorkspaceOptions(workspace_root=tmp_path, platform="x64")
+    live = LiveE2eOptions(suites=("native-kad-firewall-keyed-probe",), test_network="lan")
+    if wrong:
+        with pytest.raises(RuntimeError, match="stale stage" if wrong == "stage" else "same registered workstream"):
+            test_runs.invoke_live_e2e_suite(layout, options, live)
+        assert events == (["verify"] if wrong == "stage" else [])
+    else:
+        test_runs.invoke_live_e2e_suite(layout, options, live)
+        assert events == ["verify", "run"]
+
+
+@pytest.mark.parametrize("selection", [
+    {}, {"profile": "multi-client-p2p", "suites": ("local-kad-mixed-client-swarm",)},
+    {"profile": "multi-client-p2p", "plan_only": True},
+    {"suites": ("native-kad-ingress-admission",), "test_network": "offline"},
+    {"suites": ("native-ed2k-legacy-offers",), "test_network": "vpn"},
+])
+def test_unrelated_or_preview_live_selection_skips_native_stage(tmp_path, monkeypatch, selection):
+    layout = replace(make_layout(tmp_path), emulebb_rust_repo_root=tmp_path / "workspaces/agents/selected/emulebb-rust")
+    monkeypatch.setattr(test_runs, "_verify_live_rust_stage", lambda _: pytest.fail("unexpected native stage"))
+    monkeypatch.setattr(test_runs, "_ensure_hide_me_split_tunnel_for_live", lambda **kwargs: {})
+    monkeypatch.setattr(test_runs, "run_native", lambda *args, **kwargs: None)
+    test_runs.invoke_live_e2e_suite(layout, WorkspaceOptions(workspace_root=tmp_path, platform="x64"),
+                                    LiveE2eOptions(**selection))
+
+
+@pytest.mark.parametrize("network", ["lan", "default", "offline"])
+def test_failed_local_live_run_skips_report_scan_and_vpn_recovery(tmp_path, monkeypatch, network):
+    monkeypatch.setattr(test_runs, "run_native", lambda *args, **kwargs: SimpleNamespace(returncode=7))
+    for name in ("_recent_live_failure_text", "restart_hide_me_after_upnp_failure_if_requested"):
+        monkeypatch.setattr(test_runs, name, lambda _: pytest.fail("attempted VPN recovery"))
+    with pytest.raises(RuntimeError, match="exit code 7"):
+        test_runs.invoke_live_e2e_suite(make_layout(tmp_path), WorkspaceOptions(workspace_root=tmp_path, platform="x64"),
+                                        LiveE2eOptions(suites=("local-kad-swarm",), test_network=network))
 
 
 def test_live_e2e_forwards_multi_client_required_optional_clients(tmp_path: Path, monkeypatch) -> None:

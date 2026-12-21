@@ -37,7 +37,7 @@ def test_image_entrypoint_publishes_receipt_and_preserves_failure(tmp_path, monk
         assert raised.value is failure
     else:
         ubuntu_ci.image_build_main(arguments)
-    assert calls == [{"profile": "rust-prepared-builder", "deadline_seconds": 600, "image_build": True}]
+    assert calls == [{"profile": "rust-prepared-builder", "image_build": True}]
     assert json.loads(capsys.readouterr().out) == receipt
     assert json.loads(report.read_text(encoding="utf-8")) == receipt
 
@@ -161,7 +161,7 @@ def test_signed_https_architecture_sources_without_rewriting_other_repositories(
     apt = [args for args, _ in host.commands if "apt-get" in args]
     for args in apt:
         assert args[:3] == ["sudo", "--non-interactive", "--"]
-        assert "timeout" in args and "--kill-after=3s" in args
+        assert "timeout" not in args
         assert "APT::Update::Error-Mode=any" in args
         assert "Acquire::Retries=0" in args and "Acquire::https::Timeout=20" in args
         assert "Acquire::https::Verify-Peer=true" in args
@@ -172,6 +172,19 @@ def test_signed_https_architecture_sources_without_rewriting_other_repositories(
     assert "--no-install-recommends" in apt[-1]
     assert apt[-1][-4:] == ["dpkg-dev", "appstream", "desktop-file-utils", "file"]
     assert not list(tmp_path.glob("emulebb-ubuntu-apt-*"))
+
+
+def test_default_provisioning_waits_across_slow_apt_operations_and_uses_fresh_readback(tmp_path):
+    host = AptHost(tmp_path, failures=[100, 0, 0])
+    ticks = iter([0, 172800])
+    report = host.provision(clock=lambda: next(ticks))
+    assert report["deadlineSeconds"] is None and report["elapsedSeconds"] == 172800
+    assert [entry["operation"] for entry in report["operations"]] == ["update", "update", "install"]
+    for argv, options in host.commands:
+        if "apt-get" in argv:
+            assert "timeout" not in argv and options["timeout"] is None
+        else:
+            assert options["timeout"] == 30
 
 
 def test_incomplete_update_exhausts_bounded_attempts_and_never_installs(tmp_path):
@@ -265,7 +278,7 @@ def test_overall_budget_does_not_restart_for_retry_or_install(tmp_path):
     host = AptHost(tmp_path)
     readings = iter([0, 0, 296, 299])
     with pytest.raises(ubuntu_ci.ProvisioningError, match="overall deadline"):
-        host.provision(clock=lambda: next(readings))
+        host.provision(deadline_seconds=300, clock=lambda: next(readings))
     assert not any("apt-get" in args for args, _ in host.commands)
 
 
@@ -282,7 +295,7 @@ def test_outer_process_timeout_fails_with_receipt(tmp_path):
         raise subprocess.TimeoutExpired(args[0], kwargs["timeout"])
     host.run = timed_out
     with pytest.raises(ubuntu_ci.ProvisioningError, match="overall deadline") as failure:
-        host.provision()
+        host.provision(deadline_seconds=300)
     assert failure.value.receipt["status"] == "failed"
 
 

@@ -69,7 +69,7 @@ def profile_upgrade_baseline(output: Path, signer: str, selected: dict, *, paylo
         payload.mkdir(parents=True)
         subprocess.run(["gh", "release", "download", "rust-v" + selected["version"],
             "--repo", "emulebb/emulebb-rust", "--dir", str(payload),
-            "--pattern", names["apk"], "--pattern", names["manifest"]], check=True, timeout=300)
+            "--pattern", names["apk"], "--pattern", names["manifest"]], check=True)
     if (payload.is_symlink() or not payload.resolve().is_relative_to(output.resolve())
             or {item.name for item in payload.iterdir()} != {names["apk"], names["manifest"]}):
         raise RuntimeError("Android profile baseline must be the isolated published APK and its receipt")
@@ -334,7 +334,7 @@ def _download_diagnostic_artifact(artifact: dict, destination: Path, *, reposito
     envelope = destination.parent / (destination.name + ".zip")
     with envelope.open("xb") as stream:
         subprocess.run(["gh", "api", f"repos/{repository}/actions/artifacts/{artifact['id']}/zip"],
-                       stdout=stream, stderr=subprocess.PIPE, check=True, timeout=300)
+                       stdout=stream, stderr=subprocess.PIPE, check=True)
     if envelope.stat().st_size != artifact["size_in_bytes"] or "sha256:" + release._sha256(envelope) != artifact["digest"]:
         raise RuntimeError("Diagnostic artifact ZIP differs from GitHub's independent digest")
     with zipfile.ZipFile(envelope) as archive:

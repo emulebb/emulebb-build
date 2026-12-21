@@ -196,7 +196,7 @@ def build_native_apk(
         gradle("lintRelease", "gradle-lint")
         if not (build_root / "app/reports/lint-results-release.xml").is_file():
             raise RuntimeError("Native APK Gradle lint did not produce a release XML report")
-        run("fetch-locked", ["cargo", "fetch", "--locked", "--manifest-path", str(source / "Cargo.toml")])
+        run("fetch-locked", ["cargo", "fetch", "--locked", "--manifest-path", str(source / "Cargo.toml")], timeout=None)
         unsigned = assemble_apk(
             UNIVERSAL_API28_ABIS, min_sdk=MIN_API, manifest_path=str(source / "Cargo.toml"), target_dir=paths["target"],
             native_dir=paths["native"], notices_dir=paths["notices"], build_root=build_root, output_root=output,

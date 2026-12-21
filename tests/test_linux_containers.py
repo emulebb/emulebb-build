@@ -88,7 +88,9 @@ def test_linux_port_dependency_link_uses_cargo_progress_and_keeps_probes_bounded
 
     def run(_docker, command, log, *, timeout, observe=None):
         calls.append(log.name)
-        if log.name == "dependencies.log":
+        if log.name == "cargo-fetch.log":
+            assert timeout is None and callable(observe) and "fetch" in command
+        elif log.name == "dependencies.log":
             assert timeout is None and callable(observe)
             assert "test" in command and "--no-run" in command
         else:
@@ -339,7 +341,7 @@ def test_gnu_port_packages_with_guarded_local_or_fresh_target(tmp_path, monkeypa
     monkeypatch.setattr(module, "run_owned_container",
                         lambda _docker, command, _log, **_fields: calls.append(("container", command)) or "evidence")
     monkeypatch.setattr(module, "run_linux_cargo_stage",
-                        lambda _docker, command, _log, **_fields: calls.append(("cargo", command)))
+                        lambda _docker, command, _log, **fields: calls.append(("fetch" if fields.get("fetching") else "cargo", command)))
     monkeypatch.setattr(module, "_audit_probe", lambda audit, _port: "2.36" if audit == "evidence" else None)
     monkeypatch.setattr(module.release, "_stage_emulebb_rust_linux_portable", lambda _layout, **fields: stage(**fields))
     monkeypatch.setattr(module.release, "_write_emulebb_rust_linux_sbom", lambda **_fields: None)
@@ -358,6 +360,8 @@ def test_gnu_port_packages_with_guarded_local_or_fresh_target(tmp_path, monkeypa
     assert asset.is_file() and ("buildkit", reuse) in calls
     assert (("guard", target) in calls) is reuse
     directory = module.PORT_CACHE_TARGET if warm else "/port/target"
+    fetch, = [row for name, row in calls if name == "fetch"]
+    assert "fetch" in fetch and "--locked" in fetch
     command, = [row for name, row in calls if name == "cargo"]
     assert command[:2] == ["--network", "none"]
     assert command[command.index("--target-dir") + 1] == directory and ("persistent" in command) is warm
@@ -652,11 +656,8 @@ def test_linux_build_prepares_user_owned_paths_and_never_runs_cargo_or_packaging
         assert f"CARGO_TARGET_DIR={target_mapping}" in arguments
         tool = arguments[arguments.index("cargo") + 1]
         if tool == "fetch":
-            assert kwargs["timeout"] == (None if persistence == "hosted" else 600)
-            if persistence == "hosted":
-                kwargs["observe"]("  Downloaded retained-input v1.2.3 (private detail)\n")
-            else:
-                assert kwargs["capture"] is True
+            assert kwargs["timeout"] is None
+            kwargs["observe"]("  Downloaded retained-input v1.2.3 (private detail)\n")
         elif tool == "metadata":
             assert kwargs["timeout"] == 120 and kwargs["capture"] is True
         else:
@@ -731,7 +732,7 @@ def test_linux_build_prepares_user_owned_paths_and_never_runs_cargo_or_packaging
     if persistence:
         assert any("download_admission::tests" in arguments for arguments in test_calls)
         console = capsys.readouterr().out
-        assert ("downloaded retained-input" in console) is (persistence == "hosted")
+        assert "downloaded retained-input" in console
         assert "private detail" not in console
     scratch = (f"{target_mapping}/tmp/profile-ownership-tests:rw,exec,nosuid,nodev,"
                "size=8g,uid=1001,gid=1002,mode=0700")
