@@ -142,6 +142,7 @@ def test_local_prepared_linux_checks_and_packages_only_the_exact_native_image(in
         _write_sha256sums(release / "SHA256SUMS", tuple(release / name for name in (
             *assets, *(asset + ".manifest.json" for asset in assets), *(local.package_sbom(asset) for asset in assets),
         )))
+        return ""
 
     monkeypatch.setattr(local, "LinuxDocker", Docker)
     monkeypatch.setattr(local, "run_owned_container", run_container)
