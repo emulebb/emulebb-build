@@ -41,8 +41,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: android-guest-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # Preserve guest evidence when a newer revision starts on the same PR.
+  group: android-guest-${{ github.workflow }}-${{ github.ref }}-${{ github.sha }}
+  cancel-in-progress: false
 
 jobs:
   change-scope:

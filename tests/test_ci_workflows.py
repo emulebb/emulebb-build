@@ -35,6 +35,16 @@ def test_build_and_validation_jobs_use_full_runner_allowance(workflow_name):
         assert all("timeout-minutes" not in step for step in job["steps"]), name
 
 
+def test_android_guest_revisions_finish_independently():
+    import yaml
+
+    workflow = yaml.safe_load((_repo_root() / ".github/workflows/android-guest.yml").read_bytes())
+    concurrency = workflow["concurrency"]
+    assert "${{ github.sha }}" in concurrency["group"]
+    assert concurrency["cancel-in-progress"] is False
+    assert workflow["jobs"]["boot"]["strategy"]["fail-fast"] is False
+
+
 def test_android_guest_proof_uploads_only_public_construction_and_sanitized_results():
     import yaml
 
