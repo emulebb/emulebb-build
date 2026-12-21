@@ -6,6 +6,17 @@ import pytest
 from emule_workspace import nightly_replay as replay
 
 
+def test_asset_assembly_waits_for_the_command_and_reports_its_failure(tmp_path, monkeypatch):
+    def run(command, **options):
+        assert options.get("timeout") is None
+        assert options["cwd"] == tmp_path
+        return replay.subprocess.CompletedProcess(command, 1, stdout="manifest rejected")
+
+    monkeypatch.setattr(replay.subprocess, "run", run)
+    with pytest.raises(RuntimeError, match="Assemble native assets failed:\nmanifest rejected"):
+        replay._invoke(tmp_path, {}, "Assemble native assets", "assemble.py")
+
+
 @pytest.mark.parametrize("variant,first_api", [("ubuntu", 31), ("ubuntu", 28), ("debian", 28)])
 def test_replay_reads_image_and_apk_artifacts_from_the_exact_workflow(variant, first_api):
     image_matrix = {"variant": [variant, "alpine"]}

@@ -123,10 +123,10 @@ def inputs(tmp_path, monkeypatch, request):
 
 
 def _pkg_create(*, tamper=None):
-    def run(command, *, cwd, check, timeout):
+    def run(command, *, cwd, check):
         assert command[1:4] == ["-F", "xz", "-B"]
         assert command[5] == "-p" and command[7:13] == ["-I", "/usr/pkg", "-u", "root", "-g", "wheel"]
-        assert command[-1] == "emulebb-rust-0.1.0.tgz" and check and timeout == 300
+        assert command[-1] == "emulebb-rust-0.1.0.tgz" and check
         stage = Path(command[6])
         paths = Path(command[command.index("-f") + 1]).read_text().splitlines()
         assert set(paths) == {path.relative_to(stage).as_posix() for path in stage.rglob("*") if path.is_file()}

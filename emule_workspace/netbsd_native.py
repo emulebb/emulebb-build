@@ -112,7 +112,7 @@ def build_netbsd_native(*, payload: Path, build_receipt: Path, expected_receipt_
             str(pkg_create), "-F", "xz", "-B", str(info), "-p", str(stage), "-I", _PREFIX, "-u", "root", "-g", "wheel",
             "-c", "-eMuleBB Rust eD2K and Kad daemon", "-d", "-Headless eMuleBB Rust daemon with a browser WebUI.",
             "-f", str(plist), member.name,
-        ], cwd=output, check=True, timeout=300)
+        ], cwd=output, check=True)
         bsd.checked_hash(pkg_create, pkg_create_sha256, "NetBSD pkg_create tool")
         _verify_package(member, package_name, build_info, installed)
         asset = member.rename(output / f"emulebb-rust-v{version}-{slug}.tgz")

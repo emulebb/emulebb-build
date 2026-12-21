@@ -110,7 +110,8 @@ def qualify_local_openbsd(
     _harness("openbsd_installer", ["--architecture", "arm64", "--accelerator", "tcg", "--installed", *installed,
         "--qemu", *qemu, "--qemu-img", *qemu_img, "--firmware-code", *firmware_code, "--firmware-vars", *firmware_vars,
         "--with-toolchain", toolchain_iso, receipt["isoSha256"], receipt_path, receipt_sha,
-        "--report-dir", report_dir, "--package-cpus", str(package_cpus), "--deadline-seconds", "20700",
+        # Only the first boot prompt is timed. The native build waits for a guest result.
+        "--report-dir", report_dir, "--package-cpus", str(package_cpus), "--deadline-seconds", "900",
         "--local-compile-progress"], repositories["harness"])
 
 

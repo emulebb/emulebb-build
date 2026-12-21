@@ -97,9 +97,9 @@ def test_dragonfly_elf_allows_only_the_base_gcc_runpath(dynamic_tag, runpath, al
 
 
 def _pkg_create(*, tamper=None):
-    def run(command, *, check, timeout):
+    def run(command, *, check):
         assert command[1:6] == ["create", "-n", "-f", "txz", "-M"]
-        assert command[7] == "-r" and command[9] == "-o" and check and timeout == 300
+        assert command[7] == "-r" and command[9] == "-o" and check
         identity = json.loads(Path(command[6]).read_bytes())
         stage = Path(command[8])
         registry = identity.pop("files")

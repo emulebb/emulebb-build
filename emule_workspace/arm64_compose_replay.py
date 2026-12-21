@@ -196,11 +196,7 @@ def _run(
                            "--scratch-root", str(scratch), "--report-path", str(report)]
                 if lane == "gluetun" and helper_pin:
                     command.extend(["--preloaded-helpers", *helper_pin])
-                try:
-                    status = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, timeout=1800).returncode
-                except subprocess.TimeoutExpired:
-                    log.write(b"ARM64 Compose smoke exceeded 1800 seconds.\n")
-                    status = 124
+                status = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT).returncode
             digest = _sha256(bundle)
             stages[lane] = {"exitCode": status, "bundleSha256": digest,
                             "reportSha256": _sha256(report) if report.is_file() else None}

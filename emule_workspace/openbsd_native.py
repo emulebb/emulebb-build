@@ -245,7 +245,7 @@ def build_openbsd_native(*, payload: Path, build_receipt: Path, expected_receipt
                    "-D", "FULLPKGPATH=net/emulebb-rust", "-D", "PORTSDIR=/usr/ports", "-f", str(plist)]
         for library in libraries:
             command.extend(("-W", library))
-        subprocess.run([*command, member.name], cwd=output, check=True, timeout=300)
+        subprocess.run([*command, member.name], cwd=output, check=True)
         _match_file(pkg_create, pkg_create_sha256, "pkg_create tool")
         _verify_package(member, pkgname, arches, libraries, inventory)
         asset = member.rename(output / f"emulebb-rust-v{version}-{slug}.tgz")

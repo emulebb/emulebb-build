@@ -349,8 +349,8 @@ def test_gluetun_native_runs_both_guard_modes_and_binds_their_receipts(gluetun_i
     monkeypatch.setattr(nas, "_registry", registry)
     observed = {}
 
-    def run(command, *, check, timeout):
-        assert check and timeout == 720
+    def run(command, *, check, timeout=None):
+        assert check and timeout is None
         if context.channel == "stable":
             assert command[command.index("--expected-channel") + 1] == "stable"
         else:
@@ -401,6 +401,7 @@ def test_local_provider_handoff_releases_only_verified_receipt(gluetun_inputs, t
             raise RuntimeError("registry teardown failed")
 
     def run(command, **options):
+        assert options["check"] and options.get("timeout") is None
         seen.append(command)
         values = dict(zip(command[3::2], command[4::2], strict=True))
         assert values["--archive"] == str(archive)

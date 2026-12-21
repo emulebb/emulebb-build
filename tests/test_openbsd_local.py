@@ -50,7 +50,7 @@ def test_local_qualification_delegates_only_installed_tcg_package(local_inputs, 
     offset = flags.index("--with-toolchain")
     assert flags[offset + 1:offset + 5] == [arguments["toolchain_iso"], _sha256(arguments["toolchain_iso"]),
                                           receipt, _sha256(receipt)]
-    assert flags[-5:] == ["--package-cpus", "5", "--deadline-seconds", "20700", "--local-compile-progress"]
+    assert flags[-5:] == ["--package-cpus", "5", "--deadline-seconds", "900", "--local-compile-progress"]
 
 
 @pytest.mark.parametrize("mutation", ["stale-source", "other-harness", "bad-prepared-pin", "changed-receipt", "other-volume"])

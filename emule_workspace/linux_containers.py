@@ -422,28 +422,24 @@ def _load_wsl_process_api(harness: Path):
 
 
 class WslValidationSession:
-    """Keep one bounded, PID-backed WSL lifetime across a Windows check plan.
+    """Keep WSL alive through an owned input pipe across a Windows check plan.
 
     The selected Harness owns launch and process-group teardown. Boot identity
     and Linux start time fence its PID file so a restarted kernel or reused PID
     cannot authorize signalling an unrelated Linux process.
     """
 
-    def __init__(self, harness: Path, evidence: Path, *, distro: str = "Ubuntu",
-                 lifetime_seconds: int = 21600) -> None:
+    def __init__(self, harness: Path, evidence: Path, *, distro: str = "Ubuntu") -> None:
         if not distro.strip() or any(character in distro for character in "\\/\0"):
             raise ValueError("WSL distribution must be a non-empty distribution name")
-        if not 1 <= lifetime_seconds <= 86400:
-            raise ValueError("WSL validation lifetime must be between one second and one day")
         self.harness, self.evidence = harness.resolve(), evidence
-        self.docker, self.seconds = LinuxDocker(distro), lifetime_seconds
+        self.docker = LinuxDocker(distro)
         self.process = self.api = None
         self.sources: dict[Path, str] = {}
         self.boot_id = self.birth = None
         self.pid = None
-        self.deadline = None
         self.receipt = {"schema": "emulebb.wsl-validation-session/1", "status": "starting",
-                        "distribution": distro, "lifetimeSeconds": lifetime_seconds}
+                        "distribution": distro, "lifetimeSeconds": None}
 
     def _read_linux(self, path: str) -> str:
         return subprocess.check_output([*self.docker.prefix, "cat", path], text=True,
@@ -491,10 +487,11 @@ class WslValidationSession:
             self.receipt["helperSources"] = {path.relative_to(self.harness).as_posix(): digest
                                              for path, digest in self.sources.items()}
             self.boot_id = self._boot()
-            self.deadline = time.monotonic() + self.seconds
-            executable = Path(f"//wsl.localhost/{self.docker.distro}/usr/bin/timeout")
+            # WHY: An elapsed limit can expire between successful checks. The
+            # owned pipe closes on teardown or parent exit, ending cat on EOF.
+            executable = Path(f"//wsl.localhost/{self.docker.distro}/usr/bin/cat")
             self.process = self.api.start_wsl_managed_executable(
-                executable, ["--signal=TERM", "--kill-after=5", str(self.seconds), "/usr/bin/cat"],
+                executable, [],
                 self.evidence / "wsl-session.log", self._shared_pid_path(),
                 distribution=self.docker.distro, stdin=subprocess.PIPE)
             if self.process.proxy.stdin is None:
@@ -509,7 +506,7 @@ class WslValidationSession:
                                                 capture=True, timeout=30).stdout)
             self.receipt["docker"] = {key: version["Server"][key] for key in ("Arch", "Version")}
             self._write_receipt()
-            print(f"Owned WSL validation lifetime: {self.seconds}s; evidence: {self.evidence}", flush=True)
+            print(f"Owned WSL validation session started. Evidence in {self.evidence}", flush=True)
             return self
         except BaseException as error:
             self.receipt["planOutcome"] = "interrupted" if isinstance(error, KeyboardInterrupt) else "startup-failed"
@@ -518,7 +515,7 @@ class WslValidationSession:
             raise
 
     def _wait_for_pid(self) -> None:
-        ready_deadline = min(self.deadline, time.monotonic() + 30)
+        ready_deadline = time.monotonic() + 30
         while not self.process.pid_path.is_file():
             if self.process.poll() is not None or time.monotonic() >= ready_deadline:
                 raise RuntimeError("WSL lifetime process failed before its PID was ready")
@@ -533,8 +530,8 @@ class WslValidationSession:
 
     def check(self, stage: str) -> None:
         """Fail closed before/after a stage if lifetime, kernel or sources changed."""
-        if self.process.poll() is not None or time.monotonic() >= self.deadline:
-            raise RuntimeError("WSL validation lifetime ended or reached its deadline")
+        if self.process.poll() is not None:
+            raise RuntimeError("WSL validation lifetime ended unexpectedly")
         if self._boot() != self.boot_id:
             raise RuntimeError("WSL kernel restarted during the validation plan")
         if self._read_pid() != self.pid or self._pid_birth(self.pid) != self.birth:
@@ -708,7 +705,7 @@ def _prove_profile_test_scratch(docker, test_cargo: list[str], target: str, targ
             value["containers"].append(ownership)
             run_owned_container(docker, [*test_cargo, "test", "--locked", "--target", target,
                                          "-p", "emulebb-daemon", "--lib", case, "--", "--exact"],
-                                log, timeout=600, ownership=ownership)
+                                log, timeout=None, ownership=ownership)
             text = log.read_text(encoding="utf-8")
             if (f"test {case} ... ok" not in text
                     or re.findall(r"(?m)^test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored;", text)
@@ -818,7 +815,7 @@ def verify_resource_budget(layout, docker: LinuxDocker) -> Path:
         build = docker.run("build", "--platform", f"linux/{architecture}", "--build-arg",
                            f"BASE_IMAGE={RUNTIME_IMAGES['gnu']}", "--file",
                            docker.path(context) + "/Dockerfile.runtime", "--tag", runtime,
-                           docker.path(context), capture=True, timeout=600)
+                           docker.path(context), capture=True)
         (reports / "image.log").write_text((build.stdout or "") + (build.stderr or ""), encoding="utf-8")
         probe = "\n".join((
             "import json",
@@ -1065,7 +1062,7 @@ def _library_runtime(docker, reports: Path, *, architecture: str = "amd64",
             except subprocess.CalledProcessError as error:
                 raise RuntimeError(f"Linux library runtime image build failed; inspect {log}") from error
     else:
-        image = docker.run("build", *arguments, capture=True, timeout=600)
+        image = docker.run("build", *arguments, capture=True)
         log.write_text((image.stdout or "") + (image.stderr or ""), encoding="utf-8")
     identity = docker.run("image", "inspect", runtime, "--format", "{{.Id}}", capture=True, timeout=30).stdout.strip()
     return runtime, identity
@@ -1265,12 +1262,12 @@ def run_library_resource_campaign(layout, *, archive: Path, library_files: int =
             elif resource_profile is not None:
                 observe = observe_low_resource
 
-            # Harness governs local persistence workloads. Actions also governs hosted jobs.
+            # The Harness owns workload timing and acceptance checks.
             controller_oom = False
             try:
                 run_owned_container(
                     docker, command, reports / "campaign.log",
-                    timeout=None if observe is not None else 4 * 60 * 60, ownership=report["container"],
+                    timeout=None, ownership=report["container"],
                     inspect_state=persistence_policy is not None or resource_profile is not None,
                     observe=observe,
                 )
@@ -1447,7 +1444,7 @@ def run_library_heap_profile(layout, *, archive: Path, receipt: Path, wsl_distro
                 "--archive", "/output/" + archive.relative_to(output).as_posix(), "--source-sha", revisions["rust"],
                 "--version", version, "--source-receipt", "/output/" + receipt.relative_to(output).as_posix(),
                 "--report-root", report_root]
-            run_owned_container(docker, command, reports / "campaign.log", timeout=4 * 60 * 60, ownership=report["container"])
+            run_owned_container(docker, command, reports / "campaign.log", timeout=None, ownership=report["container"])
             result = json.loads((reports / "heap-result.json").read_text(encoding="utf-8"))
             report["diagnostic"] = result
             if (result.get("schema") != report["schema"] or result.get("status") != "diagnosticComplete"

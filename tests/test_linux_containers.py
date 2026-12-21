@@ -425,10 +425,13 @@ def test_budget_probe_requires_kernel_proof_and_owned_cleanup(tmp_path, monkeypa
     commands = []
     def run(*args, **_kwargs):
         commands.append(args)
+        if args[0] == "build":
+            assert _kwargs.get("timeout") is None
         return SimpleNamespace(stdout="amd64" if args[0] == "version" else "", stderr="")
     docker = SimpleNamespace(run=run, path=lambda value: value.as_posix())
     def owned(_docker, arguments, _log, **kwargs):
         commands.append(arguments)
+        assert kwargs["timeout"] == 120
         kwargs["ownership"].update(name="synthetic-budget-probe", absent=cleanup_ok)
         return json.dumps({"status": "passed", "qualificationScope": {"containerLimitsEnforced": proof_ok},
                            "kernelResourceBudget": {"ok": proof_ok}})
@@ -1215,8 +1218,9 @@ def test_profile_scratch_proof_runs_exact_fixed_library_cases_and_rejects_wrong_
         kwargs["ownership"].update(name=f"owned-{len(calls)}", absent=True)
         assert arguments[:len(cargo) - 1] == cargo[:-1]
         if "python3" in arguments:
-            assert kwargs["capture"] is True
+            assert kwargs["capture"] is True and kwargs["timeout"] == 120
             return '{"filesystem":"tmpfs","uid":1001,"gid":1002,"directoryMode":"0700","fileMode":"0600"}'
+        assert kwargs["timeout"] is None
         assert "--lib" in arguments and "--bin" not in arguments
         assert arguments[-2:] == ["--", "--exact"]
         case = arguments[arguments.index("--lib") + 1]
@@ -1485,8 +1489,7 @@ def owned_wsl_lifetime(tmp_path, monkeypatch):
     children, stopped = [], []
 
     def start(executable, arguments, log_path, pid_path, **kwargs):
-        assert executable.name == "timeout"
-        assert arguments == ["--signal=TERM", "--kill-after=5", "21600", "/usr/bin/cat"]
+        assert executable.name == "cat" and arguments == []
         assert kwargs["stdin"] == subprocess.PIPE
         program = "import time; time.sleep(60)" if state["ignore_eof"] else "import sys; sys.stdin.buffer.read()"
         proxy = subprocess.Popen([sys.executable, "-c", program], stdin=kwargs["stdin"],
@@ -1567,11 +1570,34 @@ def test_wsl_restart_or_pid_reuse_never_signals_the_new_linux_identity(owned_wsl
                                                else "owned-identity-ended-no-linux-signals")
 
 
-def test_wsl_deadline_blocks_the_next_stage_and_tears_down(owned_wsl_lifetime):
+def test_wsl_plan_survives_a_long_check_while_the_owned_pipe_is_open(owned_wsl_lifetime, monkeypatch):
     session, _state, stopped, children, _helper = owned_wsl_lifetime
-    with pytest.raises(RuntimeError, match="deadline"):
+    with session:
+        later = time.monotonic() + 86400
+        monkeypatch.setattr(linux_containers, "time", SimpleNamespace(monotonic=lambda: later))
+        session.check("after-linux")
+        assert session.receipt["lifetimeSeconds"] is None
+        assert children[0].poll() is None
+    assert stopped == [] and children[0].poll() == 0
+
+
+def test_wsl_missing_pid_still_times_out_and_closes_the_owned_pipe(owned_wsl_lifetime, monkeypatch):
+    session, state, stopped, children, _helper = owned_wsl_lifetime
+    state["pid_ready"] = False
+    clock = iter([0, 31])
+    monkeypatch.setattr(linux_containers, "time", SimpleNamespace(monotonic=lambda: next(clock)))
+    with pytest.raises(RuntimeError, match="before its PID was ready"):
         with session:
-            session.deadline = time.monotonic() - 1
+            pytest.fail("The plan must not start without an owned PID")
+    assert stopped == [] and children[0].poll() == 0
+
+
+def test_wsl_early_exit_blocks_the_next_stage_and_tears_down(owned_wsl_lifetime):
+    session, _state, stopped, children, _helper = owned_wsl_lifetime
+    with pytest.raises(RuntimeError, match="ended unexpectedly"):
+        with session:
+            children[0].stdin.close()
+            children[0].wait(timeout=5)
             session.check("before-linux")
     assert stopped == [] and children[0].poll() is not None
 
@@ -1923,7 +1949,7 @@ def test_library_campaign_requires_full_workload_budget_cleanup_and_frozen_sourc
         def run(self, *args, **kwargs):
             commands.append(args)
             if args[0] == "build":
-                assert policy is None and kwargs["timeout"] == 600
+                assert policy is None and kwargs.get("timeout") is None
             if args[:2] == ("volume", "inspect"):
                 value = json.dumps([{"Name": args[2], "Driver": "local", "Options": None,
                     "Labels": {"emulebb.scope": "shared-library-io", "emulebb.run": args[2].removeprefix("emulebb-library-")}}])
@@ -1949,7 +1975,7 @@ def test_library_campaign_requires_full_workload_budget_cleanup_and_frozen_sourc
         assert kwargs.get("inspect_state", False) is (not initialization and policy is not None)
         assert ("--rm" in arguments) is (initialization or policy is None)
         if initialization: return ""
-        assert kwargs["timeout"] == (None if policy is not None else 4 * 60 * 60)
+        assert kwargs["timeout"] is None
         assert kwargs["observe"] is (linux_containers._report_persistence_progress if policy is not None else None)
         assert ("--hosted-disk-preflight" in arguments) is hosted
         root = arguments[arguments.index("--report-root") + 1]
@@ -2219,6 +2245,7 @@ def test_heap_replay_preserves_source_authority_and_never_qualifies(library_cont
         commands.append(arguments)
         kwargs["ownership"].update(absent=fault != "cleanup")
         if "container-heap-profile" not in arguments: return
+        assert kwargs["timeout"] is None
         root = arguments[arguments.index("--report-root") + 1]
         host = layout.output_root / root.removeprefix("/output/")
         (host / "heap-result.json").write_text(json.dumps({

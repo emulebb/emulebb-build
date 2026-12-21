@@ -58,13 +58,13 @@ def prepared(tmp_path, monkeypatch, request):
 
 
 def _mock_pkg_create(options, tampering=None):
-    def create(command, *, cwd, check, timeout):
+    def create(command, *, cwd, check):
         _, arches, _ = native.OPENBSD_PORTS[options["architecture"]]
         assert command[:4] == [str(options["pkg_create"]), "-A", arches, "-B"]
         assert command[5:8] == ["-p", "/usr/local", "-d"]
         assert "FULLPKGPATH=net/emulebb-rust" in command and "PORTSDIR=/usr/ports" in command
         assert command[-3:] == ["-W", "c.104.0", "emulebb-rust-0.1.0.tgz"]
-        assert check and timeout == 300
+        assert check
         assert "headless" in Path(command[8]).read_text(encoding="utf-8").lower()
         stage = Path(command[4]) / "usr/local"
         plist = Path(command[command.index("-f") + 1]).read_text(encoding="utf-8")

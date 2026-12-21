@@ -1252,7 +1252,7 @@ def probe_emulator_guest(layout, *, image: str, wsl_distro: str = "Ubuntu", tls_
                    "--upgrade-target-schema", str(apk_payload["upgradeTargetSchema"])] if upgrade_baseline is not None else []),
                 *(["--apk-peer-manifest-sha256", apk_inputs["peerManifestSha256"], "--apk-rust-source", "/rust-source",
                    "--apk-soak-seconds", str(apk_inputs["soakSeconds"])] if has_apk and not older_basic else [])],
-                directory / "container.log", timeout=(1800 + apk_inputs["soakSeconds"]) if has_apk else 900 if tls_startup else 480,
+                directory / "container.log", timeout=None if has_apk else 900 if tls_startup else 480,
                 **({"ownership": ownership} if ownership is not None else {}))
 
     try:

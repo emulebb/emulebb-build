@@ -111,7 +111,8 @@ def test_only_exact_pre_start_failure_runs_one_fresh_owned_guest(
         directory = log.parent
         assert list(directory.iterdir()) == []
         calls.append((directory, arguments))
-        assert timeout == 1860
+        assert timeout is None
+        assert arguments[arguments.index("--apk-soak-seconds") + 1] == "60"
         ownership["absent"] = fault != "no-cleanup"
         if len(calls) == 2 and (passes or fault == "peer-binary-changed-during-retry"):
             _project_passed_guest(directory)
@@ -129,7 +130,7 @@ def test_only_exact_pre_start_failure_runs_one_fresh_owned_guest(
         if fault == "generic":
             raise RuntimeError("unclassified container failure")
         if fault == "timeout":
-            raise RuntimeError("container deadline") from subprocess.TimeoutExpired("docker", 1860)
+            raise RuntimeError("command deadline") from subprocess.TimeoutExpired("probe", 30)
         raise RuntimeError("container exited") from subprocess.CalledProcessError(1, "docker")
 
     monkeypatch.setattr(linux_containers, "run_owned_container", run)

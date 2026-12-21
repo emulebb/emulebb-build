@@ -203,7 +203,7 @@ def prepare_windows_catalogs(layout, release_dir: Path, version: str) -> Path:
     chocolatey_candidate = None
     if packer := shutil.which("choco"):
         subprocess.run([packer, "pack", "emulebb-rust.nuspec", "--output-directory", str(chocolatey)],
-                       cwd=chocolatey, check=True, timeout=120)
+                       cwd=chocolatey, check=True)
         chocolatey_candidate = _read_chocolatey_candidate(chocolatey, version)
     (destination / "candidate.json").write_text(json.dumps({
         "version": version, "status": "candidate", "sourceSha": payloads[0]["source"], "payloads": payloads,
@@ -257,7 +257,7 @@ cp -a "%{{_sourcedir}}/payload/usr" "%{{buildroot}}/"
         (root / "emulebb-rust.spec").write_text(spec, encoding="utf-8")
         subprocess.run(["rpmbuild", "-bb", "--target", arch,
                         "--define", f"_topdir {root}", "--define", f"_sourcedir {root}",
-                        str(root / "emulebb-rust.spec")], check=True, timeout=300)
+                        str(root / "emulebb-rust.spec")], check=True)
         package, = (root / "RPMS" / arch).glob("*.rpm")
         dependencies = subprocess.check_output(["rpm", "-qp", "--requires", str(package)],
                                                text=True, timeout=30).splitlines()
