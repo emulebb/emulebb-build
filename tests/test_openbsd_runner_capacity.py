@@ -59,6 +59,7 @@ def test_openbsd_runner_capacity_only_emits_cpu_output_after_admission(
         cwd=tmp_path,
         env={
             **os.environ,
+            "TRUSTED_SELF_HOSTED": "false",
             "COMPILE_PROBE": probe,
             "HARNESS_SELECTION": selection,
             "RUNNER_TEMP": "runner-scratch",

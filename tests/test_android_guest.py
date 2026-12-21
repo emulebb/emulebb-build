@@ -481,6 +481,22 @@ def test_boot_failure_diagnostics_use_only_fixed_reason_codes(tmp_path, message,
     assert subject._guest_failure_details(tmp_path) == {"phase": "guest-boot", "reason": reason}
 
 
+@pytest.mark.parametrize(("message", "reason"), [
+    ("Owned Android emulator did not retain the interactive display timeout", "display-timeout-mismatch"),
+    ("Owned Android ADB command failed", "owned-adb-command-failed"),
+    ("private settings output", None),
+])
+def test_display_setup_failure_is_distinct_from_guest_validation(tmp_path, message, reason):
+    (tmp_path / "guest").mkdir()
+    (tmp_path / "guest/report.json").write_text(json.dumps({
+        "schema": "emulebb.android.emulator-boot/1", "phase": "apk-display-setup",
+        "property": "pageSize", "error": message}))
+    expected = {"phase": "apk-display-setup"}
+    if reason:
+        expected["reason"] = reason
+    assert subject._guest_failure_details(tmp_path) == expected
+
+
 def test_upgrade_failure_keeps_only_the_current_owned_stage_and_reason(tmp_path):
     (tmp_path / "guest").mkdir()
     report = tmp_path / "guest/report.json"
@@ -489,14 +505,31 @@ def test_upgrade_failure_keeps_only_the_current_owned_stage_and_reason(tmp_path)
     assert subject._guest_failure_details(tmp_path) == {"phase": "apk-upgrade-partial-admission"}
     report.write_text(json.dumps({"schema": "emulebb.android.emulator-boot/1",
                                   "phase": "apk-upgrade-baseline-profile-capture",
-                                  "error": "Android baseline did not leave the selected schema-147 profile"}))
+                                  "error": "Android baseline did not leave the selected pristine profile schema"}))
     assert subject._guest_failure_details(tmp_path) == {"phase": "apk-upgrade-baseline-profile-capture",
                                                       "reason": "upgrade-baseline-profile"}
     report.write_text(json.dumps({"schema": "emulebb.android.emulator-boot/1",
                                   "phase": "apk-upgrade-resume-delivery",
-                                  "error": "Android owned verified delivery timed out"}))
+                                  "error": "Android upgraded delivery substituted another download"}))
     assert subject._guest_failure_details(tmp_path) == {"phase": "apk-upgrade-resume-delivery",
-                                                      "reason": "upgrade-delivery-timeout"}
+                                                      "reason": "upgrade-delivery-identity"}
+
+
+@pytest.mark.parametrize(("phase", "message", "reason"), [
+    ("apk-upgrade-resume-delivery", "Rust download admission returned an invalid job identity",
+     "upgrade-delivery-identity"),
+    ("apk-upgrade-candidate-readback", "Android candidate did not preserve the selected schema, identity and settings",
+     "upgrade-candidate-profile"),
+    ("apk-upgrade-candidate-readback", "Same-schema Android update changed bootstrap settings or created migration state",
+     "upgrade-candidate-bootstrap"),
+    ("apk-upgrade-candidate-readback", "Android migration backup differs from the original profile",
+     "upgrade-backup-profile"),
+])
+def test_signed_upgrade_reports_current_profile_and_delivery_checks(tmp_path, phase, message, reason):
+    (tmp_path / "guest").mkdir()
+    (tmp_path / "guest/report.json").write_text(json.dumps({
+        "schema": "emulebb.android.emulator-boot/1", "phase": phase, "error": message}))
+    assert subject._guest_failure_details(tmp_path) == {"phase": phase, "reason": reason}
 
 
 @pytest.mark.parametrize("fault", [None, "private-case", "duplicate", "private-enums", "oversize", "malformed", "schema"])
@@ -662,6 +695,58 @@ def test_lifecycle_failure_details_are_independently_filtered(tmp_path, invalid)
         assert safe['transfer']['rest']['httpStatus'] == 409 and safe['transfer']['adb']['exitCategory'] == 'nonzero'
         assert safe['transfer']['ownedFixture'] == {'code': 'inventory-invalid', 'filesRemoved': 1}
     assert 'private' not in json.dumps(result)
+
+
+@pytest.mark.parametrize(("phase", "transfer_phase", "fault"), [
+    ("apk-upgrade-history-delivery", "await-completed-delivery", None),
+    ("apk-upgrade-candidate-profile", "await-completed-delivery", None),
+    ("apk-upgrade-resume-retention", "await-completed-delivery", None),
+    ("apk-upgrade-resume-delivery", "await-completed-delivery", None),
+    ("apk-upgrade-resume-settings", "await-completed-delivery", "unrelated-stage"),
+    ("apk-lifecycle", "await-completed-delivery", "unrelated-stage"),
+    ("apk-upgrade-resume-delivery", "enqueue-owned-transfer", "unrelated-transfer"),
+    ("apk-upgrade-resume-delivery", "await-completed-delivery", "invalid-code"),
+    ("apk-upgrade-resume-delivery", "await-completed-delivery", "invalid-sample"),
+    ("apk-upgrade-resume-delivery", "await-completed-delivery", "not-timeout"),
+])
+def test_signed_upgrade_projects_only_verified_delivery_timeout(tmp_path, phase, transfer_phase, fault):
+    (tmp_path / "guest").mkdir()
+    (tmp_path / "guest/report.json").write_text(json.dumps({
+        "schema": "emulebb.android.emulator-boot/1", "phase": phase,
+        "error": "APK transfer campaign failed: await-completed-delivery-failed"}))
+    safe = {"sharedLookup": "missing", "transferPresence": "present", "state": "completed",
+            "sizeBytes": 12582912, "payloadVerified": True, "deliveryState": "delivered",
+            "deliveryOwnership": "owned", "deliveryPathPresent": True}
+    sample = {**safe, "path": "private", "hash": "private", "apiKey": "private"}
+    completion = {"reason": "deadline-exhausted", "samples": [sample]}
+    transfer = {"phase": transfer_phase, "code": transfer_phase + "-failed", "completion": completion,
+                "rest": {"httpStatus": 404}, "raw": "private"}
+    if fault == "invalid-code":
+        transfer["code"] = "private"
+    if fault == "invalid-sample":
+        sample["sharedLookup"] = "private"
+    if fault == "not-timeout":
+        completion["reason"] = "lookup-failed"
+    failure = {"stage": "signed-upgrade", "code": "other", "transfer": transfer}
+    (tmp_path / "guest/apk-lifecycle.json").write_text(json.dumps({
+        "schema": "emulebb.android.apk-lifecycle/1", "failure": failure}))
+    result = subject._guest_failure_details(tmp_path, apk_case_names=frozenset({"install"}),
+        apk_failure_stages=frozenset({"signed-upgrade"}), apk_failure_codes=frozenset({"other"}))
+    output = result["apkProgress"]["failure"]
+    if fault:
+        assert "transfer" not in output and "reason" not in result
+    else:
+        assert result["reason"] == "upgrade-delivery-timeout"
+        assert output["transfer"] == {"phase": transfer_phase, "code": transfer_phase + "-failed",
+                                      "completion": {"reason": "deadline-exhausted", "samples": [safe]}}
+    assert "private" not in json.dumps(result)
+
+
+def test_completion_sample_omits_malformed_delivery_state_and_verification_fields():
+    sample = {"sharedLookup": "unavailable", "transferPresence": "present"}
+    invalid = {**sample, "deliveryState": ["delivered"], "deliveryOwnership": "private", "payloadVerified": 1}
+    projected = subject._safe_transfer_completion({"reason": "deadline-exhausted", "samples": [invalid]})
+    assert projected["samples"] == [sample]
 
 
 @pytest.mark.parametrize("phase", ["await-completed-delivery", "enqueue-owned-transfer"])

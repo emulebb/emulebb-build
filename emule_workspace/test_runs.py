@@ -55,6 +55,7 @@ from .toolchain import bind_rust_validation_tools, rust_validation_tools
 
 MATERIALIZED_ARR_SERVICE_WAIT_SECONDS = 120.0
 MATERIALIZED_ARR_SERVICE_POLL_SECONDS = 1.0
+RUST_PACKAGE_SMOKE_CHANNELS = ("development", "candidate", "beta", "nightly", "stable")
 # Native doctest suites run by ``test all`` across every certification tier. The
 # core three (parity, protocol-parity, web_api) carry the bulk of parity/REST
 # coverage; the rest are fast, seam-driven behavior suites that were previously
@@ -1363,7 +1364,7 @@ def invoke_rust_release_package(
         raise RuntimeError("Package smoke requires an existing OUTPUT release directory and selected Harness script")
     if not _is_release_version(release_version) or (linux_libc is not None and target_os != "linux"):
         raise ValueError("Package smoke requires a valid release version; --linux-libc requires Linux")
-    if expected_channel is not None and expected_channel not in {"development", "candidate", "beta", "nightly"}:
+    if expected_channel is not None and expected_channel not in RUST_PACKAGE_SMOKE_CHANNELS:
         raise ValueError("Package smoke requires a supported expected channel")
     if capture_public_webui and not (render_webui and expected_channel):
         raise ValueError("Public capture requires rendered WebUI and explicit expected channel")

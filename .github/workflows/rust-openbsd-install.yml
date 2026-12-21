@@ -9,6 +9,10 @@ on:
         description: Use the restricted release runner for the Stable ARM64 package
         type: boolean
         default: false
+      rehearsal_self_hosted:
+        description: Use the separate single-job runner for an approved Stable rehearsal
+        type: boolean
+        default: false
       schema147_baseline:
         type: boolean
         default: false
@@ -59,18 +63,31 @@ jobs:
           (github.ref == 'refs/heads/main' || github.event.inputs.stable_rehearsal == 'true'))) &&
       (!inputs.trusted_self_hosted || (github.ref == 'refs/heads/main' &&
         github.workflow_ref == 'emulebb/emulebb-rust/.github/workflows/release.yml@refs/heads/main' &&
+        github.ref_protected && !inputs.rehearsal_self_hosted)) &&
+      (!inputs.rehearsal_self_hosted || (
+        !inputs.trusted_self_hosted && github.repository == 'emulebb/emulebb-rust' &&
+        (startsWith(github.ref, 'refs/heads/chore/') || startsWith(github.ref, 'refs/heads/feature/') ||
+          startsWith(github.ref, 'refs/heads/fix/')) &&
+        vars.EMULEBB_OPENBSD_ARM64_REHEARSAL == format('{0}@{1}', github.ref, github.sha) &&
+        github.event.inputs.ref == github.sha && github.event.inputs.stable_rehearsal == 'true' &&
+        github.event.inputs.platform_profile == 'full' && github.event.inputs.publish_stable == '' &&
+        github.event.inputs.branch_diagnostic_version == '')) &&
+      (!(inputs.trusted_self_hosted || inputs.rehearsal_self_hosted) || (
         inputs.builder_sha != '' && inputs.architecture == 'arm64' && inputs.release_channel == 'stable' &&
         inputs.source_sha == github.sha && !inputs.compile_probe && !inputs.schema147_baseline &&
         inputs.baseline_artifact_id == '' && inputs.baseline_source_sha == '' && inputs.baseline_version == ''))
     name: Install OpenBSD 8.0 and boot its ${{ inputs.architecture }} disk
-    runs-on: ${{ inputs.trusted_self_hosted && fromJSON('{"group":"rust-release-openbsd-arm64","labels":["self-hosted","linux","x64"]}') || (inputs.architecture == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04') }}
-    timeout-minutes: ${{ inputs.trusted_self_hosted && 600 || inputs.compile_probe && 75 || inputs.source_sha == '' && 40 || (inputs.architecture == 'arm64' && 360 || 140) }}
+    runs-on: >-
+      ${{ inputs.trusted_self_hosted && fromJSON('{"group":"rust-release-openbsd-arm64","labels":["self-hosted","linux","x64"]}') ||
+          inputs.rehearsal_self_hosted && fromJSON('{"group":"rust-rehearsal-openbsd-arm64","labels":["self-hosted","linux","x64"]}') ||
+          (inputs.architecture == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04') }}
+    timeout-minutes: ${{ (inputs.trusted_self_hosted || inputs.rehearsal_self_hosted) && 600 || inputs.compile_probe && 75 || inputs.source_sha == '' && 40 || (inputs.architecture == 'arm64' && 360 || 140) }}
     outputs:
       package_artifact_id: ${{ steps.native-artifact.outputs.artifact-id }}
     env:
       BUILDER_SHA: ${{ inputs.builder_sha || github.workflow_sha }}
       COMPILE_PROBE: ${{ inputs.compile_probe }}
-      TRUSTED_SELF_HOSTED: ${{ inputs.trusted_self_hosted }}
+      TRUSTED_SELF_HOSTED: ${{ inputs.trusted_self_hosted || inputs.rehearsal_self_hosted }}
       RELEASE_CHANNEL: ${{ inputs.release_channel }}
       HARNESS_SELECTION: ${{ inputs.harness_sha }}
       OPENBSD_ARCH: ${{ inputs.architecture }}
@@ -89,6 +106,12 @@ jobs:
           BASELINE_VERSION: ${{ inputs.baseline_version }}
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
           STABLE_REHEARSAL: ${{ github.event.inputs.stable_rehearsal }}
+          REHEARSAL_RUNNER: ${{ inputs.rehearsal_self_hosted }}
+          REVIEWED_SOURCE: ${{ vars.EMULEBB_OPENBSD_ARM64_REHEARSAL }}
+          DISPATCH_SOURCE: ${{ github.event.inputs.ref }}
+          PLATFORM_PROFILE: ${{ github.event.inputs.platform_profile }}
+          PUBLISH_STABLE: ${{ github.event.inputs.publish_stable }}
+          DIAGNOSTIC_VERSION: ${{ github.event.inputs.branch_diagnostic_version }}
         run: |
           set -euo pipefail
           test "$GITHUB_EVENT_NAME" = workflow_dispatch
@@ -96,9 +119,22 @@ jobs:
           [[ "$BUILDER_SHA" =~ ^[0-9a-f]{40}$ ]]
           test "$BUILDER_SHA" = "$RESOLVED_BUILDER"
           if [[ "$TRUSTED_SELF_HOSTED" == true ]]; then
-            test "$GITHUB_WORKFLOW_REF" = emulebb/emulebb-rust/.github/workflows/release.yml@refs/heads/main
             test "$RUNNER_ENVIRONMENT" = self-hosted
             test "$RUNNER_OS:$RUNNER_ARCH" = Linux:X64
+            if [[ "$REHEARSAL_RUNNER" == true ]]; then
+              [[ "$GITHUB_REF" =~ ^refs/heads/(chore|fix|feature)/[A-Za-z0-9][A-Za-z0-9._-]*$ ]]
+              [[ "$GITHUB_REF" != *..* && "$GITHUB_REF" != *. && "$GITHUB_REF" != *.lock ]]
+              [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ && "$REVIEWED_SOURCE" == "$GITHUB_REF@$GITHUB_SHA" ]]
+              test "$DISPATCH_SOURCE" = "$GITHUB_SHA"
+              test "$PLATFORM_PROFILE:$STABLE_REHEARSAL" = full:true
+              test -z "$PUBLISH_STABLE$DIAGNOSTIC_VERSION"
+              # Reject an old dispatch queued before a branch update, even if the old SHA remains reachable.
+              head="$(GIT_TERMINAL_PROMPT=0 git ls-remote --exit-code --refs https://github.com/emulebb/emulebb-rust.git "$GITHUB_REF")"
+              test "$head" = "$GITHUB_SHA"$'\t'"$GITHUB_REF"
+            else
+              test "$GITHUB_REF" = refs/heads/main
+              test "$GITHUB_WORKFLOW_REF" = emulebb/emulebb-rust/.github/workflows/release.yml@refs/heads/main
+            fi
           fi
           if [[ -z "$REQUESTED_BUILDER" ]]; then
             case "$GITHUB_WORKFLOW_REF" in
@@ -241,7 +277,7 @@ jobs:
         with:
           python-version: '3.15.3'
       - name: Install QEMU from the signed Ubuntu package repositories
-        if: ${{ !inputs.trusted_self_hosted }}
+        if: ${{ !inputs.trusted_self_hosted && !inputs.rehearsal_self_hosted }}
         run: |
           set -euo pipefail
           test -s /etc/apt/sources.list.d/ubuntu.sources
@@ -252,14 +288,15 @@ jobs:
           sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources \
             -o Dir::Etc::sourceparts=- install -y --no-install-recommends "${qemu_packages[@]}" qemu-utils signify-openbsd
       - name: Verify the dedicated ARM64 guest runner tools
-        if: ${{ inputs.trusted_self_hosted }}
+        if: ${{ inputs.trusted_self_hosted || inputs.rehearsal_self_hosted }}
         run: |
           set -euo pipefail
           if [[ "$(id -u)" == 0 ]]; then
             echo '::error::The dedicated OpenBSD release runner must launch under an unprivileged account.'
             exit 1
           fi
-          for tool in qemu-system-aarch64 qemu-img signify-openbsd; do
+          # The source preparation action also needs jq and the rustup cargo proxy.
+          for tool in qemu-system-aarch64 qemu-img signify-openbsd jq rustup cargo git; do
             if ! command -v "$tool" >/dev/null; then
               echo "::error::Provision $tool on the dedicated OpenBSD release runner before starting the job."
               exit 1
@@ -321,6 +358,7 @@ jobs:
         env:
           ADMITTED_GUEST_CPUS: ${{ steps.arm64-build-capacity.outputs.guest_cpus }}
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          EMULEBB_OPENBSD_ARM64_REHEARSAL: ${{ inputs.rehearsal_self_hosted && vars.EMULEBB_OPENBSD_ARM64_REHEARSAL || '' }}
         run: |
           set -euo pipefail
           root="$EMULEBB_WORKSPACE_OUTPUT_ROOT"
