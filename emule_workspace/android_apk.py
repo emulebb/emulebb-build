@@ -227,7 +227,7 @@ def probe_gradle(layout, *, wsl_distro: str = "Ubuntu") -> Path:
             "--mount", f"type=bind,source={docker.path(output)},target=/output",
             "--env", "HOME=" + relative(home), "--env", "GRADLE_USER_HOME=" + relative(home / "gradle"),
             "local/emulebb-android-apk-toolchain:reviewed", "gradle", "--no-daemon", "--console=plain",
-            "--project-dir", relative(project), "help"], root / "gradle.log", timeout=1200)
+            "--project-dir", relative(project), "help"], root / "gradle.log", timeout=None)
     return root / "gradle.log"
 
 
@@ -503,8 +503,7 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
                     "toolchainImage": image, "cargoTarget": "fresh", "cargoHome": "fresh",
                     "gradleUserHome": "fresh", "gradleBuildCache": "disabled",
                 }
-            # WHY: A cold compile can exceed the tool timeout even while progressing.
-            # Only build steps opt out so network fetches and inspections stay bounded.
+            # WHY: Cold builds and dependency transfers can outlast the inspection timeout.
             def execute(label, command, *, extra=(), network="none", capture=False, log_label=None, timeout=3600):
                 result = run_owned_container(docker, [*base, *extra, "--network", network, image, *command],
                     report_root / ((log_label or label) + ".log"), timeout=timeout, capture=capture)
@@ -592,7 +591,8 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
                 release._assert_emulebb_rust_package_provenance(layout, rust, provenance)
                 report.update(status="passed", scope="gradle-lint", applicationQualification="not-run")
                 return report_root / "build.json"
-            execute("fetch-locked", ["cargo", "fetch", "--locked", "--manifest-path", "/source/Cargo.toml"], network="bridge")
+            execute("fetch-locked", ["cargo", "fetch", "--locked", "--manifest-path", "/source/Cargo.toml"],
+                    network="bridge", timeout=None)
             if not reproducibility_input:
                 # The fence only invalidates reused workspace artifacts. The
                 # reproduction target is created empty inside this run's scratch.

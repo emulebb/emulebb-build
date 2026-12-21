@@ -88,13 +88,18 @@ def scanner(tmp_path, monkeypatch, request, image_runtime_fields):
             if arguments[0] == "version":
                 return SimpleNamespace(stdout=host.architecture)
             if arguments[0] == "run":
+                assert kwargs.get("timeout") is None
                 return SimpleNamespace(stdout="Version: 0.75.0\n")
             platform = arguments[arguments.index("--platform") + 1]
             if arguments[:2] == ("image", "save"):
+                assert kwargs.get("timeout") is None
                 write_platform_export(Path(arguments[arguments.index("--output") + 1]), platform.split("/")[1], variant=variant)
                 return SimpleNamespace(stdout="")
             return SimpleNamespace(stdout=json.dumps({"digest": "sha256:" + "c" * 64 if faults["stale_tag"] else identities[platform]["imageManifestDigest"]}))
     def run(docker, command, log, **kwargs):
+        assert kwargs["timeout"] is None
+        assert command.count("--timeout") == 1
+        assert command[command.index("--timeout") + 1] == "9223372036854775807ns"
         calls.append(command)
         log.write_text("scanner evidence\n")
         if "--format" in command:

@@ -145,7 +145,7 @@ def _build_qpkg(work: Path, payload: Path, qdk_repo: Path, version: str, archite
     # QDK's --extract parses its own self-extractor rather than running the NAS
     # installer. Its shell parser expects the fresh, relative paths below.
     subprocess.run([str(qbuild), "--extract", f"built/{name}", "readback"],
-                   check=True, cwd=work, env=environment, timeout=120)
+                   check=True, cwd=work, env=environment)
     readback = work / "readback"
     controls = {"qpkg.cfg": work / "qpkg.cfg", "package_routines": work / "package_routines",
                 "qinstall.sh": qdk_repo / "shared" / "scripts" / "qinstall.sh"}

@@ -15,6 +15,39 @@ from emule_workspace.release import _sha256
 from emule_workspace.release_candidate import CANDIDATE_FORMAT_VERSION, SOURCE_NAMES, _distribution_evidence, _records
 
 
+@pytest.mark.parametrize("preloaded", [False, True])
+def test_registry_limits_readiness_after_any_image_pull(monkeypatch, preloaded):
+    calls = []
+
+    def command(arguments, *, timeout, text):
+        calls.append(arguments[1])
+        if arguments[1] == "run":
+            assert timeout == (180 if preloaded else None)
+            assert ("--pull" in arguments) is preloaded
+            return "container"
+        assert timeout == 120
+        return "invalid binding"
+
+    monkeypatch.setattr(nas.subprocess, "check_output", command)
+    with pytest.raises(RuntimeError, match="isolated loopback"):
+        with nas._registry(preloaded_arm64=preloaded):
+            pytest.fail("Invalid binding reached the provider")
+    assert calls == ["run", "port", "container"]
+
+
+def test_mirror_import_allows_slow_transfer_and_verifies_digest(tmp_path, monkeypatch):
+    calls = []
+
+    def command(arguments, *, timeout, text):
+        calls.append((arguments[4], timeout))
+        return "wrong digest"
+
+    monkeypatch.setattr(nas.subprocess, "check_output", command)
+    with pytest.raises(RuntimeError, match="Mirrored OCI index"):
+        nas._mirror("127.0.0.1:5000", tmp_path / "archive", "expected")
+    assert calls == [("import", None), ("digest", 120)]
+
+
 def save(path, value):
     path.write_text(json.dumps(value), encoding="utf-8")
 

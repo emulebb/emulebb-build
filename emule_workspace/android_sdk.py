@@ -84,7 +84,7 @@ def register_sdk(cache: Path, tools: Path) -> dict:
     # base owner. Its sdk install command performs genuine package registration.
     command = [str(tools / "bin/android"), "--no-metrics", "--sdk=" + str(tools / "sdk"),
                "sdk", "install", *(value.replace(";", "/") for value in package_ids(inputs).values())]
-    subprocess.run(command, input="y\n" * 100, text=True, check=True, timeout=1200)
+    subprocess.run(command, input="y\n" * 100, text=True, check=True)
     verified = verify_sdk_payloads(cache, tools, inputs)
     restore_sdk_modes(cache, tools, inputs)
     return verified

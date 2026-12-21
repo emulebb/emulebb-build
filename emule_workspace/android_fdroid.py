@@ -86,7 +86,7 @@ def build_recipe_apk(
             "PATH": f"{tools / 'bin'}:{jdk / 'bin'}:{os.environ.get('PATH', os.defpath)}",
         }
         subprocess.run([sys.executable, "-B", "-m", "emule_workspace.android_sdk", "--cache", str(tool_cache),
-                        "--tools", str(tools)], cwd=BUILDER, env=sdk_env, check=True, timeout=1500)
+                        "--tools", str(tools)], cwd=BUILDER, env=sdk_env, check=True)
         build_output = scratch / "build"
         try:
             result = build_native_apk(

@@ -402,7 +402,8 @@ def main() -> None:
 
 @main.command("provision-ubuntu-dependencies-ci")
 @click.option("--profile", type=click.Choice(["rust-native-release", "rust-prepared-builder"]), required=True)
-@click.option("--deadline-seconds", type=click.IntRange(10, 900), default=300, show_default=True)
+@click.option("--deadline-seconds", type=click.IntRange(10, 900),
+              help="Optional overall limit for a deliberately timed provisioning probe.")
 @click.option("--network-timeout-seconds", type=click.IntRange(1, 60), default=20, show_default=True)
 @click.option("--attempts", type=click.IntRange(1, 5), default=3, show_default=True)
 @click.option("--report", type=click.Path(path_type=Path), default=None)

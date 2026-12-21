@@ -389,6 +389,23 @@ def current_multi_client_inputs(layout: WorkspaceLayout, server: Path | None = N
     return server, fetch_current_amule_revision(layout.amule_repo_root)
 
 
+def _verify_live_rust_stage(layout: WorkspaceLayout) -> None:
+    """Bind the Harness's checkout-relative Rust lookup to the selected native runtime."""
+    from .rust_runtime_stage import verify_stage
+    from .workstreams import resolve_workstream
+
+    rust = layout.emulebb_rust_repo_root
+    registration = resolve_workstream(layout.emule_workspace_root, layout.output_root, repo=rust)
+    if registration is None:
+        return
+    # WHY: A canonical Harness resolves canonical Rust even when Builder selected a worktree.
+    repositories = registration["repositories"]
+    for name, path in (("emulebb-rust", rust), ("emulebb-build-tests", layout.tests_repo_root)):
+        if name not in repositories or Path(repositories[name]["path"]) != path:
+            raise RuntimeError("Live native suites require Rust and Harness in the same registered workstream.")
+    verify_stage(layout, diagnostics=True)
+
+
 def invoke_live_e2e_suite(layout: WorkspaceLayout, options: WorkspaceOptions, live_options: LiveE2eOptions) -> None:
     """Runs the aggregate live E2E suite."""
 
@@ -404,8 +421,17 @@ def invoke_live_e2e_suite(layout: WorkspaceLayout, options: WorkspaceOptions, li
         if live_options.suites
         else live_options.profile in {"multi-client-p2p", "multi-client-p2p-required"}
     )
-    if runs_multi_client_matrix and effective_test_network in {"default", "lan", "all"} and not live_options.plan_only:
-        ed2k_server, amule_revision = current_multi_client_inputs(layout, ed2k_server)
+    if effective_test_network in {"default", "lan", "all"} and not live_options.plan_only:
+        native_suite = (
+            any(suite.startswith("native-") or suite == "deterministic-two-client-transfer"
+                for suite in live_options.suites)
+            if live_options.suites
+            else live_options.profile in {"protocol-parity", "release-expanded", "stabilization-stress"}
+        )
+        if runs_multi_client_matrix or native_suite:
+            _verify_live_rust_stage(layout)
+        if runs_multi_client_matrix:
+            ed2k_server, amule_revision = current_multi_client_inputs(layout, ed2k_server)
 
     if live_options.pre_run_cleanup:
         run_pre_test_cleanup(layout)
@@ -701,6 +727,7 @@ def invoke_live_e2e_suite(layout: WorkspaceLayout, options: WorkspaceOptions, li
             layout,
             python.command(args),
             label="live E2E suite",
+            test_network=effective_test_network,
             cwd=layout.emule_workspace_root,
             env={
                 **network_env,
@@ -1602,6 +1629,7 @@ def invoke_fake_kad_trust_soak(
         layout,
         python.command(args),
         label="fake/Kad trust soak",
+        test_network=soak_options.test_network,
         cwd=layout.emule_workspace_root,
         env=_test_network_env(
             layout,
@@ -1642,6 +1670,7 @@ def _run_live_native(
     label: str,
     cwd: Path,
     env: dict[str, str],
+    test_network: TestNetwork,
 ) -> None:
     retried_after_upnp_restart = False
     while True:
@@ -1649,15 +1678,11 @@ def _run_live_native(
         if int(getattr(completed, "returncode", 0) or 0) == 0:
             return
 
-        failure_text = _recent_live_failure_text(layout)
-        restart = (
-            {"requested": False, "skipped": "UPnP recovery retry already used"}
-            if retried_after_upnp_restart
-            else restart_hide_me_after_upnp_failure_if_requested(failure_text)
-        )
-        if bool(restart.get("requested")) and not retried_after_upnp_restart:
-            retried_after_upnp_restart = True
-            continue
+        if test_network in {"vpn", "all"} and not retried_after_upnp_restart:
+            restart = restart_hide_me_after_upnp_failure_if_requested(_recent_live_failure_text(layout))
+            if restart.get("requested"):
+                retried_after_upnp_restart = True
+                continue
         raise RuntimeError(f"{label} failed with exit code {completed.returncode}.")
 
 

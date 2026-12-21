@@ -127,6 +127,7 @@ def test_emulator_and_both_images_use_verified_fresh_installation(tmp_path, monk
     monkeypatch.setattr(install, "emulator_inputs", lambda: inputs)
     monkeypatch.setattr(android_inputs, "tool_inputs", lambda: {"assets": {"platform-tools": inputs["assets"]["platform-tools"]}})
     def extract(command, **kwargs):
+        assert kwargs["check"] and kwargs.get("timeout") is None
         with zipfile.ZipFile(command[2]) as archive:
             archive.extractall(command[-1])
     execute = Mock(side_effect=extract)

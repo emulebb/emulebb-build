@@ -32,6 +32,7 @@ def test_artifact_envelope_digest_and_flat_inventory_are_verified_before_use(tmp
     if fault == "run": artifact["workflow_run"]["id"] = 124
     def download(command, **kwargs):
         assert command == ["gh", "api", "repos/emulebb/emulebb-rust/actions/artifacts/12/zip"]
+        assert kwargs["check"] and kwargs.get("timeout") is None
         kwargs["stdout"].write(content)
     monkeypatch.setattr(replay.subprocess, "run", download)
     directory = tmp_path / "payload"

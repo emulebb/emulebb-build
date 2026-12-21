@@ -20,6 +20,9 @@ from .rust_images import archive_digest, smoke_image, verified_smoke_platforms, 
 from .git import git_output
 
 TRIVY_IMAGE = "docker.io/aquasec/trivy:0.75.0@sha256:af6acf9a6b85dfe389a1941505c0ce9efef52a4719635e1a962f022a3d855daa"
+# Trivy 0.75 uses context.WithTimeout even for zero. Use Go's largest
+# time.Duration so its five-minute default cannot interrupt either scan.
+_TRIVY_MAX_DURATION = f"{2**63 - 1}ns"
 
 
 @dataclass(frozen=True)
@@ -205,7 +208,7 @@ def validate_image(layout, *, archive: Path, image: str, architectures: tuple[st
                       "--user", f"{uid}:{gid}", "--env", "HOME=/tmp", "--env", "TRIVY_CACHE_DIR=/cache",
                       "--cap-drop", "ALL", "--security-opt", "no-new-privileges"]
             scanner = docker.run("run", "--rm", "--platform", f"linux/{host}", *mounts,
-                                 TRIVY_IMAGE, "--version", capture=True, timeout=180).stdout
+                                 TRIVY_IMAGE, "--version", capture=True).stdout
             if "Version: 0.75.0" not in scanner:
                 raise RuntimeError("Pinned Trivy image did not report the required version")
             (root / f"{stem}-{suffix}-scanner.txt").write_text(scanner, encoding="utf-8")
@@ -224,7 +227,7 @@ def validate_image(layout, *, archive: Path, image: str, architectures: tuple[st
                         raise RuntimeError(f"Loaded {platform} image does not match the verified OCI child")
                     exported = scratch / f"{arch}.tar"
                     docker.run("image", "save", "--platform", platform, "--output", docker.path(scratch) + f"/{arch}.tar",
-                               image, capture=True, timeout=180)
+                               image, capture=True)
                     verify_platform_export(exported, architecture=arch, expected_config=identities[platform]["imageConfigDigest"],
                                            expected_source=source_sha, expected_version=version, expected_variant=variant)
                     entry["scannerInputSha256"] = _sha256(exported)
@@ -233,14 +236,14 @@ def validate_image(layout, *, archive: Path, image: str, architectures: tuple[st
                     # --platform selects ARM64. A verified single-CPU archive
                     # removes that ambiguity and requires no Docker socket.
                     command = ["--rm", "--platform", f"linux/{host}", *mounts, TRIVY_IMAGE, "image", "--input", f"/scan/{arch}.tar",
-                               "--platform", platform, "--no-progress"]
+                               "--platform", platform, "--no-progress", "--timeout", _TRIVY_MAX_DURATION]
                     run_owned_container(docker, [*command, "--format", "spdx-json", "--output", f"/evidence/{sbom.name}"],
-                                         root / f"{stem}-{arch}-sbom.log", timeout=900)
+                                         root / f"{stem}-{arch}-sbom.log", timeout=None)
                     _verify_spdx_architecture(sbom, arch, variant)
                     vulnerabilities = root / f"{stem}-{arch}.vulnerabilities.txt"
                     run_owned_container(docker, [*command, "--scanners", "vuln", "--ignore-unfixed",
                                                  "--severity", "HIGH,CRITICAL", "--exit-code", "1"],
-                                         vulnerabilities, timeout=900)
+                                         vulnerabilities, timeout=None)
                     entry.update(status="passed", sbom=sbom.name, sbomSha256=_sha256(sbom),
                                  vulnerabilities=vulnerabilities.name, vulnerabilitiesSha256=_sha256(vulnerabilities))
                 except Exception as error:

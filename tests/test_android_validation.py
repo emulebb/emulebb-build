@@ -323,7 +323,7 @@ def test_prefetch_covers_host_dependencies_and_failures_never_report_success(tmp
     commands = []
     def execute(docker, arguments, log, **kwargs):
         commands.append(arguments)
-        assert kwargs["timeout"] == 3600
+        assert kwargs["timeout"] is None
         log.write_text("public diagnostic")
         if fail:
             raise RuntimeError("prefetch failed")

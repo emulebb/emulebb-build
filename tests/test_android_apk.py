@@ -122,6 +122,23 @@ def test_tools_probe_rejects_floating_or_prerelease_plugin_pins(tmp_path, versio
         apk.gradle_plugin_version(tmp_path)
 
 
+def test_plugin_resolution_has_no_elapsed_time_limit(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+
+    monkeypatch.setattr(apk, "prepare_toolchain", lambda *args, **kwargs: None)
+    monkeypatch.setattr(apk, "gradle_plugin_version", lambda _rust: "1.0")
+    monkeypatch.setattr(apk, "LinuxDocker", lambda _distro: nullcontext(SimpleNamespace(path=str)))
+    monkeypatch.setattr(apk, "_builder_user", lambda _docker: "1000:1000")
+
+    def execute(_docker, arguments, log, *, timeout):
+        assert timeout is None and arguments[-1] == "help"
+        log.write_text("plugin resolved")
+
+    monkeypatch.setattr(apk, "run_owned_container", execute)
+    layout = SimpleNamespace(output_root=tmp_path, emulebb_rust_repo_root=tmp_path)
+    assert apk.probe_gradle(layout).read_text() == "plugin resolved"
+
+
 def test_gradle_apk_command_uses_explicit_linux_buildserver_paths():
     command = apk.gradle_apk_command(
         "assembleRelease", gradle_executable="/srv/tools/gradle/bin/gradle",

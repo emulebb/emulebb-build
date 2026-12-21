@@ -1622,12 +1622,10 @@ def _build_linux_artifacts(layout, docker: LinuxDocker, *, libc: str, architectu
         nonlocal cache_invocation
         cache_invocation += 1
         log = log_root / f"source-cache-{cache_invocation}.log"
-        if persistence_qualification and hosted_environment and arguments[0] == "fetch":
-            # The hosted job governs cold fetches, whose output the cache guard does not consume.
+        if arguments[0] == "fetch":
             run_linux_cargo_stage(docker, [*cargo, *arguments], log, lane=lane, fetching=True)
             return ""
-        return run_owned_container(docker, [*cargo, *arguments], log,
-                                   timeout=600 if arguments[0] == "fetch" else 120, capture=True)
+        return run_owned_container(docker, [*cargo, *arguments], log, timeout=120, capture=True)
     ensure_rust_source_cache(layout, target=target_directory, runner=cache_cargo,
                              execution_source="/source", execution_target=target_root,
                              native_roots=(miniupnp, pcpnatpmp),
