@@ -37,12 +37,13 @@ ACCEPT = ", ".join(("application/vnd.oci.image.index.v1+json", "application/vnd.
                     "application/vnd.docker.distribution.manifest.v2+json"))
 
 
-def execute(arguments: list[str], *, timeout: int | None = 600, raw: bool = False, stream: bool = False):
+def execute(arguments: list[str], *, timeout: int | None = 600, raw: bool = False, stream: bool = False,
+            capture_stderr: bool = False):
     """Use installed pinned registry/Docker clients without shell interpolation."""
     if stream:
         subprocess.run(arguments, check=True, timeout=timeout)
         return ""
-    result = subprocess.check_output(arguments, timeout=timeout)
+    result = subprocess.check_output(arguments, timeout=timeout, stderr=subprocess.PIPE if capture_stderr else None)
     return result if raw else result.decode("utf-8").strip()
 
 
@@ -260,6 +261,22 @@ def build_platform(arch: str, report_dir: Path, identity: dict, *, client=execut
             "materials": materials, "probe": probe}
 
 
+def _published_index_digest(reference: str, client) -> str:
+    """Read the newly created tag without replaying the publication."""
+    # WHY: GHCR can briefly return 404 for the new tag after Buildx succeeds.
+    # Restrict retries to that exact manifest HEAD, before any graph validation.
+    missing = f"failed to request manifest head {reference}: request failed: not found [http 404]:"
+    for delay in (0, 1, 2, 4, 8):
+        if delay:
+            time.sleep(delay)
+        try:
+            return client(["regctl", "image", "digest", reference], timeout=20, capture_stderr=True)
+        except subprocess.CalledProcessError as error:
+            if not error.stderr or error.stderr.strip() not in (missing.encode(), missing):
+                raise
+    raise RuntimeError("Prepared index tag remained unavailable after five manifest reads (HTTP 404)")
+
+
 def assemble_platforms(records: list[dict], identity: dict, *, client=execute) -> dict:
     """Promote no consumer pin: assemble and verify the actual two-CPU output."""
     if len(records) != 2 or {item.get("architecture") for item in records} != {"amd64", "arm64"}:
@@ -285,7 +302,7 @@ def assemble_platforms(records: list[dict], identity: dict, *, client=execute) -
     reference = PREPARED + ":" + tag
     client(["docker", "buildx", "imagetools", "create", "--tag", reference,
             *[PREPARED + "@" + item["digest"] for item in records]], timeout=300)
-    digest = client(["regctl", "image", "digest", reference])
+    digest = _published_index_digest(reference, client)
     index = registry_object(PREPARED, digest, client=client)
     descriptors = cpu_descriptors(index)
     runnable = {item.get("platform", {}).get("architecture") for item in index["manifests"]
