@@ -128,7 +128,8 @@ runs:
         fi
         "$SOURCE_PYTHON" -m pip install click==8.5.1 pydantic==2.14.4
         npm install --global "npm@$NPM_VERSION"
-        rustup toolchain install 1.98.1 --profile minimal
+        # The runner's OS owns rustup in a read-only system directory.
+        rustup toolchain install 1.98.1 --profile minimal --no-self-update
         "$SOURCE_PYTHON" -B -m emule_workspace.bsd_native_source prepare --version "$RELEASE_VERSION" --channel "$RELEASE_CHANNEL" \
           --repository emulebbRust=../rust --material-sha "emulebbRust=$SOURCE_SHA" \
           --repository emulebbBuild=. --material-sha "emulebbBuild=$BUILDER_SHA" \
