@@ -158,13 +158,33 @@ def _safe_transfer_completion(value: object) -> dict:
                                   ("partsObtained", 2**32 - 1), ("partsTotal", 2**32 - 1)):
                 if type(sample.get(name)) is int and 0 <= sample[name] <= maximum:
                     safe[name] = sample[name]
-            if type(sample.get("deliveryPathPresent")) is bool:
-                safe["deliveryPathPresent"] = sample["deliveryPathPresent"]
+            for name in ("deliveryPathPresent", "payloadVerified"):
+                if type(sample.get(name)) is bool:
+                    safe[name] = sample[name]
+            for name, allowed in (("deliveryState", {"pending", "delivered"}),
+                                  ("deliveryOwnership", {"none", "owned", "unowned"})):
+                if isinstance(sample.get(name), str) and sample[name] in allowed:
+                    safe[name] = sample[name]
             if isinstance(sample.get("deliveryErrorCategory"), str) and sample["deliveryErrorCategory"] in {"none", "atomic-no-replace-unsupported", "stage-create",
                     "stage-open-payload", "stage-copy", "install", "verification", "other-present"}:
                 safe["deliveryErrorCategory"] = sample["deliveryErrorCategory"]
         samples.append(safe)
     return {"reason": value["reason"], "samples": samples}
+
+
+def _upgrade_delivery_timeout(phase: str, transfer: object) -> dict:
+    """Keep only the completion sample from a signed upgrade delivery check."""
+    # The candidate and resume retention phases check the completed history
+    # download again before the stopped partial is started.
+    if (phase not in {"apk-upgrade-history-delivery", "apk-upgrade-candidate-profile",
+                      "apk-upgrade-resume-retention", "apk-upgrade-resume-delivery"}
+            or not isinstance(transfer, dict) or transfer.get("phase") != "await-completed-delivery"
+            or transfer.get("code") != "await-completed-delivery-failed"):
+        return {}
+    completion = _safe_transfer_completion(transfer.get("completion"))
+    if completion.get("reason") != "deadline-exhausted":
+        return {}
+    return {"phase": transfer["phase"], "code": transfer["code"], "completion": completion}
 
 
 def _safe_visibility_recovery(value: object) -> dict:
@@ -670,7 +690,8 @@ def _guest_failure_details(directory: Path, *, apk_case_names: frozenset[str] = 
         return {"phase": "unknown"}
     if not isinstance(guest, dict) or guest.get("schema") != "emulebb.android.emulator-boot/1":
         return {"phase": "unknown"}
-    phases = {"adb-start", "emulator-start", "guest-boot", "guest-properties", "guest-validation", "tls-execution", "apk-lifecycle", "complete"}
+    phases = {"adb-start", "emulator-start", "guest-boot", "guest-properties", "guest-validation",
+              "tls-execution", "apk-display-setup", "apk-lifecycle", "complete"}
     phases.update("apk-rollback-" + stage for stage in (
         "guest", "adb-root", "install", "private-data", "save", "remove", "load", "readback", "cleanup",
         "restore-adbd", "restore-adbd-after-timeout", "restore-adbd-reconnect", "restore-root", "restore-apk",
@@ -679,7 +700,7 @@ def _guest_failure_details(directory: Path, *, apk_case_names: frozenset[str] = 
         "guest", "adb-root", "baseline", "profile", "partial", "baseline-peer", "history-admission", "history-delivery",
         "partial-admission", "partial-verification", "partial-stop", "baseline-peer-shutdown",
         "baseline-profile-capture", "save", "install", "candidate-start", "candidate-identity", "candidate-profile",
-        "candidate-owner-peer", "candidate-defaults", "candidate-ownership", "backup", "backup-readback",
+        "candidate-owner-peer", "candidate-defaults", "candidate-ownership", "candidate-readback", "backup", "backup-readback",
         "backup-bootstrap", "load", "restore-adbd", "restore-adbd-after-timeout", "restore-adbd-reconnect",
         "restore-root", "restore-apk",
         "restore-forward", "restore-profile",
@@ -698,6 +719,7 @@ def _guest_failure_details(directory: Path, *, apk_case_names: frozenset[str] = 
         "Owned Android emulator exited before boot; inspect the private emulator log": "emulator-exited-before-boot",
         "Owned Android emulator cleanup failed": "owned-emulator-cleanup-failed",
         "Owned Android ADB command failed": "owned-adb-command-failed",
+        "Owned Android emulator did not retain the interactive display timeout": "display-timeout-mismatch",
         "Rollback snapshot preflight requires a fresh debuggable API 34 emulator": "rollback-guest-not-debuggable",
         "Owned Android adbd did not grant private app-data access": "rollback-adb-root-failed",
         "Owned Android baseline APK could not be installed for snapshot restore": "rollback-install-failed",
@@ -705,7 +727,9 @@ def _guest_failure_details(directory: Path, *, apk_case_names: frozenset[str] = 
         "Owned Android snapshot requires one installed APK": "upgrade-installed-apk-path",
         "Owned Android installed APK differs from the signed fixture": "upgrade-installed-apk-hash",
         "Android update did not create a migration backup": "upgrade-backup-missing",
-        "Android migration backup or preserved profile identity differs": "upgrade-backup-profile",
+        "Android migration backup differs from the original profile": "upgrade-backup-profile",
+        "Android candidate did not preserve the selected schema, identity and settings": "upgrade-candidate-profile",
+        "Same-schema Android update changed bootstrap settings or created migration state": "upgrade-candidate-bootstrap",
         "Android migration backup did not preserve the original bootstrap bytes": "upgrade-backup-bootstrap",
         "Android candidate changed bootstrap settings outside its bundled WebUI path": "upgrade-candidate-bootstrap",
         "Android migrated profile does not use the target defaults": "upgrade-defaults-mismatch",
@@ -736,9 +760,9 @@ def _guest_failure_details(directory: Path, *, apk_case_names: frozenset[str] = 
         "Android upgrade fixture has a different admitted size": "upgrade-transfer-size",
         "Android upgrade stop or resume did not change the captured job": "upgrade-transfer-intent",
         "Android upgraded delivery does not match the seeded bytes": "upgrade-delivery-bytes",
-        "Android owned verified delivery timed out": "upgrade-delivery-timeout",
+        "Android upgraded delivery substituted another download": "upgrade-delivery-identity",
         "The resumed Android peer does not own the same payload": "upgrade-resume-peer-payload",
-        "Android baseline did not leave the selected schema-147 profile": "upgrade-baseline-profile",
+        "Android baseline did not leave the selected pristine profile schema": "upgrade-baseline-profile",
         "Android upgrade changed the profile API authentication": "upgrade-api-authentication",
         "Android update changed the stopped partial download or its bytes": "upgrade-partial-preservation",
         "Android update changed completed transfer history": "upgrade-history-preservation",
@@ -749,6 +773,8 @@ def _guest_failure_details(directory: Path, *, apk_case_names: frozenset[str] = 
     if not isinstance(message, str):
         message = guest.get("error")
     reason = reasons.get(message) if isinstance(message, str) else None
+    if value["phase"].startswith("apk-upgrade-") and message == "Rust download admission returned an invalid job identity":
+        reason = "upgrade-delivery-identity"
     if reason is not None:
         value["reason"] = reason
     if isinstance(progress, dict):
@@ -801,7 +827,7 @@ def _guest_failure_details(directory: Path, *, apk_case_names: frozenset[str] = 
                     safe_startup[key] = startup[key]
             public_progress["startupFailure"] = safe_startup
         value["tlsProgress"] = public_progress
-    if phase in {"guest-properties", "guest-validation"} and isinstance(guest.get("property"), str) and guest["property"] in properties:
+    if value["phase"] in {"guest-properties", "guest-validation"} and isinstance(guest.get("property"), str) and guest["property"] in properties:
         value["property"] = guest["property"]
     observed = guest.get("observedGuest")
     if isinstance(observed, dict):
@@ -888,7 +914,11 @@ def _guest_failure_details(directory: Path, *, apk_case_names: frozenset[str] = 
                 if adb:
                     safe_failure["adb"] = adb
                 transfer = failure.get("transfer")
-                if (failure["stage"] == "local-transfer" and isinstance(transfer, dict)
+                if failure["stage"] == "signed-upgrade":
+                    if timeout := _upgrade_delivery_timeout(value["phase"], transfer):
+                        safe_failure["transfer"] = timeout
+                        value.setdefault("reason", "upgrade-delivery-timeout")
+                elif (failure["stage"] == "local-transfer" and isinstance(transfer, dict)
                         and isinstance(transfer.get("phase"), str) and transfer["phase"] in TRANSFER_FAILURE_PHASES
                         and transfer.get("code") == transfer["phase"] + "-failed"):
                     safe_transfer = {"phase": transfer["phase"], "code": transfer["code"]}
