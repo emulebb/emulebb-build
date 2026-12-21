@@ -53,6 +53,28 @@ def test_stable_bsd_seal_must_match_all_seven_packages(sealed_bsd):
     assert "deferred" not in found and "openbsd-arm64" in found["packages"]
 
 
+@pytest.mark.parametrize("sealed_bsd", ["0.1.1"], indirect=True)
+@pytest.mark.parametrize("cpus", [3, 4, 6])
+def test_openbsd_arm64_seal_keeps_the_admitted_guest_profile(sealed_bsd, cpus):
+    context, receipt, data = sealed_bsd
+    data["packages"]["openbsd-arm64"]["onlineCpus"] = cpus
+    receipt.write_text(json.dumps(data), encoding="utf-8")
+    found, _ = verify_native_bsd(receipt.parent, context, required=True)
+    assert found["packages"]["openbsd-arm64"]["onlineCpus"] == cpus
+
+
+@pytest.mark.parametrize(("kernel", "cpus"), [
+    ("GENERIC", 6), (None, 6), ("GENERIC.MP", "6"), ("GENERIC.MP", 6.0),
+    ("GENERIC.MP", 5), ("GENERIC.MP", 7), ("GENERIC.MP", 8), ("GENERIC.MP", None),
+])
+def test_openbsd_arm64_seal_rejects_other_guest_profiles(sealed_bsd, kernel, cpus):
+    context, receipt, data = sealed_bsd
+    data["packages"]["openbsd-arm64"].update(kernel=kernel, onlineCpus=cpus)
+    receipt.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="multiprocessor"):
+        verify_native_bsd(receipt.parent, context, required=True)
+
+
 @pytest.mark.parametrize("sealed_bsd", ["0.1.0"], indirect=True)
 def test_versioned_stable_seal_explicitly_defers_only_openbsd_arm64(sealed_bsd):
     context, receipt, data = sealed_bsd

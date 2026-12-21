@@ -98,6 +98,14 @@ def _freebsd_guest(root: Path, lane: str, context: CandidateContext, manifest: d
             "guestProofSha256": _sha256(smoke_path), "guestExitSha256": _sha256(cold_path)}
 
 
+def _verify_openbsd_arm64_profile(evidence: dict) -> None:
+    """Apply the same guest requirements on intake and sealed-package readback."""
+    # Retain the earlier three-CPU receipts alongside hosted four-CPU and dedicated six-CPU builds.
+    cpus = evidence.get("onlineCpus")
+    if evidence.get("kernel") != "GENERIC.MP" or type(cpus) is not int or cpus not in {3, 4, 6}:
+        raise RuntimeError("OpenBSD ARM64 requires its admitted multiprocessor package build")
+
+
 def _source_built_guest(root: Path, family: str, lane: str, context: CandidateContext,
                         manifest: dict, version: str, cpu: str, target: str) -> dict:
     proof_path = _regular_artifact(root, "validation.json")
@@ -111,9 +119,8 @@ def _source_built_guest(root: Path, family: str, lane: str, context: CandidateCo
     build_key = proof.get("nativeBuild") if family == "openbsd" else returned
     build = _object(build_key, lane)
     _fields(build, {"nativeBuildReceiptSha256": _digest(manifest.get("buildReceiptSha256"), "native build receipt")}, lane)
-    if lane == "openbsd-arm64" and (build.get("kernel") != "GENERIC.MP" or type(build.get("onlineCpus")) is not int
-                                  or build["onlineCpus"] not in {3, 4}):
-        raise RuntimeError("OpenBSD ARM64 requires its admitted multiprocessor package build")
+    if lane == "openbsd-arm64":
+        _verify_openbsd_arm64_profile(build)
     receipt = _read(_regular_artifact(root, "native-build.json"), expected_sha256=build["nativeBuildReceiptSha256"])
     _fields(receipt, {"schema": f"emulebb.rust.{family}-native-build/1", "status": "passed", "sourceDirty": False,
                       "buildExecution": "native", "osVersion": version, "platform": lane, "target": target,
@@ -243,9 +250,8 @@ def verify_native_bsd(root: Path, context: CandidateContext, *, required: bool =
         if family != "freebsd":
             for key in ("bootMediaSha256", "runtimeSha256"):
                 _digest(row.get(key), f"{lane} {key}")
-        if lane == "openbsd-arm64" and (row.get("kernel") != "GENERIC.MP" or type(row.get("onlineCpus")) is not int
-                                      or row["onlineCpus"] not in {3, 4}):
-            raise RuntimeError("Stable OpenBSD ARM64 seal lacks the admitted multiprocessor build")
+        if lane == "openbsd-arm64":
+            _verify_openbsd_arm64_profile(row)
         if lane in _UPGRADE_BASELINES:
             _digest(row.get("upgradeSha256"), f"{lane} upgrade")
         package_name = f"{context.stem}-{lane}.{suffix}"
