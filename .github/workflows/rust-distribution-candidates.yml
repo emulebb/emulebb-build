@@ -569,11 +569,9 @@ jobs:
       BUILDER_SHA: ${{ needs.gnu-package.outputs.builder_sha }}
       GNU_RUNTIME_PORT: ${{ needs.gnu-package-admission.outputs.runtime_port }}
       GNU_RUNTIME_TARGET: ${{ needs.gnu-package-admission.outputs.target }}
-      # The Harness branch is checked for ancestry, but only this review-pinned revision executes.
-      ARMV7_HARNESS_SHA: 33392060d59f8d93d7507b8e4203ace3e0776458
-      RISCV64_HARNESS_SHA: 560a07b397fa6d7d877c31421f62880bc5c2b0f4
-      I686_HARNESS_SHA: 9ebff65ec51b5e9aafb32f59fece12f59cb22097
-      POWER_HARNESS_SHA: 247c614774aef0dbb34aedb4a3700d16fd8a8500
+      # WHY: Squashed Harness topics can disappear. All four guests use the
+      # same reviewed revision reachable from Harness main.
+      HARNESS_SHA: 9538b8c38b622e367b5a8df26565873d00c9cc2b
       TOOLING_SHA: ${{ needs.gnu-package.outputs.tooling }}
       MINIUPNP_SHA: ${{ needs.gnu-package.outputs.miniupnp }}
       PCP_SHA: ${{ needs.gnu-package.outputs.pcp }}
@@ -600,10 +598,10 @@ jobs:
           test "$GITHUB_SHA" = "$GITHUB_WORKFLOW_SHA"
           test "$GITHUB_SHA" = "$BUILDER_SHA"
           case "$GNU_RUNTIME_PORT:$GNU_RUNTIME_TARGET" in
-            armv7:armv7-unknown-linux-gnueabihf) HARNESS_SHA="$ARMV7_HARNESS_SHA" ;;
-            riscv64:riscv64gc-unknown-linux-gnu) HARNESS_SHA="$RISCV64_HARNESS_SHA" ;;
-            i686:i686-unknown-linux-gnu) HARNESS_SHA="$I686_HARNESS_SHA" ;;
-            ppc64le:powerpc64le-unknown-linux-gnu) HARNESS_SHA="$POWER_HARNESS_SHA" ;;
+            armv7:armv7-unknown-linux-gnueabihf|\
+            riscv64:riscv64gc-unknown-linux-gnu|\
+            i686:i686-unknown-linux-gnu|\
+            ppc64le:powerpc64le-unknown-linux-gnu) ;;
             *) exit 1 ;;
           esac
           for sha in "$SOURCE_SHA" "$BUILDER_SHA" "$HARNESS_SHA" "$TOOLING_SHA" "$MINIUPNP_SHA" "$PCP_SHA"; do
@@ -614,7 +612,7 @@ jobs:
           done
           [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]
           test "$ARTIFACT_NAME" = "$GNU_RUNTIME_PORT-diagnostic-package-$GITHUB_RUN_ATTEMPT"
-          printf 'EMULEBB_WORKSPACE_OUTPUT_ROOT=%s\nHARNESS_SHA=%s\n' "$RUNNER_TEMP/gnu-replay" "$HARNESS_SHA" >> "$GITHUB_ENV"
+          printf 'EMULEBB_WORKSPACE_OUTPUT_ROOT=%s\n' "$RUNNER_TEMP/gnu-replay" >> "$GITHUB_ENV"
           printf 'harness_sha=%s\n' "$HARNESS_SHA" >> "$GITHUB_OUTPUT"
       - name: Checkout the workflow-bound Builder
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -654,10 +652,7 @@ jobs:
           check_head builder "$BUILDER_SHA"
           check_head rust "$SOURCE_SHA"
           check_head tooling "$TOOLING_SHA"
-          if ! git -C harness merge-base --is-ancestor "$HARNESS_SHA" refs/remotes/origin/main; then
-            git -C harness fetch --no-tags origin "$GITHUB_REF"
-            git -C harness merge-base --is-ancestor "$HARNESS_SHA" FETCH_HEAD
-          fi
+          git -C harness merge-base --is-ancestor "$HARNESS_SHA" refs/remotes/origin/main
           git -C harness checkout --detach --quiet "$HARNESS_SHA"
           check_head harness "$HARNESS_SHA"
           jq -e --arg tooling "$TOOLING_SHA" --arg miniupnp "$MINIUPNP_SHA" --arg pcp "$PCP_SHA" --arg openapi "$OPENAPI_SHA" '
