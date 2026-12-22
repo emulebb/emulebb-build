@@ -187,6 +187,26 @@ def _upgrade_delivery_timeout(phase: str, transfer: object) -> dict:
     return {"phase": transfer["phase"], "code": transfer["code"], "completion": completion}
 
 
+def _safe_notification_visibility(value: object) -> dict[str, str]:
+    """Keep only closed visibility facts, excluding raw window and hierarchy data."""
+    if not isinstance(value, dict):
+        return {}
+    allowed = {
+        "guard": {"wait-stopped", "navigate-start", "before-start", "recheck-start", "wait-running"},
+        "source": {"window-policy", "system-ui", "hierarchy"},
+        "hierarchyOwner": {"owned", "mixed", "other", "empty"},
+        "policySignal": {"mShowingLockscreen", "mKeyguardShowing", "showingAndNotOccluded", "multiple"},
+        "wakefulness": {"Awake", "Asleep", "Dreaming", "Dozing"},
+        "isPowered": {"true", "false"},
+        "stayOn": {"true", "false"},
+        "windowFocus": {"owned", "other", "absent", "unavailable"},
+        "keyguard": {"showing", "hidden", "unavailable"},
+        "resumed": {"owned", "other", "unavailable"},
+    }
+    return {key: value[key] for key, choices in allowed.items()
+            if isinstance(value.get(key), str) and value[key] in choices}
+
+
 def _safe_visibility_recovery(value: object) -> dict:
     """Project the bounded fresh-activity recovery without retaining raw UI data."""
     if not isinstance(value, dict):
@@ -862,6 +882,10 @@ def _guest_failure_details(directory: Path, *, apk_case_names: frozenset[str] = 
                     and failure["stage"] in apk_failure_stages and isinstance(failure.get("code"), str)
                     and failure["code"] in apk_failure_codes):
                 safe_failure = {key: failure[key] for key in ("stage", "code")}
+                if failure["stage"] == "notification-denial" and failure["code"] in {"device-locked", "app-not-visible"}:
+                    visibility = _safe_notification_visibility(failure.get("notificationVisibility"))
+                    if visibility:
+                        safe_failure["notificationVisibility"] = visibility
                 network = failure.get("networkWait")
                 if isinstance(network, dict):
                     safe_network = {}
