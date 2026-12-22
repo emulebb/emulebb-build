@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import re
@@ -15,8 +14,10 @@ import zipfile
 from datetime import datetime
 from pathlib import Path
 
+from . import rust_actions_evidence as evidence
+from .rust_actions_evidence import REPOSITORY, sha256
 
-REPOSITORY = "emulebb/emulebb-rust"
+
 ARTIFACT_PREFIX = "emulebb-rust-"
 ARCHIVE_LIMIT = 1024**3
 NATIVE = ("windows-x64", "windows-arm64", "linux-x64", "linux-arm64", "macos-x64", "macos-arm64")
@@ -36,14 +37,6 @@ REPOSITORIES = {
 }
 
 
-def _github(resource: str) -> dict:
-    response = subprocess.run(
-        ["gh", "api", f"repos/{REPOSITORY}/actions/{resource}"],
-        check=True, capture_output=True, encoding="utf-8", timeout=60,
-    )
-    return json.loads(response.stdout)
-
-
 def _timestamp(value: str) -> datetime:
     time = datetime.fromisoformat(value)
     if time.utcoffset() is None:
@@ -51,23 +44,8 @@ def _timestamp(value: str) -> datetime:
     return time
 
 
-def _artifact_inventory(run_id: int) -> dict:
-    resource = f"runs/{run_id}/artifacts?per_page=100"
-    listing = _github(resource)
-    total = listing["total_count"]
-    artifacts = listing["artifacts"]
-    for page in range(2, (total + 99) // 100 + 1):
-        more = _github(f"{resource}&page={page}")
-        if more["total_count"] != total:
-            raise RuntimeError("Nightly artifact inventory changed during pagination")
-        artifacts.extend(more["artifacts"])
-    if len(artifacts) != total or len({item["id"] for item in artifacts}) != total:
-        raise RuntimeError("Nightly artifact inventory is incomplete")
-    return listing
-
-
 def _run(run_id: int, attempt: int) -> dict:
-    run = _github(f"runs/{run_id}/attempts/{attempt}")
+    run = evidence.github(f"runs/{run_id}/attempts/{attempt}")
     if (run.get("id") != run_id or run.get("run_attempt") != attempt
             or run.get("repository", {}).get("full_name") != REPOSITORY
             or run.get("head_repository", {}).get("full_name") != REPOSITORY
@@ -123,34 +101,6 @@ def _select_artifacts(run: dict, listing: dict, names: set[str]) -> dict[str, di
     if missing:
         raise RuntimeError("Missing retained inputs for this attempt: " + ", ".join(sorted(missing)))
     return selected
-
-
-def _sha256(path: Path) -> str:
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
-
-
-def _archive(artifact: dict, cache: Path) -> Path:
-    digest = artifact["digest"].removeprefix("sha256:")
-    path = cache / f"{artifact['id']}-{digest}.zip"
-
-    def verify(candidate: Path) -> None:
-        if candidate.stat().st_size != artifact["size_in_bytes"] or _sha256(candidate) != digest:
-            raise RuntimeError(f"{artifact['name']} archive differs from its GitHub SHA-256 or size")
-
-    if path.exists():
-        verify(path)
-        return path
-    with tempfile.TemporaryDirectory(dir=cache, prefix="download-") as scratch:
-        partial = Path(scratch) / "artifact.zip"
-        with partial.open("xb") as stream:
-            subprocess.run(
-                ["gh", "api", f"repos/{REPOSITORY}/actions/artifacts/{artifact['id']}/zip"],
-                stdout=stream, stderr=subprocess.PIPE, check=True,
-            )
-        verify(partial)
-        partial.replace(path)
-    return path
 
 
 def _extract(path: Path, destination: Path, *, max_entries: int = 100) -> None:
@@ -264,11 +214,11 @@ def _linux_image_output(directory: Path, stem: str) -> None:
     data = json.loads(summary.read_text(encoding="utf-8"))
     for record in data["artifacts"]:
         if record["name"] == digest.name:
-            record.update(sha256=_sha256(digest), sizeBytes=digest.stat().st_size)
+            record.update(sha256=sha256(digest), sizeBytes=digest.stat().st_size)
     summary.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8", newline="\n")
     sums = directory / f"{stem}-image-security-SHA256SUMS"
     names = sorted(line.split("  ", 1)[1] for line in sums.read_text(encoding="ascii").splitlines())
-    sums.write_text("".join(f"{_sha256(directory / name)}  {name}\n" for name in names),
+    sums.write_text("".join(f"{sha256(directory / name)}  {name}\n" for name in names),
                     encoding="ascii", newline="\n")
 
 
@@ -312,7 +262,7 @@ def _replay(run: dict, workspace: Path, scratch: Path, source_root: Path, rust: 
     if sealed.is_dir():
         # Verify historic sealed bytes before reassembling the base candidate.
         # Preserve this independent read result if a later assembly is unavailable.
-        sealed_digest = _sha256(sealed / manifest.name)
+        sealed_digest = sha256(sealed / manifest.name)
         sealed_common = ("--release-dir", sealed, *readers)
         _invoke(rust, environment, "Verify sealed image publisher inputs", command, "verify-candidate",
                 *sealed_common, *image_inputs)
@@ -333,7 +283,7 @@ def _replay(run: dict, workspace: Path, scratch: Path, source_root: Path, rust: 
     _invoke(sources["apk-producer"], environment, "Assemble Android APK evidence",
             "-m", "emule_workspace", "assemble-rust-android-apk-evidence-ci",
             *(("--universal-api28",) if universal_api28 else ()),
-            "--apk-payload", release, "--apk-manifest-name", apk.name, "--apk-manifest-sha256", _sha256(apk),
+            "--apk-payload", release, "--apk-manifest-name", apk.name, "--apk-manifest-sha256", sha256(apk),
             "--apk-source-sha", source_sha, "--expected-cert-sha256", pins["EMULEBB_ANDROID_SIGNER_SHA256"],
             "--apk-version-code", str(version_code), "--release-version", version,
             "--apk-build-ref", pins["EMULEBB_APK_BUILD_REF"], "--apk-harness-ref", pins["EMULEBB_APK_BUILD_TESTS_REF"],
@@ -348,7 +298,7 @@ def _replay(run: dict, workspace: Path, scratch: Path, source_root: Path, rust: 
     common = ("--release-dir", release, *readers)
     full = (*common, *image_inputs)
     _invoke(rust, environment, "Write candidate manifest", command, "candidate-manifest", *full, "--output", manifest)
-    digest = _sha256(manifest)
+    digest = sha256(manifest)
     _invoke(rust, environment, "Verify image publisher inputs", command, "verify-candidate", *full)
     _invoke(rust, environment, "Verify native publisher inputs", command, "verify-public-candidate", *common,
             "--verified-candidate-sha256", digest)
@@ -378,7 +328,7 @@ def replay(*, workspace: Path, output: Path, run_id: int, attempt: int,
             rust = _checkout(workspace, REPOSITORIES["rust"][0], run["head_sha"], source_root / "rust")
             release = _release_workflow(rust)
             variants, apk_images = _workflow_matrices(release)
-            listing = _artifact_inventory(run_id)
+            listing = evidence.artifact_inventory(run_id)
             sealed_candidate = "seal-distributions" in release["jobs"] and any(
                 item["name"] == ARTIFACT_PREFIX + "release-candidate"
                 and _timestamp(item["created_at"]) <= _timestamp(run["updated_at"]) for item in listing["artifacts"])
@@ -387,7 +337,7 @@ def replay(*, workspace: Path, output: Path, run_id: int, attempt: int,
             report["artifacts"] = [{key: item[key] for key in ("id", "name", "digest")} for item in artifacts.values()]
             for name, artifact in artifacts.items():
                 destination = destinations[name]
-                _extract(_archive(artifact, cache), scratch / destination,
+                _extract(evidence.archive(artifact, cache), scratch / destination,
                          max_entries=256 if destination == "sealed" else 100)
             report.update(_replay(run, workspace, scratch, source_root, rust, release, variants, apk_images, report))
             if expected_candidate_sha256 is not None and report["candidateSha256"] != expected_candidate_sha256:
@@ -415,7 +365,7 @@ def stage_windows_arm64(*, release: Path, run_id: int, attempt: int, source_sha:
     run = _run(run_id, attempt)
     if run["head_sha"] != source_sha:
         raise RuntimeError("Nightly source differs from the selected Rust revision")
-    inventory = _artifact_inventory(run_id)
+    inventory = evidence.artifact_inventory(run_id)
     artifact = _select_artifacts(run, inventory, {artifact_name})[artifact_name]
     if artifact["digest"] != f"sha256:{artifact_sha256}":
         raise RuntimeError("Nightly artifact differs from the independently supplied SHA-256")
@@ -425,7 +375,7 @@ def stage_windows_arm64(*, release: Path, run_id: int, attempt: int, source_sha:
     with tempfile.TemporaryDirectory(dir=release.parent, prefix="arm64-replay-") as temp:
         scratch = Path(temp)
         extracted = scratch / "payload"
-        _extract(_archive(artifact, scratch), extracted)
+        _extract(evidence.archive(artifact, scratch), extracted)
         manifests = list(extracted.glob("*-windows-arm64.zip.manifest.json"))
         if len(manifests) != 1:
             raise RuntimeError("Expected a single Windows ARM64 package manifest")
@@ -440,7 +390,7 @@ def stage_windows_arm64(*, release: Path, run_id: int, attempt: int, source_sha:
                 or manifest.get("platform") != "ARM64" or manifest.get("configuration") != "Release"
                 or manifest.get("asset") != asset
                 or {item.name for item in extracted.iterdir()} != {asset, f"{asset}.manifest.json", package_sbom(asset)}
-                or _sha256(extracted / asset) != manifest.get("sha256")):
+                or sha256(extracted / asset) != manifest.get("sha256")):
             raise RuntimeError("Retained package bytes or producer attempt do not match")
         _assert_emulebb_rust_package_contents(extracted / asset, "ARM64")
         extracted.rename(release)

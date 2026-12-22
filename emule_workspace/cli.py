@@ -4003,6 +4003,27 @@ def create_release_pr(*, workspace_options: WorkspaceOptions, layout, **options)
     click.echo(_locked("create-release-pr", create)(workspace_options=workspace_options, layout=layout))
 
 
+@main.command("retain-rust-actions-evidence")
+@click.option("--workflow", required=True, help="Rust workflow filename, e.g. release.yml or ci.yml.")
+@click.option("--run-id", type=click.IntRange(min=1), required=True)
+@click.option("--attempt", type=click.IntRange(min=1), required=True, help="Current attempt being observed.")
+@click.option("--source-sha", required=True, help="Full Rust head SHA.")
+@click.option("--artifact-id", "artifact_ids", type=click.IntRange(min=1), multiple=True,
+              help="Archive to retain by ID. Repeat for more. Omit to index only.")
+def retain_rust_actions_evidence(workflow: str, run_id: int, attempt: int, source_sha: str,
+                                 artifact_ids: tuple[int, ...]) -> None:
+    """Index Actions evidence and verify selected ZIPs. Never publish or extract."""
+    from .rust_actions_evidence import retain
+
+    _, output = resolve_required_workspace_roots()
+    try:
+        path = retain(output=output, workflow=workflow, run_id=run_id, attempt=attempt, source_sha=source_sha,
+                      artifact_ids=artifact_ids)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        raise click.ClickException(str(error)) from error
+    click.echo(path)
+
+
 @main.command("replay-rust-nightly")
 @click.option("--run-id", type=click.IntRange(min=1), required=True)
 @click.option("--attempt", type=click.IntRange(min=1), required=True)
