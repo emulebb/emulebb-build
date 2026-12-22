@@ -1254,7 +1254,13 @@ def test_gnu_readiness_dispatch_keeps_media_and_package_independent():
         jobs = yaml.safe_load((root / workflow).read_text(encoding="utf-8"))["jobs"]
         assert "needs" not in jobs["media"] and "needs" not in jobs["package"]
         assert "!inputs.preflight_only" in jobs["package"]["if"]
-    ibm_z = yaml.safe_load((root / "rust-ibm-z-diagnostic.yml").read_text(encoding="utf-8"))["jobs"]
+    ibm_workflow = yaml.safe_load((root / "rust-ibm-z-diagnostic.yml").read_text(encoding="utf-8"))
+    assert re.fullmatch(r"\$\{\{ inputs\.harness_sha \|\| '[0-9a-f]{40}' \}\}", ibm_workflow["env"]["HARNESS_SHA"])
+    ibm_z = ibm_workflow["jobs"]
+    for job in ("media", "guest", "verify"):
+        harness, = (step["with"] for step in ibm_z[job]["steps"]
+                    if step.get("with", {}).get("repository") == "emulebb/emulebb-build-tests")
+        assert harness["ref"] == "${{ env.HARNESS_SHA }}"
     assert ibm_z["guest"]["needs"] == ["media", "package"]
     prepare = next(step for step in ibm_z["media"]["steps"] if step.get("name") == "Probe QEMU and fetch hash-pinned IBM Z media")
     assert "emule_workspace.ibm_z_media" in prepare["run"]

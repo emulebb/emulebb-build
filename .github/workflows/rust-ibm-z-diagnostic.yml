@@ -54,7 +54,9 @@ env:
   SOURCE_SHA: ${{ inputs.source_sha }}
   RELEASE_VERSION: ${{ inputs.release_version }}
   RELEASE_CHANNEL: ${{ inputs.release_channel }}
-  HARNESS_SHA: ${{ inputs.harness_sha || (inputs.preflight_only && '36ee684133e49ef9060dff77bb34ec4dac34c079') || '4bcc7ef82a41c6a7ca8577faf08623d38c6d573d' }}
+  # WHY: readiness must check the same guest inputs as standalone replay.
+  # The Rust release caller supplies its own exact Harness revision.
+  HARNESS_SHA: ${{ inputs.harness_sha || 'a1dac15f2d347b36c486e4a6905d709eb8740fb0' }}
   PORT_MODE: ${{ github.repository == 'emulebb/emulebb-rust' && inputs.release_channel || 'diagnostic' }}
   OPENAPI_PATH: docs/products/emulebb-rust/api/REST-API-OPENAPI.yaml
 
