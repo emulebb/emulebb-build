@@ -826,17 +826,19 @@ def test_new_failure_diagnostics_are_closed_and_never_publish_raw_values(tmp_pat
     assert 'private' not in json.dumps(result)
 
 
-@pytest.mark.parametrize("stage, fields", [
-    ("initial-wait-running", {
+@pytest.mark.parametrize("stage, browser_phase, fields", [
+    ("initial-wait-running", "confirm", {
         "networkWait": {"state": "waiting"},
         "startupRoutes": {"frameworkDefault": "present", "kernelIpv6MainDefault": "unavailable",
                           "uidIpv4RouteSources": "one-reported",
                           "uidIpv4RouteQueries": ["query-failed", "source-present"]},
     }),
-    ("file-link-webui-confirmation", {"fileLinkBrowser": {"phase": "confirm"}}),
-    ("wait-stopped", {}),
+    *(("file-link-webui-confirmation", phase, {"fileLinkBrowser": {"phase": phase}})
+      for phase in ("handoff-navigation", "sign-in", "api-key-input", "connect-submit", "link-prefill", "confirm")),
+    ("file-link-webui-confirmation", "synthetic-private", {}),
+    ("wait-stopped", "link-prefill", {}),
 ])
-def test_startup_and_browser_failure_evidence_is_stage_bound(tmp_path, stage, fields):
+def test_startup_and_browser_failure_evidence_is_stage_bound(tmp_path, stage, browser_phase, fields):
     guest = tmp_path / "guest"
     guest.mkdir()
     (guest / "report.json").write_text(json.dumps({"schema": "emulebb.android.emulator-boot/1", "phase": "apk-lifecycle"}))
@@ -847,7 +849,7 @@ def test_startup_and_browser_failure_evidence_is_stage_bound(tmp_path, stage, fi
                               "kernelIpv6MainDefault": "unavailable", "uidIpv4RouteSources": "one-reported",
                               "uidIpv4RouteQueries": ["query-failed", "source-present"],
                               "raw": "synthetic-private"},
-            "fileLinkBrowser": {"phase": "confirm", "raw": "synthetic-private"},
+            "fileLinkBrowser": {"phase": browser_phase, "raw": "synthetic-private"},
         },
     }))
     result = subject._guest_failure_details(tmp_path, apk_case_names=frozenset({"install"}),

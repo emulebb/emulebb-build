@@ -924,6 +924,26 @@ def qualify_rust_android_apk_local(*, workspace_options: WorkspaceOptions, layou
     )
 
 
+@main.command("read-rust-android-replay-pins-ci")
+@click.option("--producer-run-id", required=True)
+@click.option("--producer-source-sha", required=True)
+@click.option("--github-output", required=True, type=click.Path(path_type=Path, dir_okay=False))
+def read_rust_android_replay_pins_ci(producer_run_id: str, producer_source_sha: str, github_output: Path) -> None:
+    """Select original support revisions before setting up the diagnostic guest."""
+    from .android_apk_qualification import replay_support_pins
+
+    pins = replay_support_pins(producer_run_id=producer_run_id, producer_source_sha=producer_source_sha)
+    # WHY: Only data checkouts may follow the producer. The executor and
+    # Harness remain independently pinned in the diagnostic workflow.
+    outputs = {"emulebbTooling": "tooling", "emulebbMiniupnp": "miniupnp", "emulebbLibpcpnatpmp": "pcpnatpmp"}
+    if (not isinstance(pins, dict) or pins.keys() != outputs.keys()
+            or not all(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{40}", value) for value in pins.values())):
+        raise click.ClickException("Android replay requires exactly three immutable support revisions")
+    with github_output.open("a", encoding="utf-8", newline="\n") as stream:
+        for key, name in outputs.items():
+            stream.write(f"{name}={pins[key]}\n")
+
+
 @main.command("diagnose-rust-android-apk-ci")
 @click.option("--producer-run-id", required=True)
 @click.option("--producer-source-sha", required=True)

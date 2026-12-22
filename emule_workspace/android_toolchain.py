@@ -895,7 +895,8 @@ def _guest_failure_details(directory: Path, *, apk_case_names: frozenset[str] = 
                 browser = failure.get("fileLinkBrowser")
                 if (failure["stage"] == "file-link-webui-confirmation" and isinstance(browser, dict)
                         and isinstance(browser.get("phase"), str) and browser["phase"] in {
-                            "identity", "browser-launch", "browser-context", "baseline", "sign-in", "cancel",
+                            "identity", "browser-launch", "browser-context", "baseline", "handoff-navigation",
+                            "sign-in", "api-key-input", "connect-submit", "link-prefill", "cancel",
                             "confirm", "verify-persistence", "repeat-navigation", "cleanup",
                         }):
                     safe_failure["fileLinkBrowser"] = {"phase": browser["phase"]}

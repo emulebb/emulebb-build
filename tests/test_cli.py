@@ -10,6 +10,37 @@ from click.testing import CliRunner
 from emule_workspace import cli
 
 
+@pytest.mark.parametrize("fault", [None, "missing", "extra", "newline", "branch", "not-string"])
+def test_android_replay_pin_output_checks_all_three_before_writing(tmp_path, monkeypatch, fault):
+    from emule_workspace import android_apk_qualification
+
+    pins = {"emulebbTooling": "a" * 40, "emulebbMiniupnp": "b" * 40, "emulebbLibpcpnatpmp": "c" * 40}
+    if fault == "missing":
+        pins.pop("emulebbTooling")
+    if fault == "extra":
+        pins["emulebbBuild"] = "e" * 40
+    if fault in {"newline", "branch", "not-string"}:
+        pins["emulebbLibpcpnatpmp"] = {"newline": "c" * 40 + "\n", "branch": "main", "not-string": None}[fault]
+
+    def read_pins(*, producer_run_id, producer_source_sha):
+        assert producer_run_id == "123" and producer_source_sha == "f" * 40
+        return pins
+
+    monkeypatch.setattr(android_apk_qualification, "replay_support_pins", read_pins)
+    output = tmp_path / "outputs"
+    output.write_bytes(b"earlier=untouched\n")
+    result = CliRunner().invoke(cli.main, ["read-rust-android-replay-pins-ci", "--producer-run-id", "123",
+        "--producer-source-sha", "f" * 40, "--github-output", str(output)])
+    if fault:
+        assert result.exit_code == 1 and "exactly three immutable support revisions" in result.output
+        assert output.read_bytes() == b"earlier=untouched\n"
+    else:
+        assert result.exit_code == 0, result.output
+        assert output.read_bytes() == (
+            f"earlier=untouched\ntooling={'a' * 40}\nminiupnp={'b' * 40}\npcpnatpmp={'c' * 40}\n".encode()
+        )
+
+
 def test_check_sources_requires_one_id_and_preserves_other_workstream_resolution(tmp_path, monkeypatch):
     from emule_workspace import workstreams
 
