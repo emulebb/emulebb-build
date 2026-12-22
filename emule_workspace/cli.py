@@ -4004,10 +4004,11 @@ def create_release_pr(*, workspace_options: WorkspaceOptions, layout, **options)
 
 
 @main.command("retain-rust-actions-evidence")
-@click.option("--workflow", required=True, help="Rust workflow filename, e.g. release.yml or ci.yml.")
+@click.option("--workflow", required=True, help="Rust workflow filename or Builder's rust-distribution-candidates.yml "
+              "or rust-loongarch-media-intake.yml.")
 @click.option("--run-id", type=click.IntRange(min=1), required=True)
 @click.option("--attempt", type=click.IntRange(min=1), required=True, help="Current attempt being observed.")
-@click.option("--source-sha", required=True, help="Full Rust head SHA.")
+@click.option("--source-sha", required=True, help="Full workflow head SHA. For Builder runs use the Builder commit.")
 @click.option("--artifact-id", "artifact_ids", type=click.IntRange(min=1), multiple=True,
               help="Archive to retain by ID. Repeat for more. Omit to index only.")
 def retain_rust_actions_evidence(workflow: str, run_id: int, attempt: int, source_sha: str,

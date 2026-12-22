@@ -11,7 +11,8 @@ def test_artifact_inventory_checks_all_pages_for_duplicate_rows(monkeypatch):
     first = [{"id": n} for n in range(1, 101)]
     second = [{"id": 101}]
 
-    def github(resource):
+    def github(resource, *, repository):
+        assert repository == evidence.REPOSITORY
         return {"total_count": 101, "artifacts": list(second if resource.endswith("&page=2") else first)}
 
     monkeypatch.setattr(evidence, "github", github)
@@ -67,7 +68,8 @@ def hosted(tmp_path, monkeypatch):
                "workflow": "release.yml", "artifact_ids": (21,)}
     calls = []
 
-    def github(endpoint):
+    def github(endpoint, *, repository):
+        assert repository == evidence.REPOSITORY
         if endpoint == "runs/9":
             return run.copy()
         assert endpoint == "runs/9/artifacts?per_page=100"
@@ -90,6 +92,8 @@ def test_index_only_then_retain_one_id_and_rehash_on_reuse(hosted):
     assert not calls and len(json.loads(index.read_bytes())["artifacts"]) == 2
     receipt = evidence.retain(**options)
     data = json.loads(receipt.read_bytes())
+    assert data["sourceSha"] == options["source_sha"] and "builderSha" not in data
+    assert data["repository"] == evidence.REPOSITORY
     assert data["observedAttempt"] == 2 and not data["publishable"] and data["status"] == "in_progress"
     assert data["artifacts"][0]["archive"] is None
     file = data["artifacts"][1]["archive"]
@@ -142,3 +146,40 @@ def test_new_attempt_during_download_does_not_get_an_observation_receipt(hosted,
     with pytest.raises(RuntimeError, match="attempt"):
         evidence.retain(**options)
     assert not list(options["output"].rglob("inventory.json"))
+
+
+@pytest.mark.parametrize("workflow", ["rust-distribution-candidates.yml", "rust-loongarch-media-intake.yml"])
+def test_builder_diagnostics_bind_every_read_and_never_claim_a_rust_revision(hosted, monkeypatch, workflow):
+    options, run, rows, _ = hosted
+    options["workflow"] = workflow
+    run.update(path=f".github/workflows/{workflow}", repository={"full_name": evidence.BUILDER},
+               head_repository={"full_name": evidence.BUILDER})
+    reads = []
+
+    def github(endpoint, *, repository):
+        assert repository == evidence.BUILDER
+        reads.append(endpoint)
+        if endpoint == "runs/9":
+            return run.copy()
+        assert endpoint == "runs/9/artifacts?per_page=100"
+        return {"artifacts": rows, "total_count": len(rows)}
+
+    def transfer(command, **kwargs):
+        assert command == ["gh", "api", "repos/emulebb/emulebb-build/actions/artifacts/21/zip"]
+        kwargs["stdout"].write(b"verified")
+        run.update(status="completed", conclusion="success")
+
+    monkeypatch.setattr(evidence, "github", github)
+    monkeypatch.setattr(evidence.subprocess, "run", transfer)
+    receipt = evidence.retain(**options)
+    assert reads == ["runs/9", "runs/9/artifacts?per_page=100", "runs/9"]
+    assert receipt.parents[2].name == "emulebb-build"
+    data = json.loads(receipt.read_bytes())
+    assert data["repository"] == evidence.BUILDER and data["workflow"] == workflow
+    assert data["builderSha"] == options["source_sha"] and "sourceSha" not in data
+    assert data["url"] == "https://github.com/emulebb/emulebb-build/actions/runs/9/attempts/2"
+    assert data["status"] == "completed" and data["conclusion"] == "success" and not data["publishable"]
+    assert data["inventoryAt"] <= data["observedAt"]
+    run["head_repository"]["full_name"] = evidence.REPOSITORY
+    with pytest.raises(RuntimeError, match="same-repository"):
+        evidence.retain(**options)
