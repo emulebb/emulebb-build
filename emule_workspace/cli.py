@@ -117,7 +117,7 @@ TEST_RUN_VARIANT_HELP = f"{APP_VARIANT_HELP} Defaults to the workspace test-run 
 BASELINE_VARIANT_HELP = f"{APP_VARIANT_HELP} Defaults to the workspace baseline variant."
 
 
-def _common_options(function: F, *, allow_x86: bool = False) -> F:
+def _common_options(function: F, *, allow_x86: bool = False, registration_status: bool = False) -> F:
     platforms = ("x64", "ARM64", "x86") if allow_x86 else ("x64", "ARM64")
 
     @click.option("--workstream", default=None, help="Registered parent-coordinated source workstream.")
@@ -133,6 +133,9 @@ def _common_options(function: F, *, allow_x86: bool = False) -> F:
     @wraps(function)
     def wrapper(*args: Any, **kwargs: Any) -> Any:
         workstream_id = kwargs.pop("workstream", None)
+        inspect_sources = registration_status and kwargs.get("check_sources")
+        if inspect_sources and (not kwargs.get("workstream_id") or workstream_id is not None):
+            raise click.UsageError("--check-sources requires one positional workstream ID and no --workstream option")
         try:
             workspace_options = resolve_workspace_options(
                 workspace_name=kwargs.pop("workspace_name"),
@@ -148,9 +151,11 @@ def _common_options(function: F, *, allow_x86: bool = False) -> F:
             from .workstreams import apply_workstream_layout, resolve_workstream
 
             registration = None
-            if workstream_id or Path.cwd().resolve().is_relative_to(
+            # WHY: Source inspection verifies its positional registration itself.
+            # Resolving the caller first would hide an invalid registration's JSON.
+            if not inspect_sources and (workstream_id or Path.cwd().resolve().is_relative_to(
                 workspace_options.workspace_root / "workspaces" / "agents"
-            ):
+            )):
                 registration = resolve_workstream(
                     workspace_options.workspace_root, workspace_options.output_root,
                     repo=None if workstream_id else Path.cwd(), workstream_id=workstream_id,
@@ -474,18 +479,29 @@ def workstream_add_repo(*, workstream_id, repo, workspace_options, layout) -> No
 
 @workstream.command("status")
 @click.argument("workstream_id", required=False)
+@click.option("--check-sources", is_flag=True,
+              help="Check local HEAD and changes in one registration. Fail on dirty or unreadable sources.")
 @click.option("--json", "as_json", is_flag=True, help="Emit machine-readable registration status.")
-@_common_options
-def workstream_status_command(*, workstream_id, as_json, workspace_options, layout) -> None:
+@partial(_common_options, registration_status=True)
+def workstream_status_command(*, workstream_id, check_sources, as_json, workspace_options, layout) -> None:
     """Inspect registrations without changing checkouts or acquiring the build lock."""
     from .workstreams import workstream_status
-    statuses = workstream_status(layout, workstream_id)
+    statuses = workstream_status(layout, workstream_id, check_sources=check_sources)
     if as_json:
         _print_workstream(statuses)
     else:
         for status in statuses:
             click.echo(f"{status['id']}: {status['verification']}" +
                        (f" ({status['error']})" if "error" in status else ""))
+            if check_sources:
+                for name, source in status.get("sources", {}).items():
+                    if "error" in source:
+                        click.echo(f"  {name}: unreadable ({source['error']})")
+                    else:
+                        click.echo(f"  {name}: {source['revision']} {'dirty' if source['dirty'] else 'clean'}")
+    if check_sources and (statuses[0]["verification"] != "valid" or
+                          any(source["dirty"] is not False for source in statuses[0]["sources"].values())):
+        raise click.exceptions.Exit(1)
 
 
 @workstream.command("readiness")

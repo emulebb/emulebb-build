@@ -1,11 +1,69 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from click.testing import CliRunner
 
 from emule_workspace import cli
+
+
+def test_check_sources_requires_one_id_and_preserves_other_workstream_resolution(tmp_path, monkeypatch):
+    from emule_workspace import workstreams
+
+    options = cli.WorkspaceOptions(workspace_root=tmp_path / "source")
+    monkeypatch.setattr(cli, "resolve_workspace_options", lambda **_: options)
+    monkeypatch.setattr(cli, "load_layout", lambda *args, **kwargs: SimpleNamespace(
+        emule_workspace_root=options.workspace_root, output_root=tmp_path / "output"))
+    caller = options.workspace_root / "workspaces/agents/alpha/emulebb-build"
+    caller.mkdir(parents=True)
+    monkeypatch.chdir(caller)
+    runner = CliRunner()
+    command = ["workstream", "status"]
+    for selectors in ([], ["alpha", "--workstream", "other"]):
+        result = runner.invoke(cli.main, [*command, *selectors, "--check-sources"])
+        assert result.exit_code == 2 and "one positional workstream ID" in result.output
+    result = runner.invoke(cli.main, [*command, "alpha", "--check-sources", "--json"])
+    assert result.exit_code == 1
+    assert json.loads(result.output)[0]["verification"] == "invalid"
+
+    def refuse(*args, **kwargs):
+        raise RuntimeError("caller registration invalid")
+
+    monkeypatch.setattr(workstreams, "resolve_workstream", refuse)
+    for action in ("status", "readiness"):
+        result = runner.invoke(cli.main, ["workstream", action, "alpha"])
+        assert result.exit_code == 1 and "caller registration invalid" in result.output
+
+
+@pytest.mark.parametrize("dirty", [True, False, None])
+def test_check_sources_exit_and_output(tmp_path, monkeypatch, dirty):
+    from emule_workspace import workstreams
+
+    monkeypatch.setattr(cli, "resolve_workspace_options", lambda **_: cli.WorkspaceOptions(workspace_root=tmp_path))
+    monkeypatch.setattr(cli, "load_layout", lambda *args, **kwargs: object())
+    source = {"revision": "a" * 40, "dirty": dirty} if dirty is not None else {
+        "revision": None, "dirty": None, "error": "cannot read index"}
+    report = [{"id": "alpha", "verification": "valid", "sources": {"emulebb-build": source}}]
+
+    def status(layout, workstream_id, *, check_sources):
+        assert workstream_id == "alpha" and check_sources
+        return report
+
+    monkeypatch.setattr(workstreams, "workstream_status", status)
+    runner = CliRunner()
+    command = ["workstream", "status", "alpha", "--check-sources"]
+    result = runner.invoke(cli.main, [*command, "--json"])
+    assert result.exit_code == int(dirty is not False)
+    assert json.loads(result.output) == report
+    text = runner.invoke(cli.main, command)
+    assert text.exit_code == result.exit_code
+    assert "emulebb-build" in text.output
+    assert {True: "dirty", False: "clean", None: "unreadable"}[dirty] in text.output
+    if dirty is not None:
+        assert source["revision"] in text.output
 
 
 @pytest.mark.parametrize("packages", [(), ("emulebb-core",), ("emulebb-rest", "emulebb-core")])

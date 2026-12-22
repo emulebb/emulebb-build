@@ -30,7 +30,8 @@ OPTIONAL_REPOSITORY_FIELDS = {
 REPOSITORY_FIELDS = {**CORE_REPOSITORY_FIELDS, **OPTIONAL_REPOSITORY_FIELDS}
 
 
-def _git(repo: Path, *args: str, check: bool = True, input_text: str | None = None) -> str:
+def _git(repo: Path, *args: str, check: bool = True, input_text: str | None = None,
+         reject_warnings: bool = False) -> str:
     # WHY: Git's stdin transaction protocol requires literal LF. Windows text
     # pipes translate LF to CRLF, so only this optional input uses UTF-8 bytes.
     pipe = {"text": True} if input_text is None else {"input": input_text.encode("utf-8")}
@@ -38,7 +39,7 @@ def _git(repo: Path, *args: str, check: bool = True, input_text: str | None = No
                             env=git_environment(), **pipe)
     stdout = result.stdout if isinstance(result.stdout, str) else result.stdout.decode("utf-8", errors="replace")
     stderr = result.stderr if isinstance(result.stderr, str) else result.stderr.decode("utf-8", errors="replace")
-    if check and result.returncode:
+    if check and (result.returncode or (reject_warnings and stderr.strip())):
         raise RuntimeError(stderr.strip() or f"Git {' '.join(args)} failed")
     return stdout.strip() if result.returncode == 0 else ""
 
@@ -356,16 +357,42 @@ def register_bootstrap(layout, workstream_id: str, branch: str, owner: str,
     return registration
 
 
-def workstream_status(layout, workstream_id: str | None = None) -> list[dict[str, Any]]:
+def _source_status(entry: dict[str, Any]) -> dict[str, Any]:
+    """Read the local HEAD and changes together, without refreshing the index."""
+    try:
+        # WHY: Git can skip unreadable directories with only a warning. Never
+        # report a clean checkout when the untracked inventory is incomplete.
+        status = _git(Path(entry["path"]), "--no-optional-locks", "--no-lazy-fetch",
+                      "-c", "core.fsmonitor=false", "status", "--porcelain=v2", "--branch",
+                      "--no-ahead-behind", "--untracked-files=all", "--ignore-submodules=none",
+                      reject_warnings=True)
+        lines = status.splitlines()
+        heads = [line.removeprefix("# branch.oid ") for line in lines if line.startswith("# branch.oid ")]
+        if len(heads) != 1 or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", heads[0]):
+            raise RuntimeError("Cannot establish the local HEAD commit")
+        if f"# branch.head {entry['branch']}" not in lines:
+            raise RuntimeError("Workstream branch changed during inspection")
+        return {"revision": heads[0], "dirty": any(not line.startswith("# ") for line in lines)}
+    except (OSError, ValueError, RuntimeError) as exc:
+        return {"revision": None, "dirty": None, "error": str(exc)}
+
+
+def workstream_status(layout, workstream_id: str | None = None, *, check_sources: bool = False) -> list[dict[str, Any]]:
     """Report registrations and verification errors without changing Git or disk state."""
+    if check_sources and not workstream_id:
+        raise ValueError("--check-sources requires an explicit workstream ID")
     root, output = layout.emule_workspace_root, layout.output_root
     ids = [workstream_id] if workstream_id else [p.stem for p in sorted(_registry(root, output).glob("*.json"))]
     result = []
     for selected in ids:
         try:
             registration = resolve_workstream(root, output, workstream_id=selected)
-            result.append({**registration, "verification": "valid"})
-        except (OSError, ValueError, RuntimeError, KeyError) as exc:
+            status = {**registration, "verification": "valid"}
+            if check_sources:
+                status["sources"] = {name: _source_status(entry)
+                                     for name, entry in registration["repositories"].items()}
+            result.append(status)
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
             result.append({"id": selected, "verification": "invalid", "error": str(exc)})
     return result
 

@@ -209,6 +209,56 @@ def create(layout, selected="alpha", repositories=("emulebb-rust",)):
     return ws.create_workstream(layout, selected, f"chore/{selected}", "parent", repositories)
 
 
+def test_check_sources_reads_only_registered_worktrees_without_rust(layout, monkeypatch):
+    registration = create(layout, repositories=("emulebb-build", "emulebb-tooling"))
+    paths = {name: Path(entry["path"]) for name, entry in registration["repositories"].items()}
+    repo = paths["emulebb-build"]
+    ws._git(repo, "config", "status.showUntrackedFiles", "no")
+    (layout.build_repo_root / ".git/info/exclude").write_text("ignored.txt\n")
+    (repo / "ignored.txt").write_text("ignored")
+    (layout.emulebb_rust_repo_root / "sample.txt").write_text("outside registration")
+    monkeypatch.setattr(ws, "_lifecycle_guard", lambda *_: pytest.fail("unexpected lifecycle lock"))
+    assert "sources" not in ws.workstream_status(layout, "alpha")[0]
+    expected = {name: {"revision": ws._git(path, "rev-parse", "HEAD"), "dirty": False}
+                for name, path in paths.items()}
+
+    def inspect():
+        status, = ws.workstream_status(layout, "alpha", check_sources=True)
+        assert status["verification"] == "valid"
+        assert status["sources"] == expected
+
+    inspect()
+    expected["emulebb-build"]["dirty"] = True
+    (repo / "new.txt").write_text("untracked")
+    inspect()
+    (repo / "new.txt").unlink()
+    (repo / "sample.txt").write_text("modified")
+    inspect()
+    ws._git(repo, "add", "sample.txt")
+    inspect()
+    ws._git(repo, "commit", "-m", "new head")
+    expected["emulebb-build"] = {"revision": ws._git(repo, "rev-parse", "HEAD"), "dirty": False}
+    inspect()
+    assert ws._read(layout.emule_workspace_root, layout.output_root, "alpha") == registration
+    ws._git(repo, "switch", "--detach")
+    assert ws.workstream_status(layout, "alpha", check_sources=True)[0]["verification"] == "invalid"
+
+
+@pytest.mark.parametrize(("code", "stdout", "stderr"), [
+    (0, "", ""), (0, "# branch.oid (initial)\n# branch.head topic", ""),
+    (1, "", "cannot read index"), (0, "# branch.oid " + "a" * 40 + "\n# branch.head topic", "permission denied"),
+])
+def test_check_sources_never_infers_clean_from_incomplete_status(tmp_path, monkeypatch, code, stdout, stderr):
+    def run(args, **kwargs):
+        assert "--no-optional-locks" in args and "--no-lazy-fetch" in args
+        assert "--untracked-files=all" in args
+        return subprocess.CompletedProcess(args, code, stdout, stderr)
+
+    monkeypatch.setattr(ws.subprocess, "run", run)
+    source = ws._source_status({"path": str(tmp_path), "branch": "topic"})
+    assert source["dirty"] is None and source["revision"] is None and source["error"]
+
+
 def test_parallel_checkouts_keep_independent_indexes_branches_and_canonical_state(layout):
     first = create(layout)
     second = create(layout, "beta")
@@ -481,6 +531,8 @@ def test_corrupt_registration_and_path_escape_are_reported(layout):
     value["repositories"]["emulebb-rust"]["path"] = str(layout.emulebb_rust_repo_root)
     manifest.write_text(json.dumps(value), encoding="utf-8")
     assert ws.workstream_status(layout, "alpha")[0]["verification"] == "invalid"
+    status, = ws.workstream_status(layout, "alpha", check_sources=True)
+    assert status["verification"] == "invalid" and "sources" not in status
     with pytest.raises(ValueError, match="IDs"):
         create(layout, "../outside")
 
