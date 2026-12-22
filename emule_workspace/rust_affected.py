@@ -12,7 +12,12 @@ import subprocess
 from .git_environment import git_environment
 
 
-def _changed_paths(repo: Path, base_ref: str) -> tuple[str, set[str]]:
+def _report_fallback(base: str, reason: Exception) -> None:
+    print(f"Partial Rust developer feedback since {base}. "
+          f"Using the workspace Rust test set because {reason}.", flush=True)
+
+
+def _changed_paths(repo: Path, base_ref: str) -> tuple[str, set[str] | None]:
     environment = git_environment()
 
     def git(*args: str) -> bytes:
@@ -27,12 +32,18 @@ def _changed_paths(repo: Path, base_ref: str) -> tuple[str, set[str]]:
     # WHY: Compare all three layers separately so a worktree edit cannot hide a
     # staged change. Disabling rename detection reports both paths as delete/add.
     diff = ("diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--ignore-submodules=none")
-    listings = (
-        git(*diff, base, "HEAD", "--"),
-        git(*diff, "--cached", "HEAD", "--"),
-        git(*diff, "--"),
-        git("ls-files", "--others", "--exclude-standard", "-z"),
-    )
+    try:
+        listings = (
+            git(*diff, base, "HEAD", "--"),
+            git(*diff, "--cached", "HEAD", "--"),
+            git(*diff, "--"),
+            git("ls-files", "--others", "--exclude-standard", "-z"),
+        )
+    except (subprocess.SubprocessError, OSError) as exc:
+        # WHY: Incomplete listings cannot prove a package is unaffected.
+        # Keep worktree and base validation outside this fallback.
+        _report_fallback(base, exc)
+        return base, None
     return base, {os.fsdecode(name) for listing in listings for name in listing.split(b"\0") if name}
 
 
@@ -104,6 +115,8 @@ def affected_rust_packages(
     """Return selected names, an empty tuple for no changes, or None for workspace fallback."""
     repo = repo.resolve()
     base, paths = _changed_paths(repo, base_ref)
+    if paths is None:
+        return None
     prefix = f"Partial Rust developer feedback since {base}"
     shared_files = {"cargo.toml", "cargo.lock", "rust-toolchain", "rust-toolchain.toml", "build.rs"}
     git_paths = (PurePosixPath(name.casefold()) for name in paths)
@@ -121,7 +134,7 @@ def affected_rust_packages(
         )
         packages = _select_packages(repo, json.loads(metadata), paths)
     except (subprocess.SubprocessError, OSError, AttributeError, TypeError, KeyError, ValueError, RuntimeError) as exc:
-        print(f"{prefix}. Using the workspace Rust test set because {exc}.", flush=True)
+        _report_fallback(base, exc)
         return None
     print(f"{prefix}. Testing {', '.join(packages)}.", flush=True)
     return packages

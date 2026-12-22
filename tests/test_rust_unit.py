@@ -294,6 +294,35 @@ def test_affected_paths_include_both_rename_ends_and_all_git_layers(tmp_path):
         rust_affected._changed_paths(repo, "--help")
 
 
+@pytest.mark.parametrize("failure", ["diff", "ls-files"])
+def test_affected_listing_failure_runs_workspace_without_metadata(tmp_path, monkeypatch, capsys, failure):
+    layout = _layout(tmp_path)
+    repo = layout.emulebb_rust_repo_root.resolve()
+    base = "a" * 40
+    calls = []
+
+    def git(args, **kwargs):
+        assert args[0] == "git"
+        calls.append(args[1])
+        if args[1] == "rev-parse":
+            return os.fsencode(repo) if "--show-toplevel" in args else base.encode()
+        if args[1] == failure:
+            if failure == "diff":
+                raise subprocess.CalledProcessError(1, args)
+            raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+        return b"crates/leaf/src/lib.rs\0"
+
+    monkeypatch.setattr(rust_affected.subprocess, "check_output", git)
+    monkeypatch.setattr(test_runs, "_workspace_env", lambda _: {})
+    monkeypatch.setattr(test_runs, "ensure_rust_source_cache", lambda *args, **kwargs: None)
+    cargo_calls = []
+    monkeypatch.setattr(test_runs, "run_native", lambda args, **kwargs: cargo_calls.append(args))
+    test_runs.invoke_rust_unit_tests(layout, affected_since="HEAD")
+    assert calls[-1] == failure and calls.count(failure) == 1
+    assert cargo_calls == [["cargo", "test", "--locked", "--workspace"]]
+    assert f"since {base}. Using the workspace Rust test set" in capsys.readouterr().out
+
+
 def _cargo_metadata(repo):
     packages = []
     for name in ("leaf", "middle", "root", "unrelated"):
