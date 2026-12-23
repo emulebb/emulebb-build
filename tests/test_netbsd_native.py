@@ -40,25 +40,33 @@ def test_netbsd_staging_uses_https_with_connection_and_inactivity_retry(netbsd_s
     assert pkgsrc.index("sha512sum -c --status -") < pkgsrc.index('mv -- "$partial" "$file"')
 
 
+@pytest.mark.parametrize(("architecture", "baseline", "version"), [
+    ("arm64", "false", "1.98.1"), ("x64", "true", "1.98.1"), ("x64", "false", "1.100.1"),
+])
 @pytest.mark.parametrize(("body", "curl_exit", "status"), [
     ("pinned fixture", 0, 0), ("corrupt fixture", 0, 1), ("truncated", 7, 7),
 ])
-def test_netbsd_rust_staging_publishes_only_verified_complete_files(tmp_path, netbsd_staging_steps, body, curl_exit, status):
+def test_netbsd_rust_staging_publishes_only_verified_complete_files(
+        tmp_path, netbsd_staging_steps, body, curl_exit, status, architecture, baseline, version):
     shell = shutil.which("sh") or subprocess.check_output(["git", "var", "GIT_SHELL_PATH"], text=True).strip()
     command = netbsd_staging_steps["Stage official NetBSD boot media and pinned Rust packages"]
     downloads = command[command.index("download() (\n"):]
-    names = ["rust-1.98.1-aarch64-unknown-netbsd.tar.xz", "rust-std-1.98.1-aarch64-unknown-netbsd.tar.xz"]
-    wanted = hashlib.sha512(b"pinned fixture").hexdigest()
+    if architecture == "arm64":
+        names = [f"rust-{version}-aarch64-unknown-netbsd.tar.xz", f"rust-std-{version}-aarch64-unknown-netbsd.tar.xz"]
+        algorithm = "sha512"
+    else:
+        names = [f"rust-{version}-x86_64-unknown-netbsd.tar.xz"]
+        algorithm = "sha256"
+    wanted = hashlib.new(algorithm, b"pinned fixture").hexdigest()
     module = tmp_path / "emule_test_harness"
     module.mkdir()
-    pins = {"arm64": [(name, "sha512", wanted) for name in names]}
+    pins = {(architecture, version): [(name, algorithm, wanted) for name in names]}
     (module / "netbsd_guest_boot.py").write_text(f"_RUST_INPUTS = {pins!r}\n", encoding="utf-8")
     (tmp_path / "rust").mkdir()
     setup = r"""
 set -eu
 PATH=/usr/bin:$PATH
 root=.
-NETBSD_ARCH=arm64
 python() { "$FIXTURE_PYTHON" "$@"; }
 curl() {
     while [ "$1" != --output ]; do shift; done
@@ -68,6 +76,7 @@ curl() {
 """
     result = subprocess.run([shell, "-s"], input=(setup + downloads).encode(), cwd=tmp_path, capture_output=True,
                             env={**os.environ, "FIXTURE_PYTHON": Path(sys.executable).as_posix(),
+                                 "NETBSD_ARCH": architecture, "BASELINE_BUILD": baseline,
                                  "FIXTURE_BYTES": body, "FIXTURE_CURL_EXIT": str(curl_exit)}, timeout=10)
     assert result.returncode == status, result.stderr.decode()
     assert {path.name: path.read_bytes() for path in (tmp_path / "rust").iterdir()} == (

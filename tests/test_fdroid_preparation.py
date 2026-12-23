@@ -41,7 +41,7 @@ def test_android_diagnostics_agree_on_source_bound_nightly_version(tmp_path, mon
     monkeypatch.setenv("RELEASE_VERSION", version)
     monkeypatch.chdir(tmp_path)
     (tmp_path / "Cargo.toml").write_text(f'[workspace.package]\nversion = "{base}"\n', encoding="utf-8")
-    (tmp_path / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.98.1"\n', encoding="utf-8")
+    (tmp_path / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.100.1"\n', encoding="utf-8")
     (tmp_path / "tools").mkdir()
     (tmp_path / "tools/ci-toolchain.json").write_text(json.dumps({
         "python": python_version(), "node": "26.15.0", "npm": "12.2.3",
@@ -171,7 +171,7 @@ def recipe(tmp_path, monkeypatch):
     (source / "tools").mkdir()
     (source / "tools/build_webui.py").write_text('parser.add_argument("--output-root")\n', encoding="utf-8")
     (source / "Cargo.toml").write_text('[workspace.package]\nversion = "0.1.0-beta.2"\n', encoding="utf-8")
-    (source / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.98.1"\n', encoding="utf-8")
+    (source / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.100.1"\n', encoding="utf-8")
     pins = {"emulebbRust": "a" * 40, "emulebbBuild": "b" * 40, "emulebbMiniupnp": "c" * 40,
             "emulebbLibpcpnatpmp": "d" * 40}
     tools = {"python": "3.15.3", "node": "26.15.0", "npm": "12.2.3"}
@@ -189,7 +189,7 @@ def recipe(tmp_path, monkeypatch):
     monkeypatch.setattr(android_fdroid, "_source", exact_checkout)
     arguments = {**paths, "version": VERSION, "version_code": 218862629, "rust_sha": pins["emulebbRust"],
                  "builder_sha": pins["emulebbBuild"]}
-    return arguments, pins, {**tools, "rust": "1.98.1"}
+    return arguments, pins, {**tools, "rust": "1.100.1"}
 
 
 @pytest.mark.parametrize("version", [VERSION, "0.1.0"])

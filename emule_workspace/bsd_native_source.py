@@ -186,7 +186,18 @@ def _frozen_inputs(rust: Path) -> tuple[dict, dict]:
     if any(not isinstance(pin, str) or not re.fullmatch(r"\d+\.\d+\.\d+", pin)
            for pin in (*pins.values(), toolchain)):
         raise RuntimeError("BSD input preparation requires exact Python, Node, npm and Rust versions")
-    return {**pins, "rust": toolchain}, settings
+    # Cargo vendors on the host. OpenBSD, DragonFly and NetBSD ARM64 use
+    # independently pinned package compilers in the offline guest.
+    package = settings.get("bsd_package_rust")
+    if "bsd_package_rust" not in settings and toolchain == "1.98.1":
+        # The previous source predates the split and used one exact compiler.
+        package = toolchain
+    with (rust / "Cargo.toml").open("rb") as stream:
+        minimum = tomllib.load(stream)["workspace"]["package"].get("rust-version")
+    if (package != "1.98.1" or minimum != package.rsplit(".", 1)[0]
+            or tuple(map(int, toolchain.split("."))) < tuple(map(int, package.split(".")))):
+        raise RuntimeError("BSD package compiler differs from the reviewed native pin or workspace minimum")
+    return {**pins, "rust": toolchain, "bsdPackageRust": package}, settings
 
 
 def _vendor_lockfiles(rust: Path, vendor: Path) -> str:
@@ -770,8 +781,9 @@ def build_bsd_payload(
         for material, name in COMPANION_PINS.items():
             if ci["inputs"].get(name) != materials[material]["commit"]:
                 raise RuntimeError(f"BSD material differs from its Rust source pin: {material}")
+        guest_rust = pins["rust"] if slug == "netbsd-x64" else pins["bsdPackageRust"]
         native_tools, toolchain = _check_toolchain(toolchain_receipt, expected_toolchain_sha256,
-                                                 slug=slug, target=target, rust_version=pins["rust"], tools=tools)
+                                                 slug=slug, target=target, rust_version=guest_rust, tools=tools)
         vendor, webui = frozen / "vendor", frozen / "webui"
         cargo_lock = _vendor_lockfiles(rust, vendor)
         _fields(bundle, {"cargoLockSha256": cargo_lock,

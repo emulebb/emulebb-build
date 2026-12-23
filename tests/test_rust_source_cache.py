@@ -345,7 +345,7 @@ def test_real_cargo_rebuilds_older_other_checkout_and_keeps_nonworkspace_depende
     for name in ("first", "second"):
         roots.append(repository(layout.emule_workspace_root / name, {
             "Cargo.toml": '[workspace]\nmembers=["sample"]\nresolver="3"\n[profile.cache-proof]\ninherits="release"\nopt-level=0\n',
-            "rust-toolchain.toml": '[toolchain]\nchannel="1.98.1"\nprofile="minimal"\n',
+            "rust-toolchain.toml": '[toolchain]\nchannel="1.100.1"\nprofile="minimal"\n',
             "Cargo.lock": 'version=4\n[[package]]\nname="source-cache-sample"\nversion="0.1.0"\ndependencies=["synthetic-dependency"]\n[[package]]\nname="synthetic-dependency"\nversion="0.1.0"\n',
             "sample/Cargo.toml": '[package]\nname="source-cache-sample"\nversion="0.1.0"\nedition="2024"\n[dependencies]\nsynthetic-dependency={path="../../dependency"}\n',
             "sample/src/lib.rs": f'#[test] fn from_{name}_checkout() {{ assert_eq!(synthetic_dependency::value(),7); }}\n',

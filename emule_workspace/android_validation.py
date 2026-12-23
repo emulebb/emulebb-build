@@ -390,7 +390,7 @@ def validate_android(layout, *, abis: tuple[str, ...] = ("arm64-v8a", "x86_64"),
                      "CARGO_HOME": "/output/" + cargo_home.relative_to(output).as_posix(),
                      "CARGO_TARGET_DIR": "/output/" + target_dir.relative_to(output).as_posix(),
                      "MINIUPNP_ROOT": "/native/miniupnp", "PCPNATPMP_ROOT": "/native/pcpnatpmp",
-                     "CARGO_BUILD_JOBS": str(cargo_jobs), "RUSTUP_TOOLCHAIN": "1.98.1",
+                     "CARGO_BUILD_JOBS": str(cargo_jobs), "RUSTUP_TOOLCHAIN": "1.100.1",
                      "EMULEBB_SOURCE_REVISION": provenance["source"]["emulebbRust"]["commit"],
                      "EMULEBB_RELEASE_VERSION": version,
                      "EMULEBB_RELEASE_CHANNEL": channel}

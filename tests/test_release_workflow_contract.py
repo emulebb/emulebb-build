@@ -61,11 +61,15 @@ def test_bsd_freeze_selects_only_the_admitted_source_tools(tmp_path, baseline):
     output = tmp_path / "outputs"
     current = json.loads((builder / "emule_workspace/release_assets/ci_linux/toolchain.json").read_bytes())
     tools = {"python": (builder / ".python-version").read_text().strip(),
-             "node": current["node"]["version"], "npm": current["npm"]["version"]}
-    previous = {"python": "3.15.2", "node": "26.13.0", "npm": "11.20.0"}
+             "node": current["node"]["version"], "npm": current["npm"]["version"], "rust": "1.100.1"}
+    previous = {"python": "3.15.2", "node": "26.13.0", "npm": "11.20.0", "rust": "1.98.1"}
     expected, other = (previous, tools) if baseline else (tools, previous)
 
     def select(pins, sha):
+        pins = pins.copy()
+        (tmp_path / "rust/rust-toolchain.toml").write_text(
+            f'[toolchain]\nchannel = "{pins.pop("rust")}"\n', encoding="utf-8",
+        )
         source.write_text(json.dumps(pins), encoding="utf-8")
         output.write_text("", encoding="utf-8")
         return subprocess.run([sys.executable, "-B", "-c", selector["run"]], cwd=tmp_path, capture_output=True,
@@ -89,10 +93,12 @@ def test_bsd_freeze_selects_only_the_admitted_source_tools(tmp_path, baseline):
     prepare = steps[-1]
     assert prepare["env"]["SOURCE_PYTHON"] == "${{ steps.baseline-python.outputs.python-path }}"
     assert prepare["env"]["NPM_VERSION"] == "${{ steps.tools.outputs.npm }}"
+    assert prepare["env"]["RUST_VERSION"] == "${{ steps.tools.outputs.rust }}"
     assert 'npm install --global "npm@$NPM_VERSION"' in prepare["run"]
     installs = [shlex.split(line) for line in prepare["run"].splitlines()
                 if line.strip().startswith("rustup toolchain install ")]
     assert len(installs) == 1
+    assert installs[0][3] == "$RUST_VERSION"
     assert "--no-self-update" in installs[0]
     assert '"$SOURCE_PYTHON" -B -m emule_workspace.bsd_native_source prepare' in prepare["run"]
 

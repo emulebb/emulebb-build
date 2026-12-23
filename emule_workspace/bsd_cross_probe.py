@@ -142,10 +142,12 @@ def probe(target: str, report: Path) -> None:
     try:
         with TemporaryDirectory(prefix="work-", dir=report.parent) as directory:
             work = Path(directory)
-            rustc = ["rustup", "run", RUST, "rustc", "--edition=2021", "--target", target]
-            result["rustc"] = run("rustup", "run", RUST, "rustc", "-vV", cwd=work, capture=True).strip()
+            # Match rustc to the exact standard library shipped for each target.
+            rust_version = "1.100.1" if target == "x86_64-unknown-netbsd" else RUST
+            rustc = ["rustup", "run", rust_version, "rustc", "--edition=2021", "--target", target]
+            result["rustc"] = run("rustup", "run", rust_version, "rustc", "-vV", cwd=work, capture=True).strip()
             if target == "x86_64-unknown-netbsd":
-                run("rustup", "target", "add", "--toolchain", RUST, target, cwd=work)
+                run("rustup", "target", "add", "--toolchain", rust_version, target, cwd=work)
                 result["rustStd"] = "rustup"
             else:
                 archive = vendor_std(work, target, cpu, os_name)

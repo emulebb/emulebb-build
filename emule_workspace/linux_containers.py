@@ -1578,7 +1578,7 @@ def _build_linux_artifacts(layout, docker: LinuxDocker, *, libc: str, architectu
     channel = ("development" if persistence_qualification else
                _linux_release_channel(libc=libc, version=version, source=source_revision, requested=release_channel))
     with (rust / "rust-toolchain.toml").open("rb") as stream:
-        if tomllib.load(stream)["toolchain"]["channel"] != "1.98.1":
+        if tomllib.load(stream)["toolchain"]["channel"] != "1.100.1":
             raise RuntimeError("Update the pinned Linux builder images with the Rust toolchain")
     target = f"{'x86_64' if architecture == 'amd64' else 'aarch64'}-unknown-linux-{libc}"
     engine_arch = docker.run("version", "--format", "{{.Server.Arch}}", capture=True).stdout.strip()

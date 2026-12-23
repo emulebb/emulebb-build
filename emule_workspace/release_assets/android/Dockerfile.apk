@@ -4,6 +4,6 @@ RUN --mount=type=bind,from=android-inputs,target=/inputs \
     python3 -B -m emule_workspace.android_sdk --cache /inputs --tools /opt/android-tools
 
 FROM apk-toolchain AS x86-diagnostic
-RUN rustup target add --toolchain 1.98.1 i686-linux-android
+RUN rustup target add --toolchain 1.100.1 i686-linux-android
 
 FROM apk-toolchain AS reviewed

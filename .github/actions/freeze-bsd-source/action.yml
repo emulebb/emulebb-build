@@ -47,7 +47,7 @@ runs:
           [[ "$pin" =~ ^[0-9a-f]{40}$ ]]
           printf '%s=%s\n' "$repo" "$pin" >> "$GITHUB_OUTPUT"
         done
-    - name: Select the WebUI tools admitted for this source
+    - name: Select the WebUI and Cargo tools admitted for this source
       id: tools
       shell: python
       env:
@@ -56,18 +56,20 @@ runs:
       run: |
         import json
         import os
+        import tomllib
         from pathlib import Path
 
         builder = Path(os.environ["GITHUB_ACTION_PATH"]).parents[2]
         source = json.loads(Path("rust/tools/ci-toolchain.json").read_bytes())
+        source["rust"] = tomllib.loads(Path("rust/rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"]
         if os.environ["SCHEMA147_BASELINE"] == "true":
             if os.environ["SOURCE_SHA"] != "1279550349faca5fbad70d7273a91a7de556f700":
                 raise SystemExit("Unexpected schema-147 source")
-            tools = {"python": "3.15.2", "node": "26.13.0", "npm": "11.20.0"}
+            tools = {"python": "3.15.2", "node": "26.13.0", "npm": "11.20.0", "rust": "1.98.1"}
         else:
             current = json.loads((builder / "emule_workspace/release_assets/ci_linux/toolchain.json").read_bytes())
             tools = {"python": (builder / ".python-version").read_text().strip(),
-                     "node": current["node"]["version"], "npm": current["npm"]["version"]}
+                     "node": current["node"]["version"], "npm": current["npm"]["version"], "rust": "1.100.1"}
         for name, version in tools.items():
             if source.get(name) != version:
                 raise SystemExit(f"BSD source requires a different {name} from the admitted {version}")
@@ -109,6 +111,7 @@ runs:
       env:
         SOURCE_PYTHON: ${{ steps.baseline-python.outputs.python-path }}
         NPM_VERSION: ${{ steps.tools.outputs.npm }}
+        RUST_VERSION: ${{ steps.tools.outputs.rust }}
         SCHEMA147_BASELINE: ${{ inputs.schema147_baseline }}
         SOURCE_SHA: ${{ inputs.source_sha }}
         RELEASE_VERSION: ${{ inputs.release_version }}
@@ -130,7 +133,7 @@ runs:
         "$SOURCE_PYTHON" -m pip install click==8.5.1 pydantic==2.14.4
         npm install --global "npm@$NPM_VERSION"
         # The runner's OS owns rustup in a read-only system directory.
-        rustup toolchain install 1.98.1 --profile minimal --no-self-update
+        rustup toolchain install "$RUST_VERSION" --profile minimal --no-self-update
         "$SOURCE_PYTHON" -B -m emule_workspace.bsd_native_source prepare --version "$RELEASE_VERSION" --channel "$RELEASE_CHANNEL" \
           --repository emulebbRust=../rust --material-sha "emulebbRust=$SOURCE_SHA" \
           --repository emulebbBuild=. --material-sha "emulebbBuild=$BUILDER_SHA" \

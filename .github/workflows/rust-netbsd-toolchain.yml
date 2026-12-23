@@ -162,6 +162,8 @@ jobs:
         with:
           python-version: '3.15.3'
       - name: Stage official NetBSD boot media and pinned Rust packages
+        env:
+          BASELINE_BUILD: ${{ inputs.schema147_baseline }}
         working-directory: harness
         run: |
           set -euo pipefail
@@ -187,13 +189,14 @@ jobs:
             curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
               --connect-timeout 20 --speed-limit 1 --speed-time 90 --retry 2 --retry-connrefused \
               --max-filesize 419430400 --output "$partial" "$base/$name"
-            python -B - "$NETBSD_ARCH" "$name" "$partial" <<'PY'
+            python -B - "$NETBSD_ARCH" "$rust_version" "$name" "$partial" <<'PY'
           import hashlib
           import sys
           from emule_test_harness.netbsd_guest_boot import _RUST_INPUTS
 
-          architecture, name, partial = sys.argv[1:]
-          pins = {filename: (algorithm, digest) for filename, algorithm, digest in _RUST_INPUTS[architecture]}
+          architecture, rust_version, name, partial = sys.argv[1:]
+          inputs = _RUST_INPUTS[architecture, rust_version]
+          pins = {filename: (algorithm, digest) for filename, algorithm, digest in inputs}
           algorithm, expected = pins[name]
           with open(partial, "rb") as stream:
               if hashlib.file_digest(stream, algorithm).hexdigest() != expected:
@@ -201,12 +204,17 @@ jobs:
           PY
             mv -- "$partial" "$root/rust/$name"
           )
-          if [[ "$NETBSD_ARCH" == arm64 ]]; then
+          case "$NETBSD_ARCH:$BASELINE_BUILD" in
+            x64:false) rust_version=1.100.1 ;;
+            x64:true|arm64:false) rust_version=1.98.1 ;;
+            *) exit 1 ;;
+          esac
+          if [ "$NETBSD_ARCH" = arm64 ]; then
             base=https://cdn.netbsd.org/pub/pkgsrc/distfiles/LOCAL_PORTS/rust
-            download "$base" rust-1.98.1-aarch64-unknown-netbsd.tar.xz
-            download "$base" rust-std-1.98.1-aarch64-unknown-netbsd.tar.xz
+            download "$base" "rust-$rust_version-aarch64-unknown-netbsd.tar.xz"
+            download "$base" "rust-std-$rust_version-aarch64-unknown-netbsd.tar.xz"
           else
-            download https://static.rust-lang.org/dist rust-1.98.1-x86_64-unknown-netbsd.tar.xz
+            download https://static.rust-lang.org/dist "rust-$rust_version-x86_64-unknown-netbsd.tar.xz"
           fi
       - name: Stage the verified pkgsrc prerequisite closure
         if: ${{ !inputs.scratch_only }}

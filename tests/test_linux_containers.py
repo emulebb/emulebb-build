@@ -67,13 +67,25 @@ def test_gnu_toolchain_pins_base_suite_and_target(tmp_path, monkeypatch, target,
         assert not any(argument.startswith("TOOLCHAIN_STAGE=") for argument in command)
 
 
+def test_linux_port_probe_checks_the_selected_toolchain(tmp_path):
+    (tmp_path / "rust-toolchain.toml").write_text(
+        '[toolchain]\nchannel = "stable"\n[other]\nchannel = "1.100.1"\n'
+    )
+    with pytest.raises(RuntimeError, match="Linux port image and Rust toolchain must match"):
+        linux_port_preflight.preflight_linux_port(
+            SimpleNamespace(emulebb_rust_repo_root=tmp_path),
+            target="i686-unknown-linux-gnu",
+            build_dependencies=False,
+        )
+
+
 def test_linux_port_dependency_link_uses_cargo_progress_and_keeps_probes_bounded(tmp_path, monkeypatch):
     from contextlib import nullcontext
 
     module = linux_port_preflight
     rust = tmp_path / "rust"
     rust.mkdir()
-    (rust / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.98.1"\n')
+    (rust / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.100.1"\n')
     (rust / "Cargo.lock").write_text("locked")
     layout = SimpleNamespace(output_root=tmp_path / "output", emulebb_rust_repo_root=rust)
     docker = SimpleNamespace(prefix=[], path=lambda path: path.as_posix())
@@ -165,7 +177,7 @@ def test_gnu_port_cache_uses_native_manifest_and_isolates_port_and_owner(tmp_pat
         assert command[command.index("--pull") + 1] == "never"
         assert f"CARGO_TARGET_DIR={module.PORT_CACHE_TARGET}" in command
         assert command[-5] == execution_ids[-1] and tag not in command
-        assert command[-4:] == ["cargo", "+1.98.1", "metadata", "--offline"]
+        assert command[-4:] == ["cargo", "+1.100.1", "metadata", "--offline"]
         return "metadata"
 
     monkeypatch.setattr(module, "ensure_rust_source_cache", guard)
@@ -294,7 +306,7 @@ def test_gnu_port_packages_with_guarded_local_or_fresh_target(tmp_path, monkeypa
     rust = workspace / "rust"
     rust.mkdir(parents=True)
     output.mkdir()
-    (rust / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.98.1"\n')
+    (rust / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.100.1"\n')
     (rust / "Cargo.lock").write_text("example lock")
     layout = SimpleNamespace(emulebb_rust_repo_root=rust, emule_workspace_root=workspace, output_root=output)
     provenance = {"origin": origin, "source": {"emulebbRust": {"commit": source}}}
@@ -613,7 +625,7 @@ def test_linux_build_prepares_user_owned_paths_and_never_runs_cargo_or_packaging
     docs.mkdir(parents=True)
     (docs / "RELEASE-SCOPE.md").write_text("release scope")
     (rust / "Cargo.toml").write_text('[workspace.package]\nversion="0.1.0-beta.2"\n')
-    (rust / "rust-toolchain.toml").write_text('[toolchain]\nchannel="1.98.1"\n')
+    (rust / "rust-toolchain.toml").write_text('[toolchain]\nchannel="1.100.1"\n')
     for name in ("Cargo.lock", "LICENSE", "emulebb-rust-settings.example.toml"):
         (rust / name).write_text("fixture")
     mini, pcp = workspace / "mini", workspace / "pcp"
@@ -1528,7 +1540,7 @@ def test_linux_cross_package_checks_arm64_execution_before_build(tmp_path, monke
     rust = tmp_path / "workspace/rust"
     rust.mkdir(parents=True)
     (rust / "Cargo.toml").write_text('[workspace.package]\nversion = "0.1.0-beta.2"\n')
-    (rust / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.98.1"\n')
+    (rust / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.100.1"\n')
     layout = SimpleNamespace(emulebb_rust_repo_root=rust, emule_workspace_root=rust.parent,
                              output_root=tmp_path / "output")
     monkeypatch.setattr(release, "_emulebb_rust_package_provenance", lambda *args: {

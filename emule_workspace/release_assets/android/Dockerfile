@@ -1,4 +1,4 @@
-ARG RUST_IMAGE=docker.io/library/rust:1.98.1-bookworm@sha256:93ce27a88655056a51dbdd8f5f2d7ddc071c7b0070fb288a37b5a285fc83971e
+ARG RUST_IMAGE=docker.io/library/rust:1.100.1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d
 FROM ${RUST_IMAGE}
 RUN apt-get update && apt-get install --no-install-recommends -y python3 unzip ca-certificates \
     && rm -rf /var/lib/apt/lists/*
@@ -13,6 +13,6 @@ ENV JAVA_HOME=/opt/android-tools/jdk \
     ANDROID_SDK_ROOT=/opt/android-tools/sdk \
     ANDROID_NDK_HOME=/opt/android-tools/sdk/ndk/30.0.16248370
 ENV PATH=/opt/android-tools/bin:/opt/android-tools/jdk/bin:/opt/android-tools/gradle/bin:/opt/android-tools/sdk/platform-tools:/opt/android-tools/sdk/cmdline-tools/23.0/bin:${PATH}
-RUN rustup target add --toolchain 1.98.1 aarch64-linux-android armv7-linux-androideabi x86_64-linux-android \
-    && rustup component add --toolchain 1.98.1 clippy
+RUN rustup target add --toolchain 1.100.1 aarch64-linux-android armv7-linux-androideabi x86_64-linux-android \
+    && rustup component add --toolchain 1.100.1 clippy
 COPY emule_workspace/android_probe.py /opt/emulebb/emule_workspace/android_probe.py

@@ -67,11 +67,12 @@ def material_repositories(tmp_path):
     repositories = {name: tmp_path / name for name in bsd.SOURCES}
     files = {
         "emulebbRust": {
-            "LICENSE": "synthetic license\n", "Cargo.toml": '[workspace.package]\nversion = "0.1.0"\n',
+            "LICENSE": "synthetic license\n",
+            "Cargo.toml": '[workspace.package]\nversion = "0.1.0"\nrust-version = "1.98"\n',
             "Cargo.lock": '[[package]]\nname = "synthetic"\nversion = "1.0.0"\n'
                           f'source = "{source.REGISTRY}"\nchecksum = "{"d" * 64}"\n',
             "emulebb-rust-settings.example.toml": "[rest]\n",
-            "rust-toolchain.toml": '[toolchain]\nchannel = "1.98.1"\n',
+            "rust-toolchain.toml": '[toolchain]\nchannel = "1.100.1"\n',
             "webui/package-lock.json": "{}\n",
         },
         "emulebbBuild": {source.PRODUCER_PATH: Path(source.__file__).read_text(encoding="utf-8")},
@@ -86,6 +87,7 @@ def material_repositories(tmp_path):
         if name == "emulebbRust":
             files[name]["tools/ci-toolchain.json"] = json.dumps({
                 "python": "3.15.3", "node": "26.15.0", "npm": "12.2.3",
+                "bsd_package_rust": "1.98.1",
                 "inputs": {tool: shas[material] for material, tool in source.COMPANION_PINS.items()},
             })
         for file, content in files[name].items():
@@ -95,6 +97,25 @@ def material_repositories(tmp_path):
         _git(repo, "commit", "-m", "Make synthetic BSD input")
         shas[name] = _git(repo, "rev-parse", "HEAD")
     return repositories, shas
+
+
+def test_bsd_package_compiler_requires_explicit_pin_and_compatible_source(material_repositories):
+    rust = material_repositories[0]["emulebbRust"]
+    tools = rust / "tools/ci-toolchain.json"
+    pins = json.loads(tools.read_bytes())
+    pins["bsd_package_rust"] = "1.100.1"
+    tools.write_text(json.dumps(pins), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="BSD package compiler"):
+        source._frozen_inputs(rust)
+    del pins["bsd_package_rust"]
+    tools.write_text(json.dumps(pins), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="BSD package compiler"):
+        source._frozen_inputs(rust)
+    _write(rust, "rust-toolchain.toml", '[toolchain]\nchannel = "1.98.1"\n')
+    assert source._frozen_inputs(rust)[0]["bsdPackageRust"] == "1.98.1"
+    _write(rust, "Cargo.toml", '[workspace.package]\nrust-version = "1.100"\n')
+    with pytest.raises(RuntimeError, match="BSD package compiler"):
+        source._frozen_inputs(rust)
 
 
 @pytest.fixture
@@ -113,7 +134,7 @@ def source_bundle(tmp_path, material_repositories, monkeypatch):
             _write(webui, "index.html", "same-source WebUI\n")
             _write(webui, "assets/app.js", "same-source asset\n")
         else:
-            assert command[:5] == ["cargo", "+1.98.1", "vendor", "--locked", "--versioned-dirs"]
+            assert command[:5] == ["cargo", "+1.100.1", "vendor", "--locked", "--versioned-dirs"]
             vendor = Path(command[-1])
             _write(vendor, "synthetic-1.0.0/.cargo-checksum.json", json.dumps({"package": "d" * 64, "files": {}}))
 
@@ -190,6 +211,9 @@ def test_frozen_source_emits_existing_native_receipt(tmp_path, source_bundle, mo
     bundle = source._read(manifest)
     assert bundle["bundle"]["sha256"] == source.release._sha256(archive)
     assert len({item["commit"] for item in bundle["source"].values()}) == 5
+    assert bundle["toolchain"]["rust"] == "1.100.1"
+    assert bundle["toolchain"]["bsdPackageRust"] == "1.98.1"
+    guest = "1.100.1" if slug == "netbsd-x64" else "1.98.1"
     toolchain = tmp_path / "toolchain.json"
     os_version, target, machine, _ = source.PORTS[slug]
     tools = {name: tmp_path / name for name in source.TOOLS}
@@ -201,9 +225,9 @@ def test_frozen_source_emits_existing_native_receipt(tmp_path, source_bundle, mo
 
     def output(command, **_kwargs):
         if Path(command[0]).name == "rustc":
-            return f"release: 1.98.1\nhost: {target}\ncommit-hash: {'a' * 40}\n"
+            return f"release: {guest}\nhost: {target}\ncommit-hash: {'a' * 40}\n"
         if Path(command[0]).name == "cargo":
-            return f"cargo 1.98.1 (1234abcd 2026-01-01)\nrelease: 1.98.1\nhost: {target}\n"
+            return f"cargo {guest} (1234abcd 2026-01-01)\nrelease: {guest}\nhost: {target}\n"
         assert command[1:] == ["--version"]
         return f"emulebb-rust 0.1.0 (stable; {slug.rsplit('-', 1)[1]}; {release_sha})\n"
 
@@ -222,7 +246,7 @@ def test_frozen_source_emits_existing_native_receipt(tmp_path, source_bundle, mo
     monkeypatch.setattr(source, "_check_native_host", lambda _slug: (os_version, target, machine))
     monkeypatch.setattr(source.subprocess, "check_output", output)
     def admit(digest):
-        return source.admit_bsd_toolchain(slug=slug, rust_version="1.98.1", tools=tools,
+        return source.admit_bsd_toolchain(slug=slug, rust_version=guest, tools=tools,
                                           materials=[(compiler_archive, "sha256", digest)],
                                           output_root=tmp_path, destination=toolchain)
 
@@ -231,6 +255,10 @@ def test_frozen_source_emits_existing_native_receipt(tmp_path, source_bundle, mo
     assert not toolchain.exists()
     assert admit(source.release._sha256(compiler_archive)) == toolchain
     assert source._read(toolchain)["osVersion"] == os_version
+    wrong = "1.98.1" if guest == "1.100.1" else "1.100.1"
+    with pytest.raises(RuntimeError, match="BSD native toolchain"):
+        source._check_toolchain(toolchain, source.release._sha256(toolchain), slug=slug,
+                                target=target, rust_version=wrong, tools=tools)
     monkeypatch.setattr(source, "_run", build)
     monkeypatch.setattr(source.bsd, "audit_elf", lambda *_args, **_kwargs: ["libc.so.1"])
     monkeypatch.setattr(source, "openbsd_libraries", lambda *_args: ["libc.so.1"])
@@ -244,6 +272,7 @@ def test_frozen_source_emits_existing_native_receipt(tmp_path, source_bundle, mo
         destination=tmp_path / "result", minimum_free_bytes=1,
     )
     receipt = result / "native-build.json"
+    assert source._read(receipt)["toolchain"]["rustVersion"] == guest
     revisions, inventory = bsd.read_build_receipt(
         receipt, source.release._sha256(receipt), platform=slug, target=target, os_version=os_version,
         version="0.1.0", channel="stable", expected_source=release_sha,

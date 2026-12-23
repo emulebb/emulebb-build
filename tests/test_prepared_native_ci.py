@@ -26,7 +26,7 @@ def host(tmp_path, monkeypatch):
     tools = prepared.tool_inputs()
     (workspace / "tools/ci-toolchain.json").write_text(json.dumps({
         "node": tools["node"]["version"], "npm": tools["npm"]["version"], "python": "3.15.3"}), encoding="utf-8")
-    (workspace / "rust-toolchain.toml").write_text('[toolchain]\nchannel="1.98.1"\n', encoding="utf-8")
+    (workspace / "rust-toolchain.toml").write_text('[toolchain]\nchannel="1.100.1"\n', encoding="utf-8")
     sources = {"rust": "a" * 40, "build": "b" * 40, "tooling": "c" * 40,
                "miniupnp": "d" * 40, "pcpnatpmp": "e" * 40}
     for name in ("EMULEBB_TOOLING_REPO", "MINIUPNP_ROOT", "PCPNATPMP_ROOT"):
