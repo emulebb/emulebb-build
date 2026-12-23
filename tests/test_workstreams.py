@@ -259,6 +259,102 @@ def test_check_sources_never_infers_clean_from_incomplete_status(tmp_path, monke
     assert source["dirty"] is None and source["revision"] is None and source["error"]
 
 
+def test_local_retirement_plan_inventory_and_cli(layout, monkeypatch):
+    from click.testing import CliRunner
+    from emule_workspace import cli
+
+    registration = create(layout)
+    create(layout, "beta")
+    repo = Path(registration["repositories"]["emulebb-rust"]["path"])
+    anchor = layout.emulebb_rust_repo_root
+    head = ws._git(repo, "rev-parse", "HEAD")
+    (anchor / ".git/info/exclude").write_text("cache/\n")
+    (repo / "cache").mkdir()
+    (repo / "cache/state").write_text("retain")
+    ws._git(repo, "config", "status.showUntrackedFiles", "no")
+    options = cli.WorkspaceOptions(workspace_root=layout.emule_workspace_root, output_root=layout.output_root)
+    monkeypatch.setattr(cli, "resolve_workspace_options", lambda **_: options)
+    monkeypatch.setattr(cli, "load_layout", lambda *args, **kwargs: layout)
+    monkeypatch.setattr(ws, "_open_pull_requests", lambda *_: pytest.fail("unexpected PR query"))
+    monkeypatch.chdir(repo)
+    runner = CliRunner()
+    command = ["workstream", "status", "--retirement-plan"]
+    for args in (["alpha", "--check-sources"], ["--workstream", "alpha"]):
+        assert runner.invoke(cli.main, command + args).exit_code == 2
+    index = Path(ws._git(repo, "rev-parse", "--git-path", "index"))
+    before = index.read_bytes()
+    result = runner.invoke(cli.main, command + ["--json"])
+    assert result.exit_code == 0, result.output
+    alpha, beta = json.loads(result.output)
+    assert alpha["id"] == "alpha" and alpha["requires_review"]
+    assert beta["id"] == "beta" and not beta["requires_review"]
+    assert alpha["retirement_plan"]["emulebb-rust"] == {
+        "revision": head, "origin_main": head, "dirty": False, "ignored": True, "integration": "ancestor"}
+    (repo / "local").write_text("untracked")
+    text = runner.invoke(cli.main, command + ["alpha"])
+    assert text.exit_code == 0 and "beta" not in text.output
+    assert ws.RETIREMENT_NOTICE in text.output and "dirty=True ignored=True" in text.output
+    assert index.read_bytes() == before and (repo / "cache/state").read_text() == "retain"
+    assert ws._read(layout.emule_workspace_root, layout.output_root, "alpha") == registration
+    ws._git(anchor, "update-ref", "-d", "refs/remotes/origin/main")
+    result = runner.invoke(cli.main, command + ["alpha", "--json"])
+    assert result.exit_code == 1
+    missing = json.loads(result.output)[0]["retirement_plan"]["emulebb-rust"]
+    assert missing["revision"] == head and missing["origin_main"] is None and missing["error"]
+    assert missing["integration"] == "requires-review"
+    ws._git(repo, "switch", "--detach")
+    result = runner.invoke(cli.main, command + ["alpha", "--json"])
+    assert result.exit_code == 1
+    invalid, = json.loads(result.output)
+    assert invalid["verification"] == "invalid" and invalid["requires_review"] and "retirement_plan" not in invalid
+
+
+def test_retirement_plan_requires_complete_patch_match(layout):
+    registration = create(layout)
+    repo = Path(registration["repositories"]["emulebb-rust"]["path"])
+    anchor = layout.emulebb_rust_repo_root
+
+    def integration():
+        report, = ws.workstream_status(layout, "alpha", retirement_plan=True)
+        return report["retirement_plan"]["emulebb-rust"]["integration"]
+
+    (repo / "sample.txt").write_text("topic\n")
+    ws._git(repo, "commit", "-am", "topic")
+    assert integration() == "requires-review"
+    ws._git(anchor, "commit", "--allow-empty", "-m", "main")
+    ws._git(anchor, "cherry-pick", "chore/alpha")
+    ws._git(anchor, "update-ref", "refs/remotes/origin/main", "HEAD")
+    assert integration() == "patch-equivalent"
+    ws._git(repo, "merge", "--no-ff", "main", "-m", "merge")
+    assert integration() == "requires-review"
+
+
+def test_retirement_plan_unreadable_inventory(tmp_path, monkeypatch):
+    def run(args, **kwargs):
+        assert "--no-optional-locks" in args and "--no-lazy-fetch" in args
+        assert "--untracked-files=normal" in args and "--ignored=matching" in args
+        stdout = "# branch.oid " + "a" * 40 + "\n# branch.head topic"
+        return subprocess.CompletedProcess(args, 0, stdout, "directory inaccessible")
+
+    monkeypatch.setattr(ws.subprocess, "run", run)
+    report = ws._retirement_preview({"path": str(tmp_path), "branch": "topic"})
+    assert report["integration"] == "requires-review" and report["error"]
+    assert report["dirty"] is None and report["ignored"] is None
+
+
+def test_retirement_plan_unreadable_registry(tmp_path, monkeypatch):
+    layout = SimpleNamespace(emule_workspace_root=tmp_path / "source", output_root=tmp_path / "output")
+    assert ws.workstream_status(layout, retirement_plan=True) == []
+
+    def denied(path):
+        raise PermissionError("cannot list registrations")
+
+    monkeypatch.setattr(Path, "iterdir", denied)
+    failure, = ws.workstream_status(layout, retirement_plan=True)
+    assert failure["verification"] == "invalid" and failure["requires_review"]
+    assert "cannot list registrations" in failure["error"]
+
+
 def test_parallel_checkouts_keep_independent_indexes_branches_and_canonical_state(layout):
     first = create(layout)
     second = create(layout, "beta")

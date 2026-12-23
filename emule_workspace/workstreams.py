@@ -357,14 +357,15 @@ def register_bootstrap(layout, workstream_id: str, branch: str, owner: str,
     return registration
 
 
-def _source_status(entry: dict[str, Any]) -> dict[str, Any]:
+def _source_status(entry: dict[str, Any], *, include_ignored: bool = False) -> dict[str, Any]:
     """Read the local HEAD and changes together, without refreshing the index."""
     try:
         # WHY: Git can skip unreadable directories with only a warning. Never
         # report a clean checkout when the untracked inventory is incomplete.
+        inventory = ("--untracked-files=normal", "--ignored=matching") if include_ignored else ("--untracked-files=all",)
         status = _git(Path(entry["path"]), "--no-optional-locks", "--no-lazy-fetch",
                       "-c", "core.fsmonitor=false", "status", "--porcelain=v2", "--branch",
-                      "--no-ahead-behind", "--untracked-files=all", "--ignore-submodules=none",
+                      "--no-ahead-behind", *inventory, "--ignore-submodules=none",
                       reject_warnings=True)
         lines = status.splitlines()
         heads = [line.removeprefix("# branch.oid ") for line in lines if line.startswith("# branch.oid ")]
@@ -372,17 +373,72 @@ def _source_status(entry: dict[str, Any]) -> dict[str, Any]:
             raise RuntimeError("Cannot establish the local HEAD commit")
         if f"# branch.head {entry['branch']}" not in lines:
             raise RuntimeError("Workstream branch changed during inspection")
+        if include_ignored:
+            changes = [line for line in lines if not line.startswith("# ")]
+            if any(not line.startswith(("1 ", "2 ", "u ", "? ", "! ")) for line in changes):
+                raise RuntimeError("Unrecognized Git status record")
+            return {"revision": heads[0], "dirty": any(not line.startswith("! ") for line in changes),
+                    "ignored": any(line.startswith("! ") for line in changes)}
         return {"revision": heads[0], "dirty": any(not line.startswith("# ") for line in lines)}
     except (OSError, ValueError, RuntimeError) as exc:
         return {"revision": None, "dirty": None, "error": str(exc)}
 
 
-def workstream_status(layout, workstream_id: str | None = None, *, check_sources: bool = False) -> list[dict[str, Any]]:
+RETIREMENT_NOTICE = "Local preview only. origin/main may be stale. No PR checks or removal authorization."
+
+
+def _retirement_preview(entry: dict[str, Any]) -> dict[str, Any]:
+    """Compare a checkout snapshot with the exact local tracking tip, without fetching."""
+    source = _source_status(entry, include_ignored=True)
+    report = {"ignored": None, **source, "origin_main": None, "integration": "requires-review"}
+    if "error" in source:
+        return report
+
+    def read(*args: str) -> str:
+        return _git(Path(entry["path"]), "--no-optional-locks", "--no-lazy-fetch",
+                    "--no-replace-objects", *args, reject_warnings=True)
+
+    try:
+        head = source["revision"]
+        main = read("rev-parse", "--verify", "refs/remotes/origin/main^{commit}")
+        if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", main):
+            raise RuntimeError("Cannot establish local origin/main")
+        report["origin_main"] = main
+        if read("merge-base", head, main) == head:
+            report["integration"] = "ancestor"
+        else:
+            # WHY: git cherry omits merges, so an empty or partial match could
+            # conceal unique merge resolutions. Require every right-side commit.
+            commits = read("rev-list", "--right-only", "--cherry-mark", f"{main}...{head}", "--").splitlines()
+            if commits and all(re.fullmatch(r"=(?:[0-9a-f]{40}|[0-9a-f]{64})", line) for line in commits):
+                report["integration"] = "patch-equivalent"
+    except (OSError, ValueError, RuntimeError) as exc:
+        report["error"] = f"Cannot compare with local origin/main: {exc}"
+    return report
+
+
+def workstream_status(layout, workstream_id: str | None = None, *, check_sources: bool = False,
+                      retirement_plan: bool = False) -> list[dict[str, Any]]:
     """Report registrations and verification errors without changing Git or disk state."""
+    if check_sources and retirement_plan:
+        raise ValueError("--check-sources and --retirement-plan are mutually exclusive")
     if check_sources and not workstream_id:
         raise ValueError("--check-sources requires an explicit workstream ID")
     root, output = layout.emule_workspace_root, layout.output_root
-    ids = [workstream_id] if workstream_id else [p.stem for p in sorted(_registry(root, output).glob("*.json"))]
+    if workstream_id or (retirement_plan and workstream_id is not None):
+        ids = [workstream_id]
+    elif retirement_plan:
+        # WHY: glob silently skips unreadable directories. A failed inventory
+        # must not look like an empty retirement plan.
+        try:
+            ids = [p.stem for p in sorted(_registry(root, output).iterdir()) if p.match("*.json")]
+        except FileNotFoundError:
+            return []
+        except (OSError, ValueError, RuntimeError) as exc:
+            return [{"id": None, "verification": "invalid", "error": f"Cannot read registry: {exc}",
+                     "notice": RETIREMENT_NOTICE, "requires_review": True}]
+    else:
+        ids = [p.stem for p in sorted(_registry(root, output).glob("*.json"))]
     result = []
     for selected in ids:
         try:
@@ -391,9 +447,17 @@ def workstream_status(layout, workstream_id: str | None = None, *, check_sources
             if check_sources:
                 status["sources"] = {name: _source_status(entry)
                                      for name, entry in registration["repositories"].items()}
-            result.append(status)
+            if retirement_plan:
+                status["retirement_plan"] = {name: _retirement_preview(entry)
+                                             for name, entry in registration["repositories"].items()}
         except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
-            result.append({"id": selected, "verification": "invalid", "error": str(exc)})
+            status = {"id": selected, "verification": "invalid", "error": str(exc)}
+        if retirement_plan:
+            status["notice"] = RETIREMENT_NOTICE
+            status["requires_review"] = status["verification"] != "valid" or any(
+                item["dirty"] is not False or item["ignored"] is not False or item["integration"] == "requires-review"
+                for item in status["retirement_plan"].values())
+        result.append(status)
     return result
 
 

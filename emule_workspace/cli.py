@@ -134,6 +134,11 @@ def _common_options(function: F, *, allow_x86: bool = False, registration_status
     def wrapper(*args: Any, **kwargs: Any) -> Any:
         workstream_id = kwargs.pop("workstream", None)
         inspect_sources = registration_status and kwargs.get("check_sources")
+        preview = registration_status and kwargs.get("retirement_plan")
+        if preview and inspect_sources:
+            raise click.UsageError("--check-sources and --retirement-plan are mutually exclusive")
+        if preview and (workstream_id is not None or kwargs.get("workstream_id") == ""):
+            raise click.UsageError("--retirement-plan accepts an optional positional ID and no --workstream option")
         if inspect_sources and (not kwargs.get("workstream_id") or workstream_id is not None):
             raise click.UsageError("--check-sources requires one positional workstream ID and no --workstream option")
         try:
@@ -153,7 +158,7 @@ def _common_options(function: F, *, allow_x86: bool = False, registration_status
             registration = None
             # WHY: Source inspection verifies its positional registration itself.
             # Resolving the caller first would hide an invalid registration's JSON.
-            if not inspect_sources and (workstream_id or Path.cwd().resolve().is_relative_to(
+            if not (inspect_sources or preview) and (workstream_id or Path.cwd().resolve().is_relative_to(
                 workspace_options.workspace_root / "workspaces" / "agents"
             )):
                 registration = resolve_workstream(
@@ -481,24 +486,41 @@ def workstream_add_repo(*, workstream_id, repo, workspace_options, layout) -> No
 @click.argument("workstream_id", required=False)
 @click.option("--check-sources", is_flag=True,
               help="Check local HEAD and changes in one registration. Fail on dirty or unreadable sources.")
+@click.option("--retirement-plan", is_flag=True,
+              help="Preview local changes and origin/main integration for one or all registrations. No removal.")
 @click.option("--json", "as_json", is_flag=True, help="Emit machine-readable registration status.")
 @partial(_common_options, registration_status=True)
-def workstream_status_command(*, workstream_id, check_sources, as_json, workspace_options, layout) -> None:
+def workstream_status_command(*, workstream_id, check_sources, retirement_plan, as_json, workspace_options, layout) -> None:
     """Inspect registrations without changing checkouts or acquiring the build lock."""
-    from .workstreams import workstream_status
-    statuses = workstream_status(layout, workstream_id, check_sources=check_sources)
+    from .workstreams import RETIREMENT_NOTICE, workstream_status
+    if retirement_plan:
+        statuses = workstream_status(layout, workstream_id, retirement_plan=True)
+    else:
+        statuses = workstream_status(layout, workstream_id, check_sources=check_sources)
     if as_json:
         _print_workstream(statuses)
     else:
+        if retirement_plan:
+            click.echo(RETIREMENT_NOTICE)
         for status in statuses:
             click.echo(f"{status['id']}: {status['verification']}" +
+                       (" requires-review" if retirement_plan and status["requires_review"] else "") +
                        (f" ({status['error']})" if "error" in status else ""))
+            if retirement_plan:
+                for name, item in status.get("retirement_plan", {}).items():
+                    click.echo(f"  {name}: {item['revision'] or 'unknown'} dirty={item['dirty']} "
+                               f"ignored={item['ignored']} origin/main={item['origin_main'] or 'unknown'} "
+                               f"{item['integration']}" + (f" ({item['error']})" if "error" in item else ""))
             if check_sources:
                 for name, source in status.get("sources", {}).items():
                     if "error" in source:
                         click.echo(f"  {name}: unreadable ({source['error']})")
                     else:
                         click.echo(f"  {name}: {source['revision']} {'dirty' if source['dirty'] else 'clean'}")
+    if retirement_plan and any(status["verification"] != "valid" or
+                               any("error" in item for item in status["retirement_plan"].values())
+                               for status in statuses):
+        raise click.exceptions.Exit(1)
     if check_sources and (statuses[0]["verification"] != "valid" or
                           any(source["dirty"] is not False for source in statuses[0]["sources"].values())):
         raise click.exceptions.Exit(1)
