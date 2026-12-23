@@ -27,6 +27,7 @@ from .git import git_output, repo_branch, test_app_branch_allowed
 from .layout import WorkspaceLayout, file_token
 from .msbuild import env_override, invoke_msbuild_project
 from .process import find_tool
+from .python_runtime import download_verified
 from .toolchain import get_cmake_path, get_dumpbin_path, get_perl_path
 from .topology import AMULE_UPSTREAM_URL, ED2K_SERVER_UPSTREAM_URL, load_json, write_json
 
@@ -1149,6 +1150,41 @@ def amule_stage_matches(layout: WorkspaceLayout, revision: str) -> bool:
         return False
 
 
+_AMULE_CODEC_NOTICES = (
+    ("libx264", "0.165.r3222.b35605a",
+     "https://raw.githubusercontent.com/mirror/x264/b35605ace3ddf7c1a5d67a2eb553f034aef41d55/COPYING",
+     "32b1062f7da84967e7019d01ab805935caa7ab7321a7ced0e30ebe75e5df1670"),
+    ("x265", "4.3",
+     "https://raw.githubusercontent.com/Multicorewareinc/x265/e9b88125dc21393b3fd8d68e98083bdfb89778a8/COPYING",
+     "d8afb1bcc7a2cfc603683b168d6987ef0a48e59e0da3693bf55c5d33b67e2b49"),
+)
+
+
+def prepare_amule_license_fallbacks(layout: WorkspaceLayout, msys2_root: Path) -> None:
+    """Supply missing MSYS2 package notices only in the disposable build worktree."""
+    # WHY: wxWidgets splits its licenses into a sibling package and some codec DLL
+    # packages omit COPYING. Let the upstream collector decide which DLLs need them.
+    licenses = amule_build_source_root(layout) / "packaging/licenses"
+    if not licenses.is_dir():
+        return
+    wx = licenses / "wxwidgets3.3-msw-libs"
+    installed = msys2_root / "clang64/share/licenses/wxWidgets3.3"
+    if not wx.exists() and (installed / "licence.txt").is_file():
+        shutil.copytree(installed, wx)
+    for package, version, url, digest in _AMULE_CODEC_NOTICES:
+        target = licenses / package
+        if target.exists():
+            continue
+        # Keep unknown package versions subject to the upstream missing-license error.
+        database = msys2_root / "var/lib/pacman/local"
+        if not any(database.glob(f"mingw-w64-clang-x86_64-{package}-{version}-*/desc")):
+            continue
+        cached = layout.output_cache_root / "amule/licenses" / digest
+        download_verified(url, cached, digest)
+        target.mkdir()
+        shutil.copyfile(cached, target / "COPYING")
+
+
 def build_amule_client(session: BuildSession, *, clean: bool, revision: str | None = None) -> None:
     """Builds the aMule Windows portable client and stages daemon tools under the output root."""
 
@@ -1175,6 +1211,7 @@ def build_amule_client(session: BuildSession, *, clean: bool, revision: str | No
         script_path = source_root / "packaging" / "windows" / "build.sh"
         if not script_path.is_file():
             raise RuntimeError(f"aMule Windows build script was not found at {revision}: {script_path}")
+        prepare_amule_license_fallbacks(session.layout, msys2_root)
         build_command = build_amule_msys2_command(source_root)
         with log_path.open("w", encoding="utf-8", newline="\n") as stream:
             stream.write(f"MSYS2 root: {msys2_root}\n")
@@ -1184,6 +1221,7 @@ def build_amule_client(session: BuildSession, *, clean: bool, revision: str | No
             stream.write(f"MSYSTEM: CLANG64\n")
             stream.write(f"WINDOWS_MSYSTEM: CLANG64\n")
             stream.write(f"{bash} -lc {build_command}\n\n")
+            stream.flush()
             completed = subprocess.run(
                 [str(bash), "-lc", build_command],
                 cwd=msys2_root,

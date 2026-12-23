@@ -67,6 +67,38 @@ def test_build_amule_msys2_command_enters_repo_and_runs_windows_recipe(tmp_path:
     assert build.windows_path_to_msys(repo) in command
 
 
+def test_amule_notices_only_supplement_known_packages_in_the_build_tree(tmp_path, monkeypatch):
+    layout = make_layout(tmp_path)
+    msys = tmp_path / "msys"
+    wx = msys / "clang64/share/licenses/wxWidgets3.3"
+    wx.mkdir(parents=True)
+    (wx / "licence.txt").write_text("installed")
+    licenses = build.amule_build_source_root(layout) / "packaging/licenses"
+    licenses.mkdir(parents=True)
+    database = msys / "var/lib/pacman/local"
+    calls = []
+
+    def notice(url, cached, digest):
+        assert cached.is_relative_to(layout.output_cache_root)
+        calls.append((url, digest))
+        cached.parent.mkdir(parents=True, exist_ok=True)
+        cached.write_text("verified")
+
+    monkeypatch.setattr(build, "download_verified", notice)
+    for package, version, url, digest in build._AMULE_CODEC_NOTICES:
+        entry = database / f"mingw-w64-clang-x86_64-{package}-{version}-1"
+        entry.mkdir(parents=True)
+        (entry / "desc").touch()
+    (licenses / "libx264").mkdir()
+    (licenses / "libx264/COPYING").write_text("upstream")
+    build.prepare_amule_license_fallbacks(layout, msys)
+    assert calls == [build._AMULE_CODEC_NOTICES[1][2:]]
+    assert (licenses / "wxwidgets3.3-msw-libs/licence.txt").read_text() == "installed"
+    assert (licenses / "x265/COPYING").read_text() == "verified"
+    assert (licenses / "libx264/COPYING").read_text() == "upstream"
+    assert not (layout.amule_repo_root / "packaging/licenses").exists()
+
+
 def test_verify_amule_experimental_build_requires_effective_compile_definitions(tmp_path: Path) -> None:
     build_root = tmp_path / "build-windows-x64"
     build_root.mkdir()
