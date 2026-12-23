@@ -12,7 +12,7 @@ inputs:
     required: false
     default: nightly
   schema147_baseline:
-    description: Select the reviewed schema-147 BSD diagnostic source branch
+    description: Select the archived schema-147 BSD diagnostic source
     required: false
     default: 'false'
 runs:
@@ -35,12 +35,13 @@ runs:
         set -euo pipefail
         [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
         test "$(git -C rust rev-parse HEAD)" = "$SOURCE_SHA"
-        source_ref="$GITHUB_REF"
         if [[ "$SCHEMA147_BASELINE" == true ]]; then
-          source_ref=refs/heads/feature/distribution-phase-4-bsd-schema147
+          git -C rust fetch --no-tags origin refs/archive/feature/distribution-phase-4-bsd-schema147
+          test "$(git -C rust rev-parse FETCH_HEAD)" = "$SOURCE_SHA"
+        else
+          git -C rust fetch --no-tags origin "$GITHUB_REF"
+          git -C rust merge-base --is-ancestor "$SOURCE_SHA" FETCH_HEAD
         fi
-        git -C rust fetch --no-tags origin "$source_ref"
-        git -C rust merge-base --is-ancestor "$SOURCE_SHA" FETCH_HEAD
         for repo in emulebb-tooling emulebb-miniupnp emulebb-libpcpnatpmp; do
           pin="$(jq -er --arg repo "$repo" '.inputs[$repo]' rust/tools/ci-toolchain.json)"
           [[ "$pin" =~ ^[0-9a-f]{40}$ ]]

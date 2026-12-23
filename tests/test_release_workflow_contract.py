@@ -45,6 +45,12 @@ def test_bsd_freeze_selects_only_the_admitted_source_tools(tmp_path, baseline):
     builder = Path(__file__).resolve().parents[1]
     action = builder / ".github/actions/freeze-bsd-source/action.yml"
     steps = yaml.safe_load(action.read_bytes())["runs"]["steps"]
+    admission = next(step["run"] for step in steps if step.get("id") == "pins")
+    assert "git -C rust fetch --no-tags origin refs/archive/feature/distribution-phase-4-bsd-schema147" in admission
+    assert "refs/heads/feature/" not in admission
+    assert 'test "$(git -C rust rev-parse FETCH_HEAD)" = "$SOURCE_SHA"' in admission
+    assert 'git -C rust fetch --no-tags origin "$GITHUB_REF"' in admission
+    assert 'git -C rust merge-base --is-ancestor "$SOURCE_SHA" FETCH_HEAD' in admission
     selector = next(step for step in steps if step.get("id") == "tools")
     assert selector["shell"] == "python"
     assert selector["env"]["SCHEMA147_BASELINE"] == "${{ inputs.schema147_baseline }}"
