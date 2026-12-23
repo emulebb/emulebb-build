@@ -347,6 +347,54 @@ def _macos_slice_minimum(build: str) -> str:
     return match[1]
 
 
+def published_macos_inputs(release: dict, manifest: Path, *, version: str, source: str) -> dict[str, str]:
+    """Bind a manual Universal2 replay to the published thin images and their original Harness."""
+    from .release import STABLE_VERSION_PATTERN
+    from .release_candidate import CANDIDATE_FORMAT_VERSION
+
+    stem = f"emulebb-rust-v{version}"
+    if (not STABLE_VERSION_PATTERN.fullmatch(version) or not re.fullmatch(r"[0-9a-f]{40}", source)
+            or release.get("tag_name") != f"rust-v{version}" or release.get("immutable") is not True
+            or release.get("draft") is not False or release.get("prerelease") is not False
+            or not release.get("published_at") or manifest.name != f"{stem}-candidate-manifest.json"):
+        raise ValueError("Select an immutable published stable release and its exact candidate manifest.")
+
+    def member(records: object, name: str) -> dict:
+        if not isinstance(records, list):
+            raise ValueError(f"Missing inventory for {name}.")
+        matches = [row for row in records if isinstance(row, dict) and row.get("name") == name]
+        if len(matches) != 1:
+            raise ValueError(f"Expected exactly one inventory entry for {name}.")
+        return matches[0]
+
+    assets = release.get("assets")
+    payload = manifest.read_bytes()
+    if member(assets, manifest.name).get("digest") != f"sha256:{hashlib.sha256(payload).hexdigest()}":
+        raise ValueError("Candidate manifest differs from the published SHA-256.")
+    candidate = json.loads(payload)
+    if (not isinstance(candidate, dict) or candidate.get("formatVersion") != CANDIDATE_FORMAT_VERSION
+            or candidate.get("channel") != "stable" or candidate.get("releaseVersion") != version
+            or not isinstance(candidate.get("source"), dict) or candidate["source"].get("emulebbRust") != source):
+        raise ValueError("Stable candidate manifest differs from the selected release or tag commit.")
+    harness = candidate["source"].get("emulebbBuildTests")
+    if not isinstance(harness, str) or not re.fullmatch(r"[0-9a-f]{40}", harness):
+        raise ValueError("Stable candidate manifest requires an exact Harness revision.")
+
+    def verified_digest(name: str) -> str:
+        digest = member(candidate.get("artifacts"), name).get("sha256")
+        if (not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                or member(assets, name).get("digest") != f"sha256:{digest}"):
+            raise ValueError(f"Invalid or mismatched published SHA-256 for {name}.")
+        return digest
+
+    for arch in ARCHITECTURES:
+        image = f"{stem}-macos-{arch}.dmg"
+        verified_digest(image)
+        verified_digest(image + ".manifest.json")
+    return {"version": version, "source": source, "channel": "stable",
+            "sums_sha256": verified_digest("SHA256SUMS"), "macos_harness": harness}
+
+
 def prepare_universal_macos(output: Path, release_dir: Path, version: str) -> Path:
     """Combine source-matched thin DMG applications and verify both Mach-O slices."""
     from .release import _write_emulebb_rust_dmg

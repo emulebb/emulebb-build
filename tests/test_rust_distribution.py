@@ -387,6 +387,68 @@ def test_catalog_rejects_unrelated_material_before_staging(tmp_path, catalog_ass
     assert not (tmp_path / "artifacts").exists()
 
 
+@pytest.mark.parametrize(("fault", "error"), [
+    (None, None),
+    ("draft", "immutable"), ("prerelease", "immutable"), ("mutable", "immutable"),
+    ("unpublished", "immutable"), ("tag", "immutable"), ("nightly", "immutable"),
+    ("manifest digest", "published SHA-256"), ("duplicate manifest", "exactly one"),
+    ("format", "Stable candidate"), ("channel", "Stable candidate"),
+    ("version", "Stable candidate"), ("source", "Stable candidate"),
+    ("short harness", "Harness"), ("uppercase harness", "Harness"),
+    ("missing image", "exactly one"), ("duplicate sums", "exactly one"),
+    ("missing sidecar", "exactly one"), ("duplicate public image", "exactly one"),
+    ("mismatched digest", "published SHA-256"), ("malformed digest", "published SHA-256"),
+])
+def test_published_macos_inputs(tmp_path, fault, error):
+    from emule_workspace.release_candidate import CANDIDATE_FORMAT_VERSION
+
+    version = VERSION if fault == "nightly" else "0.1.1"
+    stem = f"emulebb-rust-v{version}"
+    manifest = tmp_path / f"{stem}-candidate-manifest.json"
+    names = ["SHA256SUMS", f"{stem}-macos-x64.dmg", f"{stem}-macos-x64.dmg.manifest.json",
+             f"{stem}-macos-arm64.dmg", f"{stem}-macos-arm64.dmg.manifest.json"]
+    records = [{"name": name, "sha256": hashlib.sha256(name.encode()).hexdigest()} for name in names]
+    if fault == "malformed digest":
+        records[1]["sha256"] = "bad"
+    assets = [{"name": row["name"], "digest": "sha256:" + row["sha256"]} for row in records]
+    if fault == "missing image":
+        records.pop(3)
+    elif fault == "duplicate sums":
+        records.append(records[0])
+    elif fault == "missing sidecar":
+        assets.pop(2)
+    elif fault == "duplicate public image":
+        assets.append(assets[1])
+    elif fault == "mismatched digest":
+        assets[4]["digest"] = assets[3]["digest"]
+    harness = {"short harness": "b" * 8, "uppercase harness": "B" * 40}.get(fault, "b" * 40)
+    manifest.write_text(json.dumps({
+        "formatVersion": 0 if fault == "format" else CANDIDATE_FORMAT_VERSION,
+        "channel": "beta" if fault == "channel" else "stable",
+        "releaseVersion": "0.1.2" if fault == "version" else version,
+        "source": {"emulebbRust": "c" * 40 if fault == "source" else "a" * 40, "emulebbBuildTests": harness},
+        "artifacts": records,
+    }), encoding="utf-8")
+    assets.append({"name": manifest.name, "digest": "sha256:" + hashlib.sha256(manifest.read_bytes()).hexdigest()})
+    if fault == "duplicate manifest":
+        assets.append(assets[-1])
+    elif fault == "manifest digest":
+        assets[-1]["digest"] = assets[0]["digest"]
+    published = {
+        "tag_name": "rust-v0.1.2" if fault == "tag" else f"rust-v{version}", "immutable": fault != "mutable",
+        "draft": fault == "draft", "prerelease": fault == "prerelease", "assets": assets,
+        "published_at": None if fault == "unpublished" else "2026-12-23T00:00:00Z",
+    }
+    if error:
+        with pytest.raises(ValueError, match=error):
+            rust_distribution.published_macos_inputs(published, manifest, version=version, source="a" * 40)
+    else:
+        assert rust_distribution.published_macos_inputs(published, manifest, version=version, source="a" * 40) == {
+            "version": version, "source": "a" * 40, "channel": "stable", "macos_harness": "b" * 40,
+            "sums_sha256": records[0]["sha256"],
+        }
+
+
 def test_macos_deployment_target_accepts_legacy_and_current_load_commands():
     legacy = "Load command 9\n      cmd LC_VERSION_MIN_MACOSX\n  cmdsize 16\n  version 10.12\n      sdk 15.5\n"
     current = "Load command 9\n      cmd LC_BUILD_VERSION\n platform MACOS\n    minos 11.0\n      sdk 15.5\n"

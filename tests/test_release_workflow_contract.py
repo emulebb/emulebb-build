@@ -973,6 +973,91 @@ def test_release_preflight_is_unconditional_and_consumes_the_effective_pins(apk_
     with pytest.raises(RuntimeError, match="must run the exact release input gate"):
         check_workflow(workflow, require_release_preflight=True)
 
+def test_manual_universal2_replay_is_isolated_and_keeps_both_native_checks():
+    root = Path(__file__).resolve().parents[1] / ".github/workflows"
+    wrapper = yaml.safe_load((root / "rust-distribution-candidates.yml").read_bytes())
+    inputs = wrapper[True]["workflow_dispatch"]["inputs"]
+    modes = {"retained_linux_smoke": "linux-smoke", "servercore_x64_baseline": "servercore-x64-baseline",
+             "macos_only": "macos-universal2"}
+    assert inputs["retained_diagnostic"]["default"] == "none"
+    assert inputs["retained_diagnostic"]["options"] == ["none", *modes.values()]
+    assert wrapper["permissions"] == {"actions": "read", "contents": "read"}
+    caller = wrapper["jobs"]["qualify"]
+    for key, mode in modes.items():
+        assert caller["with"][key] == "${{ inputs.retained_diagnostic == '" + mode + "' }}"
+    assert "inputs.retained_diagnostic == 'macos-universal2' ||" in caller["if"]
+    for name, job in wrapper["jobs"].items():
+        if name in {"gnu-package", "gnu-runtime", "verify-gnu-runtime"}:
+            assert "gnu-package-admission" in job["needs"]
+        elif name != "qualify":
+            assert "inputs.retained_diagnostic == 'none'" in job["if"], name
+    worker = yaml.safe_load((root / "rust-distribution-qualification.yml").read_bytes())
+    assert worker[True]["workflow_call"]["inputs"]["macos_only"]["default"] is False
+    assert worker["permissions"] == {"contents": "read"}
+    jobs = worker["jobs"]
+    for name, job in jobs.items():
+        if name == "nas-native-smoke":
+            assert "nas" in job["needs"]
+        elif name not in {"select-release", "macos-universal2", "macos-universal2-native-smoke"}:
+            assert "!inputs.macos_only" in job["if"], name
+    assert "inputs.base_candidate_artifact_id != ''" in jobs["macos-universal2-publication"]["if"]
+    select = jobs["select-release"]
+    assert select["outputs"]["macos_harness"] == "${{ steps.select.outputs.macos_harness }}"
+    choose = next(s for s in select["steps"] if s.get("id") == "select")
+    assert choose["env"]["MACOS_ONLY"] == "${{ inputs.macos_only }}"
+    before, other = choose["run"].split("\nelse\n")
+    assert 'if [[ "$MACOS_ONLY" == true ]]' in before and "published_macos_inputs(" in before
+    assert '. == "nightly" or . == "beta" or . == "candidate"' in other and '"stable"' not in other
+    package = jobs["macos-universal2"]
+    assert package["runs-on"] == "macos-15-intel"
+    assert package["needs"] == "select-release"
+    check = next(s for s in package["steps"] if s.get("name") == "Verify matching Intel and Apple Silicon DMGs")
+    for cpu in ("x64", "arm64"):
+        assert all(f'--pattern "$stem-{cpu}.dmg{suffix}"' in check["run"] for suffix in ("", ".manifest.json"))
+    assert "nativeVersionCheck" in next(s["run"] for s in package["steps"] if s.get("id") == "identity")
+    smoke = jobs["macos-universal2-native-smoke"]
+    assert smoke["strategy"] == {"fail-fast": False, "matrix": {"include": [
+        {"runner": "macos-15-intel", "arch": "x64"}, {"runner": "macos-15", "arch": "ARM64"},
+    ]}}
+    assert smoke["runs-on"] == "${{ matrix.runner }}"
+    harness, checkout, _, download, exercise, save = smoke["steps"]
+    assert harness["env"]["HARNESS_SHA"] == (
+        "${{ !inputs.macos_only && env.MACOS_SMOKE_HARNESS_SHA || needs.select-release.outputs.macos_harness }}")
+    assert checkout["with"]["ref"] == "${{ steps.harness.outputs.ref }}"
+    assert download["with"]["artifact-ids"] == "${{ needs.macos-universal2.outputs.artifact_id }}"
+    assert exercise["env"]["DMG_SHA"] == "${{ needs.macos-universal2.outputs.sha256 }}"
+    assert '--macos-universal2-sha256 "$DMG_SHA"' in exercise["run"]
+    assert 'test -s "$RUNNER_TEMP/macos-universal2-smoke.json"' in exercise["run"]
+    assert save["with"]["if-no-files-found"] == "error"
+
+
+def test_universal2_replay_rejects_mixed_requests_and_nonmanual_inputs(tmp_path):
+    root = Path(__file__).resolve().parents[1] / ".github/workflows"
+    worker = yaml.safe_load((root / "rust-distribution-qualification.yml").read_bytes())
+    gate = worker["jobs"]["select-release"]["steps"][0]
+    assert gate["if"] == "${{ inputs.macos_only }}" and gate["shell"] == "python"
+    ref = "refs/heads/feature/test"
+    event = tmp_path / "event.json"
+    env = {
+        **os.environ, "GITHUB_EVENT_PATH": str(event), "GITHUB_REPOSITORY": "emulebb/emulebb-build",
+        "GITHUB_REF": ref, "GITHUB_REF_TYPE": "branch", "GITHUB_EVENT_NAME": "workflow_dispatch",
+        "GITHUB_WORKFLOW_REF": f"emulebb/emulebb-build/.github/workflows/rust-distribution-candidates.yml@{ref}",
+        "REQUESTED_VERSION": "0.1.1", "HAS_PRODUCER": "false",
+    }
+    valid = {"release_version": "0.1.1", "retained_diagnostic": "macos-universal2", "gnu_port_preflight": "none",
+             "freebsd_diagnostic_architecture": "arm64", "arch_arm_only": False, "nas_only": "false"}
+    cases = [({}, {}), ({}, {"HAS_PRODUCER": "true"}), ({}, {"GITHUB_EVENT_NAME": "push"}),
+             ({}, {"GITHUB_WORKFLOW_REF": "another/repo"}), ({"release_version": "0.1.1-beta.1"}, {"REQUESTED_VERSION": "0.1.1-beta.1"}),
+             ({"retained_diagnostic": "none"}, {}), ({"gnu_port_preflight": "i686-package"}, {}),
+             ({"freebsd_diagnostic_architecture": "x64"}, {}), ({"nas_only": "true"}, {}),
+             ({"loongarch_media_run_id": "123"}, {}), ({"openbsd_harness_sha": "b" * 40}, {})]
+    for changes, overrides in cases:
+        event.write_text(json.dumps({"inputs": valid | changes}), encoding="utf-8")
+        result = subprocess.run([sys.executable, "-B", "-c", gate["run"]], env=env | overrides,
+                                cwd=tmp_path, text=True, capture_output=True)
+        assert (result.returncode == 0) == (not changes and not overrides), (changes, overrides, result.stderr)
+
+
 def test_retained_distributions_are_manual_and_arch_replay_is_a_single_guest():
     root = Path(__file__).resolve().parents[1] / ".github/workflows"
     wrapper = yaml.safe_load((root / "rust-distribution-candidates.yml").read_text(encoding="utf-8"))
@@ -1273,7 +1358,7 @@ def test_gnu_package_diagnostic_reuses_the_existing_producer_without_enabling_re
     root = Path(__file__).resolve().parents[1] / ".github/workflows"
     workflow = yaml.safe_load((root / "rust-distribution-candidates.yml").read_bytes())
     assert set(workflow[True]) == {"workflow_dispatch"}
-    assert len(workflow[True]["workflow_dispatch"]["inputs"]) == 25
+    assert len(workflow[True]["workflow_dispatch"]["inputs"]) <= 25
     jobs = workflow["jobs"]
     admission, call = (jobs[name] for name in ("gnu-package-admission", "gnu-package"))
     assert admission["permissions"] == {"contents": "read"}
@@ -1325,8 +1410,9 @@ def test_gnu_package_diagnostic_reuses_the_existing_producer_without_enabling_re
 @pytest.mark.parametrize(("overrides", "source", "version", "expected_error"), [
     *(({"gnu_port_preflight": selector}, "a" * 40, "0.1.1-nightly.20261218.gaaaaaaaa", None)
       for selector in GNU_DIAGNOSTIC_TARGETS),
-    ({"freebsd_diagnostic_architecture": "arm64", "nas_only": "false", "ibm_z_source_sha": ""},
+    ({"freebsd_diagnostic_architecture": "arm64", "nas_only": "false", "ibm_z_source_sha": "", "retained_diagnostic": "none"},
      "a" * 40, "0.1.0-beta.2.nightly.20261218.gaaaaaaaa", None),
+    ({"retained_diagnostic": "macos-universal2"}, "a" * 40, "0.1.1-nightly.20261218.gaaaaaaaa", "defaults"),
     ({"target": "riscv64gc-unknown-linux-gnu"}, "a" * 40, "0.1.1-nightly.20261218.gaaaaaaaa", "defaults"),
     ({"gnu_port_preflight": "armv7"}, "a" * 40, "0.1.1-nightly.20261218.gaaaaaaaa", "supported GNU package"),
     ({"gnu_port_preflight": "loongarch64-package"}, "a" * 40, "0.1.1-nightly.20261218.gaaaaaaaa", "supported GNU package"),

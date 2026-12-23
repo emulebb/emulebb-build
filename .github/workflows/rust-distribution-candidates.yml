@@ -87,14 +87,11 @@ on:
         description: Skip Windows catalogs and F-Droid candidate staging
         type: boolean
         default: false
-      retained_linux_smoke:
-        description: Smoke the exact retained 66932609 Linux packages in Actions only
-        type: boolean
-        default: false
-      servercore_x64_baseline:
-        description: Inspect the pinned stock Server Core x64 baseline for the retained 66932609 ZIP
-        type: boolean
-        default: false
+      retained_diagnostic:
+        description: Run one retained package check. Universal2 uses a published numbered Stable release.
+        type: choice
+        options: [none, linux-smoke, servercore-x64-baseline, macos-universal2]
+        default: none
 permissions:
   actions: read
   contents: read
@@ -104,6 +101,7 @@ jobs:
     if: >-
       github.repository == 'emulebb/emulebb-build' && github.ref_type == 'branch' &&
       github.ref != 'refs/heads/main' && github.ref_name != github.event.repository.default_branch &&
+      inputs.retained_diagnostic == 'none' &&
       inputs.freebsd_diagnostic_architecture == 'bsd-cross-probe' && inputs.gnu_port_preflight == 'none' &&
       !inputs.freebsd_arm64_prepare_only && inputs.freebsd_arm64_source_sha == '' &&
       inputs.freebsd_arm64_harness_sha == '' && inputs.openbsd_harness_sha == ''
@@ -159,6 +157,7 @@ jobs:
     if: >-
       github.repository == 'emulebb/emulebb-build' && github.ref_type == 'branch' &&
       github.ref != 'refs/heads/main' && github.ref_name != github.event.repository.default_branch &&
+      inputs.retained_diagnostic == 'none' &&
       inputs.freebsd_arm64_source_sha != '' && inputs.gnu_port_preflight == 'none' &&
       !inputs.freebsd_arm64_prepare_only &&
       ((inputs.openbsd_harness_sha != '' && inputs.freebsd_arm64_harness_sha == '' &&
@@ -234,6 +233,7 @@ jobs:
     if: >-
       github.repository == 'emulebb/emulebb-build' && github.ref_type == 'branch' &&
       github.ref != 'refs/heads/main' && github.ref_name != github.event.repository.default_branch &&
+      inputs.retained_diagnostic == 'none' &&
       inputs.openbsd_harness_sha == 'arm64-kvm-probe' && inputs.gnu_port_preflight == 'none' &&
       !inputs.freebsd_arm64_prepare_only && inputs.freebsd_diagnostic_architecture == 'arm64' &&
       inputs.freebsd_arm64_source_sha == '' && inputs.freebsd_arm64_harness_sha == ''
@@ -267,6 +267,7 @@ jobs:
   openbsd-install:
     needs: bsd-source-admission
     if: "!cancelled() && github.ref_type == 'branch' && github.ref != 'refs/heads/main' &&
+      inputs.retained_diagnostic == 'none' &&
       github.ref_name != github.event.repository.default_branch &&
       inputs.openbsd_harness_sha != '' && inputs.openbsd_harness_sha != 'arm64-kvm-probe' &&
       inputs.gnu_port_preflight == 'none' &&
@@ -284,6 +285,7 @@ jobs:
   netbsd-toolchain:
     needs: bsd-source-admission
     if: "!cancelled() && github.ref_type == 'branch' && github.ref != 'refs/heads/main' &&
+      inputs.retained_diagnostic == 'none' &&
       github.ref_name != github.event.repository.default_branch &&
       startsWith(inputs.freebsd_diagnostic_architecture, 'netbsd-') && inputs.openbsd_harness_sha == '' &&
       inputs.gnu_port_preflight == 'none' && !inputs.freebsd_arm64_prepare_only &&
@@ -304,6 +306,7 @@ jobs:
 
   dragonfly-toolchain:
     if: github.ref_type == 'branch' && github.ref != 'refs/heads/main' &&
+      inputs.retained_diagnostic == 'none' &&
       github.ref_name != github.event.repository.default_branch &&
       inputs.freebsd_diagnostic_architecture == 'dragonfly-x64' && inputs.openbsd_harness_sha == '' &&
       inputs.gnu_port_preflight == 'none' && !inputs.freebsd_arm64_prepare_only
@@ -315,6 +318,7 @@ jobs:
 
   bsd-native-upgrade:
     if: github.ref_type == 'branch' && github.ref != 'refs/heads/main' &&
+      inputs.retained_diagnostic == 'none' &&
       github.ref_name != github.event.repository.default_branch &&
       startsWith(inputs.freebsd_diagnostic_architecture, 'bsd-') && inputs.openbsd_harness_sha == '' &&
       inputs.gnu_port_preflight == 'none' && !inputs.freebsd_arm64_prepare_only &&
@@ -330,6 +334,7 @@ jobs:
 
   freebsd-upgrade-baseline:
     if: github.ref_type == 'branch' && github.ref != 'refs/heads/main' &&
+      inputs.retained_diagnostic == 'none' &&
       github.ref_name != github.event.repository.default_branch &&
       inputs.gnu_port_preflight != 'riscv64' && inputs.gnu_port_preflight != 'armv7' &&
       !endsWith(inputs.gnu_port_preflight, '-package') &&
@@ -349,11 +354,12 @@ jobs:
         inputs.loongarch_checksums_sha256 == '' && inputs.loongarch_harness_sha == '' && inputs.loongarch_source_sha == '' &&
         inputs.loongarch_media_run_id == '' && inputs.loongarch_media_artifact_id == '' && inputs.loongarch_media_artifact_digest == '' &&
         !inputs.chocolatey_only && !inputs.chocolatey_update_rollback && !inputs.openwrt_arm64_replay &&
-        !inputs.phase1_only && !inputs.retained_linux_smoke && !inputs.servercore_x64_baseline }}
+        !inputs.phase1_only && inputs.retained_diagnostic == 'none' }}
 
   freebsd-arm64-diagnostic:
     needs: freebsd-upgrade-baseline
     if: ${{ !cancelled() && github.ref_type == 'branch' && github.ref != 'refs/heads/main' &&
+      inputs.retained_diagnostic == 'none' &&
       github.ref_name != github.event.repository.default_branch &&
       inputs.gnu_port_preflight != 'riscv64' && inputs.gnu_port_preflight != 'armv7' &&
       !endsWith(inputs.gnu_port_preflight, '-package') && !endsWith(inputs.gnu_port_preflight, '-runtime') &&
@@ -378,10 +384,11 @@ jobs:
         inputs.loongarch_iso_sha256 == '' && inputs.loongarch_checksums_sha256 == '' && inputs.loongarch_harness_sha == '' &&
         inputs.loongarch_source_sha == '' && inputs.loongarch_media_run_id == '' && inputs.loongarch_media_artifact_id == '' &&
         inputs.loongarch_media_artifact_digest == '' && !inputs.chocolatey_only && !inputs.chocolatey_update_rollback &&
-        !inputs.openwrt_arm64_replay && !inputs.phase1_only && !inputs.retained_linux_smoke && !inputs.servercore_x64_baseline }}
+        !inputs.openwrt_arm64_replay && !inputs.phase1_only && inputs.retained_diagnostic == 'none' }}
 
   ibm-z-readiness:
     if: inputs.gnu_port_preflight == 'ibm-z' && inputs.openbsd_harness_sha == '' && inputs.freebsd_arm64_source_sha == '' &&
+      inputs.retained_diagnostic == 'none' &&
       inputs.freebsd_arm64_harness_sha == '' && !inputs.freebsd_arm64_prepare_only && inputs.freebsd_diagnostic_architecture == 'arm64'
     uses: ./.github/workflows/rust-ibm-z-diagnostic.yml
     with:
@@ -392,6 +399,7 @@ jobs:
 
   loongarch-readiness:
     if: inputs.gnu_port_preflight == 'loongarch64' && inputs.openbsd_harness_sha == '' && inputs.freebsd_arm64_source_sha == '' &&
+      inputs.retained_diagnostic == 'none' &&
       inputs.freebsd_arm64_harness_sha == '' && !inputs.freebsd_arm64_prepare_only && inputs.freebsd_diagnostic_architecture == 'arm64'
     uses: ./.github/workflows/rust-loongarch-install.yml
     with:
@@ -410,6 +418,7 @@ jobs:
     if: >-
       inputs.gnu_port_preflight == 'riscv64' && github.ref_type == 'branch' &&
       github.ref != 'refs/heads/main' && github.ref_name != github.event.repository.default_branch &&
+      inputs.retained_diagnostic == 'none' &&
       inputs.openbsd_harness_sha == '' && inputs.freebsd_arm64_source_sha == '' &&
       inputs.freebsd_arm64_harness_sha == '' && !inputs.freebsd_arm64_prepare_only &&
       inputs.freebsd_diagnostic_architecture == 'arm64'
@@ -434,6 +443,7 @@ jobs:
             .release_version == "unused" and (.freebsd_diagnostic_architecture // "arm64") == "arm64"
             and all(to_entries[];
               .key == "gnu_port_preflight" or .key == "release_version" or .key == "freebsd_diagnostic_architecture"
+              or (.key == "retained_diagnostic" and .value == "none")
               or .value == "" or .value == "false" or .value == false)' "$GITHUB_EVENT_PATH" > /dev/null ||
             { echo '::error::Use release_version=unused and leave all other diagnostics at their defaults.'; exit 1; }
       - name: Checkout the exact Builder
@@ -468,6 +478,7 @@ jobs:
     if: >-
       inputs.gnu_port_preflight == 'armv7' && github.ref_type == 'branch' &&
       github.ref != 'refs/heads/main' && github.ref_name != github.event.repository.default_branch &&
+      inputs.retained_diagnostic == 'none' &&
       inputs.openbsd_harness_sha == '' && inputs.freebsd_arm64_source_sha == '' &&
       inputs.freebsd_arm64_harness_sha == '' && !inputs.freebsd_arm64_prepare_only &&
       inputs.freebsd_diagnostic_architecture == 'arm64'
@@ -482,6 +493,7 @@ jobs:
     name: Verify the exclusive GNU package request
     if: >-
       (endsWith(inputs.gnu_port_preflight, '-package') || endsWith(inputs.gnu_port_preflight, '-runtime')) &&
+      inputs.retained_diagnostic == 'none' &&
       github.repository == 'emulebb/emulebb-build' &&
       github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' &&
       github.ref != 'refs/heads/main' && github.ref_name != github.event.repository.default_branch
@@ -519,6 +531,7 @@ jobs:
               raise SystemExit("Select a supported GNU package or runtime diagnostic")
           if inputs.get("freebsd_diagnostic_architecture", "arm64") != "arm64" or any(
               value is not False and value != "false" and value != ""
+              and (key, value) != ("retained_diagnostic", "none")
               for key, value in inputs.items()
               if key not in {"gnu_port_preflight", "release_version", "freebsd_diagnostic_architecture"}
           ):
@@ -1055,6 +1068,7 @@ jobs:
 
   loongarch-install:
     if: inputs.openbsd_harness_sha == '' && inputs.gnu_port_preflight == 'none' &&
+      inputs.retained_diagnostic == 'none' &&
       inputs.freebsd_arm64_source_sha == '' && inputs.freebsd_arm64_harness_sha == '' && !inputs.freebsd_arm64_prepare_only && inputs.freebsd_diagnostic_architecture == 'arm64' &&
       (inputs.loongarch_iso_sha256 != '' || inputs.loongarch_checksums_sha256 != '' ||
        inputs.loongarch_harness_sha != '' || inputs.loongarch_source_sha != '')
@@ -1067,10 +1081,11 @@ jobs:
       release_version: ${{ inputs.release_version }}
       exclusive: ${{ inputs.ibm_z_source_sha == '' && !inputs.arch_arm_only && inputs.arch_arm_source_sha == '' &&
         !inputs.nas_only && inputs.nas_image == '' && !inputs.chocolatey_only && !inputs.chocolatey_update_rollback &&
-        !inputs.openwrt_arm64_replay && !inputs.phase1_only && !inputs.retained_linux_smoke && !inputs.servercore_x64_baseline }}
+        !inputs.openwrt_arm64_replay && !inputs.phase1_only && inputs.retained_diagnostic == 'none' }}
 
   ibm-z-diagnostic:
     if: inputs.openbsd_harness_sha == '' && inputs.gnu_port_preflight == 'none' && inputs.ibm_z_source_sha != '' && inputs.loongarch_iso_sha256 == '' &&
+      inputs.retained_diagnostic == 'none' &&
       inputs.freebsd_arm64_source_sha == '' && inputs.freebsd_arm64_harness_sha == '' && !inputs.freebsd_arm64_prepare_only && inputs.freebsd_diagnostic_architecture == 'arm64' &&
       inputs.loongarch_checksums_sha256 == '' && inputs.loongarch_harness_sha == '' && inputs.loongarch_source_sha == ''
     uses: ./.github/workflows/rust-ibm-z-diagnostic.yml
@@ -1079,12 +1094,13 @@ jobs:
       release_version: ${{ inputs.release_version }}
       exclusive: ${{ !inputs.arch_arm_only && inputs.arch_arm_source_sha == '' && !inputs.nas_only &&
         inputs.nas_image == '' && !inputs.chocolatey_only && !inputs.chocolatey_update_rollback &&
-        !inputs.openwrt_arm64_replay && !inputs.phase1_only && !inputs.retained_linux_smoke && !inputs.servercore_x64_baseline }}
+        !inputs.openwrt_arm64_replay && !inputs.phase1_only && inputs.retained_diagnostic == 'none' }}
 
   arch-arm-musl:
     name: Produce the exact diagnostic ARM64 musl input
     if: github.repository == 'emulebb/emulebb-build' && github.ref_type == 'branch' &&
       github.ref != 'refs/heads/main' && github.ref_name != github.event.repository.default_branch &&
+      inputs.retained_diagnostic == 'none' &&
       inputs.openbsd_harness_sha == '' && inputs.gnu_port_preflight == 'none' && inputs.ibm_z_source_sha == '' && inputs.arch_arm_source_sha != '' &&
       inputs.freebsd_arm64_source_sha == '' && inputs.freebsd_arm64_harness_sha == '' && !inputs.freebsd_arm64_prepare_only && inputs.freebsd_diagnostic_architecture == 'arm64' &&
       inputs.loongarch_iso_sha256 == '' && inputs.loongarch_checksums_sha256 == '' &&
@@ -1109,7 +1125,7 @@ jobs:
           ALLOWED: ${{ github.repository == 'emulebb/emulebb-build' && github.event_name == 'workflow_dispatch' &&
             inputs.arch_arm_only && !inputs.chocolatey_only && !inputs.chocolatey_update_rollback &&
             !inputs.nas_only && inputs.nas_image == '' &&
-            !inputs.openwrt_arm64_replay && !inputs.phase1_only && !inputs.retained_linux_smoke && !inputs.servercore_x64_baseline }}
+            !inputs.openwrt_arm64_replay && !inputs.phase1_only && inputs.retained_diagnostic == 'none' }}
         run: |
           test "$ALLOWED" = true
           test "$GITHUB_SHA" = "$GITHUB_WORKFLOW_SHA"
@@ -1225,11 +1241,12 @@ jobs:
 
   qualify:
     needs: arch-arm-musl
-    if: ${{ !cancelled() && inputs.openbsd_harness_sha == '' && inputs.gnu_port_preflight == 'none' &&
+    if: ${{ !cancelled() && (inputs.retained_diagnostic == 'macos-universal2' ||
+      (inputs.openbsd_harness_sha == '' && inputs.gnu_port_preflight == 'none' &&
       inputs.freebsd_arm64_source_sha == '' && inputs.freebsd_arm64_harness_sha == '' && !inputs.freebsd_arm64_prepare_only && inputs.freebsd_diagnostic_architecture == 'arm64' &&
       inputs.ibm_z_source_sha == '' && inputs.loongarch_iso_sha256 == '' &&
       inputs.loongarch_checksums_sha256 == '' && inputs.loongarch_harness_sha == '' && inputs.loongarch_source_sha == '' &&
-      (needs.arch-arm-musl.result == 'success' || (inputs.arch_arm_source_sha == '' && needs.arch-arm-musl.result == 'skipped')) }}
+      (needs.arch-arm-musl.result == 'success' || (inputs.arch_arm_source_sha == '' && needs.arch-arm-musl.result == 'skipped')))) }}
     uses: ./.github/workflows/rust-distribution-qualification.yml
     with:
       release_version: ${{ inputs.release_version || '' }}
@@ -1244,5 +1261,6 @@ jobs:
       chocolatey_update_rollback: ${{ inputs.chocolatey_update_rollback || false }}
       openwrt_arm64_replay: ${{ inputs.openwrt_arm64_replay || false }}
       phase1_only: ${{ inputs.phase1_only || false }}
-      retained_linux_smoke: ${{ inputs.retained_linux_smoke || false }}
-      servercore_x64_baseline: ${{ inputs.servercore_x64_baseline || false }}
+      retained_linux_smoke: ${{ inputs.retained_diagnostic == 'linux-smoke' }}
+      servercore_x64_baseline: ${{ inputs.retained_diagnostic == 'servercore-x64-baseline' }}
+      macos_only: ${{ inputs.retained_diagnostic == 'macos-universal2' }}

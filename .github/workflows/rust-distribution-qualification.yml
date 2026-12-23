@@ -64,6 +64,10 @@ on:
         description: Skip Windows catalogs and F-Droid candidate staging
         type: boolean
         default: false
+      macos_only:
+        description: Replay only Universal2 from both published Stable DMGs in the Builder dispatch
+        type: boolean
+        default: false
       retained_linux_smoke:
         description: Smoke the exact retained 66932609 Linux packages in Actions only
         type: boolean
@@ -90,7 +94,7 @@ env:
 jobs:
   retained-linux-smoke:
     name: Retained Linux package smoke (${{ matrix.machine }})
-    if: ${{ !inputs.chocolatey_only && !inputs.arch_arm_only && github.repository == 'emulebb/emulebb-build' && github.event_name == 'workflow_dispatch' &&
+    if: ${{ !inputs.macos_only && !inputs.chocolatey_only && !inputs.arch_arm_only && github.repository == 'emulebb/emulebb-build' && github.event_name == 'workflow_dispatch' &&
       inputs.retained_linux_smoke && !inputs.servercore_x64_baseline }}
     permissions:
       actions: read
@@ -192,7 +196,7 @@ jobs:
 
   servercore-x64-baseline:
     name: Stock Server Core x64 baseline for retained Windows ZIP
-    if: ${{ !inputs.chocolatey_only && !inputs.arch_arm_only && github.repository == 'emulebb/emulebb-build' &&
+    if: ${{ !inputs.macos_only && !inputs.chocolatey_only && !inputs.arch_arm_only && github.repository == 'emulebb/emulebb-build' &&
       github.event_name == 'workflow_dispatch' && inputs.servercore_x64_baseline }}
     runs-on: windows-2025
     permissions:
@@ -232,7 +236,36 @@ jobs:
       sums_sha256: ${{ steps.base.outputs.sums_sha256 || steps.diagnostic.outputs.sums_sha256 || steps.select.outputs.sums_sha256 }}
       linux_input: ${{ steps.linux.outputs.artifact-id }}
       macos_input: ${{ steps.macos.outputs.artifact-id }}
+      macos_harness: ${{ steps.select.outputs.macos_harness }}
     steps:
+      - name: Require an isolated manual Mac replay
+        if: ${{ inputs.macos_only }}
+        shell: python
+        env:
+          REQUESTED_VERSION: ${{ inputs.release_version }}
+          HAS_PRODUCER: ${{ inputs.builder_ref != '' || inputs.harness_ref != '' || inputs.channel != 'nightly' ||
+            inputs.base_candidate_artifact_id != '' || inputs.base_candidate_manifest_sha256 != '' ||
+            inputs.base_candidate_source_sha != '' || env.ARCH_ARM_DIAGNOSTIC == 'true' }}
+        run: |
+          import json
+          import os
+          from pathlib import Path
+          import re
+
+          env = os.environ
+          expected = f"emulebb/emulebb-build/.github/workflows/rust-distribution-candidates.yml@{env['GITHUB_REF']}"
+          if (env["GITHUB_EVENT_NAME"] != "workflow_dispatch" or env["GITHUB_REPOSITORY"] != "emulebb/emulebb-build"
+                  or env["GITHUB_REF_TYPE"] != "branch" or env["GITHUB_WORKFLOW_REF"] != expected
+                  or env["HAS_PRODUCER"] != "false"):
+              raise SystemExit("Replay requires the manual Builder workflow and published inputs only")
+          request = json.loads(Path(env["GITHUB_EVENT_PATH"]).read_bytes())["inputs"]
+          if (request.pop("retained_diagnostic", None) != "macos-universal2"
+                  or request.pop("release_version", None) != env["REQUESTED_VERSION"]
+                  or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", env["REQUESTED_VERSION"])
+                  or request.pop("gnu_port_preflight", "none") != "none"
+                  or request.pop("freebsd_diagnostic_architecture", "arm64") != "arm64"
+                  or any(value not in ("", "false", False) for value in request.values())):
+              raise SystemExit("Select one numbered release and leave all other diagnostics at their defaults")
       - name: Require manual published-release Chocolatey mode
         if: ${{ inputs.chocolatey_only || inputs.chocolatey_update_rollback }}
         env:
@@ -308,8 +341,14 @@ jobs:
           test "$(git -C "$BUILDER_SOURCE_DIR" rev-parse --verify 'FETCH_HEAD^{commit}')" = "$BUILDER_WORKFLOW_SHA"
           git -C "$BUILDER_SOURCE_DIR" -c core.hooksPath=/dev/null switch --detach FETCH_HEAD
           test "$(git -C "$BUILDER_SOURCE_DIR" rev-parse HEAD)" = "$BUILDER_WORKFLOW_SHA"
+      - name: Check out the exact diagnostic Builder
+        if: ${{ inputs.macos_only }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
-        if: ${{ inputs.base_candidate_artifact_id != '' }}
+        if: ${{ inputs.macos_only || inputs.base_candidate_artifact_id != '' }}
         with:
           python-version: "3.15.3"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
@@ -370,6 +409,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REQUESTED_VERSION: ${{ inputs.release_version }}
+          MACOS_ONLY: ${{ inputs.macos_only }}
           CONFLICTING_TARGETS: ${{ inputs.nas_only && inputs.openwrt_arm64_replay }}
         run: |
           test "$CONFLICTING_TARGETS" != true
@@ -380,19 +420,38 @@ jobs:
           producer="emulebb-rust-v$version-candidate-manifest.json"
           source=$(gh api "repos/$RELEASE_REPOSITORY/commits/$tag" --jq .sha)
           [[ "$source" =~ ^[0-9a-f]{40}$ ]]
-          digest=$(gh api "repos/$RELEASE_REPOSITORY/releases/tags/$tag" \
-            | jq -er --arg asset "$producer" '.assets[] | select(.name == $asset) | .digest')
+          release="$RUNNER_TEMP/published-release.json"
+          gh api "repos/$RELEASE_REPOSITORY/releases/tags/$tag" > "$release"
+          digest=$(jq -er --arg asset "$producer" '.assets[] | select(.name == $asset) | .digest' "$release")
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
           manifest="$RUNNER_TEMP/$producer"
           gh release download "$tag" --repo "$RELEASE_REPOSITORY" --pattern "$producer" --output "$manifest"
           printf '%s  %s\n' "${digest#sha256:}" "$manifest" | sha256sum --check --strict
           jq -e --arg version "$version" --arg source "$source" \
             '.releaseVersion == $version and .source.emulebbRust == $source' "$manifest" >/dev/null
-          channel=$(jq -er '.channel | select(. == "nightly" or . == "beta" or . == "candidate")' "$manifest")
-          sums=$(jq -er '.artifacts[] | select(.name == "SHA256SUMS") | .sha256' "$manifest")
-          [[ "$sums" =~ ^[0-9a-f]{64}$ ]]
-          printf 'version=%s\nsource=%s\nchannel=%s\nsums_sha256=%s\n' \
-            "$version" "$source" "$channel" "$sums" >> "$GITHUB_OUTPUT"
+          if [[ "$MACOS_ONLY" == true ]]; then
+            python -m pip install PyYAML==6.0.5 pydantic==2.14.4 click==8.5.1
+            python -B - "$release" "$manifest" "$version" "$source" <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import sys
+          from emule_workspace.rust_distribution import published_macos_inputs
+
+          release, manifest, version, source = sys.argv[1:]
+          result = published_macos_inputs(json.loads(Path(release).read_bytes()), Path(manifest),
+                                          version=version, source=source)
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
+              for key, value in result.items():
+                  print(f"{key}={value}", file=output)
+          PY
+          else
+            channel=$(jq -er '.channel | select(. == "nightly" or . == "beta" or . == "candidate")' "$manifest")
+            sums=$(jq -er '.artifacts[] | select(.name == "SHA256SUMS") | .sha256' "$manifest")
+            [[ "$sums" =~ ^[0-9a-f]{64}$ ]]
+            printf 'version=%s\nsource=%s\nchannel=%s\nsums_sha256=%s\n' \
+              "$version" "$source" "$channel" "$sums" >> "$GITHUB_OUTPUT"
+          fi
           printf '### Retained distribution inputs\n\nRelease %s\n\nRust producer %s\n\nBuilder executor %s\n\nManifest %s\n' \
             "$tag" "$source" "$GITHUB_SHA" "$digest" >> "$GITHUB_STEP_SUMMARY"
       - name: Admit only the same-attempt diagnostic musl artifact
@@ -426,7 +485,7 @@ jobs:
             "$SOURCE" "$ID" "$digest" >> "$GITHUB_STEP_SUMMARY"
 
   windows-catalogs:
-    if: ${{ !inputs.arch_arm_only && inputs.base_candidate_artifact_id == '' && !inputs.phase1_only && !inputs.nas_only && !inputs.openwrt_arm64_replay }}
+    if: ${{ !inputs.macos_only && !inputs.arch_arm_only && inputs.base_candidate_artifact_id == '' && !inputs.phase1_only && !inputs.nas_only && !inputs.openwrt_arm64_replay }}
     needs: select-release
     continue-on-error: ${{ inputs.builder_ref != '' }}
     runs-on: windows-latest
@@ -540,7 +599,7 @@ jobs:
 
   chocolatey-native:
     name: Chocolatey install and lifecycle on native Windows (${{ matrix.arch }})
-    if: ${{ inputs.chocolatey_only && github.repository == 'emulebb/emulebb-build' && github.event_name == 'workflow_dispatch' }}
+    if: ${{ !inputs.macos_only && inputs.chocolatey_only && github.repository == 'emulebb/emulebb-build' && github.event_name == 'workflow_dispatch' }}
     needs: [select-release, windows-catalogs]
     permissions:
       actions: read
@@ -850,7 +909,7 @@ jobs:
           if-no-files-found: warn
 
   fedora:
-    if: ${{ !inputs.chocolatey_only && !inputs.arch_arm_only && inputs.base_candidate_artifact_id == '' && !inputs.nas_only && !inputs.openwrt_arm64_replay }}
+    if: ${{ !inputs.macos_only && !inputs.chocolatey_only && !inputs.arch_arm_only && inputs.base_candidate_artifact_id == '' && !inputs.nas_only && !inputs.openwrt_arm64_replay }}
     needs: select-release
     continue-on-error: ${{ inputs.builder_ref != '' }}
     env:
@@ -903,7 +962,7 @@ jobs:
           if-no-files-found: error
 
   deb:
-    if: ${{ !inputs.chocolatey_only && !inputs.arch_arm_only && inputs.base_candidate_artifact_id == '' && !inputs.nas_only && !inputs.openwrt_arm64_replay }}
+    if: ${{ !inputs.macos_only && !inputs.chocolatey_only && !inputs.arch_arm_only && inputs.base_candidate_artifact_id == '' && !inputs.nas_only && !inputs.openwrt_arm64_replay }}
     needs: select-release
     continue-on-error: ${{ inputs.builder_ref != '' }}
     env:
@@ -992,7 +1051,7 @@ jobs:
   openwrt-arm64-guest:
     needs: [select-release, openwrt-arm64-recipe]
     if: >-
-      ${{ !inputs.chocolatey_only && !inputs.arch_arm_only && !cancelled() && !inputs.nas_only && needs.select-release.result == 'success' &&
+      ${{ !inputs.macos_only && !inputs.chocolatey_only && !inputs.arch_arm_only && !cancelled() && !inputs.nas_only && needs.select-release.result == 'success' &&
           (inputs.base_candidate_artifact_id == '' || needs.select-release.outputs.linux_input != '') &&
           (inputs.openwrt_arm64_replay || needs.openwrt-arm64-recipe.result == 'success') }}
     continue-on-error: ${{ inputs.builder_ref != '' }}
@@ -1159,7 +1218,7 @@ jobs:
 
   recipes:
     if: >-
-      ${{ !inputs.chocolatey_only && !inputs.nas_only && !inputs.openwrt_arm64_replay &&
+      ${{ !inputs.macos_only && !inputs.chocolatey_only && !inputs.nas_only && !inputs.openwrt_arm64_replay &&
           (inputs.base_candidate_artifact_id == '' || needs.select-release.outputs.linux_input != '') }}
     needs: select-release
     continue-on-error: ${{ inputs.builder_ref != '' }}
@@ -1909,7 +1968,7 @@ jobs:
   openwrt-arm64-recipe:
     # The ARM64 SDK runs on x64. The native guest can start as soon as this package is ready.
     if: >-
-      ${{ !inputs.chocolatey_only && !inputs.arch_arm_only && !inputs.nas_only && !inputs.openwrt_arm64_replay &&
+      ${{ !inputs.macos_only && !inputs.chocolatey_only && !inputs.arch_arm_only && !inputs.nas_only && !inputs.openwrt_arm64_replay &&
           (inputs.base_candidate_artifact_id == '' || needs.select-release.outputs.linux_input != '') }}
     needs: select-release
     continue-on-error: ${{ inputs.builder_ref != '' }}
@@ -1931,7 +1990,8 @@ jobs:
           (inputs.base_candidate_artifact_id == '' || needs.select-release.outputs.macos_input != '') }}
     needs: select-release
     continue-on-error: ${{ inputs.builder_ref != '' }}
-    runs-on: macos-15
+    # Assembly needs lipo and codesign. Reserve the ARM64 assignment for its native lifecycle.
+    runs-on: macos-15-intel
     outputs:
       artifact_id: ${{ steps.retain.outputs.artifact-id }}
       source: ${{ needs.select-release.outputs.source }}
@@ -1959,8 +2019,10 @@ jobs:
         run: |
           root="$RUNNER_TEMP/distribution-input"
           if [[ -z "$BASE_MANIFEST_SHA" ]]; then
+            stem="emulebb-rust-v$RELEASE_VERSION-macos"
             gh release download "rust-v$RELEASE_VERSION" --repo "$RELEASE_REPOSITORY" --dir "$root" \
-              --pattern '*macos-*.dmg' --pattern '*macos-*.dmg.manifest.json' --pattern SHA256SUMS
+              --pattern "$stem-x64.dmg" --pattern "$stem-x64.dmg.manifest.json" \
+              --pattern "$stem-arm64.dmg" --pattern "$stem-arm64.dmg.manifest.json" --pattern SHA256SUMS
           fi
           cd "$root"
           printf '%s  SHA256SUMS\n' "$EXPECTED_SUMS_SHA256" | shasum -a 256 --check --strict
@@ -1985,6 +2047,7 @@ jobs:
           receipt=$(find "$RUNNER_TEMP/artifacts/rust-distribution" -type f -name candidate.json -print)
           test -f "$receipt"
           test "$(jq -er '.source.emulebbRust.commit' "$receipt")" = "$EXPECTED_SOURCE"
+          test "$(jq -er '.nativeVersionCheck' "$receipt")" = x86_64
           digest=$(jq -er '.sha256 | select(test("^[0-9a-f]{64}$"))' "$receipt")
           dmg="emulebb-rust-v$RELEASE_VERSION-macos-universal2.dmg"
           test "$(jq -er '.asset' "$receipt")" = "$dmg"
@@ -2011,10 +2074,17 @@ jobs:
             arch: ARM64
     runs-on: ${{ matrix.runner }}
     steps:
+      - name: Check the native smoke Harness revision
+        id: harness
+        env:
+          HARNESS_SHA: ${{ !inputs.macos_only && env.MACOS_SMOKE_HARNESS_SHA || needs.select-release.outputs.macos_harness }}
+        run: |
+          [[ "$HARNESS_SHA" =~ ^[0-9a-f]{40}$ ]]
+          printf 'ref=%s\n' "$HARNESS_SHA" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: emulebb/emulebb-build-tests
-          ref: ${{ env.MACOS_SMOKE_HARNESS_SHA }}
+          ref: ${{ steps.harness.outputs.ref }}
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
@@ -2042,16 +2112,17 @@ jobs:
             --expected-channel "$EXPECTED_CHANNEL" --macos-universal2-sha256 "$DMG_SHA" \
             --report-path "$RUNNER_TEMP/macos-universal2-smoke.json" \
             --failure-report-path "$RUNNER_TEMP/macos-universal2-failure.json"
+          test -s "$RUNNER_TEMP/macos-universal2-smoke.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: ${{ !cancelled() }}
         with:
           name: macos-universal2-native-smoke-${{ matrix.arch }}
           path: ${{ runner.temp }}/macos-universal2-*.json
-          if-no-files-found: warn
+          if-no-files-found: error
 
   macos-universal2-publication:
     needs: [select-release, macos-universal2, macos-universal2-native-smoke]
-    if: ${{ !inputs.arch_arm_only && inputs.base_candidate_artifact_id != '' && needs.select-release.outputs.macos_input != '' }}
+    if: ${{ !inputs.macos_only && !inputs.arch_arm_only && inputs.base_candidate_artifact_id != '' && needs.select-release.outputs.macos_input != '' }}
     continue-on-error: true
     runs-on: ubuntu-24.04
     env:
@@ -2093,7 +2164,7 @@ jobs:
           if-no-files-found: error
 
   nas:
-    if: ${{ !inputs.chocolatey_only && !inputs.arch_arm_only && inputs.base_candidate_artifact_id == '' && !inputs.openwrt_arm64_replay }}
+    if: ${{ !inputs.macos_only && !inputs.chocolatey_only && !inputs.arch_arm_only && inputs.base_candidate_artifact_id == '' && !inputs.openwrt_arm64_replay }}
     needs: select-release
     continue-on-error: ${{ inputs.builder_ref != '' }}
     runs-on: ubuntu-24.04
