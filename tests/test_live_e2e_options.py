@@ -59,8 +59,9 @@ def fake_network_context(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
     monkeypatch.setenv("CARGO_TARGET_DIR", str(cargo_target_dir))
     monkeypatch.delenv("X_LOCAL_IP", raising=False)
     monkeypatch.setattr(test_runs, "build_apps", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(test_runs, "resolve_current_ed2k_server", lambda _layout: ("b" * 40, "c" * 40))
+    monkeypatch.setattr(test_runs, "resolve_current_ed2k_server", lambda _layout: "b" * 40)
     monkeypatch.setattr(test_runs, "verify_managed_ed2k_server", lambda _path, **_kwargs: None)
+    monkeypatch.setattr(test_runs, "amule_stage_matches", lambda *_: True)
     monkeypatch.setattr(test_runs, "fetch_current_amule_revision", lambda _repo: "a" * 40)
 
     def resolve(*, workspace_root, output_root, test_network, vpn_interface_name=None, require_vpn=False, require_lan=False):
@@ -1939,3 +1940,27 @@ def test_release_campaign_report_forwards_campaign_phase_and_json_options(tmp_pa
     assert "--workspace-state-root" not in command
     assert "--json" in command
     assert captured["env"] == layout.subprocess_environment()
+
+
+def test_current_inputs_refresh_stale_default_stages_once_and_preserve_overrides(tmp_path, monkeypatch):
+    layout = make_layout(tmp_path)
+    options = WorkspaceOptions(workspace_root=tmp_path, configuration="Release", platform="x64")
+    built = []
+
+    def verify(path, *, upstream_tip):
+        if not built or path.name != "ed2k-server":
+            raise RuntimeError("stale")
+        assert upstream_tip == "b" * 40
+
+    monkeypatch.setattr(test_runs, "verify_managed_ed2k_server", verify)
+    monkeypatch.setattr(test_runs, "amule_stage_matches", lambda _, rev: rev in built)
+    monkeypatch.setattr(test_runs, "build_managed_ed2k_server",
+                        lambda _, *, clean, upstream_tip: built.append(upstream_tip))
+    monkeypatch.setattr(test_runs, "build_amule_client", lambda _, *, clean, revision: built.append(revision))
+    monkeypatch.setattr(test_runs.BuildSession, "write_recap", lambda _: None)
+    with pytest.raises(RuntimeError, match="stale"):
+        test_runs.current_multi_client_inputs(layout, options, tmp_path / "override")
+    assert not built
+    first = test_runs.current_multi_client_inputs(layout, options)
+    assert first == test_runs.current_multi_client_inputs(layout, options)
+    assert built == ["b" * 40, "a" * 40]

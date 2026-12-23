@@ -447,6 +447,12 @@ def ensure_repo_clone(root: Path, repo: ManagedRepo) -> Path:
         print_repo_provenance(root, repo_path, repo.name)
         return repo_path
 
+    if repo.name in {"amule", "ed2k-server"}:
+        # WHY: older workspaces may still track a fork. Refuse to fetch or merge it.
+        origin = _capture_git(["git", "-C", repo_path, "remote", "get-url", "origin"],
+                              label=f"verify {repo.name} origin", cwd=root).strip()
+        if origin != repo.url:
+            raise RuntimeError(f"Configure {repo.name} origin as {repo.url} before synchronization.")
     fetch_args = ["git", "-C", repo_path, "fetch", "origin", "--prune"]
     if repo.checkout_mode == "tag":
         fetch_args.append("--tags")

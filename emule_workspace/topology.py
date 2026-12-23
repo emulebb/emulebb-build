@@ -26,7 +26,6 @@ RUST_NETWORK_DEPENDENCIES = frozenset({"emulebb-miniupnp", "emulebb-libpcpnatpmp
 WORKSPACE_PROPS_FILE_NAME = "workspace.props"
 AMULE_UPSTREAM_URL = "https://github.com/amule-org/amule.git"
 AMULE_REPO_PATH = r"repos\amule"
-ED2K_SERVER_FORK_URL = "https://github.com/emulebb/ed2k-server.git"
 ED2K_SERVER_UPSTREAM_URL = "https://github.com/andrey23127/ed2k-server.git"
 SETUP_LOG_FILE_NAME = "emulebb-workspace.log"
 SHARED_HOOK_REPO_NAMES = frozenset(
@@ -35,7 +34,6 @@ SHARED_HOOK_REPO_NAMES = frozenset(
         "emulebb-build-tests",
         "emulebb-tooling",
         "emulebb-rust",
-        "ed2k-server",
         "emulebb-pages",
         "emulebb-org-profile",
     }
@@ -437,9 +435,6 @@ def canonical_topology(*, profiles: Iterable[str] = ()) -> WorkspaceTopology:
                 relative_path=AMULE_REPO_PATH,
                 branch="master",
                 compare_subdir="src",
-                additional_remotes=(
-                    AdditionalRemote(name="emulebb", url="https://github.com/emulebb/amule.git"),
-                ),
             ),
             ManagedRepo(
                 name="emule-stock",
@@ -450,12 +445,9 @@ def canonical_topology(*, profiles: Iterable[str] = ()) -> WorkspaceTopology:
             ),
             ManagedRepo(
                 name="ed2k-server",
-                url=ED2K_SERVER_FORK_URL,
+                url=ED2K_SERVER_UPSTREAM_URL,
                 relative_path="repos\\ed2k-server",
                 branch="master",
-                additional_remotes=(
-                    AdditionalRemote(name="upstream", url=ED2K_SERVER_UPSTREAM_URL),
-                ),
             ),
             *(
                 (

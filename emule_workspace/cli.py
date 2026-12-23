@@ -1921,7 +1921,7 @@ def build_clients(
 @build.command("ed2k-server")
 @_common_options
 @click.option("--clean", is_flag=True, help="Clean the staged server and executable before building.")
-@click.option("--upstream-revision", help="Replay an exact stock commit from fetched upstream/master in a separate stage.")
+@click.option("--upstream-revision", help="Replay an exact stock commit from official default branch history in a separate stage.")
 def build_ed2k_server(
     *,
     clean: bool,
@@ -1929,7 +1929,7 @@ def build_ed2k_server(
     workspace_options: WorkspaceOptions,
     layout,
 ) -> None:
-    """Stage the managed Linux ed2k-server fork after checking current upstream ancestry."""
+    """Stage the Linux ed2k-server from the official default branch."""
 
     _locked(
         "build ed2k-server",
@@ -1951,8 +1951,8 @@ def check_ed2k_server(*, server_exe: Path, workspace_options: WorkspaceOptions, 
         raise click.ClickException("The staged eD2K server must be under the workspace output root.")
     try:
         # This check is also called by the Harness inside a locked Builder command.
-        fork_revision, upstream_tip = resolve_current_ed2k_server(layout)
-        verify_managed_ed2k_server(server, fork_revision=fork_revision, upstream_tip=upstream_tip)
+        upstream_tip = resolve_current_ed2k_server(layout)
+        verify_managed_ed2k_server(server, upstream_tip=upstream_tip)
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
         raise click.ClickException(str(error)) from error
 

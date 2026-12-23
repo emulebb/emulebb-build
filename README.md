@@ -57,9 +57,9 @@ In practice this repo needs:
 - `workspaces\workspace\app\emulebb-community-baseline`
 
 The default `core` profile includes the MFC diagnostic/release worktrees, their
-third-party dependencies, the frozen stock 0.72 reference, frozen aMule 3.0.1
-parity source, upstream aMule HEAD analysis source, the Rust client, and the
-upstream-following Rust ED2K server. Archived analysis and retired
+third-party dependencies, the frozen stock 0.72 reference, official aMule
+default branch, the Rust client, and the
+official Rust eD2K server. Archived analysis and retired
 product-family repositories are not declared or materialized by workspace
 setup. The optional `public-presence` profile adds only the root
 organization Pages site and organization profile repositories. The retired Go
@@ -98,8 +98,8 @@ The active app layout and workspace repo paths are topology-driven from
 configured variant names rather than duplicating hardcoded worktree paths.
 The generated manifest records the selected repository profiles, exposes stock
 eMule through `workspace.repos.emule_stock`, and places selected public repos in
-`workspace.optional_repos`. `workspace.repos.ed2k_server` identifies the managed
-Rust Service/Lab fork used by local deterministic test lanes.
+`workspace.optional_repos`. `workspace.repos.ed2k_server` identifies the
+official upstream source used by local deterministic test lanes.
 
 ## Supported Commands
 
@@ -168,9 +168,13 @@ the resolved commit in a detached worktree using MSYS2 CLANG64 and wxWidgets 3.3
 The staged runtime records its source revision, build target, and executable
 digests in a receipt.
 
-`build ed2k-server` checks that the published fork contains the current official
-upstream tip and stages a receipt with both revisions. Build both dependencies
-before running `test live-e2e --profile multi-client-p2p-required`.
+`build ed2k-server` builds an archive of the official default branch from
+`andrey23127/ed2k-server`. The managed multi-client preflight fetches both
+official heads, verifies source URLs, revisions and executable hashes, and
+refreshes stale default stages. An explicit external server must already match.
+Keep `origin` pointed to the official repository in each checkout. When migrating
+an older workspace, preserve the former server branch before switching to the
+official default branch. Remove any obsolete fork remote from aMule.
 
 ## Suite Installer Examples
 
@@ -391,7 +395,7 @@ Headless Rust client build example:
 
 Rust eD2K index-server build example:
 
-- `python -m emule_workspace build ed2k-server --config Release --platform x64` builds the Linux-only `repos\ed2k-server` fork through WSL on Windows (or native Cargo on Linux) and stages `ed2k-server` under `EMULEBB_WORKSPACE_OUTPUT_ROOT\tools\ed2k-server\bin`. It does not launch the server or select it for test campaigns.
+- `python -m emule_workspace build ed2k-server --config Release --platform x64` builds the Linux-only `repos\ed2k-server` reference through WSL on Windows (or native Cargo on Linux) and stages `ed2k-server` under `EMULEBB_WORKSPACE_OUTPUT_ROOT\tools\ed2k-server\bin`. It does not launch the server or select it for test campaigns.
 
 Windows local validation owns one bounded WSL session when the push plan
 requires Linux or Android checks. It keeps that session through the source-cache

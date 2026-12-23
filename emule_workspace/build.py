@@ -28,7 +28,7 @@ from .layout import WorkspaceLayout, file_token
 from .msbuild import env_override, invoke_msbuild_project
 from .process import find_tool
 from .toolchain import get_cmake_path, get_dumpbin_path, get_perl_path
-from .topology import AMULE_UPSTREAM_URL, ED2K_SERVER_FORK_URL, ED2K_SERVER_UPSTREAM_URL, load_json, write_json
+from .topology import AMULE_UPSTREAM_URL, ED2K_SERVER_UPSTREAM_URL, load_json, write_json
 
 APP_EXE_NAME = "emulebb.exe"
 DIAGNOSTICS_APP_EXE_NAME = "emulebb-diagnostics.exe"
@@ -265,7 +265,7 @@ def build_clients(layout: WorkspaceLayout, options: WorkspaceOptions, build_opti
 def build_ed2k_server(
     layout: WorkspaceLayout, options: WorkspaceOptions, *, clean: bool, upstream_revision: str | None = None,
 ) -> None:
-    """Build the published fork containing the current upstream server."""
+    """Build the current official server or replay a specific upstream commit."""
 
     if options.configuration != "Release":
         raise RuntimeError("build ed2k-server supports only --config Release.")
@@ -284,61 +284,17 @@ def build_ed2k_server(
 ED2K_SERVER_LINUX_TARGET = "x86_64-unknown-linux-gnu"
 ED2K_SERVER_MANAGED_BUILD = "emulebb.ed2k-server-managed-build/1"
 ED2K_SERVER_BINARY = "bin/ed2k-server"
-_ED2K_SERVER_FORK_ADDITIONS = frozenset({
-    ".editorconfig",
-    ".gitattributes",
-    ".github/dependabot.yml",
-    ".github/workflows/ci.yml",
-    ".github/workflows/dependency-review.yml",
-    ".gitignore",
-    "AGENTS.md",
-    "tools/package_ci_artifact.py",
-})
 
 
-def _remote_head(repo: Path, remote: str, expected_url: str) -> str:
-    if git_output(repo, "remote", "get-url", remote).strip() != expected_url:
-        raise RuntimeError(f"ed2k-server {remote} must point to {expected_url}.")
-    revision, separator, ref = git_output(repo, "ls-remote", "--exit-code", remote, "HEAD").strip().partition("\t")
-    if not separator or ref != "HEAD" or not re.fullmatch(r"[0-9a-f]{40}", revision):
-        raise RuntimeError(f"Could not resolve ed2k-server {remote} HEAD.")
-    # WHY: qualify the advertised commits even if a remote moves after discovery.
-    # Leave the canonical checkout, its tracking refs and FETCH_HEAD independent.
-    git_output(repo, "fetch", "--no-tags", "--no-write-fetch-head", "--refmap=", remote, revision)
-    return revision
-
-
-def verify_ed2k_server_upstream_tree(repo: Path, *, fork_revision: str, upstream_tip: str) -> None:
-    """Admit only fork-owned CI and metadata additions to the upstream source tree."""
-    fields = git_output(repo, "diff", "--name-status", "--no-renames", "-z", upstream_tip, fork_revision, "--")
-    changes = fields.removesuffix("\0").split("\0") if fields else []
-    for status, path in zip(changes[::2], changes[1::2], strict=True):
-        if status != "A" or path not in _ED2K_SERVER_FORK_ADDITIONS:
-            raise RuntimeError(f"The ed2k-server fork diverges from official upstream at {path!r} ({status}).")
-        if path == ".gitattributes":
-            # WHY: archive attributes can otherwise change the source staged for Cargo.
-            if git_output(repo, "show", f"{fork_revision}:.gitattributes") != "* text=auto eol=lf\n":
-                raise RuntimeError("The ed2k-server fork adds unsupported archive attributes.")
-
-
-def resolve_current_ed2k_server(layout: WorkspaceLayout) -> tuple[str, str]:
-    """Resolve both published heads and verify that the fork preserves upstream source."""
-    repo = layout.ed2k_server_repo_root
-    upstream_tip = _remote_head(repo, "upstream", ED2K_SERVER_UPSTREAM_URL)
-    fork_revision = _remote_head(repo, "origin", ED2K_SERVER_FORK_URL)
-    if git_output(repo, "merge-base", fork_revision, upstream_tip).strip() != upstream_tip:
-        raise RuntimeError(
-            f"The published ed2k-server fork at {fork_revision} does not contain official upstream "
-            f"{upstream_tip}. Integrate the upstream update before current-source qualification."
-        )
-    verify_ed2k_server_upstream_tree(repo, fork_revision=fork_revision, upstream_tip=upstream_tip)
-    return fork_revision, upstream_tip
+def resolve_current_ed2k_server(layout: WorkspaceLayout) -> str:
+    """Fetch the exact published default head, independent of local checkout contents."""
+    return _fetch_reference_revision(layout.ed2k_server_repo_root, ED2K_SERVER_UPSTREAM_URL)
 
 
 def verify_managed_ed2k_server(
-    server: Path, *, fork_revision: str, upstream_tip: str,
+    server: Path, *, upstream_tip: str,
 ) -> dict[str, object]:
-    """Verify the staged bytes against the selected fork and upstream revisions."""
+    """Verify the staged bytes against the selected official revision."""
     receipt_path = server.parent.parent / "build-receipt.json"
     if server.name != "ed2k-server" or server.parent.name != "bin" or not server.is_file():
         raise RuntimeError(f"Invalid managed ed2k-server executable path: {server}")
@@ -350,8 +306,8 @@ def verify_managed_ed2k_server(
         raise RuntimeError(f"Invalid managed ed2k-server build receipt: {receipt_path}") from error
     if (
         receipt.get("schema") != ED2K_SERVER_MANAGED_BUILD
-        or receipt.get("sourceUrl") != ED2K_SERVER_FORK_URL
-        or receipt.get("sourceRevision") != fork_revision
+        or receipt.get("sourceUrl") != ED2K_SERVER_UPSTREAM_URL
+        or receipt.get("sourceRevision") != upstream_tip
         or receipt.get("upstreamUrl") != ED2K_SERVER_UPSTREAM_URL
         or receipt.get("upstreamTip") != upstream_tip
         or receipt.get("target") != ED2K_SERVER_LINUX_TARGET
@@ -359,24 +315,24 @@ def verify_managed_ed2k_server(
         or not re.fullmatch(r"[0-9a-f]{40}", str(receipt.get("builderRevision", "")))
     ):
         raise RuntimeError(f"Managed ed2k-server receipt does not match current sources: {receipt_path}")
-    if receipt.get("sha256") != _server_digest(server):
+    if receipt.get("sha256") != _executable_digest(server):
         raise RuntimeError(f"Managed ed2k-server binary digest differs from its receipt: {server}")
     return receipt
 
 
-def _server_digest(binary: Path) -> str:
+def _executable_digest(binary: Path) -> str:
     with binary.open("rb") as file:
         return hashlib.file_digest(file, "sha256").hexdigest()
 
 
-def build_managed_ed2k_server(session: BuildSession, *, clean: bool) -> None:
-    """Stage a receipt-backed binary built from the exact qualifying fork tree."""
-    fork_revision, upstream_tip = resolve_current_ed2k_server(session.layout)
+def build_managed_ed2k_server(session: BuildSession, *, clean: bool, upstream_tip: str | None = None) -> None:
+    """Stage a receipt-backed binary built from the official upstream archive."""
+    upstream_tip = upstream_tip or resolve_current_ed2k_server(session.layout)
     stage = staged_ed2k_server_root(session.layout)
     if not clean:
         try:
             verify_managed_ed2k_server(
-                stage / ED2K_SERVER_BINARY, fork_revision=fork_revision, upstream_tip=upstream_tip,
+                stage / ED2K_SERVER_BINARY, upstream_tip=upstream_tip,
             )
         except RuntimeError:
             pass
@@ -389,7 +345,7 @@ def build_managed_ed2k_server(session: BuildSession, *, clean: bool) -> None:
     if git_output(builder, "status", "--porcelain").strip():
         raise RuntimeError("Build the managed server from a clean Builder checkout.")
     run_stage = session.log_directory / "ed2k-server"
-    _build_archived_ed2k_server(session, fork_revision, run_stage)
+    _build_archived_ed2k_server(session, upstream_tip, run_stage)
     if (git_output(builder, "rev-parse", "HEAD").strip() != builder_revision
             or git_output(builder, "status", "--porcelain").strip()):
         raise RuntimeError("Builder checkout changed during the managed server build.")
@@ -398,14 +354,14 @@ def build_managed_ed2k_server(session: BuildSession, *, clean: bool) -> None:
     receipt = run_stage / "build-receipt.json"
     write_json(receipt, {
         "schema": ED2K_SERVER_MANAGED_BUILD,
-        "sourceUrl": ED2K_SERVER_FORK_URL,
-        "sourceRevision": fork_revision,
+        "sourceUrl": ED2K_SERVER_UPSTREAM_URL,
+        "sourceRevision": upstream_tip,
         "upstreamUrl": ED2K_SERVER_UPSTREAM_URL,
         "upstreamTip": upstream_tip,
         "builderRevision": builder_revision,
         "target": ED2K_SERVER_LINUX_TARGET,
         "binary": ED2K_SERVER_BINARY,
-        "sha256": _server_digest(binary),
+        "sha256": _executable_digest(binary),
     })
     staged_binary = stage / ED2K_SERVER_BINARY
     staged_binary.parent.mkdir(parents=True, exist_ok=True)
@@ -439,10 +395,9 @@ def build_upstream_ed2k_server(session: BuildSession, revision: str) -> None:
     if not re.fullmatch(r"[0-9a-f]{40}", revision):
         raise RuntimeError("ed2k-server upstream revision must be a full lowercase commit SHA.")
     managed_repo = session.layout.ed2k_server_repo_root
-    upstream_tip = git_output(managed_repo, "rev-parse", "--verify", "refs/remotes/upstream/master^{commit}").strip()
+    upstream_tip = resolve_current_ed2k_server(session.layout)
     if git_output(managed_repo, "merge-base", revision, upstream_tip).strip() != revision:
-        raise RuntimeError("Selected ed2k-server revision is outside fetched upstream/master.")
-    upstream_url = git_output(managed_repo, "remote", "get-url", "upstream").strip()
+        raise RuntimeError("Selected ed2k-server revision is outside official default branch history.")
     builder = Path(__file__).resolve().parent.parent
     builder_revision = git_output(builder, "rev-parse", "HEAD").strip()
     if git_output(builder, "status", "--porcelain").strip():
@@ -458,13 +413,13 @@ def build_upstream_ed2k_server(session: BuildSession, revision: str) -> None:
     write_json(receipt, {
         "schema": "emulebb.ed2k-server-upstream-build/1",
         "sourceRevision": revision,
-        "upstreamRef": "refs/remotes/upstream/master",
+        "upstreamRef": "refs/remotes/origin/HEAD",
         "upstreamTip": upstream_tip,
-        "upstreamUrl": upstream_url,
+        "upstreamUrl": ED2K_SERVER_UPSTREAM_URL,
         "builderRevision": builder_revision,
         "target": ED2K_SERVER_LINUX_TARGET,
         "binary": ED2K_SERVER_BINARY,
-        "sha256": _server_digest(binary),
+        "sha256": _executable_digest(binary),
     })
     print(f"Upstream ed2k-server receipt: {receipt}")
 
@@ -1152,31 +1107,56 @@ AMULE_EXPERIMENTAL_CMAKE_FLAGS = (
 def fetch_current_amule_revision(repo: Path) -> str:
     """Fetches the official default branch and returns its exact revision."""
 
-    if git_output(repo, "remote", "get-url", "origin").strip() != AMULE_UPSTREAM_URL:
-        raise RuntimeError("aMule origin must point to the official amule-org/amule repository.")
+    return _fetch_reference_revision(repo, AMULE_UPSTREAM_URL)
+
+
+def _fetch_reference_revision(repo: Path, official_url: str) -> str:
+    """Resolve and fetch an upstream default branch without building the working tree."""
+    if git_output(repo, "remote", "get-url", "origin").strip() != official_url:
+        raise RuntimeError(f"Reference origin must point to {official_url}.")
     advertised = git_output(repo, "ls-remote", "--symref", "origin", "HEAD")
     match = re.search(r"^ref: refs/heads/(.+)\tHEAD$", advertised, re.MULTILINE)
     head = re.search(r"^([0-9a-f]{40})\tHEAD$", advertised, re.MULTILINE)
     if match is None or head is None:
-        raise RuntimeError("Official aMule upstream did not advertise a default branch and commit.")
+        raise RuntimeError("Official upstream did not advertise a default branch and commit.")
     revision = head.group(1)
     tracking_ref = f"refs/remotes/origin/{match.group(1)}"
     # WHY: the branch may advance between discovery and fetch. Qualify the exact advertised commit.
     git_output(repo, "fetch", "--no-tags", "origin", f"+{revision}:{tracking_ref}")
     if git_output(repo, "rev-parse", "--verify", f"{tracking_ref}^{{commit}}").strip() != revision:
-        raise RuntimeError("The fetched aMule commit differs from the advertised upstream commit.")
+        raise RuntimeError("The fetched reference commit differs from the advertised upstream commit.")
     git_output(repo, "symbolic-ref", "refs/remotes/origin/HEAD", tracking_ref)
     return revision
 
 
-def build_amule_client(session: BuildSession, *, clean: bool) -> None:
+def amule_stage_matches(layout: WorkspaceLayout, revision: str) -> bool:
+    """Require a current official receipt and matching executables before reuse."""
+    root = staged_amule_root(layout) / "bin"
+    try:
+        receipt = load_json(root / "amule-build.json")
+        binaries = receipt.get("binaries")
+        if (receipt.get("schema") != "emulebb.amule-build/1"
+                or receipt.get("source_url") != AMULE_UPSTREAM_URL
+                or receipt.get("revision") != revision
+                or receipt.get("target") != AMULE_BUILD_TARGET
+                or not isinstance(binaries, dict)):
+            return False
+        names = ["amuled.exe", "amulecmd.exe"]
+        if "amule.exe" in binaries or (root / "amule.exe").exists():
+            names.append("amule.exe")
+        return all(binaries.get(name) == _executable_digest(root / name) for name in names)
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def build_amule_client(session: BuildSession, *, clean: bool, revision: str | None = None) -> None:
     """Builds the aMule Windows portable client and stages daemon tools under the output root."""
 
     if session.options.platform != "x64":
         raise RuntimeError("build clients --client amule currently supports only --platform x64 via MSYS2 CLANG64.")
     msys2_root = resolve_msys2_root()
     bash = msys2_root / "usr" / "bin" / "bash.exe"
-    revision = fetch_current_amule_revision(session.layout.amule_repo_root)
+    revision = revision or fetch_current_amule_revision(session.layout.amule_repo_root)
     source_root = amule_build_source_root(session.layout)
     remove_amule_build_worktree(session.layout)
     if clean:
@@ -1430,8 +1410,7 @@ def stage_amule_runtime(layout: WorkspaceLayout, *, source_root: Path, revision:
         executable = bin_root / name
         if name == "amule.exe" and not executable.is_file():
             continue
-        with executable.open("rb") as stream:
-            binaries[name] = hashlib.file_digest(stream, "sha256").hexdigest()
+        binaries[name] = _executable_digest(executable)
     receipt = {
         "schema": "emulebb.amule-build/1",
         "source_url": AMULE_UPSTREAM_URL,

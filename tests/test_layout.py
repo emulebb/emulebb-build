@@ -180,16 +180,14 @@ def test_canonical_topology_excludes_retired_repository_names_and_paths() -> Non
     assert build_workspace_manifest(topology, "workspace")["workspace"]["optional_repos"] == {}
 
 
-def test_canonical_topology_materializes_ed2k_server_fork_under_repos() -> None:
+def test_canonical_topology_materializes_official_ed2k_server_under_repos() -> None:
     repos = {repo.name: repo for repo in canonical_topology().repos}
 
     ed2k_server = repos["ed2k-server"]
-    assert ed2k_server.url == "https://github.com/emulebb/ed2k-server.git"
+    assert ed2k_server.url == "https://github.com/andrey23127/ed2k-server.git"
     assert ed2k_server.relative_path == "repos\\ed2k-server"
     assert ed2k_server.branch == "master"
-    assert tuple((remote.name, remote.url) for remote in ed2k_server.additional_remotes) == (
-        ("upstream", "https://github.com/andrey23127/ed2k-server.git"),
-    )
+    assert not ed2k_server.additional_remotes
 
 
 def test_canonical_topology_rejects_unknown_profiles() -> None:
@@ -230,9 +228,7 @@ def test_canonical_topology_uses_official_amule_and_stock_references() -> None:
     assert amule.branch == "master"
     assert amule.checkout_mode == "branch"
     assert amule.expected_revision is None
-    assert tuple((remote.name, remote.url) for remote in amule.additional_remotes) == (
-        ("emulebb", "https://github.com/emulebb/amule.git"),
-    )
+    assert not amule.additional_remotes
     stock = repos["emule-stock"]
     assert stock.url == "https://github.com/irwir/eMule.git"
     assert stock.relative_path == "repos\\emule-stock"

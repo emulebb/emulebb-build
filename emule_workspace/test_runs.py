@@ -29,14 +29,18 @@ from .config import (
 from .build import (
     APP_EXE_NAME,
     ED2K_SERVER_BINARY,
+    amule_stage_matches,
     app_build_binary_path,
+    build_amule_client,
     build_apps,
+    build_managed_ed2k_server,
     fetch_current_amule_revision,
     remove_rust_target_runtime_artifacts,
     resolve_current_ed2k_server,
     staged_ed2k_server_root,
     verify_managed_ed2k_server,
 )
+from .build_state import BuildSession
 from .cleanup import run_pre_test_cleanup
 from .hide_me_split_tunnel import ensure_split_tunnel_apps, restart_hide_me_after_upnp_failure_if_requested
 from .layout import WorkspaceLayout, get_test_build_tag
@@ -380,13 +384,35 @@ def invoke_community_core_coverage(
     )
 
 
-def current_multi_client_inputs(layout: WorkspaceLayout, server: Path | None = None) -> tuple[Path, str]:
-    """Select the run's managed server and current aMule source revision."""
-
-    server = server or staged_ed2k_server_root(layout) / ED2K_SERVER_BINARY
-    fork_revision, upstream_tip = resolve_current_ed2k_server(layout)
-    verify_managed_ed2k_server(server, fork_revision=fork_revision, upstream_tip=upstream_tip)
-    return server, fetch_current_amule_revision(layout.amule_repo_root)
+def current_multi_client_inputs(
+    layout: WorkspaceLayout, options: WorkspaceOptions, server: Path | None = None,
+) -> tuple[Path, str]:
+    """Pin both official heads and refresh only workspace-owned stages under the caller's lock."""
+    default = staged_ed2k_server_root(layout) / ED2K_SERVER_BINARY
+    server = server or default
+    upstream_tip = resolve_current_ed2k_server(layout)
+    revision = fetch_current_amule_revision(layout.amule_repo_root)
+    try:
+        verify_managed_ed2k_server(server, upstream_tip=upstream_tip)
+    except RuntimeError:
+        # WHY: an explicit external stage belongs to the caller and must never be replaced.
+        if server != default or options.configuration != "Release" or options.platform != "x64":
+            raise
+        session = BuildSession(layout, options, "build ed2k-server")
+        try:
+            build_managed_ed2k_server(session, clean=False, upstream_tip=upstream_tip)
+        finally:
+            session.write_recap()
+        verify_managed_ed2k_server(server, upstream_tip=upstream_tip)
+    if not amule_stage_matches(layout, revision):
+        session = BuildSession(layout, options, "build clients")
+        try:
+            build_amule_client(session, clean=False, revision=revision)
+        finally:
+            session.write_recap()
+        if not amule_stage_matches(layout, revision):
+            raise RuntimeError("The staged aMule binaries do not match the selected upstream revision.")
+    return server, revision
 
 
 def _verify_live_rust_stage(layout: WorkspaceLayout) -> None:
@@ -431,7 +457,7 @@ def invoke_live_e2e_suite(layout: WorkspaceLayout, options: WorkspaceOptions, li
         if runs_multi_client_matrix or native_suite:
             _verify_live_rust_stage(layout)
         if runs_multi_client_matrix:
-            ed2k_server, amule_revision = current_multi_client_inputs(layout, ed2k_server)
+            ed2k_server, amule_revision = current_multi_client_inputs(layout, options, ed2k_server)
 
     if live_options.pre_run_cleanup:
         run_pre_test_cleanup(layout)
@@ -1092,7 +1118,7 @@ def invoke_rust_native_peer_browse(
     if harness_entry is None or Path(harness_entry["path"]) != harness:
         raise RuntimeError("The Harness must share the selected registered Rust workstream.")
     verify_stage(layout, diagnostics=True)
-    server, amule_revision = current_multi_client_inputs(layout, server)
+    server, amule_revision = current_multi_client_inputs(layout, options, server)
 
     arguments = [
         "-B", script, "--configuration", options.configuration,

@@ -534,7 +534,7 @@ def _dispatch_supported_command(
         expanded_tokens = _expand_release_command_tokens(tokens, env)
         server_override = _option_value(expanded_tokens, "--ed2k-server-exe")
         server_path = (layout.tests_repo_root / server_override).resolve() if server_override else None
-        server, amule_revision = current_multi_client_inputs(layout, server_path)
+        server, amule_revision = current_multi_client_inputs(layout, workspace_options, server_path)
         if server_override is None:
             expanded_tokens.extend(["--ed2k-server-exe", str(server)])
         expanded_tokens.extend(["--amule-revision", amule_revision])

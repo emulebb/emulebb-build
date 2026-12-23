@@ -133,6 +133,8 @@ def test_stage_amule_runtime_receipt_matches_built_executables(tmp_path: Path, m
     build.stage_amule_runtime(layout, source_root=source_root, revision=revision)
 
     stage = layout.output_tools_root / "amule" / "bin"
+    assert build.amule_stage_matches(layout, revision)
+    assert not build.amule_stage_matches(layout, "b" * 40)
     assert json.loads((stage / "amule-build.json").read_text(encoding="utf-8")) == {
         "schema": "emulebb.amule-build/1",
         "source_url": "https://github.com/amule-org/amule.git",
@@ -143,6 +145,8 @@ def test_stage_amule_runtime_receipt_matches_built_executables(tmp_path: Path, m
             for executable in (daemon, control, gui)
         },
     }
+    (stage / "amulecmd.exe").write_bytes(b"changed")
+    assert not build.amule_stage_matches(layout, revision)
 
 
 def test_amule_build_source_root_is_output_owned(tmp_path: Path) -> None:
@@ -697,8 +701,7 @@ def test_upstream_ed2k_build_exports_only_the_selected_revision(
     git_output(managed, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
                "-c", "commit.gpgsign=false", "commit", "-m", "Upstream fixture")
     upstream = git_output(managed, "rev-parse", "HEAD").strip()
-    git_output(managed, "update-ref", "refs/remotes/upstream/master", upstream)
-    git_output(managed, "remote", "add", "upstream", "https://example.invalid/ed2k-server")
+    monkeypatch.setattr(build, "resolve_current_ed2k_server", lambda _layout: upstream)
     cargo.write_text("managed overlay", encoding="utf-8")
 
     def read_git(repo, *args):

@@ -421,3 +421,13 @@ def test_seed_overlay_tracks_and_removes_stale_seed_files(tmp_path: Path, monkey
     assert not (destination / "bin" / "seed.dll").exists()
     assert (destination / "include" / "seed.h").read_text(encoding="utf-8") == "#pragma once\n"
     assert preserved_file.read_text(encoding="utf-8") == "keep\n"
+
+
+@pytest.mark.parametrize("name", ["amule", "ed2k-server"])
+def test_sync_refuses_old_reference_origin_before_fetch(tmp_path, monkeypatch, name):
+    repo = ManagedRepo(name=name, url="https://example.invalid/official.git", relative_path=name, branch="master")
+    (tmp_path / name).mkdir()
+    monkeypatch.setattr(materialize, "_capture_git", lambda *_args, **_kwargs: "https://example.invalid/fork.git")
+    monkeypatch.setattr(materialize, "_run_git", lambda *_args, **_kwargs: pytest.fail("unexpected fetch"))
+    with pytest.raises(RuntimeError, match="before synchronization"):
+        materialize.ensure_repo_clone(tmp_path, repo)

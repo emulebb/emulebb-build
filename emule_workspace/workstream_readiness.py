@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 from pathlib import Path
 import re
@@ -153,21 +152,20 @@ def _queue(tasks: list[tuple[str, int]], workstream: str, options, minutes: int,
 
 
 def _amule_stage_problem(layout) -> str | None:
-    from .build import staged_amule_root
+    from .build import AMULE_UPSTREAM_URL, amule_stage_matches
 
-    receipt = staged_amule_root(layout) / "bin/amule-build.json"
     try:
-        staged = json.loads(receipt.read_text(encoding="utf-8"))
         upstream = git(layout.amule_repo_root, "rev-parse", "--verify", "refs/remotes/origin/HEAD^{commit}")
-        if staged["revision"] == upstream:
+        if (git(layout.amule_repo_root, "remote", "get-url", "origin") == AMULE_UPSTREAM_URL
+                and amule_stage_matches(layout, upstream)):
             return None
-    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+    except (OSError, RuntimeError, subprocess.SubprocessError):
         pass
     return "Stage aMule for the locally recorded official upstream revision."
 
 
 def _server_problem(layout, server: Path) -> str | None:
-    from .build import verify_managed_ed2k_server
+    from .build import ED2K_SERVER_UPSTREAM_URL, verify_managed_ed2k_server
 
     output = layout.output_root.resolve()
     receipt = (server.parent.parent / "build-receipt.json").resolve()
@@ -175,13 +173,13 @@ def _server_problem(layout, server: Path) -> str | None:
         return "Select a staged managed ed2k-server under OUTPUT with a build receipt."
     repo = layout.ed2k_server_repo_root
     try:
-        fork_revision = git(repo, "rev-parse", "--verify", "refs/remotes/origin/HEAD^{commit}")
-        upstream_tip = git(repo, "rev-parse", "--verify", "refs/remotes/upstream/HEAD^{commit}")
-        git(repo, "merge-base", "--is-ancestor", upstream_tip, fork_revision)
+        if git(repo, "remote", "get-url", "origin") != ED2K_SERVER_UPSTREAM_URL:
+            return "Select the official ed2k-server origin."
+        upstream_tip = git(repo, "rev-parse", "--verify", "refs/remotes/origin/HEAD^{commit}")
     except (OSError, RuntimeError, subprocess.SubprocessError):
-        return "The locally recorded eD2K fork and upstream revisions could not be verified."
+        return "The locally recorded eD2K upstream revision could not be verified."
     try:
-        verify_managed_ed2k_server(server, fork_revision=fork_revision, upstream_tip=upstream_tip)
+        verify_managed_ed2k_server(server, upstream_tip=upstream_tip)
     except (OSError, RuntimeError, ValueError) as error:
         return str(error)
     return None
