@@ -464,9 +464,59 @@ def test_explicit_abandonment_removes_checkout_but_preserves_published_branch(la
     head = ws._git(path, "rev-parse", "HEAD")
     ws.remove_workstream(layout, "alpha", "parent", abandoned=True)
     assert not path.exists()
+    assert not path.parent.exists()
+    assert path.parent.parent.is_dir()
     assert ws._git(layout.emulebb_rust_repo_root, "rev-parse", "chore/alpha") == head
     assert ws._git(layout.emulebb_rust_repo_root, "rev-parse",
                    "refs/recovery/abandoned/alpha/emulebb-rust") == head
+    assert not ws.workstream_status(layout)
+
+
+@pytest.mark.parametrize("retained", ["none", "file", "directory", "current"])
+def test_retirement_only_removes_an_empty_workstream_directory(layout, monkeypatch, retained):
+    registration = create(layout, repositories=("emulebb-rust", "emulebb-tooling"))
+    paths = [Path(entry["path"]) for entry in registration["repositories"].values()]
+    directory = paths[0].parent
+    adjacent = directory.parent / "unrelated"
+    adjacent.mkdir()
+    if retained == "file":
+        (directory / "operator.txt").write_text("keep", encoding="utf-8")
+    if retained == "directory":
+        (directory / "fixtures").mkdir()
+    if retained == "current":
+        monkeypatch.chdir(directory)
+    ws.remove_workstream(layout, "alpha", "parent")
+    assert all(not path.exists() for path in paths)
+    assert not ws.workstream_status(layout)
+    assert adjacent.is_dir()
+    assert directory.exists() == (retained != "none")
+    if retained == "file":
+        assert (directory / "operator.txt").read_text(encoding="utf-8") == "keep"
+    if retained == "directory":
+        assert (directory / "fixtures").is_dir()
+
+
+def test_retirement_keeps_a_redirect_created_after_checkout_removal(layout, monkeypatch, capsys):
+    registration = create(layout)
+    directory = Path(registration["repositories"]["emulebb-rust"]["path"]).parent
+    other = directory.parent / "untouched"
+    other.mkdir()
+    original = ws._git
+
+    def redirect_after_removal(repo, *args, **kwargs):
+        result = original(repo, *args, **kwargs)
+        if args[:2] == ("worktree", "remove"):
+            directory.rmdir()
+            try:
+                directory.symlink_to(other, target_is_directory=True)
+            except OSError:
+                pytest.skip("Directory symlink creation unavailable")
+        return result
+
+    monkeypatch.setattr(ws, "_git", redirect_after_removal)
+    ws.remove_workstream(layout, "alpha", "parent")
+    assert directory.is_symlink() and other.is_dir()
+    assert "kept its directory" in capsys.readouterr().err
     assert not ws.workstream_status(layout)
 
 

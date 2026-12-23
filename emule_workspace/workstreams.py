@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 from dataclasses import replace
 from contextlib import ExitStack, contextmanager
 from functools import wraps
@@ -708,3 +710,13 @@ def _remove_workstream(layout, workstream_id: str, owner: str, *, abandoned: boo
     # WHY: GitHub rebase merges and explicit abandonment can leave valuable local
     # history unmerged by identity. Keep branches; this command never force-deletes.
     (_registry(layout.emule_workspace_root, layout.output_root) / f"{_id(workstream_id)}.json").unlink()
+    # WHY: Git removes each checkout but keeps its parent. A nonrecursive rmdir
+    # preserves any operator files or sibling directories left in that parent.
+    root = layout.emule_workspace_root.resolve()
+    directory = root / "workspaces" / "agents" / _id(workstream_id)
+    try:
+        if not Path.cwd().resolve().is_relative_to(directory):
+            _safe_path(root, directory).rmdir()
+    except (OSError, RuntimeError) as error:
+        if getattr(error, "errno", None) not in {errno.ENOENT, errno.ENOTEMPTY, errno.EEXIST}:
+            print(f"Retired {workstream_id} but kept its directory ({error})", file=sys.stderr)
