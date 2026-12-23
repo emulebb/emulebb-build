@@ -1422,11 +1422,13 @@ def verify_amule_experimental_build(source_root: Path) -> dict[str, str]:
             raise RuntimeError(f"aMule did not enable the requested CMake option {flag}.")
         verified[flag] = enabled.group(1)
     source_options = (source_root / "cmake/options.cmake").read_text(encoding="utf-8")
-    declared = re.search(r"(?m)^set\s*\(\s*AMULE_EXPERIMENTAL_OPTIONS\s+([^)]*)\)", source_options)
-    if not declared or not (experiments := declared.group(1).split()):
+    # WHY: upstream explicitly declares an empty list after graduating its last
+    # experiment. A missing or ambiguous declaration must still fail validation.
+    declared = re.findall(r"(?m)^set\s*\(\s*AMULE_EXPERIMENTAL_OPTIONS\b([^)]*)\)", source_options)
+    if len(declared) != 1:
         raise RuntimeError("Cannot identify the aMule upstream experimental option list.")
     commands = (build_root / "compile_commands.json").read_text(encoding="utf-8")
-    for flag in experiments:
+    for flag in declared[0].split():
         if re.fullmatch(r"[A-Z0-9_]+", flag) is None or re.search(rf"-D{flag}(?=[\s=])", commands) is None:
             raise RuntimeError(f"aMule experimental definition {flag} is missing from the compiled targets.")
         verified[flag] = "ON"

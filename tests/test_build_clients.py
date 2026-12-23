@@ -119,6 +119,17 @@ def test_verify_amule_experimental_build_requires_effective_compile_definitions(
     commands.write_text('[{"command":"clang++ -DENABLE_KAD_NODE_PROTECTION -c test.cpp"}]\n', encoding="utf-8")
     assert build.verify_amule_experimental_build(tmp_path)["ENABLE_KAD_NODE_PROTECTION"] == "ON"
 
+    options = tmp_path / "cmake/options.cmake"
+    empty = "set (AMULE_EXPERIMENTAL_OPTIONS)\n"
+    options.write_text(empty, encoding="utf-8")
+    verified = build.verify_amule_experimental_build(tmp_path)
+    assert verified["ENABLE_ALL_EXPERIMENTAL"] == "ON"
+    assert "ENABLE_KAD_NODE_PROTECTION" not in verified
+    for invalid in ("", empty * 2, "set (AMULE_EXPERIMENTAL_OPTIONS_OTHER)"):
+        options.write_text(invalid, encoding="utf-8")
+        with pytest.raises(RuntimeError, match="Cannot identify"):
+            build.verify_amule_experimental_build(tmp_path)
+
 
 @pytest.mark.parametrize("matches", [True, False])
 def test_fetch_current_amule_revision_tracks_the_advertised_default_branch(
