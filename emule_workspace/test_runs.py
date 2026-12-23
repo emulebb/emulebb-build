@@ -1281,7 +1281,7 @@ def invoke_rust_shared_library_io(layout: WorkspaceLayout, *, action: str,
     from .local_checks import _source_snapshot
     from .workstreams import _safe_path, resolve_workstream
 
-    if action not in {"describe", "prepare", "run", "mixed-transfer"}:
+    if action not in {"describe", "prepare", "run", "mixed-transfer", "offerfiles-scale"}:
         raise ValueError("Invalid shared-library campaign action")
     if timeout_seconds <= 0 or poll_seconds <= 0:
         raise ValueError("Shared-library timeouts must be positive")
@@ -1307,7 +1307,14 @@ def invoke_rust_shared_library_io(layout: WorkspaceLayout, *, action: str,
     arguments.append(action)
     if allow_non_ssd:
         arguments.append("--allow-non-ssd")
-    if action == "run":
+    environment = _workspace_env(layout)
+    if action == "offerfiles-scale":
+        address = str(environment.get(X_LOCAL_IP_ENV) or os.environ.get(X_LOCAL_IP_ENV, "")).strip()
+        if not address:
+            raise RuntimeError(f"OFFERFILES scale requires inherited {X_LOCAL_IP_ENV}.")
+        validate_lan_ip(address)
+        arguments.extend(["--lan-bind-addr", address])
+    if action in {"run", "offerfiles-scale"}:
         arguments.extend(["--timeout-seconds", str(timeout_seconds), "--poll-seconds", str(poll_seconds)])
         if watcher_replay_from is not None:
             arguments.extend(["--watcher-replay-from", watcher_replay_from])
@@ -1315,7 +1322,7 @@ def invoke_rust_shared_library_io(layout: WorkspaceLayout, *, action: str,
                "sources": before, "status": "failed"}
     try:
         run_native(get_python_invocation().command(arguments), label="Rust shared-library I/O",
-                   cwd=harness, env=_workspace_env(layout))
+                   cwd=harness, env=environment)
         if _source_snapshot(sources, clean=True) != before:
             raise RuntimeError("Selected shared-library sources changed during campaign")
         receipt["status"] = "passed"
@@ -1467,16 +1474,19 @@ def validate_rust_test_target(
     test_target: str | None, packages: tuple[str, ...], *, library_only: bool, affected_since: str | None,
     ignored_only: bool = False, test_filter: str | None = None,
 ) -> None:
-    """Require an exact integration target and a single explicit Cargo package."""
-    if ignored_only and (test_target is None or not test_filter or not test_filter.strip()):
-        raise ValueError("--ignored requires --test-target and a non-empty exact --filter.")
-    if test_target is None:
+    """Scope opt-in tests to one named binary and one exact filter."""
+    if ignored_only and ((test_target is None and not library_only) or not (test_filter or "").strip()):
+        raise ValueError("--ignored requires --lib or --test-target and a non-empty exact --filter.")
+    if test_target is None and not ignored_only:
         return
-    if library_only or affected_since is not None:
+    if test_target is not None and (library_only or affected_since is not None):
         raise ValueError("--test-target cannot be combined with --lib or --affected-since.")
+    if ignored_only and affected_since is not None:
+        raise ValueError("--ignored cannot be combined with --affected-since.")
     if len(packages) != 1 or not packages[0] or any(char in packages[0] for char in "*?[]"):
-        raise ValueError("--test-target requires exactly one explicit --package.")
-    if re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", test_target) is None:
+        option = "--ignored" if ignored_only else "--test-target"
+        raise ValueError(f"{option} requires exactly one explicit --package.")
+    if test_target is not None and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", test_target) is None:
         raise ValueError("--test-target requires an exact Cargo integration target name.")
 
 

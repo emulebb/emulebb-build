@@ -176,15 +176,22 @@ def test_rust_unit_ignored_requires_named_target_and_exact_filter_before_lock(tm
     base = ["test", "rust-unit", "--package", "emulebb-core", "--ignored"]
     target = ["--test-target", "kad_swarm"]
     filter_name = ["--filter", "diagnose_overlapping_kad_downloads_from_one_seeder"]
-    for options in ([], target, filter_name, [*target, "--filter", "  "]):
+    for options in ([], target, filter_name, [*target, "--filter", "  "], ["--lib"]):
         result = runner.invoke(cli.main, base + options)
         assert result.exit_code == 2
-        assert "requires --test-target and a non-empty exact --filter" in result.output
+        assert "requires --lib or --test-target and a non-empty exact --filter" in result.output
+    lib = ["test", "rust-unit", "--lib", "--ignored", *filter_name]
+    for options in ([], ["--package", "*"], ["--package", "a", "--package", "b"],
+                    ["--package", "a", "--affected-since", "HEAD"], ["--package", "a", *target]):
+        assert runner.invoke(cli.main, lib + options).exit_code == 2
     assert not locks and not calls
     result = runner.invoke(cli.main, base + target + filter_name)
     assert result.exit_code == 0, result.output
     assert locks == ["test rust-unit"]
     assert calls[0]["ignored_only"] is True and calls[0]["test_filter"] == filter_name[-1]
+    result = runner.invoke(cli.main, lib + ["--package", "emulebb-ed2k"])
+    assert result.exit_code == 0, result.output
+    assert calls[1]["library_only"] and calls[1]["ignored_only"] and calls[1]["test_target"] is None
 
 
 def test_local_check_stage_dispatch_keeps_fast_hooks_outside_heavy_lock(tmp_path, monkeypatch):
@@ -1446,7 +1453,9 @@ def test_rest_campaign_help_uses_the_fixed_persisted_runner():
     assert "--executable" not in result.output
 
 
-@pytest.mark.parametrize("action,replay", [("describe", None), ("prepare", None), ("run", None), ("run", "verified-run")])
+@pytest.mark.parametrize("action,replay", [
+    ("describe", None), ("prepare", None), ("run", None), ("run", "verified-run"), ("offerfiles-scale", None),
+])
 def test_shared_library_campaign_selects_workstream_under_existing_lock(tmp_path, monkeypatch, action, replay):
     from types import SimpleNamespace
     from emule_workspace import workstreams

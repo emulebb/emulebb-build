@@ -42,7 +42,8 @@ def test_rust_unit_passes_exact_target_to_existing_cargo_run(tmp_path, monkeypat
 
 
 @pytest.mark.parametrize(("passed", "ignored"), [(1, 0), (0, 1), (0, 0)])
-def test_ignored_rust_unit_selects_one_exact_test_and_requires_execution(tmp_path, monkeypatch, passed, ignored):
+@pytest.mark.parametrize("library", [False, True])
+def test_ignored_rust_unit_selects_one_exact_test_and_requires_execution(tmp_path, monkeypatch, passed, ignored, library):
     layout = _layout(tmp_path)
     commands = []
     monkeypatch.setattr(test_runs, "_workspace_env", lambda _: {})
@@ -55,7 +56,8 @@ def test_ignored_rust_unit_selects_one_exact_test_and_requires_execution(tmp_pat
     monkeypatch.setattr(test_runs, "run_native", run)
 
     def invoke():
-        test_runs.invoke_rust_unit_tests(layout, packages=("emulebb-core",), test_target="kad_swarm",
+        test_runs.invoke_rust_unit_tests(layout, packages=("emulebb-core",), library_only=library,
+                                        test_target=None if library else "kad_swarm",
                                         test_filter="overlap_fixture", ignored_only=True, nocapture=True)
 
     if passed:
@@ -63,7 +65,8 @@ def test_ignored_rust_unit_selects_one_exact_test_and_requires_execution(tmp_pat
     else:
         with pytest.raises(RuntimeError, match="did not execute an ignored test"):
             invoke()
-    assert commands == [["cargo", "test", "--locked", "-p", "emulebb-core", "--test", "kad_swarm",
+    selection = ["--lib", "-p", "emulebb-core"] if library else ["-p", "emulebb-core", "--test", "kad_swarm"]
+    assert commands == [["cargo", "test", "--locked", *selection,
                          "--", "--nocapture", "--ignored", "--exact", "--", "overlap_fixture"]]
 
 

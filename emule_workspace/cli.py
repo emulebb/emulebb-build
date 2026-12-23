@@ -2438,7 +2438,7 @@ def test_public_presence(*, repository: str, workspace_options: WorkspaceOptions
 
 
 @test.command("rust-shared-library-io")
-@click.argument("action", type=click.Choice(["describe", "prepare", "run", "mixed-transfer"]))
+@click.argument("action", type=click.Choice(["describe", "prepare", "run", "mixed-transfer", "offerfiles-scale"]))
 @click.option("--allow-non-ssd", is_flag=True, help="Explicitly admit a non-SSD synthetic fixture target.")
 @click.option("--timeout-seconds", type=click.FloatRange(min=0, min_open=True), default=7200.0)
 @click.option("--poll-seconds", type=click.FloatRange(min=0, min_open=True), default=2.0)
@@ -2446,7 +2446,7 @@ def test_public_presence(*, repository: str, workspace_options: WorkspaceOptions
 @_common_options
 def test_rust_shared_library_io(*, action, allow_non_ssd, timeout_seconds, poll_seconds, watcher_replay_from,
                                 workspace_options, layout) -> None:
-    """Qualify the owned synthetic library or run a focused mixed-transfer campaign."""
+    """Qualify the owned synthetic library, transfers or negotiated server publication."""
     _locked("test rust-shared-library-io", lambda **kwargs: invoke_rust_shared_library_io(
         kwargs["layout"], action=action, allow_non_ssd=allow_non_ssd,
         timeout_seconds=timeout_seconds, poll_seconds=poll_seconds,
@@ -2531,7 +2531,8 @@ def test_rust_release_package(*, release_dir, release_version, target_os, linux_
 @click.option("--features", multiple=True, help="Enable Cargo features in this test run. Repeat as needed.")
 @click.option("--filter", "test_filter", default=None,
               help="Substring filter for diagnostic runs. Fails if no test matches.")
-@click.option("--ignored", "ignored_only", is_flag=True, help="Run one ignored test by its exact --filter name and --test-target.")
+@click.option("--ignored", "ignored_only", is_flag=True,
+              help="Run one ignored test with --package, an exact --filter and either --lib or --test-target.")
 @click.option("--nocapture", is_flag=True, help="Show Rust test output during diagnostics.")
 @click.option("--refresh-workspace-lock", is_flag=True,
               help="Authoring only: resolve workspace lock changes, including new dependencies, before locked tests.")

@@ -116,7 +116,9 @@ def test_registered_network_adapters_use_selected_harness_and_private_vpn_inputs
     })]
 
 
-@pytest.mark.parametrize("action,replay", [("describe", None), ("prepare", None), ("run", None), ("run", "verified-run")])
+@pytest.mark.parametrize("action,replay", [
+    ("describe", None), ("prepare", None), ("run", None), ("run", "verified-run"), ("offerfiles-scale", None),
+])
 def test_shared_library_adapter_uses_selected_script_and_bounded_source_payload(tmp_path, monkeypatch, action, replay):
     from emule_workspace import local_checks
 
@@ -134,19 +136,22 @@ def test_shared_library_adapter_uses_selected_script_and_bounded_source_payload(
 
     monkeypatch.setattr(local_checks, "_source_snapshot", source_snapshot)
     monkeypatch.setattr(workstreams, "resolve_workstream", lambda *args, **kwargs: {"id": "sample"})
-    monkeypatch.setattr(test_runs, "_workspace_env", lambda *args: {"fixture-lock": "held"})
+    environment = {"fixture-lock": "held", "X_LOCAL_IP": "192.0.2.10"}
+    monkeypatch.setattr(test_runs, "_workspace_env", lambda *args: environment)
     monkeypatch.setattr(test_runs, "get_python_invocation", lambda: PythonInvocation(Path("selected-python")))
     calls = []
     monkeypatch.setattr(test_runs, "run_native", lambda command, **kwargs: calls.append((command, kwargs)))
     test_runs.invoke_rust_shared_library_io(layout, action=action, watcher_replay_from=replay)
     expected = ["selected-python", "-B", str(script), "--rust-repo", str(layout.emulebb_rust_repo_root),
                 "--registered-stage", action]
-    if action == "run":
+    if action == "offerfiles-scale":
+        expected += ["--lan-bind-addr", "192.0.2.10"]
+    if action in {"run", "offerfiles-scale"}:
         expected += ["--timeout-seconds", "7200.0", "--poll-seconds", "2.0"]
         if replay is not None:
             expected += ["--watcher-replay-from", replay]
     assert calls == [(expected, {"label": "Rust shared-library I/O", "cwd": layout.tests_repo_root,
-                                "env": {"fixture-lock": "held"}})]
+                                "env": environment})]
     assert len(sources) == 2
     assert all(source["emulebb-build"] == layout.build_repo_root for source in sources)
     reports = list(layout.output_root.rglob("sources.json"))
