@@ -1114,6 +1114,35 @@ def test_windows_x86_seal_revalidates_the_guest_after_bundle_staging(windows_x86
     assert not (core / f"{STEM}-windows-x86.zip").exists()
 
 
+@pytest.mark.parametrize("evidence", ["0.1.1"], indirect=True)
+def test_windows_x86_cli_verifies_stable_and_binds_the_original_producer(windows_x86_evidence, evidence, tmp_path):
+    from click.testing import CliRunner
+    from emule_workspace.cli import main
+
+    fixture = windows_x86_evidence
+    context = evidence["context"]
+    workflow = {**context.workflow, "repository": "emulebb/emulebb-rust"}
+    fixture["metadata"].update(origin="github-actions", workflow=workflow)
+    fixture["result"]["appChannel"] = "stable"
+    pins = fixture["persist"]()
+    source, producer = tmp_path / "source.json", tmp_path / "producer.json"
+    source.write_text(json.dumps(context.source), encoding="utf-8")
+    producer.write_text(json.dumps(workflow), encoding="utf-8")
+    arguments = ["verify-rust-windows-x86-package", "--channel", "stable", "--release-version", context.version,
+                 "--release-dir", str(fixture["root"]), "--smoke-report", str(fixture["root"] / fixture["smoke"]),
+                 "--source-pins", str(source), "--producer-workflow", str(producer),
+                 "--package-sha256", pins["package_sha256"], "--manifest-sha256", pins["manifest_sha256"],
+                 "--smoke-sha256", pins["smoke_sha256"]]
+    runner = CliRunner()
+    result = runner.invoke(main, arguments)
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output) == fixture["verify"](pins=pins, channel="stable", workflow=workflow)
+
+    producer.write_text(json.dumps({**workflow, "runAttempt": "3"}), encoding="utf-8")
+    result = runner.invoke(main, arguments)
+    assert result.exit_code == 1 and "producer workflow" in result.output
+
+
 def test_windows_x86_staging_cli_requires_the_workflow_context(windows_x86_seal_inputs):
     from click.testing import CliRunner
     from emule_workspace.cli import main

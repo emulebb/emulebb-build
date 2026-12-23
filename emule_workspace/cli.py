@@ -3921,7 +3921,7 @@ def verify_rust_release_inputs(*, rust_sha: str, receipt: Path, require_windows_
 @click.option("--release-dir", required=True, type=click.Path(path_type=Path, exists=True, file_okay=False))
 @click.option("--smoke-report", required=True, type=click.Path(path_type=Path, exists=True, dir_okay=False))
 @click.option("--release-version", required=True)
-@click.option("--channel", type=click.Choice(["nightly", "beta", "candidate"]), default="nightly", show_default=True)
+@click.option("--channel", type=click.Choice(["nightly", "beta", "candidate", "stable"]), default="nightly", show_default=True)
 @click.option("--source-pins", required=True, type=click.Path(path_type=Path, exists=True, dir_okay=False),
               help="JSON object of independently selected source and validator revisions.")
 @click.option("--producer-workflow", type=click.Path(path_type=Path, exists=True, dir_okay=False),
