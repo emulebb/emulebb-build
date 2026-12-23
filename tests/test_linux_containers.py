@@ -869,18 +869,122 @@ def ci_linux_producer(tmp_path, monkeypatch, hosted_context):
         smokes.append((layout, kwargs))
         return receipt
 
+    shared_smoke = linux_containers.smoke_linux_archive
     monkeypatch.setattr(linux_containers, "build_linux_artifacts", build)
     monkeypatch.setattr(linux_containers, "smoke_linux_archive", smoke)
 
-    def invoke(*extra, qualification=False):
+    def invoke(*extra, qualification=False, architecture="amd64"):
         inputs = (["--libc", "gnu", "--persistence-qualification"] if qualification else
                   ["--libc", "musl", "--release-version", "0.1.0-beta.2"])
         return CliRunner().invoke(main, [
-            "package-emulebb-rust-linux-ci", "--architecture", "amd64", *inputs, *map(str, extra),
+            "package-emulebb-rust-linux-ci", "--architecture", architecture, *inputs, *map(str, extra),
         ])
 
     return SimpleNamespace(output=output, archive=archive, receipt=receipt,
-                           builds=builds, smokes=smokes, invoke=invoke)
+                           builds=builds, smokes=smokes, invoke=invoke, shared_smoke=shared_smoke)
+
+
+@pytest.mark.parametrize("architecture,machine,missing", [
+    ("amd64", "x86_64", False), ("arm64", "aarch64", False), ("arm64", "aarch64", True),
+])
+def test_mirrored_ci_builds_runtime_once_before_package_and_launches_by_id(
+    ci_linux_producer, monkeypatch, architecture, machine, missing,
+):
+    producer = ci_linux_producer
+    base = linux_containers.select_image("alpine-runtime", linux_containers.RUNTIME_IMAGES["musl"], True)
+    image = "sha256:" + "e" * 64
+    calls = []
+
+    def docker(self, *args, **kwargs):
+        calls.append(args)
+        if args[0] == "version":
+            return SimpleNamespace(stdout=architecture)
+        if args[0] == "image":
+            return SimpleNamespace(stdout=f"{image} linux/{architecture}\n")
+        if args[0] == "run" and missing:
+            raise RuntimeError("Local image disappeared")
+
+    def package(layout, **kwargs):
+        assert kwargs["use_ci_image_mirrors"] and not kwargs["smoke"]
+        calls.append(("package",))
+        archive = producer.output / f"emulebb-rust-v0.1.0-beta.2-linux-{architecture}-musl.tar.zst"
+        archive.write_bytes(b"synthetic package")
+        manifest = {"origin": "github-actions", "sourceDirty": False, "sha256": "b" * 64,
+                    "workflow": {"repository": "example/project", "runId": "123", "runAttempt": "2",
+                                 "workflowSha": "c" * 40}, "source": {"emulebbRust": {"commit": "a" * 40}}}
+        archive.with_name(archive.name + ".manifest.json").write_text(json.dumps(manifest))
+        return archive
+
+    def launch(docker, arguments, log, **kwargs):
+        calls.append(("lifecycle", *arguments))
+        (log.parent / "package-smoke.json").write_bytes(producer.receipt.read_bytes())
+
+    monkeypatch.setattr(linux_containers.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(linux_containers.platform, "machine", lambda: machine)
+    monkeypatch.setattr(LinuxDocker, "path", lambda self, path: path.as_posix())
+    monkeypatch.setattr(LinuxDocker, "run", docker)
+    monkeypatch.setattr(linux_containers, "git_output", lambda repo, action, *_: "a" * 40 if action == "rev-parse" else "")
+    monkeypatch.setattr(linux_containers.subprocess, "check_output", lambda *args, **kwargs: "1000")
+    monkeypatch.setattr(linux_containers, "build_linux_artifacts", package)
+    monkeypatch.setattr(linux_containers, "smoke_linux_archive", producer.shared_smoke)
+    monkeypatch.setattr(linux_containers, "run_owned_container", launch)
+    target = producer.output / "retained.json"
+    result = producer.invoke("--use-ci-image-mirrors", "--smoke", "--smoke-report-path", target, architecture=architecture)
+    if missing:
+        assert result.exit_code != 0 and "Local image disappeared" in result.output
+        assert [args[0] for args in calls] == ["version", "build", "image", "package", "version", "run"]
+        assert "--pull=never" in calls[-1] and image in calls[-1] and not target.exists()
+        return
+    assert result.exit_code == 0, result.output
+    assert [args[0] for args in calls] == ["version", "build", "image", "package", "version", "run", "lifecycle"]
+    build, inspect = calls[1:3]
+    assert f"BASE_IMAGE={base}" in build and build[build.index("--file") + 1].endswith("/Dockerfile.runtime")
+    assert build[build.index("--platform") + 1] == f"linux/{architecture}"
+    assert inspect[1] == "inspect" and inspect[-1] == build[build.index("--tag") + 1]
+    for arguments, command in zip(calls[-2:], ("chmod", "python3")):
+        assert arguments.index("--pull=never") < arguments.index(image) == arguments.index(command) - 1
+        assert arguments[arguments.index("--platform") + 1] == f"linux/{architecture}"
+    inputs, = (producer.output / "reports/rust-linux").glob("**/runtime-inputs.json")
+    runtime = json.loads(inputs.read_text())
+    assert runtime["runtimeBase"] == base and runtime["preparedImageId"] == image
+    assert target.read_bytes() == producer.receipt.read_bytes()
+
+
+@pytest.mark.parametrize("failure,steps", [
+    ("wrong-engine", ["version"]),
+    ("unavailable", ["version", "build"]),
+    ("wrong-platform", ["version", "build", "image"]),
+    ("mutable-tag", ["version", "build", "image"]),
+])
+def test_mirrored_ci_rejects_unusable_runtime_before_compile(ci_linux_producer, monkeypatch, failure, steps):
+    calls = []
+
+    def docker(self, *args, **kwargs):
+        calls.append(args[0])
+        if args[0] == "version":
+            return SimpleNamespace(stdout="arm64" if failure == "wrong-engine" else "amd64")
+        if failure == "unavailable":
+            raise subprocess.CalledProcessError(1, args)
+        image = "local:latest" if failure == "mutable-tag" else "sha256:" + "e" * 64
+        arch = "arm64" if failure == "wrong-platform" else "amd64"
+        return SimpleNamespace(stdout=f"{image} linux/{arch}")
+
+    monkeypatch.setattr(linux_containers.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(linux_containers.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(LinuxDocker, "path", lambda self, path: path.as_posix())
+    monkeypatch.setattr(LinuxDocker, "run", docker)
+    target = ci_linux_producer.output / "retained.json"
+    result = ci_linux_producer.invoke("--use-ci-image-mirrors", "--smoke", "--smoke-report-path", target)
+    assert result.exit_code != 0 and calls == steps
+    assert not ci_linux_producer.builds and not ci_linux_producer.smokes and not target.exists()
+
+
+def test_mirrored_ci_without_smoke_skips_runtime_preparation(ci_linux_producer, monkeypatch):
+    monkeypatch.setattr(LinuxDocker, "run", lambda *_args, **_kwargs: pytest.fail("unexpected Docker call"))
+    result = ci_linux_producer.invoke("--use-ci-image-mirrors")
+    assert result.exit_code == 0, result.output
+    assert ci_linux_producer.builds[0][1]["use_ci_image_mirrors"] is True
+    assert not ci_linux_producer.smokes
 
 
 def test_ci_linux_retains_exact_receipt_from_shared_native_smoke(ci_linux_producer):

@@ -3345,7 +3345,7 @@ def package_emulebb_rust_linux_ci(*, libc: str, architecture: str, webui_dist: P
                                  test_scope: str, use_ci_image_mirrors: bool = False,
                                  persistence_qualification: bool = False) -> None:
     """Use the local Linux container recipe on a minimal native CI checkout."""
-    from .linux_containers import build_linux_artifacts, smoke_linux_archive
+    from .linux_containers import build_linux_artifacts, prepare_ci_smoke_runtime, smoke_linux_archive
     from .release import _emulebb_rust_artifact_origin
     if _emulebb_rust_artifact_origin()["origin"] != "github-actions":
         raise click.ClickException("CI Linux packaging requires GitHub Actions; use package-emulebb-rust-linux locally")
@@ -3378,15 +3378,22 @@ def package_emulebb_rust_linux_ci(*, libc: str, architecture: str, webui_dist: P
     try:
         options = WorkspaceOptions(workspace_root=layout.emule_workspace_root, output_root=layout.output_root,
                                    workspace_name="ci")
-        archive = _locked("package emulebb-rust linux ci", lambda **kwargs: build_linux_artifacts(
-            kwargs["layout"], libc=libc, architecture=architecture, webui_dist=webui_dist,
-            release_version=release_version, smoke=False, test_scope=test_scope,
-            **({"persistence_qualification": True} if persistence_qualification else {}),
-            **({"use_ci_image_mirrors": True} if use_ci_image_mirrors else {})))(
-                workspace_options=options, layout=layout)
+
+        def package(*, layout, workspace_options):
+            runtime = (prepare_ci_smoke_runtime(libc=libc, architecture=architecture)
+                       if smoke and use_ci_image_mirrors else None)
+            archive = build_linux_artifacts(
+                layout, libc=libc, architecture=architecture, webui_dist=webui_dist,
+                release_version=release_version, smoke=False, test_scope=test_scope,
+                **({"persistence_qualification": True} if persistence_qualification else {}),
+                **({"use_ci_image_mirrors": True} if use_ci_image_mirrors else {}))
+            return archive, runtime
+
+        archive, runtime = _locked("package emulebb-rust linux ci", package)(workspace_options=options, layout=layout)
         if smoke:
             receipt = smoke_linux_archive(layout, archive=archive, libc=libc, architecture=architecture,
-                                          **({"use_ci_image_mirrors": True} if use_ci_image_mirrors else {}))
+                                          **({"use_ci_image_mirrors": True, "prepared_runtime": runtime}
+                                             if use_ci_image_mirrors else {}))
             if report_target is not None:
                 if receipt.is_symlink() or not receipt.is_file() or not receipt.resolve().is_relative_to(layout.output_root):
                     raise click.ClickException("Lifecycle receipt must be a regular file below the output root")

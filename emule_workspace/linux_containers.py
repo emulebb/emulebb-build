@@ -20,6 +20,7 @@ import tomllib
 import time
 from .git import git_output
 from contextlib import ExitStack
+from dataclasses import dataclass
 from uuid import UUID, uuid4
 from .ci_image_sources import UPSTREAM_ALPINE, UPSTREAM_RUST, UPSTREAM_RUNTIME, select_image
 
@@ -857,8 +858,51 @@ def verify_resource_budget(layout, docker: LinuxDocker) -> Path:
     return path
 
 
+@dataclass(frozen=True)
+class _PreparedSmokeRuntime:
+    """Bind a native smoke image to its pinned base and Docker image ID."""
+
+    base: str
+    architecture: str
+    image_id: str
+
+    def __post_init__(self) -> None:
+        if not re.fullmatch(r"sha256:[0-9a-f]{64}", self.image_id):
+            raise RuntimeError("Mirrored CI runtime requires an immutable local image ID")
+
+
+def _smoke_runtime_base(libc: str, mirrors: bool) -> str:
+    role = "alpine-runtime" if libc == "musl" else "ubuntu-runtime"
+    return select_image(role, RUNTIME_IMAGES[libc], mirrors)
+
+
+def _build_smoke_runtime(docker: LinuxDocker, architecture: str, base: str, tag: str) -> None:
+    context = docker.path(Path(__file__).parent / "release_assets/rust_linux")
+    docker.run("build", "--platform", f"linux/{architecture}", "--build-arg", f"BASE_IMAGE={base}",
+               "--file", context + "/Dockerfile.runtime", "--tag", tag, context)
+
+
+def prepare_ci_smoke_runtime(*, libc: str, architecture: str) -> _PreparedSmokeRuntime:
+    """Resolve the mirrored base and install the runtime tools before compiling the package."""
+    with LinuxDocker() as docker:
+        engine = docker.run("version", "--format", "{{.Server.Arch}}", capture=True, timeout=30).stdout.strip()
+        if not _hosted_linux_environment(architecture, engine):
+            raise RuntimeError("Mirrored CI runtime preparation requires GitHub Actions")
+        base = _smoke_runtime_base(libc, True)
+        # WHY: A successful registry probe cannot guarantee a later BuildKit
+        # lookup. Build once, then use only the local image ID for both launches.
+        tag = f"local/emulebb-rust-runtime:ci-{uuid4().hex}"
+        _build_smoke_runtime(docker, architecture, base, tag)
+        identity = docker.run("image", "inspect", "--format", "{{.Id}} {{.Os}}/{{.Architecture}}",
+                              tag, capture=True, timeout=30).stdout.strip()
+        image_id, _, platform_name = identity.partition(" ")
+        if platform_name != f"linux/{architecture}":
+            raise RuntimeError("Mirrored CI runtime does not match the selected Linux CPU")
+        return _PreparedSmokeRuntime(base, architecture, image_id)
+
+
 def smoke_linux_archive(layout, *, archive: Path, libc: str, architecture: str, use_ci_image_mirrors: bool = False,
-                        expected_channel: str | None = None) -> Path:
+                        expected_channel: str | None = None, prepared_runtime: _PreparedSmokeRuntime | None = None) -> Path:
     """@brief Run the shared two-peer lifecycle harness as a non-root container user."""
     from .release import _emulebb_rust_artifact_origin, _assert_emulebb_rust_hosted_artifact
     from .workstreams import _safe_path
@@ -890,8 +934,6 @@ def smoke_linux_archive(layout, *, archive: Path, libc: str, architecture: str, 
         raise RuntimeError("Runtime archive must match the clean current Rust revision")
     if _emulebb_rust_artifact_origin()["origin"] == "github-actions":
         _assert_emulebb_rust_hosted_artifact(manifest)
-    context = Path(__file__).parent / "release_assets/rust_linux"
-    runtime = f"local/emulebb-rust-runtime:{libc}-{architecture}"
     reports = output / "reports/rust-linux" / f"{libc}-{architecture}" / uuid4().hex
     reports.mkdir(parents=True)
     (reports / "tmp").mkdir()
@@ -901,15 +943,23 @@ def smoke_linux_archive(layout, *, archive: Path, libc: str, architecture: str, 
         if expected_channel is not None and host_arch != architecture:
             raise RuntimeError("Local musl release smoke requires a matching native Docker CPU")
         hosted_environment = _hosted_linux_environment(architecture, host_arch)
-        runtime_base = select_image("alpine-runtime" if libc == "musl" else "ubuntu-runtime", RUNTIME_IMAGES[libc], use_ci_image_mirrors)
-        docker.run("build", "--platform", f"linux/{architecture}", "--build-arg", f"BASE_IMAGE={runtime_base}",
-                   "--file", docker.path(context) + "/Dockerfile.runtime", "--tag", runtime, docker.path(context))
+        runtime_base = _smoke_runtime_base(libc, use_ci_image_mirrors)
+        launch = ["--rm", "--platform", f"linux/{architecture}"]
+        if prepared_runtime is None:
+            runtime = f"local/emulebb-rust-runtime:{libc}-{architecture}"
+            _build_smoke_runtime(docker, architecture, runtime_base, runtime)
+        else:
+            if (not hosted_environment or not use_ci_image_mirrors or prepared_runtime.base != runtime_base
+                    or prepared_runtime.architecture != architecture):
+                raise RuntimeError("Prepared runtime does not match this native CI smoke")
+            runtime = prepared_runtime.image_id
+            launch.append("--pull=never")
         mounts = ["--mount", f"type=bind,source={docker.path(output)},target=/output",
                   "--mount", f"type=bind,source={docker.path(layout.emulebb_rust_repo_root)},target=/workspace/repos/emulebb-rust,readonly",
                   "--mount", f"type=bind,source={docker.path(harness_source)},target=/workspace/repos/emulebb-build-tests,readonly",
                   "--mount", f"type=bind,source={docker.path(layout.tooling_repo_root)},target=/workspace/repos/emulebb-tooling,readonly"]
         relative = reports.relative_to(output).as_posix()
-        docker.run("run", "--rm", "--platform", f"linux/{architecture}", *mounts, runtime,
+        docker.run("run", *launch, *mounts, runtime,
                    "chmod", "0777", f"/output/{relative}", f"/output/{relative}/tmp")
         uid = subprocess.check_output([*docker.prefix, "id", "-u"], text=True).strip()
         gid = subprocess.check_output([*docker.prefix, "id", "-g"], text=True).strip()
@@ -919,7 +969,7 @@ def smoke_linux_archive(layout, *, archive: Path, libc: str, architecture: str, 
         # support the publication invariant. Keep disposable profiles on Linux
         # tmpfs inside the output namespace and retain receipts outside it.
         scratch_mount = f"/output/{relative}/tmp:rw,exec,nosuid,nodev,size=8g,uid={runtime_uid},gid={runtime_gid},mode=0700"
-        command = ["--rm", "--platform", f"linux/{architecture}", "--user", user,
+        command = [*launch, "--user", user,
                    "--tmpfs", scratch_mount,
                    "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--network", "bridge", *mounts,
                    "--env", "EMULEBB_WORKSPACE_ROOT=/workspace", "--env", "EMULEBB_WORKSPACE_OUTPUT_ROOT=/output",
@@ -948,6 +998,7 @@ def smoke_linux_archive(layout, *, archive: Path, libc: str, architecture: str, 
             raise RuntimeError("Selected runtime harness changed while validating its snapshot")
         (reports / "runtime-inputs.json").write_text(json.dumps({
             "runtimeBase": runtime_base, "filesystem": "tmpfs", "user": user,
+            **({"preparedImageId": prepared_runtime.image_id} if prepared_runtime else {}),
             "execution": "native" if host_arch == architecture else "qemu",
             "sourceSha": source_sha, "archiveSha256": manifest["sha256"],
             "harnessSha": git_output(layout.tests_repo_root, "rev-parse", "HEAD").strip(),
