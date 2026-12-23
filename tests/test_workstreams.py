@@ -321,12 +321,23 @@ def test_retirement_plan_requires_complete_patch_match(layout):
     (repo / "sample.txt").write_text("topic\n")
     ws._git(repo, "commit", "-am", "topic")
     assert integration() == "requires-review"
+    ws._git(anchor, "switch", "-c", "side")
+    (anchor / "other.txt").write_text("also delivered\n")
+    ws._git(anchor, "add", "other.txt")
+    ws._git(anchor, "commit", "-m", "side")
+    ws._git(anchor, "switch", "main")
     ws._git(anchor, "commit", "--allow-empty", "-m", "main")
-    ws._git(anchor, "cherry-pick", "chore/alpha")
+    ws._git(anchor, "cherry-pick", "chore/alpha", "side")
     ws._git(anchor, "update-ref", "refs/remotes/origin/main", "HEAD")
     assert integration() == "patch-equivalent"
-    ws._git(repo, "merge", "--no-ff", "main", "-m", "merge")
+    ws._git(anchor, "push", "origin", "main")
+    ws._git(repo, "merge", "--no-ff", "--no-commit", "side")
+    (repo / "sample.txt").write_text("unique merge resolution\n")
+    ws._git(repo, "commit", "-am", "merge")
     assert integration() == "requires-review"
+    with pytest.raises(RuntimeError, match="Unpublished|Unmerged"):
+        ws.remove_workstream(layout, "alpha", "parent")
+    assert (repo / "sample.txt").read_text() == "unique merge resolution\n"
 
 
 def test_retirement_plan_unreadable_inventory(tmp_path, monkeypatch):
@@ -673,9 +684,27 @@ def test_cleanup_preserves_ignored_operator_files(layout):
     ws._git(path, "commit", "-m", "fixture ignore rule")
     state = path / "operator-state.txt"
     state.write_text("operator state\n", encoding="utf-8")
+    ws._git(path, "config", "status.showUntrackedFiles", "no")
     with pytest.raises(RuntimeError, match="Dirty"):
         ws.remove_workstream(layout, "alpha", "parent")
     assert state.read_text(encoding="utf-8") == "operator state\n"
+
+
+def test_cleanup_rechecks_hidden_files_after_network_probe(layout, monkeypatch):
+    registration = create(layout)
+    path = Path(registration["repositories"]["emulebb-rust"]["path"])
+    ws._git(path, "config", "status.showUntrackedFiles", "no")
+    state = path / "late-local-file.txt"
+
+    def changed(_):
+        state.write_text("retain", encoding="utf-8")
+        return []
+
+    monkeypatch.setattr(ws, "_open_pull_requests", changed)
+    with pytest.raises(RuntimeError, match="Dirty"):
+        ws.remove_workstream(layout, "alpha", "parent", abandoned=True)
+    assert state.read_text(encoding="utf-8") == "retain"
+    assert ws.workstream_status(layout, "alpha")[0]["verification"] == "valid"
 
 
 def companion(layout):

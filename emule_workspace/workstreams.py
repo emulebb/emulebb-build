@@ -387,6 +387,22 @@ def _source_status(entry: dict[str, Any], *, include_ignored: bool = False) -> d
 RETIREMENT_NOTICE = "Local preview only. origin/main may be stale. No PR checks or removal authorization."
 
 
+def _integration_evidence(repo: Path, head: str, main: str) -> str:
+    """Use identical ancestry and patch checks for previews and guarded removal."""
+    def read(*args: str) -> str:
+        return _git(repo, "--no-optional-locks", "--no-lazy-fetch", "--no-replace-objects",
+                    *args, reject_warnings=True)
+
+    if read("merge-base", head, main) == head:
+        return "ancestor"
+    # WHY: git cherry omits merges. Matching both parents does not prove
+    # that a unique resolution in the merge itself reached main.
+    commits = read("rev-list", "--right-only", "--cherry-mark", f"{main}...{head}", "--").splitlines()
+    if commits and all(re.fullmatch(r"=(?:[0-9a-f]{40}|[0-9a-f]{64})", line) for line in commits):
+        return "patch-equivalent"
+    return "requires-review"
+
+
 def _retirement_preview(entry: dict[str, Any]) -> dict[str, Any]:
     """Compare a checkout snapshot with the exact local tracking tip, without fetching."""
     source = _source_status(entry, include_ignored=True)
@@ -394,24 +410,14 @@ def _retirement_preview(entry: dict[str, Any]) -> dict[str, Any]:
     if "error" in source:
         return report
 
-    def read(*args: str) -> str:
-        return _git(Path(entry["path"]), "--no-optional-locks", "--no-lazy-fetch",
-                    "--no-replace-objects", *args, reject_warnings=True)
-
     try:
-        head = source["revision"]
-        main = read("rev-parse", "--verify", "refs/remotes/origin/main^{commit}")
+        path = Path(entry["path"])
+        main = _git(path, "--no-optional-locks", "--no-lazy-fetch", "--no-replace-objects",
+                    "rev-parse", "--verify", "refs/remotes/origin/main^{commit}", reject_warnings=True)
         if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", main):
             raise RuntimeError("Cannot establish local origin/main")
         report["origin_main"] = main
-        if read("merge-base", head, main) == head:
-            report["integration"] = "ancestor"
-        else:
-            # WHY: git cherry omits merges, so an empty or partial match could
-            # conceal unique merge resolutions. Require every right-side commit.
-            commits = read("rev-list", "--right-only", "--cherry-mark", f"{main}...{head}", "--").splitlines()
-            if commits and all(re.fullmatch(r"=(?:[0-9a-f]{40}|[0-9a-f]{64})", line) for line in commits):
-                report["integration"] = "patch-equivalent"
+        report["integration"] = _integration_evidence(path, source["revision"], main)
     except (OSError, ValueError, RuntimeError) as exc:
         report["error"] = f"Cannot compare with local origin/main: {exc}"
     return report
@@ -493,13 +499,25 @@ def _check_checkout_root(path: Path) -> None:
         ) from exc
 
 
+def _clean_retirement_head(entry: dict[str, Any]) -> str:
+    """Do not let local Git configuration hide ignored or untracked files."""
+    source = _source_status(entry, include_ignored=True)
+    if "error" in source:
+        raise RuntimeError(f"Cannot verify checkout for removal: {source['error']}")
+    if source["dirty"] or source["ignored"]:
+        raise RuntimeError("Dirty worktree; cleanup refused")
+    return source["revision"]
+
+
 def _removal_preflight(entry: dict[str, Any], *, abandoned: bool = False,
                        checkout_present: bool = True) -> str:
     """Verify cleanup eligibility without discarding a branch or checkout."""
-    path, canonical = Path(entry["path"]), Path(entry["canonical_path"])
-    if checkout_present and _git(path, "status", "--porcelain", "--ignored"):
-        raise RuntimeError("Dirty worktree; cleanup refused")
+    canonical = Path(entry["canonical_path"])
+    checked_head = _clean_retirement_head(entry) if checkout_present else None
     _git(canonical, "fetch", "origin", "main")
+    main = _git(canonical, "rev-parse", "--verify", "FETCH_HEAD^{commit}")
+    if main != _git(canonical, "rev-parse", "--verify", "refs/remotes/origin/main^{commit}"):
+        raise RuntimeError("Fetched main does not match origin/main; cleanup refused")
     requests = _open_pull_requests(entry)
     if not isinstance(requests, list):
         raise RuntimeError("Cannot establish PR state; cleanup refused")
@@ -507,20 +525,14 @@ def _removal_preflight(entry: dict[str, Any], *, abandoned: bool = False,
         raise RuntimeError("Open pull request; cleanup refused")
     ref = "refs/heads/" + entry["branch"]
     head = _git(canonical, "rev-parse", "--verify", ref + "^{commit}")
-    merged = bool(_git(canonical, "branch", "-r", "--contains", head, "origin/main"))
-    if not merged:
-        # WHY: a rebase merge rewrites commit identities. Git's patch comparison
-        # recognizes equivalent published outcomes without deleting history.
-        merged = not any(line.startswith("+") for line in
-                         _git(canonical, "cherry", "origin/main", head).splitlines())
-    if not merged:
+    if checked_head is not None and head != checked_head:
+        raise RuntimeError("Checkout changed during removal preflight")
+    if not abandoned and _integration_evidence(canonical, head, main) == "requires-review":
         upstream_ref = entry["branch"] + "@{upstream}"
         upstream = _git(canonical, "rev-parse", "--verify", upstream_ref, check=False)
-        if (not abandoned
-                and (not upstream or _git(canonical, "rev-list", "--count", f"{upstream}..{head}") != "0")):
+        if not upstream or _git(canonical, "rev-list", "--count", f"{upstream}..{head}") != "0":
             raise RuntimeError("Unpublished work; cleanup refused")
-        if not abandoned:
-            raise RuntimeError("Unmerged branch; explicit parent abandonment is required")
+        raise RuntimeError("Unmerged branch; explicit parent abandonment is required")
     return head
 
 
@@ -552,11 +564,9 @@ def _check_removal_snapshot(layout, registration: dict[str, Any], heads: dict[st
         raise RuntimeError("Workstream registration changed during removal preflight")
     for name, entry in registration["repositories"].items():
         _check_entry(layout.emule_workspace_root, registration["id"], name, entry)
-        path = Path(entry["path"])
-        if (_git(path, "status", "--porcelain", "--ignored")
-                or _git(path, "rev-parse", "HEAD") != heads[name]):
+        if _clean_retirement_head(entry) != heads[name]:
             raise RuntimeError("Checkout changed during removal preflight")
-        _check_checkout_root(path)
+        _check_checkout_root(Path(entry["path"]))
 
 
 def _retirement_identity(layout, registration: dict[str, Any], name: str,
@@ -650,8 +660,7 @@ def _remove_repository(layout, workstream_id: str, name: str, owner: str, *, ret
         # Recheck after network probes and the durable transition; Git's normal
         # removal is an additional dirty/untracked guard, never a force removal.
         _check_entry(root, workstream_id, name, entry)
-        if (_git(Path(entry["path"]), "status", "--porcelain", "--ignored")
-                or _git(Path(entry["path"]), "rev-parse", "HEAD") != head):
+        if _clean_retirement_head(entry) != head:
             raise RuntimeError("Checkout changed during repository retirement")
         _git(Path(entry["canonical_path"]), "worktree", "remove", entry["path"])
     if _retirement_identity(layout, registration, name, entry):
@@ -693,8 +702,7 @@ def _remove_workstream(layout, workstream_id: str, owner: str, *, abandoned: boo
     registration["state"] = "removing"
     _write(layout.emule_workspace_root, layout.output_root, registration)
     for name, entry in registration["repositories"].items():
-        if (_git(Path(entry["path"]), "status", "--porcelain", "--ignored")
-                or _git(Path(entry["path"]), "rev-parse", "HEAD") != heads[name]):
+        if _clean_retirement_head(entry) != heads[name]:
             raise RuntimeError("Checkout changed during removal")
         _git(Path(entry["canonical_path"]), "worktree", "remove", entry["path"])
     # WHY: GitHub rebase merges and explicit abandonment can leave valuable local
