@@ -1313,6 +1313,7 @@ def test_live_e2e_retries_once_after_hide_me_upnp_recovery(tmp_path: Path, monke
     {"suites": ("multi-client-p2p-matrix",), "multi_client_native_sx2": "both", "test_network": "lan"},
     {"suites": ("rest-api", "native-kad-target-correlation"), "test_network": "all"},
     {"suites": ("native-kad-ingress-admission",)},
+    {"suites": ("native-kad-verify-amule-disabled",)},
     {"suites": ("native-ed2k-file-metadata",)},
     {"suites": ("native-ed2k-legacy-offers",)},
     {"suites": ("native-ed2k-buddy-callback",)},
@@ -1332,7 +1333,10 @@ def test_live_rust_only_registration_stops_before_cleanup_or_staging(tmp_path, m
         return {"repositories": {"emulebb-rust": {"path": str(rust)}}}
 
     monkeypatch.setattr(workstreams, "resolve_workstream", registration)
-    for operation in ("run_pre_test_cleanup", "current_multi_client_inputs", "materialize_test_local_install", "run_native"):
+    for operation in (
+        "run_pre_test_cleanup", "current_multi_client_inputs", "current_amule_input",
+        "materialize_test_local_install", "run_native",
+    ):
         monkeypatch.setattr(test_runs, operation, lambda *args, **kwargs: pytest.fail("launched before pairing"))
     with pytest.raises(RuntimeError, match="same registered workstream"):
         test_runs.invoke_live_e2e_suite(layout, WorkspaceOptions(workspace_root=tmp_path, platform="x64"),
@@ -1445,6 +1449,43 @@ def test_kad_only_live_e2e_does_not_resolve_ed2k_server(tmp_path: Path, monkeypa
     command, = commands
     assert "--ed2k-server-exe" not in command
     assert "--amule-revision" not in command
+
+
+def test_native_amule_identity_selects_both_upstream_revisions(tmp_path, monkeypatch):
+    commands = []
+    layout = make_layout(tmp_path)
+    monkeypatch.setattr(test_runs, "run_native", lambda command, **kwargs: commands.append(command))
+    test_runs.invoke_live_e2e_suite(
+        layout, WorkspaceOptions(workspace_root=tmp_path, platform="x64"),
+        LiveE2eOptions(suites=("native-ed2k-secure-ident-amule",), test_network="lan"),
+    )
+    command, = commands
+    assert option_values(command, "--amule-revision") == ["a" * 40]
+    assert option_values(command, "--ed2k-server-exe") == [
+        str(layout.output_root / "tools" / "ed2k-server" / "bin" / "ed2k-server")
+    ]
+
+
+@pytest.mark.parametrize("suites, expected", [
+    (("native-kad-buddy-rotation",), True),
+    (("native-kad-verify-amule-enabled", "native-kad-verify-amule-disabled"), True),
+    (("native-kad-source-replay-direct", "native-kad-source-replay-buddy"), True),
+    (("native-kad-verify-stock-disabled", "native-kad-ingress-admission"), False),
+])
+def test_kad_native_clients_refresh_only_the_official_reader_once(tmp_path, monkeypatch, suites, expected):
+    revisions, commands = [], []
+    monkeypatch.setattr(test_runs, "run_native", lambda command, **kwargs: commands.append(command))
+    monkeypatch.setattr(test_runs, "resolve_current_ed2k_server", lambda _: pytest.fail("unneeded server"))
+    monkeypatch.setattr(test_runs, "fetch_current_amule_revision", lambda repo: revisions.append(repo) or "a" * 40)
+    layout = make_layout(tmp_path)
+    test_runs.invoke_live_e2e_suite(
+        layout, WorkspaceOptions(workspace_root=tmp_path, platform="x64"),
+        LiveE2eOptions(suites=suites, test_network="lan"),
+    )
+    command, = commands
+    assert revisions == ([layout.amule_repo_root] if expected else [])
+    assert option_values(command, "--amule-revision") == (["a" * 40] if expected else [])
+    assert "--ed2k-server-exe" not in command
 
 
 @pytest.mark.parametrize("selection", [None, "stock", "amule", "both"])

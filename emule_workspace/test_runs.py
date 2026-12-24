@@ -411,6 +411,11 @@ def current_multi_client_inputs(
 ) -> tuple[Path, str]:
     """Pin both official heads and refresh only workspace-owned stages under the caller's lock."""
     server = current_ed2k_server_input(layout, options, server)
+    return server, current_amule_input(layout, options)
+
+
+def current_amule_input(layout: WorkspaceLayout, options: WorkspaceOptions) -> str:
+    """Select the current official daemon and matching control tool, including for Kad-only suites."""
     revision = fetch_current_amule_revision(layout.amule_repo_root)
     if not amule_stage_matches(layout, revision):
         session = BuildSession(layout, options, "build clients")
@@ -420,7 +425,7 @@ def current_multi_client_inputs(
             session.write_recap()
         if not amule_stage_matches(layout, revision):
             raise RuntimeError("The staged aMule binaries do not match the selected upstream revision.")
-    return server, revision
+    return revision
 
 
 def _verify_live_rust_stage(layout: WorkspaceLayout) -> None:
@@ -450,8 +455,9 @@ def invoke_live_e2e_suite(layout: WorkspaceLayout, options: WorkspaceOptions, li
         Path(_resolve_workspace_path_argument(layout, live_options.ed2k_server_exe))
         if live_options.ed2k_server_exe else None
     )
-    runs_multi_client_matrix = bool(
-        {"multi-client-p2p-matrix", "native-ed2k-file-metadata"}.intersection(live_options.suites)
+    dual_input_suites = {"multi-client-p2p-matrix", "native-ed2k-file-metadata", "native-ed2k-secure-ident-amule"}
+    needs_both_inputs = bool(
+        dual_input_suites.intersection(live_options.suites)
         if live_options.suites
         else live_options.profile in {"multi-client-p2p", "multi-client-p2p-required"}
     )
@@ -462,10 +468,16 @@ def invoke_live_e2e_suite(layout: WorkspaceLayout, options: WorkspaceOptions, li
             if live_options.suites
             else live_options.profile in {"protocol-parity", "release-expanded", "stabilization-stress"}
         )
-        if runs_multi_client_matrix or native_suite:
+        if needs_both_inputs or native_suite:
             _verify_live_rust_stage(layout)
-        if runs_multi_client_matrix:
+        if needs_both_inputs:
             ed2k_server, amule_revision = current_multi_client_inputs(layout, options, ed2k_server)
+        elif any(
+            name == "native-kad-buddy-rotation"
+            or name.startswith(("native-kad-verify-amule-", "native-kad-source-replay-"))
+            for name in live_options.suites
+        ):
+            amule_revision = current_amule_input(layout, options)
 
     if live_options.pre_run_cleanup:
         run_pre_test_cleanup(layout)
