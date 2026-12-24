@@ -455,7 +455,10 @@ def invoke_live_e2e_suite(layout: WorkspaceLayout, options: WorkspaceOptions, li
         Path(_resolve_workspace_path_argument(layout, live_options.ed2k_server_exe))
         if live_options.ed2k_server_exe else None
     )
-    dual_input_suites = {"multi-client-p2p-matrix", "native-ed2k-file-metadata", "native-ed2k-secure-ident-amule"}
+    dual_input_suites = {
+        "multi-client-p2p-matrix", "native-ed2k-file-metadata",
+        "native-ed2k-secure-ident-amule", "native-ed2k-queued-grant-amule",
+    }
     needs_both_inputs = bool(
         dual_input_suites.intersection(live_options.suites)
         if live_options.suites
@@ -472,12 +475,19 @@ def invoke_live_e2e_suite(layout: WorkspaceLayout, options: WorkspaceOptions, li
             _verify_live_rust_stage(layout)
         if needs_both_inputs:
             ed2k_server, amule_revision = current_multi_client_inputs(layout, options, ed2k_server)
-        elif any(
-            name == "native-kad-buddy-rotation"
-            or name.startswith(("native-kad-verify-amule-", "native-kad-source-replay-"))
-            for name in live_options.suites
-        ):
-            amule_revision = current_amule_input(layout, options)
+        else:
+            # Scripted listeners need no server. The real transfer cases share
+            # one verified server stage, even when no aMule reader is selected.
+            if {
+                "native-ed2k-queued-grant-stock", "native-ed2k-secure-ident-stock", "native-ed2k-duplicate-blocks",
+            }.intersection(live_options.suites):
+                ed2k_server = current_ed2k_server_input(layout, options, ed2k_server)
+            if any(
+                name in {"native-kad-buddy-rotation", "native-ed2k-listener-amule"}
+                or name.startswith(("native-kad-verify-amule-", "native-kad-source-replay-"))
+                for name in live_options.suites
+            ):
+                amule_revision = current_amule_input(layout, options)
 
     if live_options.pre_run_cleanup:
         run_pre_test_cleanup(layout)

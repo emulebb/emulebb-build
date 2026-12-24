@@ -1451,16 +1451,32 @@ def test_kad_only_live_e2e_does_not_resolve_ed2k_server(tmp_path: Path, monkeypa
     assert "--amule-revision" not in command
 
 
-def test_native_amule_identity_selects_both_upstream_revisions(tmp_path, monkeypatch):
+@pytest.mark.parametrize("suites, reader", [
+    (("native-ed2k-secure-ident-amule",), True),
+    (("native-ed2k-queued-grant-amule",), True),
+    (("native-ed2k-queued-grant-stock",), False),
+    (("native-ed2k-secure-ident-stock",), False),
+    (("native-ed2k-duplicate-blocks",), False),
+    (("native-ed2k-duplicate-blocks", "native-ed2k-secure-ident-stock", "native-ed2k-queued-grant-stock"), False),
+    (("native-ed2k-queued-grant-stock", "native-ed2k-listener-amule"), True),
+    (("native-ed2k-queued-grant-amule", "native-ed2k-queued-grant-stock", "native-ed2k-listener-amule"), True),
+])
+def test_native_transfer_selects_the_current_server_and_only_requested_reader(tmp_path, monkeypatch, suites, reader):
+    revisions = []
+    monkeypatch.setattr(test_runs, "fetch_current_amule_revision", lambda repo: revisions.append(repo) or "a" * 40)
+    servers = []
+    monkeypatch.setattr(test_runs, "resolve_current_ed2k_server", lambda layout: servers.append(layout) or "b" * 40)
     commands = []
     layout = make_layout(tmp_path)
     monkeypatch.setattr(test_runs, "run_native", lambda command, **kwargs: commands.append(command))
     test_runs.invoke_live_e2e_suite(
         layout, WorkspaceOptions(workspace_root=tmp_path, platform="x64"),
-        LiveE2eOptions(suites=("native-ed2k-secure-ident-amule",), test_network="lan"),
+        LiveE2eOptions(suites=suites, test_network="lan"),
     )
     command, = commands
-    assert option_values(command, "--amule-revision") == ["a" * 40]
+    assert servers == [layout]
+    assert revisions == ([layout.amule_repo_root] if reader else [])
+    assert option_values(command, "--amule-revision") == (["a" * 40] if reader else [])
     assert option_values(command, "--ed2k-server-exe") == [
         str(layout.output_root / "tools" / "ed2k-server" / "bin" / "ed2k-server")
     ]
@@ -1468,11 +1484,13 @@ def test_native_amule_identity_selects_both_upstream_revisions(tmp_path, monkeyp
 
 @pytest.mark.parametrize("suites, expected", [
     (("native-kad-buddy-rotation",), True),
+    (("native-ed2k-listener-amule",), True),
+    (("native-ed2k-listener-stock",), False),
     (("native-kad-verify-amule-enabled", "native-kad-verify-amule-disabled"), True),
     (("native-kad-source-replay-direct", "native-kad-source-replay-buddy"), True),
     (("native-kad-verify-stock-disabled", "native-kad-ingress-admission"), False),
 ])
-def test_kad_native_clients_refresh_only_the_official_reader_once(tmp_path, monkeypatch, suites, expected):
+def test_scripted_native_clients_refresh_only_the_official_reader_once(tmp_path, monkeypatch, suites, expected):
     revisions, commands = [], []
     monkeypatch.setattr(test_runs, "run_native", lambda command, **kwargs: commands.append(command))
     monkeypatch.setattr(test_runs, "resolve_current_ed2k_server", lambda _: pytest.fail("unneeded server"))
