@@ -141,11 +141,21 @@ def test_shared_library_adapter_uses_selected_script_and_bounded_source_payload(
     monkeypatch.setattr(test_runs, "get_python_invocation", lambda: PythonInvocation(Path("selected-python")))
     calls = []
     monkeypatch.setattr(test_runs, "run_native", lambda command, **kwargs: calls.append((command, kwargs)))
-    test_runs.invoke_rust_shared_library_io(layout, action=action, watcher_replay_from=replay)
+    options = SimpleNamespace(configuration="Release", platform="x64")
+    server = layout.output_root / "tools/ed2k-server/bin/ed2k-server"
+    verified = []
+    monkeypatch.setattr(test_runs, "staged_ed2k_server_root", lambda _: server.parent.parent)
+    monkeypatch.setattr(test_runs, "resolve_current_ed2k_server", lambda _: "e" * 40)
+    monkeypatch.setattr(test_runs, "verify_managed_ed2k_server",
+                        lambda path, *, upstream_tip: verified.append((path, upstream_tip)))
+    test_runs.invoke_rust_shared_library_io(layout, options, action=action, watcher_replay_from=replay)
     expected = ["selected-python", "-B", str(script), "--rust-repo", str(layout.emulebb_rust_repo_root),
                 "--registered-stage", action]
     if action == "offerfiles-scale":
-        expected += ["--lan-bind-addr", "192.0.2.10"]
+        assert verified == [(server, "e" * 40)]
+        expected += ["--lan-bind-addr", "192.0.2.10", "--ed2k-server-exe", str(server)]
+    else:
+        assert not verified
     if action in {"run", "offerfiles-scale"}:
         expected += ["--timeout-seconds", "7200.0", "--poll-seconds", "2.0"]
         if replay is not None:
@@ -175,4 +185,4 @@ def test_shared_library_adapter_rejects_source_changes(tmp_path, monkeypatch):
     monkeypatch.setattr(test_runs, "get_python_invocation", lambda: PythonInvocation(Path("selected-python")))
     monkeypatch.setattr(test_runs, "run_native", lambda *args, **kwargs: None)
     with pytest.raises(RuntimeError, match="sources changed"):
-        test_runs.invoke_rust_shared_library_io(layout, action="run")
+        test_runs.invoke_rust_shared_library_io(layout, SimpleNamespace(), action="run")

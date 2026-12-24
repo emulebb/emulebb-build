@@ -1943,7 +1943,7 @@ def build_ed2k_server(
 @_common_options
 @click.option("--server-exe", required=True, type=click.Path(path_type=Path, exists=True, dir_okay=False))
 def check_ed2k_server(*, server_exe: Path, workspace_options: WorkspaceOptions, layout) -> None:
-    """Verify a staged server against the current published fork and official source."""
+    """Verify a staged server against the current official upstream revision."""
     from .build import resolve_current_ed2k_server, verify_managed_ed2k_server
 
     server = server_exe.resolve()
@@ -2448,7 +2448,7 @@ def test_rust_shared_library_io(*, action, allow_non_ssd, timeout_seconds, poll_
                                 workspace_options, layout) -> None:
     """Qualify the owned synthetic library, transfers or negotiated server publication."""
     _locked("test rust-shared-library-io", lambda **kwargs: invoke_rust_shared_library_io(
-        kwargs["layout"], action=action, allow_non_ssd=allow_non_ssd,
+        kwargs["layout"], kwargs["workspace_options"], action=action, allow_non_ssd=allow_non_ssd,
         timeout_seconds=timeout_seconds, poll_seconds=poll_seconds,
         watcher_replay_from=watcher_replay_from,
     ))(workspace_options=workspace_options, layout=layout)

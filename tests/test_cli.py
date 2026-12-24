@@ -1472,16 +1472,17 @@ def test_shared_library_campaign_selects_workstream_under_existing_lock(tmp_path
                                active_owner_text=lambda: "fixture owner")
         monkeypatch.setattr(cli, "WorkspaceLock", lambda **kwargs: lock)
         monkeypatch.setattr(cli, "invoke_rust_shared_library_io",
-                            lambda layout, **kwargs: events.append((layout, kwargs)))
+                            lambda layout, options, **kwargs: events.append((layout, options.workspace_root, kwargs)))
         arguments = ["test", "rust-shared-library-io", action, "--workstream", "alpha"]
         if replay is not None:
             arguments += ["--watcher-replay-from", replay]
         result = CliRunner().invoke(cli.main, arguments)
         if acquired:
             assert result.exit_code == 0, result.output
-            assert events == ["acquire", (selected, {"action": action, "allow_non_ssd": False,
-                                                    "timeout_seconds": 7200.0, "poll_seconds": 2.0,
-                                                    "watcher_replay_from": replay}), "release"]
+            assert events == ["acquire", (selected, root, {
+                "action": action, "allow_non_ssd": False, "timeout_seconds": 7200.0,
+                "poll_seconds": 2.0, "watcher_replay_from": replay,
+            }), "release"]
         else:
             assert result.exit_code != 0 and "Workspace busy" in result.output
             assert events == ["acquire"]

@@ -384,14 +384,13 @@ def invoke_community_core_coverage(
     )
 
 
-def current_multi_client_inputs(
+def current_ed2k_server_input(
     layout: WorkspaceLayout, options: WorkspaceOptions, server: Path | None = None,
-) -> tuple[Path, str]:
-    """Pin both official heads and refresh only workspace-owned stages under the caller's lock."""
+) -> Path:
+    """Resolve the official server tip and refresh its owned stage under the caller's lock."""
     default = staged_ed2k_server_root(layout) / ED2K_SERVER_BINARY
     server = server or default
     upstream_tip = resolve_current_ed2k_server(layout)
-    revision = fetch_current_amule_revision(layout.amule_repo_root)
     try:
         verify_managed_ed2k_server(server, upstream_tip=upstream_tip)
     except RuntimeError:
@@ -404,6 +403,15 @@ def current_multi_client_inputs(
         finally:
             session.write_recap()
         verify_managed_ed2k_server(server, upstream_tip=upstream_tip)
+    return server
+
+
+def current_multi_client_inputs(
+    layout: WorkspaceLayout, options: WorkspaceOptions, server: Path | None = None,
+) -> tuple[Path, str]:
+    """Pin both official heads and refresh only workspace-owned stages under the caller's lock."""
+    server = current_ed2k_server_input(layout, options, server)
+    revision = fetch_current_amule_revision(layout.amule_repo_root)
     if not amule_stage_matches(layout, revision):
         session = BuildSession(layout, options, "build clients")
         try:
@@ -1271,7 +1279,7 @@ def invoke_builder_unit_tests(layout: WorkspaceLayout, *, paths: tuple[str, ...]
         print(f"Builder unit {value['status']}; evidence: {report}", flush=True)
 
 
-def invoke_rust_shared_library_io(layout: WorkspaceLayout, *, action: str,
+def invoke_rust_shared_library_io(layout: WorkspaceLayout, options: WorkspaceOptions, *, action: str,
                                   allow_non_ssd: bool = False,
                                   timeout_seconds: float = 7200.0,
                                   poll_seconds: float = 2.0,
@@ -1313,7 +1321,10 @@ def invoke_rust_shared_library_io(layout: WorkspaceLayout, *, action: str,
         if not address:
             raise RuntimeError(f"OFFERFILES scale requires inherited {X_LOCAL_IP_ENV}.")
         validate_lan_ip(address)
-        arguments.extend(["--lan-bind-addr", address])
+        # Keep staging under our existing lock. The Harness rechecks the receipt
+        # and current upstream tip before it starts the independent server.
+        server = current_ed2k_server_input(layout, options)
+        arguments.extend(["--lan-bind-addr", address, "--ed2k-server-exe", server])
     if action in {"run", "offerfiles-scale"}:
         arguments.extend(["--timeout-seconds", str(timeout_seconds), "--poll-seconds", str(poll_seconds)])
         if watcher_replay_from is not None:
