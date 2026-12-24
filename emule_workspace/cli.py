@@ -2443,14 +2443,15 @@ def test_public_presence(*, repository: str, workspace_options: WorkspaceOptions
 @click.option("--timeout-seconds", type=click.FloatRange(min=0, min_open=True), default=7200.0)
 @click.option("--poll-seconds", type=click.FloatRange(min=0, min_open=True), default=2.0)
 @click.option("--watcher-replay-from", help="Owned verified baseline run ID; excludes initial hashing qualification.")
+@click.option("--resume-run-id", help="Reuse the accepted offline scan for an owned OFFERFILES scale run.")
 @_common_options
 def test_rust_shared_library_io(*, action, allow_non_ssd, timeout_seconds, poll_seconds, watcher_replay_from,
-                                workspace_options, layout) -> None:
+                                resume_run_id, workspace_options, layout) -> None:
     """Qualify the owned synthetic library, transfers or negotiated server publication."""
     _locked("test rust-shared-library-io", lambda **kwargs: invoke_rust_shared_library_io(
         kwargs["layout"], kwargs["workspace_options"], action=action, allow_non_ssd=allow_non_ssd,
         timeout_seconds=timeout_seconds, poll_seconds=poll_seconds,
-        watcher_replay_from=watcher_replay_from,
+        watcher_replay_from=watcher_replay_from, resume_run_id=resume_run_id,
     ))(workspace_options=workspace_options, layout=layout)
 
 

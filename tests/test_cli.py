@@ -1474,6 +1474,9 @@ def test_shared_library_campaign_selects_workstream_under_existing_lock(tmp_path
         monkeypatch.setattr(cli, "invoke_rust_shared_library_io",
                             lambda layout, options, **kwargs: events.append((layout, options.workspace_root, kwargs)))
         arguments = ["test", "rust-shared-library-io", action, "--workstream", "alpha"]
+        resume = "20261224T004412Z-13248" if action == "offerfiles-scale" else None
+        if resume:
+            arguments += ["--resume-run-id", resume]
         if replay is not None:
             arguments += ["--watcher-replay-from", replay]
         result = CliRunner().invoke(cli.main, arguments)
@@ -1481,7 +1484,7 @@ def test_shared_library_campaign_selects_workstream_under_existing_lock(tmp_path
             assert result.exit_code == 0, result.output
             assert events == ["acquire", (selected, root, {
                 "action": action, "allow_non_ssd": False, "timeout_seconds": 7200.0,
-                "poll_seconds": 2.0, "watcher_replay_from": replay,
+                "poll_seconds": 2.0, "watcher_replay_from": replay, "resume_run_id": resume,
             }), "release"]
         else:
             assert result.exit_code != 0 and "Workspace busy" in result.output

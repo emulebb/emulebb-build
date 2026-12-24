@@ -1283,7 +1283,8 @@ def invoke_rust_shared_library_io(layout: WorkspaceLayout, options: WorkspaceOpt
                                   allow_non_ssd: bool = False,
                                   timeout_seconds: float = 7200.0,
                                   poll_seconds: float = 2.0,
-                                  watcher_replay_from: str | None = None) -> None:
+                                  watcher_replay_from: str | None = None,
+                                  resume_run_id: str | None = None) -> None:
     """Invoke only the existing synthetic-library campaign with selected sources."""
     from uuid import uuid4
     from .local_checks import _source_snapshot
@@ -1297,6 +1298,10 @@ def invoke_rust_shared_library_io(layout: WorkspaceLayout, options: WorkspaceOpt
         raise ValueError(f"{action} does not override fixture storage admission")
     if watcher_replay_from is not None and action != "run":
         raise ValueError("watcher replay requires the run action")
+    if resume_run_id is not None and (
+        action != "offerfiles-scale" or not re.fullmatch(r"[0-9]{8}T[0-9]{6}Z-[0-9]+", resume_run_id)
+    ):
+        raise ValueError("Only offerfiles-scale accepts a retained scale run ID")
     if layout.emulebb_rust_repo_root is None:
         raise RuntimeError("Shared-library campaign requires selected Rust sources")
     root, output = layout.emule_workspace_root.resolve(), layout.output_root.resolve()
@@ -1325,12 +1330,16 @@ def invoke_rust_shared_library_io(layout: WorkspaceLayout, options: WorkspaceOpt
         # and current upstream tip before it starts the independent server.
         server = current_ed2k_server_input(layout, options)
         arguments.extend(["--lan-bind-addr", address, "--ed2k-server-exe", server])
+        if resume_run_id is not None:
+            arguments.extend(["--resume-run-id", resume_run_id])
     if action in {"run", "offerfiles-scale"}:
         arguments.extend(["--timeout-seconds", str(timeout_seconds), "--poll-seconds", str(poll_seconds)])
         if watcher_replay_from is not None:
             arguments.extend(["--watcher-replay-from", watcher_replay_from])
     receipt = {"schema": "emulebb.shared-library-campaign-source/1", "action": action,
                "sources": before, "status": "failed"}
+    if resume_run_id is not None:
+        receipt["resumeRunId"] = resume_run_id
     try:
         run_native(get_python_invocation().command(arguments), label="Rust shared-library I/O",
                    cwd=harness, env=environment)

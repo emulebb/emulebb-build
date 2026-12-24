@@ -148,12 +148,15 @@ def test_shared_library_adapter_uses_selected_script_and_bounded_source_payload(
     monkeypatch.setattr(test_runs, "resolve_current_ed2k_server", lambda _: "e" * 40)
     monkeypatch.setattr(test_runs, "verify_managed_ed2k_server",
                         lambda path, *, upstream_tip: verified.append((path, upstream_tip)))
-    test_runs.invoke_rust_shared_library_io(layout, options, action=action, watcher_replay_from=replay)
+    resume = "20261224T004412Z-13248" if action == "offerfiles-scale" else None
+    test_runs.invoke_rust_shared_library_io(layout, options, action=action, watcher_replay_from=replay,
+                                            resume_run_id=resume)
     expected = ["selected-python", "-B", str(script), "--rust-repo", str(layout.emulebb_rust_repo_root),
                 "--registered-stage", action]
     if action == "offerfiles-scale":
         assert verified == [(server, "e" * 40)]
         expected += ["--lan-bind-addr", "192.0.2.10", "--ed2k-server-exe", str(server)]
+        expected += ["--resume-run-id", resume]
     else:
         assert not verified
     if action in {"run", "offerfiles-scale"}:
@@ -170,6 +173,17 @@ def test_shared_library_adapter_uses_selected_script_and_bounded_source_payload(
         import json
         receipt = json.loads(reports[0].read_text())
         assert receipt["sources"] == snapshot and receipt["status"] == "passed"
+        assert receipt.get("resumeRunId") == resume
+
+
+@pytest.mark.parametrize("action,run_id", [
+    ("run", "20261224T004412Z-13248"), ("offerfiles-scale", "../profile"),
+    ("prepare", "20261224T004412Z-13248"), ("offerfiles-scale", "offline"),
+])
+def test_only_an_owned_scale_identifier_can_select_a_checkpoint(action, run_id):
+    with pytest.raises(ValueError, match="retained scale run ID"):
+        test_runs.invoke_rust_shared_library_io(SimpleNamespace(), SimpleNamespace(),
+                                               action=action, resume_run_id=run_id)
 
 
 def test_shared_library_adapter_rejects_source_changes(tmp_path, monkeypatch):
