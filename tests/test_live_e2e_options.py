@@ -1319,6 +1319,8 @@ def test_live_e2e_retries_once_after_hide_me_upnp_recovery(tmp_path: Path, monke
     {"suites": ("native-ed2k-buddy-callback",)},
     {"suites": ("native-download-slot-recycle",)},
     {"suites": ("deterministic-two-client-transfer",)},
+    {"suites": ("local-parity-swarm-matrix",), "test_network": "lan"},
+    {"suites": ("native-ed2k-duplicate-blocks",), "test_network": "lan"},
     *({"profile": profile} for profile in ("multi-client-p2p", "multi-client-p2p-required",
                                            "protocol-parity", "release-expanded", "stabilization-stress")),
 ])
@@ -1457,6 +1459,10 @@ def test_kad_only_live_e2e_does_not_resolve_ed2k_server(tmp_path: Path, monkeypa
     (("native-ed2k-queued-grant-stock",), False),
     (("native-ed2k-secure-ident-stock",), False),
     (("native-ed2k-duplicate-blocks",), False),
+    (("deterministic-two-client-transfer",), False),
+    (("local-parity-swarm-matrix",), False),
+    (("local-parity-swarm-matrix", "native-ed2k-listener-amule"), True),
+    (("local-parity-swarm-matrix", "native-ed2k-queued-grant-amule"), True),
     (("native-ed2k-duplicate-blocks", "native-ed2k-secure-ident-stock", "native-ed2k-queued-grant-stock"), False),
     (("native-ed2k-queued-grant-stock", "native-ed2k-listener-amule"), True),
     (("native-ed2k-queued-grant-amule", "native-ed2k-queued-grant-stock", "native-ed2k-listener-amule"), True),
@@ -1468,6 +1474,16 @@ def test_native_transfer_selects_the_current_server_and_only_requested_reader(tm
     monkeypatch.setattr(test_runs, "resolve_current_ed2k_server", lambda layout: servers.append(layout) or "b" * 40)
     commands = []
     layout = make_layout(tmp_path)
+    builds = []
+    packet = layout.output_root / "builds/app/main/x64/Release/diagnostics/bin/emulebb-diagnostics.exe"
+
+    def build(_layout, _options, **kwargs):
+        builds.append(kwargs)
+        if kwargs.get("enable_diagnostics"):
+            packet.parent.mkdir(parents=True)
+            packet.write_bytes(b"diagnostics")
+
+    monkeypatch.setattr(test_runs, "build_apps", build)
     monkeypatch.setattr(test_runs, "run_native", lambda command, **kwargs: commands.append(command))
     test_runs.invoke_live_e2e_suite(
         layout, WorkspaceOptions(workspace_root=tmp_path, platform="x64"),
@@ -1480,6 +1496,16 @@ def test_native_transfer_selects_the_current_server_and_only_requested_reader(tm
     assert option_values(command, "--ed2k-server-exe") == [
         str(layout.output_root / "tools" / "ed2k-server" / "bin" / "ed2k-server")
     ]
+    required = {"deterministic-two-client-transfer", "native-ed2k-duplicate-blocks", "local-parity-swarm-matrix"}
+    diagnostic_builds = [b for b in builds if b.get("enable_diagnostics")]
+    if required.intersection(suites):
+        assert diagnostic_builds == [{"clean": False, "app_variant_names": ("main",), "enable_diagnostics": True}]
+        assert option_values(command, "--client2-app-exe") == [str(packet)]
+        if required.issuperset(suites):
+            assert builds == diagnostic_builds
+            assert option_values(command, "--app-exe") == [str(packet)]
+    else:
+        assert not diagnostic_builds
 
 
 @pytest.mark.parametrize("suites, expected", [
@@ -1544,30 +1570,33 @@ def test_live_e2e_forwards_output_root_mfc_oracle_when_available(tmp_path: Path,
     assert option_values(command, "--client2-app-exe") == [str(oracle_exe)]
 
 
-def test_live_e2e_deterministic_transfer_uses_output_root_mfc_oracle(
-    tmp_path: Path,
-    monkeypatch,
-) -> None:
-    captured: dict[str, object] = {}
-
-    def fake_run_native(command, *, label, cwd, env=None, allow_failure=False):
-        captured["command"] = list(command)
-
+@pytest.mark.parametrize("suite", [
+    "deterministic-two-client-transfer", "native-ed2k-duplicate-blocks", "local-parity-swarm-matrix",
+])
+def test_packet_oracle_does_not_substitute_a_standard_build(tmp_path, monkeypatch, suite):
     layout = make_layout(tmp_path)
-    oracle_exe = layout.output_root / "builds" / "app" / "main" / "x64" / "Release" / "standard" / "bin" / "emulebb.exe"
-    oracle_exe.parent.mkdir(parents=True)
-    oracle_exe.write_bytes(b"exe")
-    monkeypatch.setattr(test_runs, "run_native", fake_run_native)
+    standard = layout.output_root / "builds/app/main/x64/Release/standard/bin/emulebb.exe"
+    standard.parent.mkdir(parents=True)
+    standard.write_bytes(b"standard")
+    monkeypatch.setattr(test_runs, "run_native", lambda *a, **kw: pytest.fail("missing packet build"))
+    with pytest.raises(RuntimeError, match="Missing MFC packet diagnostics"):
+        test_runs.invoke_live_e2e_suite(
+            layout, WorkspaceOptions(workspace_root=tmp_path, platform="x64"),
+            LiveE2eOptions(suites=(suite,), test_network="lan"),
+        )
 
-    test_runs.invoke_live_e2e_suite(
-        layout,
-        WorkspaceOptions(workspace_root=tmp_path, platform="x64"),
-        LiveE2eOptions(suites=("deterministic-two-client-transfer",)),
-    )
 
-    command = captured["command"]
-    assert isinstance(command, list)
-    assert option_values(command, "--client2-app-exe") == [str(oracle_exe)]
+def test_packet_oracle_plan_avoids_build_and_debug_execution_is_rejected(tmp_path, monkeypatch):
+    layout = make_layout(tmp_path)
+    options = WorkspaceOptions(workspace_root=tmp_path, platform="x64", configuration="Debug")
+    live = LiveE2eOptions(suites=("native-ed2k-duplicate-blocks",), test_network="lan")
+    monkeypatch.setattr(test_runs, "build_apps", lambda *a, **kw: pytest.fail("unexpected build"))
+    commands = []
+    monkeypatch.setattr(test_runs, "run_native", lambda command, **kw: commands.append(command))
+    test_runs.invoke_live_e2e_suite(layout, options, live.model_copy(update={"plan_only": True}))
+    with pytest.raises(RuntimeError, match="MFC packet diagnostics require Release x64"):
+        test_runs.invoke_live_e2e_suite(layout, options, live)
+    assert len(commands) == 1
 
 
 def test_live_e2e_does_not_substitute_package_for_missing_mfc_oracle(
@@ -1598,7 +1627,7 @@ def test_live_e2e_does_not_substitute_package_for_missing_mfc_oracle(
         layout,
         WorkspaceOptions(workspace_root=tmp_path, platform="x64"),
         LiveE2eOptions(
-            suites=("deterministic-two-client-transfer",),
+            suites=("multi-client-p2p-matrix",),
             materialize_test_install_release_version="0.7.4-rc.2",
         ),
     )

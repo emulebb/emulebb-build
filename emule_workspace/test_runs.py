@@ -28,6 +28,7 @@ from .config import (
 )
 from .build import (
     APP_EXE_NAME,
+    DIAGNOSTICS_APP_EXE_NAME,
     ED2K_SERVER_BINARY,
     amule_stage_matches,
     app_build_binary_path,
@@ -60,6 +61,9 @@ from .toolchain import bind_rust_validation_tools, rust_validation_tools
 MATERIALIZED_ARR_SERVICE_WAIT_SECONDS = 120.0
 MATERIALIZED_ARR_SERVICE_POLL_SECONDS = 1.0
 RUST_PACKAGE_SMOKE_CHANNELS = ("development", "candidate", "beta", "nightly", "stable")
+MFC_PACKET_SUITES = frozenset({
+    "deterministic-two-client-transfer", "native-ed2k-duplicate-blocks", "local-parity-swarm-matrix",
+})
 # Native doctest suites run by ``test all`` across every certification tier. The
 # core three (parity, protocol-parity, web_api) carry the bulk of parity/REST
 # coverage; the rest are fast, seam-driven behavior suites that were previously
@@ -464,23 +468,27 @@ def invoke_live_e2e_suite(layout: WorkspaceLayout, options: WorkspaceOptions, li
         if live_options.suites
         else live_options.profile in {"multi-client-p2p", "multi-client-p2p-required"}
     )
-    if effective_test_network in {"default", "lan", "all"} and not live_options.plan_only:
+    packet_suites = MFC_PACKET_SUITES.intersection(live_options.suites)
+    run_lan = effective_test_network in {"default", "lan", "all"} and not live_options.plan_only
+    if run_lan:
+        needs_local_server = packet_suites or {
+            "native-ed2k-queued-grant-stock", "native-ed2k-secure-ident-stock",
+        }.intersection(live_options.suites)
         native_suite = (
-            any(suite.startswith("native-") or suite == "deterministic-two-client-transfer"
-                for suite in live_options.suites)
+            any(suite.startswith("native-") for suite in live_options.suites)
             if live_options.suites
             else live_options.profile in {"protocol-parity", "release-expanded", "stabilization-stress"}
         )
-        if needs_both_inputs or native_suite:
+        if needs_both_inputs or needs_local_server or native_suite:
             _verify_live_rust_stage(layout)
+        if packet_suites and (options.configuration != "Release" or options.platform != "x64"):
+            raise RuntimeError("MFC packet diagnostics require Release x64.")
         if needs_both_inputs:
             ed2k_server, amule_revision = current_multi_client_inputs(layout, options, ed2k_server)
         else:
             # Scripted listeners need no server. The real transfer cases share
             # one verified server stage, even when no aMule reader is selected.
-            if {
-                "native-ed2k-queued-grant-stock", "native-ed2k-secure-ident-stock", "native-ed2k-duplicate-blocks",
-            }.intersection(live_options.suites):
+            if needs_local_server:
                 ed2k_server = current_ed2k_server_input(layout, options, ed2k_server)
             if any(
                 name in {"native-kad-buddy-rotation", "native-ed2k-listener-amule"}
@@ -502,6 +510,9 @@ def invoke_live_e2e_suite(layout: WorkspaceLayout, options: WorkspaceOptions, li
     app_exe: Path | None = None
     profile_seed_config_dir: Path | None = None
     live_process_monitor_profile_dir: Path | None = None
+    packet_oracle = None
+    if run_lan and packet_suites:
+        packet_oracle = _build_mfc_packet_oracle(layout, options)
     if materialize_test_install:
         materialized = materialize_test_local_install(
             layout,
@@ -521,6 +532,8 @@ def invoke_live_e2e_suite(layout: WorkspaceLayout, options: WorkspaceOptions, li
         app_exe = materialized.app_exe
         profile_seed_config_dir = materialized.profile_seed_config_dir
         live_process_monitor_profile_dir = materialized.profile_dir
+    elif packet_oracle and packet_suites.issuperset(live_options.suites):
+        app_exe = packet_oracle
     elif _live_e2e_requires_startup_diagnostics_workspace_build(live_options):
         build_apps(
             layout,
@@ -534,7 +547,7 @@ def invoke_live_e2e_suite(layout: WorkspaceLayout, options: WorkspaceOptions, li
             _resolve_workspace_path_argument(layout, live_options.live_process_monitor_profile_dir)
         )
     resolved_app_exe = _resolve_live_e2e_app_exe(layout, app_root, app_exe, options)
-    resolved_client2_app_exe = _resolve_live_e2e_client2_app_exe(layout, options, live_options)
+    resolved_client2_app_exe = packet_oracle or _resolve_live_e2e_client2_app_exe(layout, options, live_options)
     _ensure_hide_me_split_tunnel_for_live(
         test_network=live_options.test_network,
         p2p_bind_interface_name=live_options.p2p_bind_interface_name,
@@ -1875,12 +1888,24 @@ def _resolve_live_e2e_app_exe(
     )
 
 
+def _build_mfc_packet_oracle(layout: WorkspaceLayout, options: WorkspaceOptions) -> Path:
+    """Startup tracing alone does not emit process-bound packet diagnostics."""
+    build_apps(layout, options, clean=False, app_variant_names=("main",), enable_diagnostics=True)
+    executable = app_build_binary_path(
+        layout, "main", options.configuration, options.platform, executable_name=DIAGNOSTICS_APP_EXE_NAME,
+    )
+    if not executable.is_file():
+        raise RuntimeError(f"Missing MFC packet diagnostics executable after build: {executable}")
+    return executable
+
+
+
 def _resolve_live_e2e_client2_app_exe(
     layout: WorkspaceLayout,
     options: WorkspaceOptions,
     _live_options: LiveE2eOptions,
 ) -> Path | None:
-    """Returns only the current built MFC diagnostics oracle for client2."""
+    """Returns the standard MFC peer when no packet diagnostics are needed."""
 
     candidate = _resolve_live_e2e_mfc_oracle_app_exe(layout, options)
     return candidate if candidate.is_file() else None
@@ -1890,7 +1915,7 @@ def _resolve_live_e2e_mfc_oracle_app_exe(
     layout: WorkspaceLayout,
     options: WorkspaceOptions,
 ) -> Path:
-    """Returns the current output-root build of the MFC diagnostics oracle."""
+    """Returns the current standard output-root MFC executable."""
 
     variant = layout.get_app_variant("main")
     return app_build_binary_path(
