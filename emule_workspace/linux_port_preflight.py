@@ -23,8 +23,12 @@ from .linux_containers import (
 )
 from .release import _emulebb_rust_native_source_roots, _sha256
 from .release_candidate import DIGEST, _fields, _object, _positive
-from .rust_source_cache import ensure_rust_source_cache
+from .rust_source_cache import container_cargo_jobs, ensure_rust_source_cache
 from .workstreams import _safe_path
+
+
+# Keep the original memory budget for small runners unless the operator selects more jobs.
+PORT_CARGO_JOBS = 2
 
 
 @dataclass(frozen=True)
@@ -283,8 +287,10 @@ def _require_port_toolchain(rust: Path) -> None:
         raise RuntimeError("The pinned Linux port image and Rust toolchain must match")
 
 
-def preflight_linux_port(layout, *, target: str, build_dependencies: bool, check_dependencies: bool = False) -> Path:
+def preflight_linux_port(layout, *, target: str, build_dependencies: bool, check_dependencies: bool = False,
+                         cargo_jobs: int = PORT_CARGO_JOBS) -> Path:
     """Record exact compiler and link diagnostics separately from runtime qualification."""
+    jobs = container_cargo_jobs(cargo_jobs)
     port = PORTS[target]
     rust = layout.emulebb_rust_repo_root.resolve()
     _require_port_toolchain(rust)
@@ -301,7 +307,7 @@ def preflight_linux_port(layout, *, target: str, build_dependencies: bool, check
     scratch.mkdir(parents=True)
     receipt = scratch / "preflight.json"
     report = {"schema": "emulebb.rust.linux-port-preflight/1", "status": "running",
-              "target": target, "distribution": DEBIAN_RELEASES[port.suite],
+              "target": target, "distribution": DEBIAN_RELEASES[port.suite], "cargoJobs": jobs,
               "sysrootSuite": port.suite, "sources": identity,
               "cargoLockSha256": _sha256(rust / "Cargo.lock"), "producerRecipeSha256": _sha256(RECIPE),
               "producerBase": TOOLCHAIN_BASES[port.suite],
@@ -355,7 +361,8 @@ def preflight_linux_port(layout, *, target: str, build_dependencies: bool, check
                         # Core links SQLite and AWS-LC TLS. Include both native NAT crates explicitly.
                         run_linux_cargo_stage(
                             docker, ["--network", "none", *container, "test", "--offline", "--locked", "--no-run",
-                                     "--lib", "--jobs", "2", "--target", target, "--target-dir", "/diagnostic/target",
+                                     "--lib", "--jobs", str(jobs), "--target", target,
+                                     "--target-dir", "/diagnostic/target",
                                      "-p", "emulebb-core", "-p", "emulebb-miniupnpc", "-p", "emulebb-pcpnatpmp"],
                             scratch / "dependencies.log", lane=f"GNU {port.asset_arch}",
                         )
@@ -374,8 +381,10 @@ def preflight_linux_port(layout, *, target: str, build_dependencies: bool, check
 
 
 def package_linux_port(layout, *, target: str, version: str, expected_source_sha: str,
-                       destination: Path | None = None, reuse_cargo_target: bool = False) -> Path:
+                       destination: Path | None = None, reuse_cargo_target: bool = False,
+                       cargo_jobs: int = PORT_CARGO_JOBS) -> Path:
     """Build the exact GNU port and produce a standard package manifest and SPDX SBOM."""
+    jobs = container_cargo_jobs(cargo_jobs)
     port = PORTS[target]
     rust = layout.emulebb_rust_repo_root.resolve()
     output = layout.output_root.resolve()
@@ -409,6 +418,7 @@ def package_linux_port(layout, *, target: str, version: str, expected_source_sha
     image = f"local/emulebb-linux-port:{run_id}"
     miniupnp, pcpnatpmp = _emulebb_rust_native_source_roots(layout)
     print(f"Linux GNU {port.asset_arch} build logs: {report}", flush=True)
+    print(f"Cargo jobs (GNU {port.asset_arch}): {jobs}", flush=True)
 
     with TemporaryDirectory(prefix=f"{port.asset_arch}-", dir=scratch_root) as directory, LinuxDocker() as docker:
         scratch = _safe_path(output, Path(directory))
@@ -458,7 +468,7 @@ def package_linux_port(layout, *, target: str, version: str, expected_source_sha
                     print(f"GNU {port.asset_arch} Cargo target verified for {execution_image}", flush=True)
             run_linux_cargo_stage(
                 docker, ["--network", "none", *command, *cargo, "build", "--offline", "--locked",
-                         "--release", "--target", target, "--target-dir", container_target, "--jobs", "2",
+                         "--release", "--target", target, "--target-dir", container_target, "--jobs", str(jobs),
                          "-p", "emulebb-daemon", "--bin", "emulebb-rust", "--bin", "emulebb-profile-init"],
                 report / "cargo-build.log", lane=f"GNU {port.asset_arch}",
             )

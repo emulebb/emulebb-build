@@ -116,6 +116,7 @@ def test_linux_port_dependency_link_uses_cargo_progress_and_keeps_probes_bounded
         elif log.name == "dependencies.log":
             assert timeout is None and callable(observe)
             assert "test" in command and "--no-run" in command
+            assert command[command.index("--jobs") + 1] == "8"
         else:
             assert timeout > 0
         if log.name == "link.log":
@@ -124,7 +125,7 @@ def test_linux_port_dependency_link_uses_cargo_progress_and_keeps_probes_bounded
 
     monkeypatch.setattr(module, "run_owned_container", run)
     monkeypatch.setattr(linux_containers, "run_owned_container", run)
-    module.preflight_linux_port(layout, target="i686-unknown-linux-gnu", build_dependencies=True)
+    module.preflight_linux_port(layout, target="i686-unknown-linux-gnu", build_dependencies=True, cargo_jobs=8)
     assert calls == ["link.log", "cargo-fetch.log", "cargo-fetch-offline.log", "dependencies.log"]
 
 
@@ -377,8 +378,9 @@ def test_gnu_port_packages_with_guarded_local_or_fresh_target(tmp_path, monkeypa
                                       reuse_cargo_target=reuse)
         assert calls == []
         return
+    options = {"cargo_jobs": 8} if origin == "local-development" else {}
     asset = module.package_linux_port(layout, target=target, version="0.1.1", expected_source_sha=source,
-                                      reuse_cargo_target=reuse)
+                                      reuse_cargo_target=reuse, **options)
     warm = reuse and not reject_cache
     assert asset.is_file() and ("buildkit", reuse) in calls
     assert (("guard", target) in calls) is reuse
@@ -387,6 +389,7 @@ def test_gnu_port_packages_with_guarded_local_or_fresh_target(tmp_path, monkeypa
     assert "fetch" in fetch and "--locked" in fetch
     command, = [row for name, row in calls if name == "cargo"]
     assert command[:2] == ["--network", "none"]
+    assert command[command.index("--jobs") + 1] == ("8" if origin == "local-development" else "2")
     assert command[command.index("--target-dir") + 1] == directory and ("persistent" in command) is warm
     assert (toolchain_index in command) is warm and ("--pull" in command) is warm
     if warm:

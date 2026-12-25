@@ -53,6 +53,7 @@ from .evidence import build_heavy_evidence_index, print_heavy_evidence_index, wr
 from .config import WORKSPACE_OUTPUT_ROOT_ENV
 from .freebsd_portable import FREEBSD_PORTS
 from .layout import WorkspaceLayout, build_ci_layout, load_layout
+from .linux_port_preflight import PORT_CARGO_JOBS
 from .linux_port_preflight import PORTS as GNU_LINUX_PORTS
 from .linux_port_preflight import PORTS as GNU_LINUX_PACKAGE_PORTS
 from .local_hammer_campaign import invoke_local_hammer_campaign
@@ -3051,15 +3052,17 @@ def smoke_emulebb_rust_linux(*, archive: Path, libc: str, architecture: str, exp
 @click.option("--target", type=click.Choice(tuple(GNU_LINUX_PORTS)), required=True)
 @click.option("--check-dependencies", is_flag=True, help="Verify the locked host and target Cargo inputs offline.")
 @click.option("--build-dependencies", is_flag=True, help="Also compile and link SQLite, TLS and NAT dependencies.")
+@click.option("--cargo-jobs", type=click.IntRange(min=1), default=PORT_CARGO_JOBS, show_default=True,
+              help="Limit Cargo jobs for this invocation.")
 def preflight_rust_linux_port(*, target: str, check_dependencies: bool, build_dependencies: bool,
-                             workspace_options: WorkspaceOptions, layout) -> None:
+                             cargo_jobs: int, workspace_options: WorkspaceOptions, layout) -> None:
     """Probe the exact Rust target and Debian cross-linker without producing a release package."""
     from .linux_port_preflight import preflight_linux_port
 
     try:
         path = _locked("preflight Rust Linux port", lambda **kwargs: preflight_linux_port(
             kwargs["layout"], target=target, check_dependencies=check_dependencies,
-            build_dependencies=build_dependencies,
+            build_dependencies=build_dependencies, cargo_jobs=cargo_jobs,
         ))(workspace_options=workspace_options, layout=layout)
         click.echo(path)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
@@ -3072,15 +3075,17 @@ def preflight_rust_linux_port(*, target: str, check_dependencies: bool, build_de
 @click.option("--release-version", required=True)
 @click.option("--expected-source-sha", required=True, help="Independently selected full Rust source commit.")
 @click.option("--reuse-cargo-target", is_flag=True, help="Reuse the guarded local target for this port and toolchain.")
+@click.option("--cargo-jobs", type=click.IntRange(min=1), default=PORT_CARGO_JOBS, show_default=True,
+              help="Limit Cargo jobs for this invocation.")
 def package_rust_linux_port(*, target: str, release_version: str, expected_source_sha: str, reuse_cargo_target: bool,
-                           workspace_options: WorkspaceOptions, layout) -> None:
+                           cargo_jobs: int, workspace_options: WorkspaceOptions, layout) -> None:
     """Build an exact GNU portable archive for the selected Linux port."""
     from .linux_port_preflight import package_linux_port
 
     try:
         path = _locked("package Rust Linux port", lambda **kwargs: package_linux_port(
             kwargs["layout"], target=target, version=release_version, expected_source_sha=expected_source_sha,
-            reuse_cargo_target=reuse_cargo_target,
+            reuse_cargo_target=reuse_cargo_target, cargo_jobs=cargo_jobs,
         ))(workspace_options=workspace_options, layout=layout)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         raise click.ClickException(str(error)) from error
