@@ -11,7 +11,7 @@ import pytest
 
 from android_package_fixtures import native_elf
 from emule_workspace import android_apk_candidate as apk, release_candidate as candidate, release
-from emule_workspace.android_apk import public_names, write_github_outputs
+from emule_workspace.android_apk import public_names, standalone_names, write_github_outputs
 from emule_workspace.android_apk_notices import spdx_components
 
 VERSION = "0.1.0-beta.2.nightly.20261113.g1111111"
@@ -45,6 +45,8 @@ def evidence(tmp_path, monkeypatch, request):
     native = {}
     with zipfile.ZipFile(root / names["apk"], "w") as archive:
         archive.writestr("AndroidManifest.xml", b"synthetic binary manifest")
+        archive.writestr("classes.dex", b"synthetic code")
+        archive.writestr("assets/webui/index.html", b"synthetic WebUI")
         for name in notices:
             archive.writestr("assets/licenses/" + name, license_bytes)
         for abi in abis:
@@ -59,13 +61,15 @@ def evidence(tmp_path, monkeypatch, request):
                 padding += 16384
             entry.extra = struct.pack("<HH", 0xffff, padding - 4) + bytes(padding - 4)
             archive.writestr(entry, library.read_bytes())
-    def audit(path, *, scratch, elf_auditor, runtime_libraries, universal_api28=False):
+    def audit(path, *, scratch, elf_auditor, runtime_libraries, universal_api28=False, standalone_abi=None):
         assert elf_auditor is apk.audit_android_elf
         assert universal_api28 is stable
-        assert runtime_libraries == {abi: {} for abi in abis}
+        selected = (standalone_abi,) if standalone_abi else abis
+        assert path.name == (standalone_names(version)[standalone_abi] if standalone_abi else names["apk"])
+        assert runtime_libraries == {abi: {} for abi in selected}
         records = {}
         with zipfile.ZipFile(path) as archive:
-            for abi in abis:
+            for abi in selected:
                 library = scratch / (abi + ".so")
                 library.write_bytes(archive.read(f"lib/{abi}/libemulebb_android.so"))
                 records[abi] = {"sha256": release._sha256(library), "elf": elf_auditor(library, abi, shared_library=True)}
@@ -91,7 +95,20 @@ def evidence(tmp_path, monkeypatch, request):
     sbom = {"spdxVersion": "SPDX-2.3", "packages": [
         {"name": name, "versionInfo": context.apk_materials[source], "licenseDeclared": "BSD-2-Clause" if "libpcpnatpmp" in name else "NOASSERTION"}
         for name, source in source_names.items()] + spdx_components(runtime) + [{"name": "emulebb-rust-android-universal", "versionInfo": version}],
-        "files": [{"checksums": [{"algorithm": "SHA256", "checksumValue": metadata["apk"]["sha256"]}]}]}
+        "files": []}
+    if stable:
+        metadata["standaloneApks"] = {}
+        for abi, name in standalone_names(version).items():
+            path = root / name
+            with zipfile.ZipFile(root / names["apk"]) as source, zipfile.ZipFile(path, "w") as target:
+                for entry in source.namelist():
+                    if not entry.startswith("lib/") or entry.startswith(f"lib/{abi}/"):
+                        target.writestr(entry, source.read(entry))
+            metadata["standaloneApks"][abi] = {
+                "path": name, "sha256": release._sha256(path), "sizeBytes": path.stat().st_size}
+    for record in [metadata["apk"], *metadata.get("standaloneApks", {}).values()]:
+        sbom["files"].append({"fileName": "sbom-payload/" + record["path"],
+            "checksums": [{"algorithm": "SHA256", "checksumValue": record["sha256"]}]})
     def save(name, data):
         (root / name).write_text(json.dumps(data), encoding="utf-8")
     save(names["sbom"], sbom)
@@ -279,6 +296,9 @@ def test_ci_outputs_bind_actual_verified_apk_and_never_echo_signing_credentials(
     assert outputs["apk_sha256"] == metadata["apk"]["sha256"]
     assert outputs["manifest_sha256"] == release._sha256(root / names["manifest"])
     assert outputs["apk_version_code"] == "2"
+    variants = {key: value for key, value in outputs.items() if key.endswith("_apk_path")}
+    assert variants == ({abi.replace("-", "_") + "_apk_path": str(root / name)
+                         for abi, name in standalone_names(context.version).items()} if context.apk_universal_api28 else {})
     with pytest.raises(RuntimeError):
         write_github_outputs(root / names["apk"], destination, signer_sha256="b" * 64, **arguments)
 
@@ -288,10 +308,70 @@ def test_ci_outputs_bind_actual_verified_apk_and_never_echo_signing_credentials(
 def test_stable_candidate_requires_the_exact_universal_build_on_all_ten_apis(evidence, wrong_guest_field):
     root, context, _metadata, proof, save = evidence
     if wrong_guest_field is None:
-        assert apk.verify_apk(root, context)["androidApis"] == list(range(28, 38))
+        result = apk.verify_apk(root, context)
+        assert result["androidApis"] == list(range(28, 38))
+        assert result["standaloneApks"] == _metadata["standaloneApks"]
     else:
         guest = proof["proofs"][0]
         guest["buildIdentity"] = {**guest["buildIdentity"], wrong_guest_field: "wrong"}
         save(public_names(context.version)["proof"], proof)
         with pytest.raises(RuntimeError, match="APK guest receipt"):
             apk.verify_apk(root, context)
+
+
+@pytest.mark.parametrize("evidence", ["stable"], indirect=True)
+@pytest.mark.parametrize("fault", ["missing", "extra", "copied", "size", "false-path", "wrong-hash", "wrong-abi",
+                                   "spdx-duplicate", "spdx-missing", "spdx-hash", "spdx-name", "dex", "webui", "jni"])
+def test_standalones_reject_rebound_receipts_and_nonmatching_bytes(evidence, fault):
+    root, context, metadata, proof, save = evidence
+    names = public_names(context.version)
+    records = metadata["standaloneApks"]
+    entry = records["arm64-v8a"]
+    path = root / entry["path"]
+    sbom = json.loads((root / names["sbom"]).read_bytes())
+    files = sbom["files"]
+    if fault == "missing":
+        del records["arm64-v8a"]
+    elif fault == "extra":
+        records["x86"] = deepcopy(entry)
+    elif fault == "copied":
+        path.write_bytes((root / names["apk"]).read_bytes())
+    elif fault == "size":
+        entry["sizeBytes"] = float(entry["sizeBytes"])
+    elif fault == "false-path":
+        entry["path"] = "../" + path.name
+    elif fault == "wrong-hash":
+        entry["sha256"] = "b" * 64
+    elif fault == "wrong-abi":
+        path.write_bytes((root / records["x86_64"]["path"]).read_bytes())
+    elif fault == "spdx-duplicate":
+        files[-1] = deepcopy(files[0])
+    elif fault == "spdx-missing":
+        files.pop()
+    elif fault == "spdx-hash":
+        files[-1]["checksums"][0]["checksumValue"] = "d" * 64
+    elif fault == "spdx-name":
+        files[-1]["fileName"] += ".old"
+    else:
+        member = {"dex": "classes.dex", "webui": "assets/webui/index.html",
+                  "jni": "lib/arm64-v8a/libemulebb_android.so"}[fault]
+        with zipfile.ZipFile(path) as archive:
+            entries = {name: archive.read(name) for name in archive.namelist()}
+        entries[member] += b"changed"
+        with zipfile.ZipFile(path, "w") as archive:
+            for name, data in entries.items():
+                archive.writestr(name, data)
+    if fault in {"copied", "wrong-abi", "dex", "webui", "jni"}:
+        entry.update(sizeBytes=path.stat().st_size, sha256=release._sha256(path))
+        for item in files:
+            if item["fileName"] == "sbom-payload/" + path.name:
+                item["checksums"][0]["checksumValue"] = entry["sha256"]
+    save(names["sbom"], sbom)
+    metadata["sbomSha256"] = release._sha256(root / names["sbom"])
+    save(names["manifest"], metadata)
+    proof["apkManifestSha256"] = release._sha256(root / names["manifest"])
+    for guest in proof["proofs"]:
+        guest["apkManifestSha256"] = proof["apkManifestSha256"]
+    save(names["proof"], proof)
+    with pytest.raises(RuntimeError, match="APK"):
+        apk.verify_apk(root, context)

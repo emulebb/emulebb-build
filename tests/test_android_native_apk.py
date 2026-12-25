@@ -42,9 +42,13 @@ def inputs(tmp_path, monkeypatch):
                   "release_version": VERSION, "version_code": 17, "output": tmp_path / "output"}
 
 
-@pytest.mark.parametrize(("channel", "fail"), [("nightly", False), ("nightly", True), ("stable", False)])
-def test_native_unsigned_build_shares_android_and_webui_steps(inputs, monkeypatch, channel, fail):
+@pytest.mark.parametrize(("channel", "fail", "fdroid"), [
+    ("nightly", False, False), ("nightly", True, False), ("stable", False, False), ("stable", False, True),
+])
+def test_native_unsigned_build_shares_android_and_webui_steps(inputs, monkeypatch, channel, fail, fdroid):
     dirs, options = inputs
+    options["fdroid_signing"] = fdroid
+    expected_abis = ("arm64-v8a",) if fdroid else native.UNIVERSAL_API28_ABIS
     if channel == "stable":
         options["release_version"] = "0.1.0"
         monkeypatch.setattr(native.release, "_emulebb_rust_workspace_version", lambda _path: "0.1.0")
@@ -52,7 +56,18 @@ def test_native_unsigned_build_shares_android_and_webui_steps(inputs, monkeypatc
     release_apk = output / "gradle-build/app/outputs/apk/release/app-release-unsigned.apk"
     checks = []
     monkeypatch.setenv("EMULEBB_ANDROID_KEYSTORE_PASSWORD", "synthetic-signing-input")
-    monkeypatch.setattr(native, "_check_tools", lambda *_args: {"checked": True})
+
+    def check_tools(*args):
+        assert args[-1] == expected_abis
+        return {"checked": True}
+
+    def strip(directory, report, *, symbols_dir, run, ndk_root):
+        assert fdroid and directory == output / "native" and symbols_dir == output / "symbols"
+        assert tuple(report) == expected_abis and ndk_root.is_relative_to(dirs["tools"])
+        return {"arm64-v8a": {"stripped": True}}
+
+    monkeypatch.setattr(native, "_check_tools", check_tools)
+    monkeypatch.setattr(native, "strip_jni", strip)
     monkeypatch.setattr(native, "audit_packaged_notices", lambda path, notices: checks.append((path, notices)))
     monkeypatch.setattr(native, "notice_inventory", lambda _path: {"license": "preserved"})
     monkeypatch.setattr(native, "audit_badging", lambda value, **kwargs: checks.append((value, kwargs)))
@@ -94,7 +109,8 @@ def test_native_unsigned_build_shares_android_and_webui_steps(inputs, monkeypatc
     monkeypatch.setattr(native, "prepare_apk_notices", prepare)
 
     def assemble(abis, **kwargs):
-        assert abis == native.UNIVERSAL_API28_ABIS
+        assert abis == expected_abis
+        kwargs["native_report"].update({abi: {} for abi in abis})
         assert kwargs["source_paths"].cargo_home == output / "cargo-home"
         assert kwargs["source_paths"].pcpnatpmp == dirs["pcpnatpmp"]
         assert kwargs["ndk_root"].is_relative_to(dirs["tools"])
@@ -117,6 +133,7 @@ def test_native_unsigned_build_shares_android_and_webui_steps(inputs, monkeypatc
         apk = native.build_native_apk(**options)
         assert apk.read_bytes() == b"unsigned APK"
         assert checks[0][0] == "checked android badging" and checks[0][1]["min_sdk"] == 28
+        assert checks[0][1]["abis"] == expected_abis
         assert checks[1] == (release_apk, {"license": "preserved"})
     observed = json.loads((output / "build.json").read_bytes())
     assert observed["status"] == ("failed" if fail else "passed") and observed["publicationEligible"] is False
@@ -127,6 +144,7 @@ def test_native_unsigned_build_shares_android_and_webui_steps(inputs, monkeypatc
     assert cargo[1][1:] == ["build", "--locked", "--offline", "--target-dir", str(output / "target")]
     if not fail:
         assert observed["unsignedSha256"] == hashlib.sha256(b"unsigned APK").hexdigest()
+        assert ("symbols" in observed) == fdroid
         assert not list(dirs["rust"].rglob("*.apk"))
 
 

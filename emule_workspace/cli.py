@@ -1236,7 +1236,7 @@ def provision_rust_android_signing(*, workspace_options, layout) -> None:
 @click.option("--debug-abi", type=click.Choice(["arm64-v8a", "x86_64", "armeabi-v7a", "x86"]),
               help="Build one ABI for a debug APK. x86 selects the API 28 diagnostic lane.")
 @click.option("--tv-development", is_flag=True, help="Debug only: use API 28 and enable the ARMv7 JNI slice.")
-@click.option("--universal-api28", is_flag=True, help="Production only: use API 28 and all three JNI slices.")
+@click.option("--universal-api28", is_flag=True, help="Production API 28 universal APK and three standalone APKs.")
 @click.option("--cargo-jobs", type=click.IntRange(min=1), help="Limit Cargo jobs for this APK build.")
 @click.option("--retained-signing", is_flag=True, help="Explicitly use the verified operator-owned retained release identity.")
 @click.option("--author-gradle-verification", is_flag=True, help="Debug only: retain resolved dependency checksums for source review.")
@@ -1250,7 +1250,7 @@ def package_rust_android_apk(*, release_version: str, expected_source_sha: str, 
                             debug_abi: str | None, tv_development: bool, universal_api28: bool,
                             cargo_jobs: int | None, reproducibility_input: bool,
                             workspace_options, layout) -> None:
-    """Build the universal APK through the selected registered source set."""
+    """Build Android APKs through the selected registered source set."""
     from .android_apk import package_apk
     def package(**kwargs):
         print(package_apk(kwargs["layout"], release_version=release_version, channel=channel,
@@ -1286,6 +1286,71 @@ def smoke_rust_android_debug_apk(*, workspace_options, layout, min_sdk: int, uni
         run_smoke(kwargs["layout"].tests_repo_root, **inputs, **sdk_selection)
 
     _locked("smoke-rust-android-debug-apk", smoke)(workspace_options=workspace_options, layout=layout)
+
+
+@main.command("rehearse-rust-android-fdroid")
+@click.option("--rust-sha", required=True)
+@click.option("--builder-sha", required=True)
+@click.option("--version", required=True)
+@click.option("--version-code", type=click.IntRange(1, 2_100_000_000), required=True)
+@click.option("--wsl-distro", default="Ubuntu")
+@_common_options
+def rehearse_rust_android_fdroid(*, workspace_options, layout, **inputs) -> None:
+    """Run F-Droid lint, source build and scans with public inputs in a fresh Debian container."""
+    from .android_fdroid_local import rehearse
+
+    def run(**kwargs):
+        print(rehearse(kwargs["layout"], **inputs))
+
+    _locked("rehearse-rust-android-fdroid", run)(workspace_options=workspace_options, layout=layout)
+
+
+@main.command("sign-rust-android-fdroid-test")
+@click.option("--apk", required=True, type=click.Path(path_type=Path, exists=True, dir_okay=False))
+@click.option("--source-sha", required=True)
+@click.option("--version", required=True)
+@click.option("--version-code", type=click.IntRange(1, 2_100_000_000), required=True)
+@click.option("--sdk-root", type=click.Path(path_type=Path, exists=True, file_okay=False))
+@_common_options
+def sign_rust_android_fdroid_test(*, workspace_options, layout, **inputs) -> None:
+    """Sign an isolated copy of the unsigned F-Droid APK with a fresh test key."""
+    from .android_signed_smoke import sign_fdroid_test
+
+    def sign(**kwargs):
+        print(sign_fdroid_test(kwargs["layout"], **inputs))
+
+    _locked("sign-rust-android-fdroid-test", sign)(workspace_options=workspace_options, layout=layout)
+
+
+@main.command("test-rust-android-signed-apk")
+@click.option("--manifest", required=True, type=click.Path(path_type=Path, exists=True, dir_okay=False))
+@click.option("--manifest-sha256", required=True)
+@click.option("--source-sha", required=True)
+@click.option("--expected-cert-sha256", required=True)
+@click.option("--abi", required=True, type=click.Choice(["arm64-v8a", "armeabi-v7a", "x86_64"]))
+@click.option("--sdk-root", type=click.Path(path_type=Path, exists=True, file_okay=False))
+@click.option("--user-home", type=click.Path(path_type=Path, exists=True, file_okay=False))
+@click.option("--avd", help="Select a provisioned AVD from the isolated emulator home.")
+@click.option("--image", type=click.Choice(["min", "apk30", "apk34", "apk37"]), default="apk37")
+@click.option("--stable-baseline", type=click.Path(path_type=Path, exists=True, dir_okay=False))
+@click.option("--baseline-payload", type=click.Path(path_type=Path, exists=True, file_okay=False))
+@click.option("--fdroid", is_flag=True, help="Use the separately signed, local F-Droid test APK.")
+@click.option("--capture-webui", is_flag=True)
+@_common_options
+def test_rust_android_signed_apk(*, workspace_options, layout, **inputs) -> None:
+    """Verify a signed GitHub upgrade or an isolated F-Droid installation."""
+    from .android_signed_smoke import boot_and_smoke
+
+    if inputs["fdroid"]:
+        if inputs["stable_baseline"] or inputs["baseline_payload"] or inputs["abi"] != "arm64-v8a":
+            raise click.UsageError("F-Droid smoke requires ARM64 and a fresh installation")
+    elif not inputs["stable_baseline"]:
+        raise click.UsageError("GitHub upgrade smoke requires --stable-baseline")
+
+    def smoke(**kwargs):
+        print(boot_and_smoke(kwargs["layout"], **inputs))
+
+    _locked("test-rust-android-signed-apk", smoke)(workspace_options=workspace_options, layout=layout)
 
 
 @main.command("test-rust-android-debug-apk")

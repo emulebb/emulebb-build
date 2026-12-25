@@ -7,7 +7,8 @@ import re
 import runpy
 import tempfile
 
-from .android_apk import APK_PACKAGE_SCHEMA, APPLICATION_ID, MIN_SDK, TARGET_SDK, UNIVERSAL_API28_ABIS, public_names
+from .android_apk import (APK_PACKAGE_SCHEMA, APPLICATION_ID, MIN_SDK, TARGET_SDK, UNIVERSAL_API28_ABIS,
+                          public_names, verify_standalones)
 from .android_apk_fresh_guest import validate_recovery
 from .android_apk_notices import APACHE_SHA, KOTLIN_NOTICES, audit_packaged_notices, spdx_components
 from .android_inputs import emulator_inputs, emulator_subset, tool_inputs
@@ -166,7 +167,7 @@ def validate_guest_identity(receipt: dict, *, identity: dict, apk_sha256: str, m
           "pageSize": 16384 if api == 37 else 4096, "emulator": True}, "APK actual guest facts")
 
 
-def _sbom(sbom: dict, metadata: dict, context: CandidateContext, apk_hash: str) -> None:
+def _sbom(sbom: dict, metadata: dict, context: CandidateContext) -> None:
     _fields(sbom, {"spdxVersion": "SPDX-2.3"}, "APK SPDX")
     packages = sbom.get("packages")
     if not isinstance(packages, list) or any(not isinstance(item, dict) or not isinstance(item.get("name"), str) for item in packages):
@@ -198,9 +199,18 @@ def _sbom(sbom: dict, metadata: dict, context: CandidateContext, apk_hash: str) 
         _fields(by_name[expected["name"]], expected, "APK SPDX runtime")
     _fields(by_name["emulebb-rust-android-universal"], {"versionInfo": context.version}, "APK SPDX distribution")
     files = sbom.get("files")
-    if (not isinstance(files, list) or len(files) != 1 or not isinstance(files[0], dict)
-            or {"algorithm": "SHA256", "checksumValue": apk_hash} not in files[0].get("checksums", [])):
-        raise RuntimeError("APK SPDX must bind the exact distributed APK bytes")
+    records = [metadata["apk"], *metadata.get("standaloneApks", {}).values()]
+    expected = {"sbom-payload/" + record["path"]: record["sha256"] for record in records}
+    if not isinstance(files, list) or len(files) != len(records):
+        raise RuntimeError("APK SPDX must list exactly the distributed APKs")
+    for item in files:
+        if not isinstance(item, dict) or not isinstance(item.get("checksums"), list):
+            raise RuntimeError("APK SPDX file requires an exact payload digest")
+        name = item.get("fileName")
+        checks = [digest.get("checksumValue") for digest in item["checksums"]
+                  if isinstance(digest, dict) and digest.get("algorithm") == "SHA256"]
+        if not isinstance(name, str) or name not in expected or checks != [expected.pop(name)]:
+            raise RuntimeError("APK SPDX must bind each distributed APK name to its exact bytes")
 
 
 def verify_apk(root: Path, context: CandidateContext) -> dict:
@@ -249,14 +259,26 @@ def verify_apk(root: Path, context: CandidateContext) -> dict:
         for item in bundled:
             _fields(item, {"ndkVersion": ndk["version"], "ndkArchiveSha256": ndk["sha256"]}, "APK pinned NDK runtime")
         runtime[abi] = {item["name"]: item["sha256"] for item in bundled}
-    native_options = {"universal_api28": True} if context.apk_universal_api28 else {}
-    with tempfile.TemporaryDirectory(prefix="apk-candidate-", dir=root.parent) as temporary:
-        audited = contract["audit_native_payloads"](apk, scratch=Path(temporary).resolve(),
-                    elf_auditor=audit_android_elf, runtime_libraries=runtime, **native_options)
-    for abi in abis:
-        _fields(audited["native"][abi], {"sha256": native[abi]["sha256"], "elf": native[abi]["elfAudit"]}, "APK actual native bytes")
-        for item in native[abi]["runtimeDependencies"]["bundled"]:
-            _fields(audited["runtime"][abi][item["name"]], {"sha256": item["sha256"], "elf": item["elfAudit"]}, "APK actual NDK runtime bytes")
+    standalones = {}
+    if context.apk_universal_api28:
+        standalones = verify_standalones(root, metadata, version=context.version)
+    elif "standaloneApks" in metadata:
+        raise RuntimeError("Standalone APKs require the API 28 production contract")
+
+    def audit_package(package: Path, selected: tuple[str, ...], **options) -> None:
+        with tempfile.TemporaryDirectory(prefix="apk-candidate-", dir=root.parent) as temporary:
+            audited = contract["audit_native_payloads"](package, scratch=Path(temporary).resolve(),
+                elf_auditor=audit_android_elf, runtime_libraries={abi: runtime[abi] for abi in selected}, **options)
+        for abi in selected:
+            _fields(audited["native"][abi], {"sha256": native[abi]["sha256"], "elf": native[abi]["elfAudit"]},
+                    "APK actual native bytes")
+            for item in native[abi]["runtimeDependencies"]["bundled"]:
+                _fields(audited["runtime"][abi][item["name"]], {"sha256": item["sha256"], "elf": item["elfAudit"]},
+                        "APK actual NDK runtime bytes")
+
+    audit_package(apk, abis, **({"universal_api28": True} if context.apk_universal_api28 else {}))
+    for abi, record in standalones.items():
+        audit_package(root / record["path"], (abi,), universal_api28=True, standalone_abi=abi)
     notices = _object(metadata.get("notices"), "APK license inventory")
     if (not {"eMuleBB-LICENSE", "MiniUPnPc-LICENSE", "libpcpnatpmp-COPYING", "Apache-2.0-LICENSE"} <= set(notices)
             or notices["Apache-2.0-LICENSE"] != APACHE_SHA
@@ -273,7 +295,7 @@ def verify_apk(root: Path, context: CandidateContext) -> dict:
         for item in native[abi]["runtimeDependencies"]["bundled"]:
             if item.get("licenseSha256") != notices.get("Android-NDK-NOTICE"):
                 raise RuntimeError("APK native runtime NOTICE differs from packaged bytes")
-    _sbom(_read(root / names["sbom"]), metadata, context, apk_hash)
+    _sbom(_read(root / names["sbom"]), metadata, context)
     qualification = _read(root / names["proof"])
     _hosted(qualification, context, "APK qualification")
     _fields(qualification, {"schema": "emulebb.android.apk-qualification/1", "status": "passed",
@@ -294,6 +316,7 @@ def verify_apk(root: Path, context: CandidateContext) -> dict:
     _checked_checkout(context.apk_harness_root, context.apk_sources.harness_sha, "APK Harness")
     _checked_reader(context)
     return {"asset": names["apk"], "sha256": apk_hash, "manifest": names["manifest"],
+            **({"standaloneApks": standalones} if standalones else {}),
             "manifestSha256": manifest_hash, "qualification": names["proof"],
             "qualificationSha256": _sha256(root / names["proof"]), "androidApis": sorted(apis),
             "signerSha256": context.apk_signer_sha256, "versionCode": context.apk_version_code,

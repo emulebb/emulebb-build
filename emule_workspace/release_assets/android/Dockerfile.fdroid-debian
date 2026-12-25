@@ -7,5 +7,6 @@ RUN set -eu; \
     apt-get -o APT::Update::Error-Mode=any \
         -o Dir::Etc::sourcelist=/tmp/emulebb-snapshot.list -o Dir::Etc::sourceparts=- update; \
     apt-get -o Dir::Etc::sourcelist=/tmp/emulebb-snapshot.list -o Dir::Etc::sourceparts=- \
-        install -y --no-install-recommends fdroidserver=2.4.2-1 unzip libffi8 libsqlite3-0 libssl3t64; \
+        install -y --no-install-recommends fdroidserver=2.4.2-1 unzip libffi8 libsqlite3-0 libssl3t64 \
+        python3-click python3-pydantic python3-yaml build-essential ca-certificates git rustup xz-utils; \
     rm -rf /var/lib/apt/lists/* /tmp/emulebb-snapshot.list

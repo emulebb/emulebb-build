@@ -1,0 +1,193 @@
+"""Exercise retained signed packages on the existing private, read-only local emulator."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+from runpy import run_path
+import secrets
+import subprocess
+import sys
+from uuid import uuid4
+
+from .android_apk import APPLICATION_ID, TARGET_SDK, audit_badging, certificate_sha256
+from .android_apk_qualification import profile_upgrade_baseline, stable_profile_baseline
+from .android_debug_smoke import AVD, GUESTS, owned_emulator
+from .android_inputs import tool_inputs
+from .release import _sha256
+
+
+def sign_fdroid_test(layout, *, apk: Path, source_sha: str, version: str, version_code: int,
+                     sdk_root: Path | None = None) -> Path:
+    """Sign a copy with a fresh disposable key. Never select a release or operator key."""
+    output = layout.output_root.resolve()
+    if (apk.is_symlink() or not apk.is_file() or not apk.resolve().is_relative_to(output)
+            or not 0 < apk.stat().st_size <= 512 * 1024**2 or not re.fullmatch("[a-f0-9]{40}", source_sha)
+            or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version)
+            or type(version_code) is not int or not 0 < version_code <= 2_100_000_000):
+        raise ValueError("Select an unsigned F-Droid APK below the output root and its stable source identity")
+    sdk = sdk_root or output / "tools/android-windows-smoke"
+    tools = sdk.resolve() / "build-tools" / tool_inputs()["assets"]["build-tools"]["version"]
+    aapt = tools / ("aapt2.exe" if os.name == "nt" else "aapt2")
+    jar = tools / "lib/apksigner.jar"
+    align = tools / ("zipalign.exe" if os.name == "nt" else "zipalign")
+    if not (aapt.is_file() and jar.is_file() and align.is_file()):
+        raise ValueError(f"Select an SDK containing the pinned Android build tools in {tools}")
+    apk = apk.resolve()
+    original = _sha256(apk)
+    root = output / "packages/android-fdroid-test" / uuid4().hex
+    root.mkdir(mode=0o700, parents=True)
+    signed, receipt = root / "arm64-test.apk", root / "test-signature.json"
+    key = root / "one-use-test.p12"
+    # The random password exists only in this invocation. Neither build output
+    # nor an exception includes a password, a key from the operator or an alias from CI.
+    environment = {name: os.environ[name] for name in
+                   ("PATH", "SYSTEMROOT", "TEMP", "TMP", "JAVA_HOME", "HOME", "USERPROFILE") if name in os.environ}
+    environment["EMULEBB_APK_TEST_PASSWORD"] = secrets.token_hex(32)
+
+    def run(*args, check=True):
+        return subprocess.run(args, cwd=root, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                              env=environment, check=check)
+
+    badging = run(aapt, "dump", "badging", apk).stdout
+    audit_badging(badging, version=version, version_code=version_code, abis=("arm64-v8a",), min_sdk=28)
+    if "application-debuggable" in badging:
+        raise ValueError("F-Droid smoke requires an unsigned non-debug release APK")
+    signer = ("java", "-jar", jar)
+    verification = run(*signer, "verify", "--verbose", "--print-certs", apk, check=False)
+    if verification.returncode != 1 or "DOES NOT VERIFY" not in verification.stderr + verification.stdout:
+        raise ValueError("The F-Droid input must be unsigned")
+    run("keytool", "-genkeypair", "-alias", "smoke", "-storetype", "PKCS12", "-keystore", key,
+        "-storepass:env", "EMULEBB_APK_TEST_PASSWORD", "-keyalg", "RSA", "-keysize", "2048",
+        "-dname", "CN=eMuleBB disposable emulator test", "-validity", "7", "-noprompt")
+    run(*signer, "sign", "--ks", key, "--ks-key-alias", "smoke", "--ks-pass", "env:EMULEBB_APK_TEST_PASSWORD",
+        "--alignment-preserved", "true", "--v1-signing-enabled", "false",
+        "--v4-signing-enabled", "false", "--out", signed, apk)
+    certificate = certificate_sha256(run(*signer, "verify", "--verbose", "--print-certs", signed).stdout)
+    run(align, "-c", "-P", "16", "4", signed)
+    if _sha256(apk) != original:
+        raise RuntimeError("Unsigned F-Droid input changed while signing its emulator copy")
+    evidence = {"schema": "emulebb.android.fdroid-test-apk/1", "status": "passed", "publishable": False,
+                "debug": False, "applicationId": APPLICATION_ID, "minSdk": 28, "targetSdk": TARGET_SDK,
+                "abis": ["arm64-v8a"], "versionCode": version_code, "unsignedSha256": original,
+                "signerSha256": certificate, "buildIdentity": {"channel": "stable", "version": version,
+                "sourceRevision": source_sha}, "apk": {"path": signed.name, "sizeBytes": signed.stat().st_size,
+                "sha256": _sha256(signed)}}
+    receipt.write_text(json.dumps(evidence, indent=2) + "\n", encoding="utf-8")
+    return receipt
+
+
+def _guest_home(output: Path, image: str) -> Path:
+    """Use a reviewed Google APIs image with the existing local emulator binary."""
+    import stat
+    from zipfile import ZipFile
+
+    from .android_inputs import emulator_inputs
+    from .android_install import emulator_layout
+    from .python_runtime import download_verified
+    from .workstreams import _safe_path
+
+    if image not in {"apk30", "apk34"}:
+        raise ValueError("Select a supported translation guest")
+    inputs = emulator_inputs()
+    role = "system-image-" + image
+    asset = inputs["assets"][role]
+    api = int(asset["version"].split("-")[0])
+    if api != int(image.removeprefix("apk")):
+        raise RuntimeError("Inconsistent API in pinned emulator image")
+    digest = asset["sha256"]
+    cache = _safe_path(output, output / "cache/android-emulator-inputs" / digest / asset["url"].rsplit("/", 1)[1])
+    download_verified(asset["url"], cache, digest)
+    root = _safe_path(output, output / "tools/android-signed-guests" / digest[:24])
+    home = root / "user"
+    directory = root / emulator_layout(inputs)[role][1]
+    avd = home / "avd" / f"{AVD}.avd"
+    locator = avd.with_suffix(".ini")
+    if not root.exists():
+        root.mkdir(parents=True)
+        directory.parent.mkdir(parents=True)
+        with ZipFile(cache) as archive:
+            for item in archive.infolist():
+                name = item.filename
+                if (not name.startswith("x86_64/") or ".." in name.split("/") or "\\" in name
+                        or ":" in name or stat.S_ISLNK(item.external_attr >> 16)):
+                    raise RuntimeError("Unexpected emulator image archive layout")
+            archive.extractall(directory.parent)
+        avd.mkdir(parents=True)
+        config = {"AvdId": AVD, "avd.ini.encoding": "UTF-8", "abi.type": "x86_64", "hw.cpu.arch": "x86_64",
+                  "hw.lcd.width": "1080", "hw.lcd.height": "1920", "hw.lcd.density": "420", "hw.gpu.enabled": "yes",
+                  "tag.id": "google_apis", "image.sysdir.1": directory.as_posix() + "/", "disk.dataPartition.size": "8G"}
+        (avd / "config.ini").write_text("".join(f"{key}={value}\n" for key, value in config.items()), encoding="utf-8")
+        locator.write_text(f"path={avd}\ntarget=android-{api}\n", encoding="utf-8")
+    if not locator.is_file() or not (directory / "system.img").is_file():
+        raise RuntimeError(f"Incomplete {image} system image below the output root")
+    return home
+
+
+def boot_and_smoke(layout, *, manifest: Path, manifest_sha256: str, source_sha: str, expected_cert_sha256: str,
+                   abi: str, image: str = "apk37", sdk_root: Path | None = None, user_home: Path | None = None,
+                   avd: str | None = None, stable_baseline: Path | None = None, baseline_payload: Path | None = None,
+                   fdroid: bool = False, capture_webui: bool = False) -> Path:
+    """Keep the local same-UID upgrade and the separate F-Droid test install out of release qualification."""
+    output, harness = layout.output_root.resolve(), layout.tests_repo_root.resolve()
+    if (image not in {"min", "apk30", "apk34", "apk37"} or abi not in {"arm64-v8a", "armeabi-v7a", "x86_64"}
+            or fdroid and (abi != "arm64-v8a" or stable_baseline is not None or baseline_payload is not None)
+            or not fdroid and stable_baseline is None):
+        raise ValueError("Select either a signed GitHub upgrade or a fresh ARM64 F-Droid test install")
+    if (manifest.is_symlink() or not manifest.is_file() or not manifest.resolve().is_relative_to(output)
+            or not 0 < manifest.stat().st_size <= 65536
+            or not re.fullmatch("[a-f0-9]{40}", source_sha) or not re.fullmatch("[a-f0-9]{64}", expected_cert_sha256)):
+        raise ValueError("Select a retained manifest, trusted source and certificate")
+    manifest = manifest.resolve()
+    raw = manifest.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != manifest_sha256:
+        raise ValueError("Signed smoke manifest differs from the supplied SHA-256")
+    value = json.loads(raw)
+    identity = value["buildIdentity"]
+    if (value.get("status") != "passed" or value["signerSha256"] != expected_cert_sha256
+            or identity["sourceRevision"] != source_sha
+            or value["debug"] is not False or value["minSdk"] != 28 or value["applicationId"] != APPLICATION_ID):
+        raise ValueError("Signed smoke manifest differs from the requested build")
+    pinned = layout.emulebb_rust_repo_root.resolve() / "tools/stable-profile-baseline.json"
+    selection = []
+    if fdroid:
+        if (value["schema"] != "emulebb.android.fdroid-test-apk/1"
+                or expected_cert_sha256 == json.loads(pinned.read_text(encoding="utf-8"))["android"]["signerSha256"]):
+            raise ValueError("F-Droid smoke requires a distinct disposable test certificate")
+        selection.append("--fdroid")
+    else:
+        if stable_baseline.is_symlink() or stable_baseline.resolve() != pinned:
+            raise ValueError("Select the current Rust checkout's coordinated stable profile baseline")
+        pins = stable_profile_baseline(pinned, identity["version"].split("-")[0], expected_cert_sha256)
+        if value["versionCode"] <= pins["versionCode"]:
+            raise ValueError("The candidate must upgrade the published version code")
+        prior = profile_upgrade_baseline(output, expected_cert_sha256, pins, payload=baseline_payload)
+        selection.extend(["--baseline", str((prior["payload"] / prior["manifestName"]).resolve()),
+                          "--baseline-manifest-sha256", prior["manifestSha256"],
+                          "--baseline-source-sha", prior["sourceSha"]])
+    if capture_webui:
+        selection.append("--capture-webui")
+    sdk = (sdk_root or output / "tools/android-windows-smoke").resolve()
+    if user_home is None and image in {"apk30", "apk34"}:
+        user_home = _guest_home(output, image)
+    home = (user_home or (output / "tools/android-api28-storage-probe/user" if image == "min" else sdk / "user")).resolve()
+    expected_api, expected_page_size = (34, 4096) if image == "apk34" else GUESTS[image]
+    auxv = (run_path(str(harness / "emule_test_harness/android_guest_properties.py"))["page_size_from_auxv"]
+            if expected_api < 31 else None)
+    report = output / "reports/android-signed-apk-smoke" / uuid4().hex / "smoke.json"
+    with owned_emulator(output=output, sdk=sdk, user_home=home, avd_home=home / "avd", directory=report.parent,
+                        avd=avd or ("phase2-api28-x64" if image == "min" else AVD), expected_api=expected_api,
+                        expected_page_size=expected_page_size, parse_auxv=auxv) as session:
+        with (report.parent / "emulator.json").open("x", encoding="utf-8") as stream:
+            json.dump(session.guest_facts, stream, indent=2)
+        command = [sys.executable, "-B", str(harness / "scripts/smoke-android-signed-apk.py"),
+                   "--adb", str(session.adb), "--serial", session.serial, "--server-port", str(session.server_port),
+                   "--expected-api", str(expected_api), "--abi", abi, "--manifest", str(manifest),
+                   "--manifest-sha256", manifest_sha256, "--source-sha", source_sha,
+                   "--expected-cert-sha256", expected_cert_sha256, "--report", str(report), *selection]
+        if (subprocess.run(command, env=session.environment).returncode or not report.is_file()
+                or json.loads(report.read_bytes()).get("status") != "passed"):
+            raise RuntimeError(f"Signed emulator smoke failed. Inspect the local evidence in {report.parent}")
+    return report

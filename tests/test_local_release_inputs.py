@@ -305,6 +305,8 @@ def _project_test_downloads(versions, *, legacy=False):
         stem = f"emulebb-rust-v{version}"
         names = ["test.zip", f"{stem}-android-universal.apk", f"{stem}-android-arm64-v8a.tar.zst",
                  f"{stem}-android-x86_64.tar.zst", "SHA256SUMS"]
+        if not legacy:
+            names.extend(f"{stem}-android-{abi}.apk" for abi in ("arm64-v8a", "armeabi-v7a", "x86_64"))
         if not legacy or channel == "stable":
             names.append(f"RELEASE-{version}-CHANGELOG.md")
         data[channel] = {"names": names, "layout": {"windows-x64": ["test.zip"]}, "nativeBsdPackages": {}}
@@ -336,6 +338,7 @@ def release_download_guidance(data, layout, name):
 @pytest.mark.parametrize(("legacy", "fault", "error"), [
     (False, None, None),
     (False, "package", "omitted the exact package link"),
+    (False, "standalone", "omitted the exact package link"),
     (False, "wrong-release", "omitted the exact package link"),
     (False, "changelog", "omitted the exact changelog link"),
     (False, "validator-changelog", "omitted the exact changelog link"),
@@ -362,6 +365,8 @@ def test_download_renderer_checks_exact_public_links_and_previous_renderers(monk
             if name.endswith("-CHANGELOG.md") and (legacy or fault == "changelog"):
                 continue
             if name == "test.zip" and fault == "package":
+                continue
+            if name.endswith("-android-armeabi-v7a.apk") and fault == "standalone":
                 continue
             release = base + "-wrong" if name == "test.zip" and fault == "wrong-release" else base
             lines.append(f"[{name}]({release}/{name})")

@@ -771,9 +771,11 @@ def test_stable_assembly_requires_numbered_full_scope_and_universal_apk_authorit
     with pytest.raises(RuntimeError, match="stable requires the universal APK"):
         apk.checked()
     names = candidate.public_names(replace(apk, apk_universal_api28=True).checked(require_stable_apk=True))
-    assert sum("android-arm64-v8a" in name for name in names) == 4
-    assert sum("android-x86_64" in name for name in names) == 4
-    assert f"{stable.stem}-android-universal.apk" in names
+    assert sum("android-arm64-v8a" in name for name in names) == 5
+    assert sum("android-x86_64" in name for name in names) == 5
+    assert {name for name in names if name.startswith(f"{stable.stem}-android-") and name.endswith(".apk")} == {
+        f"{stable.stem}-android-{abi}.apk" for abi in ("universal", "arm64-v8a", "armeabi-v7a", "x86_64")
+    }
 
 
 @pytest.mark.parametrize("fault", [None, "missing-channel", "wrong-channel", "wrong-source"])

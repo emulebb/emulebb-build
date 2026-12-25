@@ -14,7 +14,7 @@ import tempfile
 import tomllib
 
 from .android_install import install_inputs
-from .android_native_apk import BUILDER, _source, build_native_apk, source_apk_channel
+from .android_native_apk import BUILDER, FDROID_ABIS, _source, build_native_apk, source_apk_channel
 from .release import _sha256
 
 RECIPE_APK = "fdroid-output/app-release-unsigned.apk"
@@ -25,10 +25,24 @@ SOURCE_LIBRARIES = {
 }
 
 
-def recipe_inputs(source: Path, rust_sha: str, builder_sha: str, version: str, version_code: int) -> tuple[dict, dict]:
+def fdroid_version_code(version: str) -> int:
+    """F-Droid signs its own install lineage. Reserve three digits per minor and patch."""
+    if re.fullmatch(r"(?:0|[1-9]\d{0,3})(?:\.(?:0|[1-9]\d{0,2})){2}", version, re.ASCII) is None:
+        raise ValueError("F-Droid signing requires a stable X.Y.Z with minor and patch below 1000")
+    major, minor, patch = map(int, version.split("."))
+    code = major * 1_000_000 + minor * 1_000 + patch
+    if not 1 <= code <= 2_100_000_000:
+        raise ValueError("F-Droid versionCode must be between 1 and 2100000000")
+    return code
+
+
+def recipe_inputs(source: Path, rust_sha: str, builder_sha: str, version: str, version_code: int,
+                  *, fdroid_signing: bool = False) -> tuple[dict, dict]:
     """Bind an exact recipe to the Android source and its reviewed build inputs."""
     if type(version_code) is not int or not 1 <= version_code <= 2_100_000_000:
         raise ValueError("F-Droid versionCode must be between 1 and 2100000000")
+    if fdroid_signing and version_code != fdroid_version_code(version):
+        raise ValueError("F-Droid versionCode must match its stable source version")
     _source(source, rust_sha)
     _source(BUILDER, builder_sha)
     source_apk_channel(source, version, rust_sha)
@@ -54,13 +68,15 @@ def recipe_inputs(source: Path, rust_sha: str, builder_sha: str, version: str, v
 
 def build_recipe_apk(
     *, source: Path, rust_sha: str, miniupnp: Path, pcpnatpmp: Path, builder_sha: str,
-    version: str, version_code: int, tool_cache: Path, rust_toolchain: Path,
+    version: str, version_code: int, tool_cache: Path, rust_toolchain: Path, fdroid_signing: bool = False,
 ) -> Path:
     if platform.system() != "Linux" or platform.machine() != "x86_64" or os.getuid() == 0:
         raise RuntimeError("F-Droid APK production requires an unprivileged Linux x86_64 buildserver")
     source, miniupnp, pcpnatpmp = (path.resolve(strict=True) for path in (source, miniupnp, pcpnatpmp))
     tool_cache, rust_toolchain = (path.resolve(strict=True) for path in (tool_cache, rust_toolchain))
-    pins, selected_tools = recipe_inputs(source, rust_sha, builder_sha, version, version_code)
+    pins, selected_tools = recipe_inputs(
+        source, rust_sha, builder_sha, version, version_code, fdroid_signing=fdroid_signing,
+    )
     if platform.python_version() != selected_tools["python"]:
         raise RuntimeError(f"F-Droid requires Python {selected_tools['python']} from the selected source")
     _source(miniupnp, pins["emulebbMiniupnp"])
@@ -93,6 +109,7 @@ def build_recipe_apk(
                 rust=(source, rust_sha), builder_sha=builder_sha, miniupnp=(miniupnp, pins["emulebbMiniupnp"]),
                 pcpnatpmp=(pcpnatpmp, pins["emulebbLibpcpnatpmp"]), tools=tools, tool_cache=tool_cache,
                 rust_toolchain=rust_toolchain, release_version=version, version_code=version_code, output=build_output,
+                fdroid_signing=fdroid_signing,
             )
         except subprocess.SubprocessError as error:
             # WHY: F-Droid only receives command output from its disposable guest.
@@ -111,7 +128,8 @@ def build_recipe_apk(
         if (receipt.get("schema") != "emulebb.android.native-source-build/1" or receipt.get("status") != "passed"
                 or receipt.get("unsignedSha256") != digest or receipt.get("sourceCommits") != pins
                 or receipt.get("version") != version or receipt.get("versionCode") != version_code
-                or receipt.get("publicationEligible") is not False):
+                or receipt.get("publicationEligible") is not False
+                or (fdroid_signing and tuple(receipt.get("native", {})) != FDROID_ABIS)):
             raise RuntimeError("F-Droid unsigned APK differs from the exact native source build receipt")
         apk.parent.mkdir()
         shutil.copyfile(result, apk)
@@ -127,6 +145,7 @@ def main() -> None:
     for name in ("rust-sha", "builder-sha", "version"):
         parser.add_argument(f"--{name}", required=True)
     parser.add_argument("--version-code", required=True, type=int)
+    parser.add_argument("--fdroid-signing", action="store_true")
     apk = build_recipe_apk(**vars(parser.parse_args()))
     print(f"{_sha256(apk)}  {apk}")
 

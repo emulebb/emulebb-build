@@ -6,10 +6,11 @@ import json
 from pathlib import Path
 import subprocess
 from types import SimpleNamespace
+import zipfile
 
 import pytest
 
-from emule_workspace import android_apk as apk
+from emule_workspace import android_apk as apk, android_apk_variants as variants
 from emule_workspace.android_validation import AndroidSourcePaths, compiler_environment
 
 
@@ -265,9 +266,12 @@ def test_apk_api_floor_does_not_change_cli_compilation():
 
 def test_public_apk_names_cannot_escape_output():
     assert apk.public_names("0.1.0-beta.2.nightly.20261113.gabcdef0")["apk"].endswith("android-universal.apk")
+    assert apk.standalone_names("0.1.2") == {
+        abi: f"emulebb-rust-v0.1.2-android-{abi}.apk" for abi in ("arm64-v8a", "armeabi-v7a", "x86_64")}
     for value in ("../payload", "version/other", ""):
-        with pytest.raises(ValueError):
-            apk.public_names(value)
+        for names in (apk.public_names, apk.standalone_names):
+            with pytest.raises(ValueError):
+                names(value)
 
 
 def test_x86_diagnostic_apk_and_sidecars_use_explicit_basename():
@@ -614,3 +618,75 @@ def test_gradle_preflight_never_compiles_native_or_claims_an_apk(tmp_path, monke
         assert not list((output / "tmp/android-apk").iterdir())
     assert len(calls) == (4 if rate_limit else 3 if scope == "lint" else 1)
     assert not list(output.rglob("*.apk"))
+
+
+@pytest.mark.parametrize("fault", [None, "already-stripped", "export", "dependency", "swapped-app", "stale-native"])
+def test_release_variants_measure_real_zip_sizes_and_retain_originals(tmp_path, monkeypatch, fault):
+    native = tmp_path / "native"
+    abis = apk.UNIVERSAL_API28_ABIS
+    report = {"native": {}}
+    original = {}
+    for abi in abis:
+        lib = native / abi / variants.JNI_LIBRARY
+        lib.parent.mkdir(parents=True)
+        original[abi] = abi.encode() + b"-symbols-debug"
+        lib.write_bytes(original[abi])
+        report["native"][abi] = {"sha256": apk.release._sha256(lib), "elfAudit": {"abi": abi},
+            "runtimeDependencies": {"bundled": [], "needed": ["libc.so"], "readelf": "original"}}
+    monkeypatch.setattr(variants, "audit_android_elf", lambda path, abi, shared_library: {"abi": abi})
+    def run(label, command, *, capture=False):
+        if command[0].endswith("/llvm-strip"):
+            assert not capture and command[2] == "-o"
+            data = Path(command[4]).read_bytes().removesuffix(b"-debug")
+            if command[1] == "--strip-unneeded":
+                data = data.removesuffix(b"-symbols")
+            else:
+                assert command[1] == "--strip-debug"
+            Path(command[3]).write_bytes(data)
+            return ""
+        assert capture and command[0].endswith("/llvm-readelf")
+        if command[1] == "--sections":
+            return "" if fault == "already-stripped" else " .symtab .debug_line "
+        if command[1] == "--dyn-syms":
+            if fault == "export" and label.endswith("-stripped-exports"):
+                return "missing"
+            return "Java_org_emulebb_android_NativeBridge_request__Ljava_lang_String_2"
+        assert command[1] == "--dynamic"
+        dependency = "libm.so" if fault == "dependency" else "libc.so"
+        return f"Dynamic section\n(NEEDED) Shared library: [{dependency}]"
+
+    calls = []
+    def assemble(source, label):
+        calls.append(label)
+        destination = tmp_path / "app-release-unsigned.apk"
+        with zipfile.ZipFile(destination, "w") as archive:
+            archive.writestr("AndroidManifest.xml", b"same package")
+            archive.writestr("classes.dex", b"different" if fault == "swapped-app" and len(calls) > 1 else b"same")
+            for library in sorted(source.glob("*/*.so")):
+                content = original[library.parent.name] if fault == "stale-native" else library.read_bytes()
+                archive.writestr("lib/" + library.relative_to(source).as_posix(), content)
+        return destination
+
+    unsigned = assemble(native, "gradle")
+    options = dict(scratch=tmp_path, report=report, symbols_dir=tmp_path / "symbols",
+                   assemble=assemble, run=run, execution_path=str)
+    if fault:
+        with pytest.raises(RuntimeError, match="JNI|non-native"):
+            apk.assemble_variants(unsigned, native, **options)
+        return
+    packages = apk.assemble_variants(unsigned, native, **options)
+    assert len(calls) == len(set(calls)) == 8
+    assert set(packages) == {"universal", *abis}
+    for variant, path in packages.items():
+        sizes = report["apkSizes"][variant]
+        assert sizes["unstrippedUnsignedBytes"] > sizes["strippedUnsignedBytes"] == path.stat().st_size
+        selected = abis if variant == "universal" else (variant,)
+        with zipfile.ZipFile(path) as archive:
+            for abi in selected:
+                assert archive.read(f"lib/{abi}/{variants.JNI_LIBRARY}") == abi.encode()
+                record = report["symbols"][abi]
+                assert (tmp_path / record["path"]).read_bytes() == original[abi]
+                assert record["sha256"] == hashlib.sha256(original[abi]).hexdigest()
+                assert record["strippedSha256"] == report["native"][abi]["sha256"] == hashlib.sha256(abi.encode()).hexdigest()
+                assert record["sizeBytes"] > record["stripDebugBytes"] > record["stripUnneededBytes"]
+                assert record["debugSections"] == [".debug_line"]

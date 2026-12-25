@@ -107,7 +107,9 @@ from emule_workspace import release_candidate as owner
 
 projected = {}
 for channel, version in json.loads(sys.argv[1]).items():
-    context = owner.CandidateContext(version, channel, {}, {}, apk_sources=owner.ApkSourceContext("b" * 40, "c" * 40))
+    options = {"apk_universal_api28": True} if "apk_universal_api28" in owner.CandidateContext.__dataclass_fields__ else {}
+    context = owner.CandidateContext(version, channel, {}, {}, apk_sources=owner.ApkSourceContext("b" * 40, "c" * 40),
+                                     **options)
     names = owner.public_names(context)
     bsd = {}
     if channel == "stable":
@@ -176,6 +178,11 @@ def _check_download_renderer(rust: Path, rust_sha: str, builder: Path, validator
         packages = {name for assets in layout.values() for name in assets}
         packages.update((f"{stem}-android-universal.apk", f"{stem}-android-arm64-v8a.tar.zst",
                          f"{stem}-android-x86_64.tar.zst"))
+        # A validator with standalone support must expose all three APKs to the renderer.
+        siblings = set(android_apk.standalone_names(version).values())
+        has_standalones = bool(siblings.intersection(projected["names"]))
+        if has_standalones:
+            packages.update(siblings)
         packages.update(row["asset"]["name"] for row in bsd.get("packages", {}).values())
         changelog = f"RELEASE-{version}-CHANGELOG.md"
         names = set(projected["names"])
@@ -188,7 +195,7 @@ def _check_download_renderer(rust: Path, rust_sha: str, builder: Path, validator
             "images": {},
             "workflow": {"repository": "emulebb/emulebb-rust", "runId": 1, "runAttempt": 1},
             "channel": channel,
-            "apkUniversalApi28": stable,
+            "apkUniversalApi28": stable or has_standalones,
             "nativeBsdPackages": bsd,
         }
         try:

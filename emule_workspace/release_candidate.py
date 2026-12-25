@@ -318,8 +318,10 @@ def public_names(context: CandidateContext, *, sealed: dict | None = None) -> se
         for abi in TARGETS:
             names.update(android_package.names(context.version, abi).values())
     if context.apk_sources is not None:
-        from .android_apk import public_names as apk_names
+        from .android_apk import public_names as apk_names, standalone_names
         names.update(apk_names(context.version).values())
+        if context.apk_universal_api28:
+            names.update(standalone_names(context.version).values())
     if context.channel == "stable":
         from .native_nas_candidate import native_nas_names
         from .portable_upgrade_candidate import UPGRADE_REPORTS

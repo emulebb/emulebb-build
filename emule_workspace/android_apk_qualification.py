@@ -16,7 +16,8 @@ from uuid import uuid4
 import zipfile
 
 from . import android_package, release
-from .android_apk import APK_PACKAGE_SCHEMA, MIN_SDK, UNIVERSAL_API28_ABIS, public_names
+from .android_apk import (APK_PACKAGE_SCHEMA, MIN_SDK, UNIVERSAL_API28_ABIS, public_names,
+                          standalone_names, verify_standalones)
 from .android_apk_candidate import OLDER_APIS, apk_contract, qualification_apis, validate_guest, validate_guest_identity
 from .android_inputs import APK_IMAGES, tool_inputs
 from .android_validation import MIN_API, TARGETS
@@ -351,7 +352,7 @@ def _download_diagnostic_artifact(artifact: dict, destination: Path, *, reposito
     with zipfile.ZipFile(envelope) as archive:
         entries = archive.infolist()
         actual_names = {entry.filename for entry in entries}
-        if (len(entries) not in {3, 4} or len(actual_names) != len(entries)
+        if (len(entries) not in {3, 4, 6} or len(actual_names) != len(entries)
                 or names is not None and actual_names != names
                 or sum(entry.file_size for entry in entries) > 768 * 1024**2
                 or any(re.fullmatch(r"[A-Za-z0-9_.+-]+", entry.filename) is None or entry.filename in {".", ".."}
@@ -507,7 +508,14 @@ def diagnose(layout, *, producer_run_id: str, producer_source_sha: str, manifest
         raise RuntimeError("Diagnostic APK version differs from its exact Cargo source")
     android_package.identity(version, channel, producer_source_sha)
     names = public_names(version)
-    if {item.name for item in payload.iterdir()} != {names["apk"], names["manifest"], names["sbom"]}:
+    expected = {names["apk"], names["manifest"], names["sbom"]}
+    # The independently bound producer receipt identifies older universal-only diagnostics.
+    if "standaloneApks" in metadata:
+        if not universal_api28:
+            raise RuntimeError("Standalone APK diagnostics require the API 28 contract")
+        expected.update(standalone_names(version).values())
+        verify_standalones(payload, metadata, version=version)
+    if {item.name for item in payload.iterdir()} != expected:
         raise RuntimeError("Diagnostic APK artifact inventory is not canonical")
     original_workflow = {"repository": repository, "runId": producer_run_id,
         "runAttempt": attempt, "workflowSha": producer_source_sha}
