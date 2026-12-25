@@ -77,8 +77,8 @@ def test_fdroid_signing_preserves_input_and_observes_single_test_certificate(tmp
     assert len(calls) == 6
 
 
-@pytest.mark.parametrize("fdroid", [False, True])
-def test_smoke_uses_private_emulator_and_separates_install_modes(tmp_path, monkeypatch, fdroid):
+@pytest.mark.parametrize(("fdroid", "guest_default"), [(False, False), (False, True), (True, False)])
+def test_smoke_uses_private_emulator_and_separates_install_modes(tmp_path, monkeypatch, fdroid, guest_default):
     layout = SimpleNamespace(output_root=tmp_path, tests_repo_root=tmp_path, emulebb_rust_repo_root=tmp_path)
     baseline = tmp_path / "tools/stable-profile-baseline.json"
     baseline.parent.mkdir()
@@ -102,6 +102,7 @@ def test_smoke_uses_private_emulator_and_separates_install_modes(tmp_path, monke
     def run(command, **kwargs):
         assert command[command.index("--server-port") + 1] == "6012"
         assert ("--baseline" in command) != fdroid and ("--fdroid" in command) == fdroid
+        assert ("--guest-default-baseline" in command) == guest_default
         assert "--capture-webui" in command and command[2].endswith("smoke-android-signed-apk.py")
         Path(command[command.index("--report") + 1]).write_text('{"status":"passed"}')
         return SimpleNamespace(returncode=0)
@@ -116,6 +117,10 @@ def test_smoke_uses_private_emulator_and_separates_install_modes(tmp_path, monke
                    capture_webui=True)
     with pytest.raises(ValueError, match="fresh ARM64"):
         smoke.boot_and_smoke(layout, stable_baseline=baseline if fdroid else None, **options)
-    report = smoke.boot_and_smoke(layout, stable_baseline=None if fdroid else baseline, **options)
+    if fdroid:
+        with pytest.raises(ValueError, match="fresh ARM64"):
+            smoke.boot_and_smoke(layout, guest_default_baseline=True, **options)
+    report = smoke.boot_and_smoke(layout, stable_baseline=None if fdroid else baseline,
+                                  guest_default_baseline=guest_default, **options)
     assert json.loads(report.read_bytes())["status"] == "passed"
     assert json.loads(report.with_name("emulator.json").read_bytes())["api"] == 37
