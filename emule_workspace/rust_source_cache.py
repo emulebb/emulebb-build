@@ -26,7 +26,9 @@ SCHEMA = "emulebb.rust-source-cache/1"
 RECEIPT = ".emulebb-source-identity.json"
 MAX_FILES = 20000
 MAX_BYTES = 256 * 1024 * 1024
-MAX_ARTIFACT_DIRECTORIES = 20000
+# Host debug and release plus the three Windows targets share one cache.
+# Budget 20,000 directories per tree, with one fixed limit across the target.
+MAX_ARTIFACT_DIRECTORIES = 5 * 20_000
 
 
 def container_cargo_jobs(override: int | None = None) -> int:
@@ -124,6 +126,33 @@ def _host_runner(source: Path, environment: dict[str, str]):
             raise RuntimeError("Cargo source-cache response exceeds its bound")
         return completed.stdout
     return run
+
+
+def _validate_artifact_directories(output: Path, target: Path) -> None:
+    """Inspect every directory before invalidating workspace artifacts, including old triples."""
+    try:
+        target.stat()
+    except FileNotFoundError:
+        return
+    pending = [target]
+    count = 1
+    while pending:
+        directory = _safe_path(output, pending.pop())
+        try:
+            # The shared Windows target can have well over 100,000 regular
+            # files. Stream entries and charge directories before enqueueing.
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    if not entry.is_dir():
+                        continue
+                    count += 1
+                    if count > MAX_ARTIFACT_DIRECTORIES:
+                        raise RuntimeError(
+                            f"Cargo artifact directory inventory exceeds its bound ({MAX_ARTIFACT_DIRECTORIES})"
+                        )
+                    pending.append(Path(entry.path))
+        except OSError as error:
+            raise RuntimeError(f"Cannot inspect Cargo artifact directory: {directory}") from error
 
 
 def _normalized(value: str) -> str:
@@ -244,14 +273,9 @@ def ensure_rust_source_cache(layout, *, target: Path | None = None, runner=None,
         if _source_identity(roots) != identity:
             raise RuntimeError("Cargo material source inputs changed during cache validation")
         return previous
-    # Cargo must never clean redirected artifact directories. Only a source
-    # change pays this bounded inventory. Shared Windows targets accumulate
-    # fingerprints and build directories across several triples and profiles.
-    for count, (directory, children, _files) in enumerate(os.walk(target, followlinks=False)):
-        if count >= MAX_ARTIFACT_DIRECTORIES:
-            raise RuntimeError("Cargo artifact directory inventory exceeds its bound")
-        for name in children:
-            _safe_path(output, Path(directory) / name)
+    # Warm reuse skips the inventory. A changed source requires a complete,
+    # redirect-free target inspection before the first package invalidation.
+    _validate_artifact_directories(output, target)
     if previous and set(previous["packages"]).difference(names):
         raise RuntimeError("Cargo workspace removed packages require explicit scoped cache recovery")
     # WHY: a missing receipt cannot qualify already-populated shared output.
