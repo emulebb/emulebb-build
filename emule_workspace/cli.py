@@ -1334,8 +1334,8 @@ def sign_rust_android_fdroid_test(*, workspace_options, layout, **inputs) -> Non
 @click.option("--image", type=click.Choice(["min", "apk30", "apk34", "apk37"]), default="apk37")
 @click.option("--stable-baseline", type=click.Path(path_type=Path, exists=True, dir_okay=False))
 @click.option("--baseline-payload", type=click.Path(path_type=Path, exists=True, file_okay=False))
-@click.option("--guest-default-baseline", is_flag=True,
-              help="Install the old GitHub universal APK with the guest's preferred ABI before switching.")
+@click.option("--baseline-abi", type=click.Choice(["matching", "guest-default", "reselect"]), default="matching",
+              help="Use the target ABI, the guest default, or both in sequence for the old universal APK.")
 @click.option("--fdroid", is_flag=True, help="Use the separately signed, local F-Droid test APK.")
 @click.option("--capture-webui", is_flag=True)
 @_common_options
@@ -1344,11 +1344,13 @@ def test_rust_android_signed_apk(*, workspace_options, layout, **inputs) -> None
     from .android_signed_smoke import boot_and_smoke
 
     if inputs["fdroid"]:
-        if (inputs["stable_baseline"] or inputs["baseline_payload"] or inputs["guest_default_baseline"]
+        if (inputs["stable_baseline"] or inputs["baseline_payload"] or inputs["baseline_abi"] != "matching"
                 or inputs["abi"] != "arm64-v8a"):
             raise click.UsageError("F-Droid smoke requires ARM64 and a fresh installation")
     elif not inputs["stable_baseline"]:
         raise click.UsageError("GitHub upgrade smoke requires --stable-baseline")
+    elif inputs["baseline_abi"] == "reselect" and inputs["abi"] == "x86_64":
+        raise click.UsageError("Reselecting the old APK requires a translated ARM target")
 
     def smoke(**kwargs):
         print(boot_and_smoke(kwargs["layout"], **inputs))

@@ -10,7 +10,7 @@ import pytest
 from emule_workspace import android_signed_smoke as smoke
 
 
-@pytest.mark.parametrize("api", [30, 34])
+@pytest.mark.parametrize("api", [30, 34, 37])
 def test_translation_avd_only_uses_the_reviewed_guest_archive(tmp_path, monkeypatch, api):
     from zipfile import ZipFile
 
@@ -18,7 +18,9 @@ def test_translation_avd_only_uses_the_reviewed_guest_archive(tmp_path, monkeypa
 
     inputs = android_inputs.emulator_inputs()
     image = f"apk{api}"
-    asset = inputs["assets"]["system-image-" + image]
+    asset = inputs["assets"]["system-image-current" if api == 37 else "system-image-" + image]
+    platform = asset["version"].split("-")[0]
+    tag = "google_apis_ps16k" if api == 37 else "google_apis"
 
     def fixture(url, path, sha):
         assert url == asset["url"] and sha == asset["sha256"]
@@ -31,8 +33,8 @@ def test_translation_avd_only_uses_the_reviewed_guest_archive(tmp_path, monkeypa
     user = smoke._guest_home(tmp_path, image)
     assert user == smoke._guest_home(tmp_path, image)
     avd = user / "avd" / f"{smoke.AVD}.avd"
-    assert f"target=android-{api}" in avd.with_suffix(".ini").read_text()
-    assert f"android-{api}/google_apis/x86_64/" in (avd / "config.ini").read_text()
+    assert f"target=android-{platform}" in avd.with_suffix(".ini").read_text()
+    assert f"android-{platform}/{tag}/x86_64/" in (avd / "config.ini").read_text()
 
 
 def test_fdroid_signing_preserves_input_and_observes_single_test_certificate(tmp_path, monkeypatch):
@@ -77,8 +79,10 @@ def test_fdroid_signing_preserves_input_and_observes_single_test_certificate(tmp
     assert len(calls) == 6
 
 
-@pytest.mark.parametrize(("fdroid", "guest_default"), [(False, False), (False, True), (True, False)])
-def test_smoke_uses_private_emulator_and_separates_install_modes(tmp_path, monkeypatch, fdroid, guest_default):
+@pytest.mark.parametrize(("fdroid", "selection"), [
+    (False, "matching"), (False, "guest-default"), (False, "reselect"), (True, "matching"),
+])
+def test_smoke_uses_private_emulator_and_separates_install_modes(tmp_path, monkeypatch, fdroid, selection):
     layout = SimpleNamespace(output_root=tmp_path, tests_repo_root=tmp_path, emulebb_rust_repo_root=tmp_path)
     baseline = tmp_path / "tools/stable-profile-baseline.json"
     baseline.parent.mkdir()
@@ -94,6 +98,7 @@ def test_smoke_uses_private_emulator_and_separates_install_modes(tmp_path, monke
 
     @contextmanager
     def guest(**kwargs):
+        assert kwargs["user_home"] == tmp_path / "apk37"
         assert kwargs["expected_api"] == 37 and kwargs["expected_page_size"] == 16384
         kwargs["directory"].mkdir(parents=True)
         yield SimpleNamespace(adb="adb", serial="emulator-5580", server_port=6012, environment={},
@@ -102,12 +107,16 @@ def test_smoke_uses_private_emulator_and_separates_install_modes(tmp_path, monke
     def run(command, **kwargs):
         assert command[command.index("--server-port") + 1] == "6012"
         assert ("--baseline" in command) != fdroid and ("--fdroid" in command) == fdroid
-        assert ("--guest-default-baseline" in command) == guest_default
+        if fdroid:
+            assert "--baseline-abi" not in command
+        else:
+            assert command[command.index("--baseline-abi") + 1] == selection
         assert "--capture-webui" in command and command[2].endswith("smoke-android-signed-apk.py")
         Path(command[command.index("--report") + 1]).write_text('{"status":"passed"}')
         return SimpleNamespace(returncode=0)
 
     monkeypatch.setattr(smoke, "owned_emulator", guest)
+    monkeypatch.setattr(smoke, "_guest_home", lambda output, image: output / image)
     monkeypatch.setattr(smoke, "stable_profile_baseline", lambda *args: pins)
     monkeypatch.setattr(smoke, "profile_upgrade_baseline",
                         lambda *args, **kwargs: {**pins, "payload": tmp_path, "manifestName": "prior.json"})
@@ -117,10 +126,15 @@ def test_smoke_uses_private_emulator_and_separates_install_modes(tmp_path, monke
                    capture_webui=True)
     with pytest.raises(ValueError, match="fresh ARM64"):
         smoke.boot_and_smoke(layout, stable_baseline=baseline if fdroid else None, **options)
-    if fdroid:
+    for invalid in ("guest-default", "reselect") if fdroid else ("unknown",):
         with pytest.raises(ValueError, match="fresh ARM64"):
-            smoke.boot_and_smoke(layout, guest_default_baseline=True, **options)
+            smoke.boot_and_smoke(layout, stable_baseline=None if fdroid else baseline,
+                                 baseline_abi=invalid, **options)
+    if not fdroid:
+        with pytest.raises(ValueError, match="fresh ARM64"):
+            smoke.boot_and_smoke(layout, stable_baseline=baseline, baseline_abi="reselect",
+                                 **{**options, "abi": "x86_64"})
     report = smoke.boot_and_smoke(layout, stable_baseline=None if fdroid else baseline,
-                                  guest_default_baseline=guest_default, **options)
+                                  baseline_abi=selection, **options)
     assert json.loads(report.read_bytes())["status"] == "passed"
     assert json.loads(report.with_name("emulator.json").read_bytes())["api"] == 37

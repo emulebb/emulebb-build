@@ -84,17 +84,20 @@ def _guest_home(output: Path, image: str) -> Path:
     import stat
     from zipfile import ZipFile
 
-    from .android_inputs import emulator_inputs
+    from .android_inputs import emulator_inputs, emulator_subset
     from .android_install import emulator_layout
     from .python_runtime import download_verified
     from .workstreams import _safe_path
 
-    if image not in {"apk30", "apk34"}:
+    if image not in {"apk30", "apk34", "apk37"}:
         raise ValueError("Select a supported translation guest")
-    inputs = emulator_inputs()
+    inputs = emulator_subset(emulator_inputs(), (image,))
     role = "system-image-" + image
     asset = inputs["assets"][role]
-    api = int(asset["version"].split("-")[0])
+    # AVD target and ZIP version retain the pinned minor release. ADB
+    # reports the API level as a whole number on the 16 KiB system image.
+    sdk_version = asset["version"].split("-")[0]
+    api = int(sdk_version.split(".")[0])
     if api != int(image.removeprefix("apk")):
         raise RuntimeError("Inconsistent API in pinned emulator image")
     digest = asset["sha256"]
@@ -118,9 +121,10 @@ def _guest_home(output: Path, image: str) -> Path:
         avd.mkdir(parents=True)
         config = {"AvdId": AVD, "avd.ini.encoding": "UTF-8", "abi.type": "x86_64", "hw.cpu.arch": "x86_64",
                   "hw.lcd.width": "1080", "hw.lcd.height": "1920", "hw.lcd.density": "420", "hw.gpu.enabled": "yes",
-                  "tag.id": "google_apis", "image.sysdir.1": directory.as_posix() + "/", "disk.dataPartition.size": "8G"}
+                  "tag.id": "google_apis_ps16k" if image == "apk37" else "google_apis",
+                  "image.sysdir.1": directory.as_posix() + "/", "disk.dataPartition.size": "8G"}
         (avd / "config.ini").write_text("".join(f"{key}={value}\n" for key, value in config.items()), encoding="utf-8")
-        locator.write_text(f"path={avd}\ntarget=android-{api}\n", encoding="utf-8")
+        locator.write_text(f"path={avd}\ntarget=android-{sdk_version}\n", encoding="utf-8")
     if not locator.is_file() or not (directory / "system.img").is_file():
         raise RuntimeError(f"Incomplete {image} system image below the output root")
     return home
@@ -129,12 +133,14 @@ def _guest_home(output: Path, image: str) -> Path:
 def boot_and_smoke(layout, *, manifest: Path, manifest_sha256: str, source_sha: str, expected_cert_sha256: str,
                    abi: str, image: str = "apk37", sdk_root: Path | None = None, user_home: Path | None = None,
                    avd: str | None = None, stable_baseline: Path | None = None, baseline_payload: Path | None = None,
-                   fdroid: bool = False, capture_webui: bool = False, guest_default_baseline: bool = False) -> Path:
+                   fdroid: bool = False, capture_webui: bool = False, baseline_abi: str = "matching") -> Path:
     """Keep the local same-UID upgrade and the separate F-Droid test install out of release qualification."""
     output, harness = layout.output_root.resolve(), layout.tests_repo_root.resolve()
     if (image not in {"min", "apk30", "apk34", "apk37"} or abi not in {"arm64-v8a", "armeabi-v7a", "x86_64"}
+            or baseline_abi not in {"matching", "guest-default", "reselect"}
+            or baseline_abi == "reselect" and abi == "x86_64"
             or fdroid and (abi != "arm64-v8a" or stable_baseline is not None or baseline_payload is not None
-                           or guest_default_baseline)
+                           or baseline_abi != "matching")
             or not fdroid and stable_baseline is None):
         raise ValueError("Select either a signed GitHub upgrade or a fresh ARM64 F-Droid test install")
     if (manifest.is_symlink() or not manifest.is_file() or not manifest.resolve().is_relative_to(output)
@@ -168,12 +174,11 @@ def boot_and_smoke(layout, *, manifest: Path, manifest_sha256: str, source_sha: 
         selection.extend(["--baseline", str((prior["payload"] / prior["manifestName"]).resolve()),
                           "--baseline-manifest-sha256", prior["manifestSha256"],
                           "--baseline-source-sha", prior["sourceSha"]])
-        if guest_default_baseline:
-            selection.append("--guest-default-baseline")
+        selection.extend(["--baseline-abi", baseline_abi])
     if capture_webui:
         selection.append("--capture-webui")
     sdk = (sdk_root or output / "tools/android-windows-smoke").resolve()
-    if user_home is None and image in {"apk30", "apk34"}:
+    if user_home is None and avd is None and image in {"apk30", "apk34", "apk37"}:
         user_home = _guest_home(output, image)
     home = (user_home or (output / "tools/android-api28-storage-probe/user" if image == "min" else sdk / "user")).resolve()
     expected_api, expected_page_size = (34, 4096) if image == "apk34" else GUESTS[image]
