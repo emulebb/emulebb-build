@@ -75,7 +75,7 @@ def changed_paths(repo: Path, stage: str, remote: str, updates: str | None) -> s
         return set(filter(None, git(repo, "ls-files", "-z", "--").split("\0")))
     if stage == "dev":
         base, _ = outgoing_ranges(repo, remote, None)[0]
-        raw = git(repo, "diff", "--name-only", "-z", base, "--") + git(
+        raw = git(repo, "diff", "--name-only", "--no-renames", "-z", base, "--") + git(
             repo, "ls-files", "--others", "--exclude-standard", "-z")
         return set(filter(None, raw.split("\0")))
     if stage == "commit":
@@ -83,7 +83,7 @@ def changed_paths(repo: Path, stage: str, remote: str, updates: str | None) -> s
         return set(filter(None, raw.split("\0")))
     paths: set[str] = set()
     for base, tip in outgoing_ranges(repo, remote, updates):
-        paths.update(filter(None, git(repo, "diff", "--name-only", "-z", base, tip, "--").split("\0")))
+        paths.update(filter(None, git(repo, "diff", "--name-only", "--no-renames", "-z", base, tip, "--").split("\0")))
     return paths
 
 
@@ -290,12 +290,18 @@ def check_plan(repo: Path, paths: set[str], stage: str, root: Path, output: Path
     policy = repo / "manifests" / "privacy-guard" / "policy.v1.json"
     if not policy.is_file():
         policy = tooling / "manifests" / "privacy-guard" / "policy.v1.json"
+    selected_paths = paths_file or output / "tmp" / "local-check" / f"{repo.name}-{stage}-paths.json"
     commands.append((repo, [py, str(tooling / "ci" / "guard-tracked-files.py"),
                             "--repo-root", str(repo), "--policy-path", str(policy),
-                            "--paths-file", str(paths_file or output / "tmp" / "local-check" / f"{repo.name}-{stage}-paths.json")]))
+                            "--paths-file", str(selected_paths)]))
     commands.append((repo, [py, str(tooling / "ci" / "check-basic-hygiene.py"),
                             "--repo-root", str(repo), "--repo-kind",
                             {"emulebb-build": "emulebb-build", "emulebb-tooling": "tooling"}.get(repo.name, "generic")]))
+    # WHY: the Rust checkout owns the same lock selection as its branch checks.
+    # Older baselines lack this entry point. Commit checks only inspect the index.
+    locks = "tools/check_local_cargo_locks.py"
+    if repo.name == "emulebb-rust" and stage != "commit" and ((repo / locks).is_file() or locks in paths):
+        commands.append((repo, [py, "-B", locks, "--paths-file", str(selected_paths)]))
     workflow_changed = any(p.startswith(".github/workflows/") for p in paths)
     preflight = tooling / "scripts" / "rust-delivery-preflight.py"
     if repo.name == "emulebb-rust" and (workflow_changed or stage == "full" or

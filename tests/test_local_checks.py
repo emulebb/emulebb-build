@@ -68,6 +68,19 @@ def test_first_push_includes_all_branch_commits_and_deletions(repo):
     assert changed_paths(repo, "push", "origin", update) == {"base.txt", "new.txt"}
 
 
+def test_renaming_a_manifest_preserves_the_input_for_lock_selection(repo):
+    git(repo, "mv", "base.txt", "Cargo.toml")
+    git(repo, "commit", "-m", "manifest")
+    base = git(repo, "rev-parse", "HEAD")
+    git(repo, "update-ref", "refs/remotes/origin/main", base)
+    git(repo, "mv", "Cargo.toml", "archived.txt")
+    assert changed_paths(repo, "dev", "origin", None) == {"Cargo.toml", "archived.txt"}
+    git(repo, "commit", "-m", "rename")
+    tip = git(repo, "rev-parse", "HEAD")
+    update = f"refs/heads/chore/checks {tip} refs/heads/chore/checks {base}\n"
+    assert changed_paths(repo, "push", "origin", update) == {"Cargo.toml", "archived.txt"}
+
+
 def test_deletion_only_push_has_no_checks(repo):
     assert changed_paths(repo, "push", "origin", f"(delete) {'0'*40} refs/heads/old {'1'*40}\n") == set()
 
@@ -135,6 +148,29 @@ def test_daytime_push_never_selects_broad_runtime_or_container_validation(tmp_pa
         assert not {"pre-push", "emule_workspace", "--registered-stage", "tests", "tests/python"}.intersection(command)
     if repository == "emulebb-rust":
         assert plan[-1][1][-1] == ("branch-ci" if path.startswith(".github/") else "branch-check")
+
+
+@pytest.mark.parametrize("stage", ["dev", "push", "full"])
+def test_selected_rust_lock_check_uses_the_same_paths_before_later_gates(tmp_path, stage):
+    repo = tmp_path / "repos/emulebb-rust"
+    paths_file = tmp_path / "scratch" / "selection.json"
+    helper = "tools/check_local_cargo_locks.py"
+
+    def commands(selected_stage, paths):
+        return [args for _, args in check_plan(repo, paths, selected_stage, tmp_path, tmp_path / "out",
+                                               paths_file=paths_file)]
+
+    paths = {"crates/emulebb-kad-net/Cargo.toml"}
+    assert not any(helper in args for args in commands(stage, paths))
+    assert any(helper in args for args in commands(stage, {helper}))
+    (repo / "tools").mkdir(parents=True)
+    (repo / helper).touch()
+    assert not any(helper in args for args in commands("commit", paths))
+    plan = commands(stage, paths)
+    selected = [i for i, args in enumerate(plan) if helper in args]
+    assert len(selected) == 1
+    assert plan[selected[0]][-2:] == plan[0][-2:] == ["--paths-file", str(paths_file)]
+    assert selected[0] < next(i for i, args in enumerate(plan) if "tools/rust_quality_gate.py" in args)
 
 
 def test_fast_python_owners_do_not_fall_back_to_a_whole_suite_and_use_unique_scratch(tmp_path):
