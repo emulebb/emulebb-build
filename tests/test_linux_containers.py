@@ -17,6 +17,17 @@ from emule_workspace import linux_containers
 from emule_workspace import linux_port_preflight
 
 
+def test_rust_bootstrap_images_stay_within_the_two_product_versions():
+    assets = linux_port_preflight.RECIPE.parents[1]
+    trixie = linux_port_preflight.TOOLCHAIN_BASES["trixie"]
+    for base in (RUST_IMAGES["gnu"], RUST_IMAGES["musl"], trixie):
+        assert base.split(":", 1)[1].split("-", 1)[0] in {"1.98.1", "1.101.0"}
+    assert linux_port_preflight.TOOLCHAIN_BASES["bookworm"] == RUST_IMAGES["gnu"]
+    assert trixie in linux_port_preflight.RECIPE.read_text(encoding="utf-8")
+    assert "FROM " + trixie in (assets / "android/Dockerfile.fdroid-debian").read_text(encoding="utf-8")
+    assert RUST_IMAGES["musl"] in (assets / "rust_linux/Dockerfile").read_text(encoding="utf-8")
+
+
 @pytest.mark.parametrize(("node", "npm", "error"), [
     ("v26.15.0", "12.2.3", None),
     ("v26.13.0", "12.2.3", "node 26.15.0, found v26.13.0"),

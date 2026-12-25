@@ -1,4 +1,4 @@
-ARG BASE_IMAGE=docker.io/library/rust:1.100.1-alpine3.24@sha256:8dff9d92dbf2ec89a5f1dca2cc9f1e8fff245268023e8697a1c219c5c175f31d
+ARG BASE_IMAGE=docker.io/library/rust:1.98.1-alpine3.24@sha256:7cc1c22d77d9432f7fe012a70e6d3e555af54c2a6832700ed7d553f1769ae89f
 FROM ${BASE_IMAGE}
 ARG CROSS_TARGET
 RUN if command -v apk >/dev/null; then \
@@ -27,3 +27,5 @@ ARG BUILD_GID
 # This changes only the image's Cargo home, never host output permissions.
 RUN chown -R "$BUILD_UID:$BUILD_GID" /usr/local/cargo
 ENV RUSTUP_TOOLCHAIN=1.101.0 PYTHONDONTWRITEBYTECODE=1
+RUN test "$(rustc --version | cut -d' ' -f2)" = "$RUSTUP_TOOLCHAIN" \
+    && test "$(cargo --version | cut -d' ' -f2)" = "$RUSTUP_TOOLCHAIN"

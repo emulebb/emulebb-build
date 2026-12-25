@@ -62,12 +62,23 @@ def test_failed_version_probe_retains_diagnostic(environment, monkeypatch, exit_
     assert output in str(failure.value)
 
 
+def test_android_rejects_a_different_cargo_release(environment, monkeypatch):
+    def execute(command, **kwargs):
+        output = {"rustc": "rustc 1.101.0 (fixture)", "cargo": "cargo 1.98.1 (fixture)"}
+        return subprocess.CompletedProcess(command, 0, output[command[0]])
+
+    monkeypatch.setattr(probe.subprocess, "run", execute)
+    with pytest.raises(RuntimeError, match="probe: cargo"):
+        probe.probe()
+
+
 def test_apk_probe_executes_api31_compilers_and_packaging_tools_offline(environment, monkeypatch):
     commands = []
     def execute(command, **kwargs):
         commands.append(command)
         name = Path(command[0]).name
-        outputs = {"java": environment["assets"]["jdk"]["version"].split("+")[0],
+        outputs = {"rustc": "rustc 1.101.0 (fixture)", "cargo": "cargo 1.101.0 (fixture)",
+                   "java": environment["assets"]["jdk"]["version"].split("+")[0],
                    "gradle": "Gradle " + environment["assets"]["gradle"]["version"],
                    "android": environment["assets"]["android-cli"]["version"],
                    "adb": environment["assets"]["platform-tools"]["version"],
@@ -76,6 +87,7 @@ def test_apk_probe_executes_api31_compilers_and_packaging_tools_offline(environm
     monkeypatch.setattr(probe.subprocess, "run", execute)
     result = probe.probe(apk=True)
     assert result["schema"] == "emulebb.android-apk-toolchain-probe/1"
+    assert result["probes"]["cargo"] == "cargo 1.101.0 (fixture)"
     assert {Path(command[0]).name for command in commands} >= {
         "aarch64-linux-android31-clang", "x86_64-linux-android31-clang", "aapt2", "apksigner", "zipalign"}
     alignment = [command for command in commands if Path(command[0]).name == "zipalign"]

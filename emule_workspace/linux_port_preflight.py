@@ -14,6 +14,7 @@ import tomllib
 from uuid import uuid4
 
 from . import release
+from .ci_image_sources import UPSTREAM_RUST
 from .config import resolve_required_cargo_target_dir
 from .git import git_output
 from .linux_containers import (
@@ -61,8 +62,8 @@ PORTS = {
         "/lib64/ld-linux-loongarch-lp64d.so.1", "DOUBLE-FLOAT", "qemu-system-loongarch64 -M virt -cpu la464"),
 }
 TOOLCHAIN_BASES = {
-    "trixie": "docker.io/library/rust:1.100.1-trixie@sha256:d8efef4176c256ac3b3a94cb964ce570e37906df5a818b4e8a0993a886b5932f",
-    "bookworm": "docker.io/library/rust:1.100.1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d",
+    "trixie": "docker.io/library/rust:1.98.1-trixie@sha256:a8a5f0a1e5fe7dfe1d352591e4a1c7dd2c08fd70475cae872cf3458ba0df0546",
+    "bookworm": UPSTREAM_RUST["gnu"],
     "forky": "docker.io/library/buildpack-deps:forky-curl@sha256:c38a09f3eded440f2196f21510de194e8806ae8d413041e2fae96d38749b7079",
 }
 DEBIAN_RELEASES = {"bookworm": "Debian 12", "trixie": "Debian 13", "forky": "Debian Forky (testing)"}
@@ -95,6 +96,7 @@ fn main() {
 PROBE = """\
 set -eu
 rustc -vV
+cargo -V
 rustup target list --toolchain 1.101.0 --installed | grep -Fx "$RUST_TARGET"
 command -v "$CC"
 "$CC" --version | head -1

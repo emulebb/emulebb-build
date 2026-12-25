@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1@sha256:4edf897a3ffa55b89f906fc8cc78afdb3f1834cc9c7083565e611a8a7d5fe99e
-ARG BASE_IMAGE=docker.io/library/rust:1.100.1-trixie@sha256:d8efef4176c256ac3b3a94cb964ce570e37906df5a818b4e8a0993a886b5932f
+ARG BASE_IMAGE=docker.io/library/rust:1.98.1-trixie@sha256:a8a5f0a1e5fe7dfe1d352591e4a1c7dd2c08fd70475cae872cf3458ba0df0546
 ARG RUST_IMAGE=${BASE_IMAGE}
 ARG TOOLCHAIN_STAGE=base
 
@@ -27,4 +27,6 @@ RUN set -eu; \
         install -y --no-install-recommends "gcc-$GNU_TRIPLE" "libc6-dev-$DEBIAN_ARCH-cross" binutils cmake "$@"; \
     rm -rf /var/lib/apt/lists/* /tmp/emulebb-snapshot.list
 ENV RUSTUP_TOOLCHAIN=1.101.0
-RUN rustup toolchain install 1.101.0 --profile minimal --no-self-update --target "$RUST_TARGET"
+RUN rustup toolchain install 1.101.0 --profile minimal --no-self-update --target "$RUST_TARGET" \
+    && test "$(rustc --version | cut -d' ' -f2)" = "$RUSTUP_TOOLCHAIN" \
+    && test "$(cargo --version | cut -d' ' -f2)" = "$RUSTUP_TOOLCHAIN"

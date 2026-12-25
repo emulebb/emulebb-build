@@ -1726,7 +1726,7 @@ def _build_linux_artifacts(layout, docker: LinuxDocker, *, libc: str, architectu
     (log_root / "initializer-elf.txt").write_text(initializer_audit, encoding="utf-8")
     validate_elf_audit(initializer_audit, libc=libc, architecture=architecture)
     tools = docker.run("run", "--rm", "--network", "none", "--platform", f"linux/{build_arch}",
-                       *user_options, *mounts, *environment, builder, "sh", "-ec", "rustc --version; cc --version; "
+                       *user_options, *mounts, *environment, builder, "sh", "-ec", "rustc --version; cargo --version; cc --version; "
                        "if command -v apk >/dev/null; then apk info -v; else dpkg-query -W; fi", capture=True).stdout
     (log_root / "toolchain.txt").write_text(tools, encoding="utf-8")
     stage = root / "staging" / "emulebb-rust"
