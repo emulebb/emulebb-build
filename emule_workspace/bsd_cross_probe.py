@@ -143,7 +143,7 @@ def probe(target: str, report: Path) -> None:
         with TemporaryDirectory(prefix="work-", dir=report.parent) as directory:
             work = Path(directory)
             # Match rustc to the exact standard library shipped for each target.
-            rust_version = "1.100.1" if target == "x86_64-unknown-netbsd" else RUST
+            rust_version = "1.101.0" if target == "x86_64-unknown-netbsd" else RUST
             rustc = ["rustup", "run", rust_version, "rustc", "--edition=2021", "--target", target]
             result["rustc"] = run("rustup", "run", rust_version, "rustc", "-vV", cwd=work, capture=True).strip()
             if target == "x86_64-unknown-netbsd":

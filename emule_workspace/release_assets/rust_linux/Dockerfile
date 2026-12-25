@@ -13,17 +13,17 @@ RUN if command -v apk >/dev/null; then \
 RUN set -eu; cargo_bin=$(dirname "$(command -v rustup)"); mkdir -p /usr/local/cargo/bin; \
     if [ "$cargo_bin" != /usr/local/cargo/bin ]; then cp -a "$cargo_bin"/. /usr/local/cargo/bin/; fi
 ENV PATH=/usr/local/cargo/bin:${PATH} RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo
-RUN set -eu; rustup toolchain install 1.100.1 --profile minimal --no-self-update; \
+RUN set -eu; rustup toolchain install 1.101.0 --profile minimal --no-self-update; \
     if [ -n "$CROSS_TARGET" ]; then \
-      rustup target add --toolchain 1.100.1 "$CROSS_TARGET"; \
+      rustup target add --toolchain 1.101.0 "$CROSS_TARGET"; \
       if [ "$CROSS_TARGET" = aarch64-unknown-linux-gnu ]; then \
         apt-get update && apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross \
           && rm -rf /var/lib/apt/lists/*; \
       fi; \
     fi
-RUN rustup component add --toolchain 1.100.1 clippy
+RUN rustup component add --toolchain 1.101.0 clippy
 ARG BUILD_UID
 ARG BUILD_GID
 # This changes only the image's Cargo home, never host output permissions.
 RUN chown -R "$BUILD_UID:$BUILD_GID" /usr/local/cargo
-ENV RUSTUP_TOOLCHAIN=1.100.1 PYTHONDONTWRITEBYTECODE=1
+ENV RUSTUP_TOOLCHAIN=1.101.0 PYTHONDONTWRITEBYTECODE=1

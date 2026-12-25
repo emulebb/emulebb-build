@@ -92,7 +92,7 @@ def probe() -> dict:
     cargo = output("cargo", "--version")
     clippy = output("cargo", "clippy", "--version")
     rustfmt = output("rustfmt", "--version")
-    if not rust.startswith("rustc 1.100.1 ") or not cargo.startswith("cargo 1.100.1 ") or platform.python_version() != "3.15.3":
+    if not rust.startswith("rustc 1.101.0 ") or not cargo.startswith("cargo 1.101.0 ") or platform.python_version() != "3.15.3":
         raise RuntimeError("Prepared compiler toolchain differs from the exact reviewed pins")
     # Loading these extensions catches missing dependencies in the copied
     # pinned CPython stage, rather than claiming a version-only executable works.

@@ -61,7 +61,7 @@ def test_bsd_freeze_selects_only_the_admitted_source_tools(tmp_path, baseline):
     output = tmp_path / "outputs"
     current = json.loads((builder / "emule_workspace/release_assets/ci_linux/toolchain.json").read_bytes())
     tools = {"python": (builder / ".python-version").read_text().strip(),
-             "node": current["node"]["version"], "npm": current["npm"]["version"], "rust": "1.100.1"}
+             "node": current["node"]["version"], "npm": current["npm"]["version"], "rust": "1.101.0"}
     previous = {"python": "3.15.2", "node": "26.13.0", "npm": "11.20.0", "rust": "1.98.1"}
     expected, other = (previous, tools) if baseline else (tools, previous)
 

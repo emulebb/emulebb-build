@@ -16,7 +16,7 @@ def test_local_release_drivers_wait_for_the_producer_and_propagate_failure(tmp_p
     source = "a" * 40
     rust, output = tmp_path / "rust", tmp_path / "output"
     rust.mkdir()
-    (rust / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.100.1"\n')
+    (rust / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.101.0"\n')
     inputs = {"pins": dict.fromkeys(local.PIN_REPOS, "b" * 40), "openapiSha256": "c" * 64}
     monkeypatch.setattr(local, "_git", lambda repo, action, *_: source.encode() if action == "rev-parse" else b"")
     monkeypatch.setattr(local, "_checkout", lambda *args, **options: None)

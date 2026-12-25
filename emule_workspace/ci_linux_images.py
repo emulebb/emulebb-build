@@ -294,7 +294,7 @@ def assemble_platforms(records: list[dict], identity: dict, *, client=execute) -
                 or not DIGEST.fullmatch(record.get("digest", ""))
                 or probe.get("status") != "passed" or probe.get("architecture") != record["architecture"]
                 or type(probe.get("uid")) is not int or probe["uid"] <= 0
-                or probe.get("python") != "3.15.3" or not probe.get("rustc", "").startswith("rustc 1.100.1 ")):
+                or probe.get("python") != "3.15.3" or not probe.get("rustc", "").startswith("rustc 1.101.0 ")):
             raise RuntimeError("Prepared platform receipt differs from this exact producer")
     tag = "run-" + identity["runId"] + "-attempt-" + identity["runAttempt"]
     if tag in client(["regctl", "tag", "ls", PREPARED]).splitlines():

@@ -41,7 +41,7 @@ def test_netbsd_staging_uses_https_with_connection_and_inactivity_retry(netbsd_s
 
 
 @pytest.mark.parametrize(("architecture", "baseline", "version"), [
-    ("arm64", "false", "1.98.1"), ("x64", "true", "1.98.1"), ("x64", "false", "1.100.1"),
+    ("arm64", "false", "1.98.1"), ("x64", "true", "1.98.1"), ("x64", "false", "1.101.0"),
 ])
 @pytest.mark.parametrize(("body", "curl_exit", "status"), [
     ("pinned fixture", 0, 0), ("corrupt fixture", 0, 1), ("truncated", 7, 7),

@@ -28,7 +28,7 @@ def inputs(tmp_path, monkeypatch):
     workflow.parent.mkdir(parents=True)
     workflow.write_text(yaml.safe_dump({"env": pins}), encoding="utf-8")
     (rust / "Cargo.toml").write_text('[workspace.package]\nversion="0.1.0-beta.2"\n', encoding="utf-8")
-    (rust / "rust-toolchain.toml").write_text('[toolchain]\nchannel="1.100.1"\n', encoding="utf-8")
+    (rust / "rust-toolchain.toml").write_text('[toolchain]\nchannel="1.101.0"\n', encoding="utf-8")
     contract = roots["tooling"] / local.OPENAPI
     contract.parent.mkdir(parents=True)
     contract.write_bytes(b"openapi: 3.1.0\n")

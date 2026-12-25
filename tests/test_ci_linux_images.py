@@ -13,6 +13,19 @@ import yaml
 from emule_workspace import ci_linux_images as images
 
 
+@pytest.mark.parametrize("recipe", [
+    "android/Dockerfile", "ci_linux/Dockerfile", "linux-ports/Dockerfile", "rust_linux/Dockerfile",
+])
+def test_compiler_images_install_and_select_the_reviewed_toolchain(recipe):
+    # The immutable upstream bootstrap can predate the selected stable compiler.
+    dockerfile = Path(images.__file__).parent / "release_assets" / recipe
+    text = dockerfile.read_text(encoding="utf-8")
+    expected = "1.101.0"
+    assert f"rustup toolchain install {expected} --profile minimal --no-self-update" in text
+    assert f"RUSTUP_TOOLCHAIN={expected}" in text
+    assert "rustup update" not in text
+
+
 def encoded(value):
     raw = json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
     return "sha256:" + hashlib.sha256(raw).hexdigest(), raw
@@ -227,7 +240,7 @@ def test_mixed_or_unproven_native_receipt_refuses_index_publication(mutation):
     records = [{**identity, "status": "passed", "architecture": arch, "image": images.PREPARED,
                 "digest": "sha256:" + "b" * 64, "materials": images.material_hashes(), "bases": images.prepared_bases(),
                 "probe": {"status": "passed", "architecture": arch, "uid": 10000,
-                          "python": "3.15.3", "rustc": "rustc 1.100.1 (synthetic)"}}
+                          "python": "3.15.3", "rustc": "rustc 1.101.0 (synthetic)"}}
                for arch in ("amd64", "arm64")]
     if mutation == "source":
         records[0]["sourceSha"] = "c" * 40
@@ -263,7 +276,7 @@ class PreparedRegistry:
                                  "image": images.PREPARED, "digest": native_index,
                                  "materials": images.material_hashes(), "bases": images.prepared_bases(),
                                  "probe": {"status": "passed", "architecture": arch, "uid": 10000,
-                                           "python": "3.15.3", "rustc": "rustc 1.100.1 (synthetic)"}})
+                                           "python": "3.15.3", "rustc": "rustc 1.101.0 (synthetic)"}})
         if extra_cpu:
             descriptors.append({"digest": "sha256:" + "c" * 64,
                                 "platform": {"os": "linux", "architecture": "ppc64le"}})

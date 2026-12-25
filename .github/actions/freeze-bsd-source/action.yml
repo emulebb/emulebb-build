@@ -69,7 +69,7 @@ runs:
         else:
             current = json.loads((builder / "emule_workspace/release_assets/ci_linux/toolchain.json").read_bytes())
             tools = {"python": (builder / ".python-version").read_text().strip(),
-                     "node": current["node"]["version"], "npm": current["npm"]["version"], "rust": "1.100.1"}
+                     "node": current["node"]["version"], "npm": current["npm"]["version"], "rust": "1.101.0"}
         for name, version in tools.items():
             if source.get(name) != version:
                 raise SystemExit(f"BSD source requires a different {name} from the admitted {version}")

@@ -102,7 +102,7 @@ def test_maven_central_429_switches_once_then_retries_on_the_mirror(tmp_path, mo
 def test_readonly_apk_container_selects_installed_rust_toolchain_explicitly():
     # The source toolchain file otherwise asks rustup to synchronize into the
     # immutable image's /usr/local/rustup before Cargo can execute at all.
-    assert '"RUSTUP_TOOLCHAIN": "1.100.1"' in inspect.getsource(apk.package_apk)
+    assert '"RUSTUP_TOOLCHAIN": "1.101.0"' in inspect.getsource(apk.package_apk)
 
 
 @pytest.mark.parametrize("version", ["9.5.1", "9.2.0"])

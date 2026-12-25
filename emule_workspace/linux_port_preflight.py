@@ -95,7 +95,7 @@ fn main() {
 PROBE = """\
 set -eu
 rustc -vV
-rustup target list --toolchain 1.100.1 --installed | grep -Fx "$RUST_TARGET"
+rustup target list --toolchain 1.101.0 --installed | grep -Fx "$RUST_TARGET"
 command -v "$CC"
 "$CC" --version | head -1
 "$CC" -print-sysroot
@@ -263,7 +263,7 @@ def _guarded_port_target(layout, docker: LinuxDocker, port: LinuxPort, user: str
         nonlocal cache_invocation
         cache_invocation += 1
         return run_owned_container(
-            docker, ["--network", "none", *command, *options, execution_image, "cargo", "+1.100.1", *arguments],
+            docker, ["--network", "none", *command, *options, execution_image, "cargo", "+1.101.0", *arguments],
             report / f"source-cache-{cache_invocation}.log", timeout=120, capture=True,
         )
 
@@ -277,7 +277,7 @@ def _guarded_port_target(layout, docker: LinuxDocker, port: LinuxPort, user: str
 def _require_port_toolchain(rust: Path) -> None:
     with (rust / "rust-toolchain.toml").open("rb") as stream:
         channel = tomllib.load(stream).get("toolchain", {}).get("channel")
-    if channel != "1.100.1":
+    if channel != "1.101.0":
         raise RuntimeError("The pinned Linux port image and Rust toolchain must match")
 
 
@@ -342,7 +342,7 @@ def preflight_linux_port(layout, *, target: str, build_dependencies: bool, check
                         "--env", "MINIUPNP_ROOT=/native/miniupnp", "--env", "PCPNATPMP_ROOT=/native/pcpnatpmp",
                     ]
                     container = ["--rm", "--user", user, *mounts, *environment, *dependency_environment,
-                                 "--workdir", "/rust", image, "cargo", "+1.100.1"]
+                                 "--workdir", "/rust", image, "cargo", "+1.101.0"]
                     fetch = _locked_cargo_fetch(target)
                     run_linux_cargo_stage(docker, [*container, *fetch], scratch / "cargo-fetch.log",
                                           lane=f"GNU {port.asset_arch}", fetching=True)
@@ -432,7 +432,7 @@ def package_linux_port(layout, *, target: str, version: str, expected_source_sha
                                         metadata=report / "toolchain-build.json" if reuse_cargo_target else None)
             # The image installs this exact toolchain. Select it explicitly so offline Cargo
             # does not try to download the source checkout's optional lint or format components.
-            cargo = [image, "cargo", "+1.100.1"]
+            cargo = [image, "cargo", "+1.101.0"]
             # WHY: Target-only fetch misses host-only build dependencies. Fill the
             # AMD64 host cache here so the cross build can stay offline.
             run_linux_cargo_stage(docker, [*command, *cargo, *_locked_cargo_fetch(target)],
@@ -452,7 +452,7 @@ def package_linux_port(layout, *, target: str, version: str, expected_source_sha
                 else:
                     command.extend(options)
                     container_target = PORT_CACHE_TARGET
-                    cargo = [execution_image, "cargo", "+1.100.1"]
+                    cargo = [execution_image, "cargo", "+1.101.0"]
                     print(f"GNU {port.asset_arch} Cargo target verified for {execution_image}", flush=True)
             run_linux_cargo_stage(
                 docker, ["--network", "none", *command, *cargo, "build", "--offline", "--locked",

@@ -126,7 +126,7 @@ jobs:
         run: |
           set -euo pipefail
           rust_version=1.98.1
-          if [[ "$TARGET" == x86_64-unknown-netbsd ]]; then rust_version=1.100.1; fi
+          if [[ "$TARGET" == x86_64-unknown-netbsd ]]; then rust_version=1.101.0; fi
           rustup toolchain install "$rust_version" --profile minimal --no-self-update
           python -m pip install click==8.5.1 pydantic==2.14.4 PyYAML==6.0.5
           packages=()

@@ -23,7 +23,7 @@ def test_freebsd_cross_build_stages_audited_archive(tmp_path, monkeypatch, archi
     for path, content in {
         rust / "Cargo.toml": '[workspace.package]\nversion = "0.1.0"\n',
         rust / "Cargo.lock": "locked-input\n",
-        rust / "rust-toolchain.toml": '[toolchain]\nchannel = "1.100.1"\n',
+        rust / "rust-toolchain.toml": '[toolchain]\nchannel = "1.101.0"\n',
         rust / "LICENSE": "example license\n",
         rust / "emulebb-rust-settings.example.toml": 'listen = "127.0.0.1"\n',
         tooling / "docs/products/emulebb-rust/RELEASE-SCOPE.md": "example release scope\n",
@@ -65,12 +65,12 @@ def test_freebsd_cross_build_stages_audited_archive(tmp_path, monkeypatch, archi
             assert calls == ["verified sysroot"]
             calls.append("extracted")
         elif command[0] == "rustup":
-            assert command == ["rustup", "toolchain", "install", "1.100.1", "--profile", "minimal", "--target", target]
+            assert command == ["rustup", "toolchain", "install", "1.101.0", "--profile", "minimal", "--target", target]
             calls.append("toolchain")
-        elif command[:3] == ["cargo", "+1.100.1", "fetch"]:
-            assert command == ["cargo", "+1.100.1", "fetch", "--locked"]
+        elif command[:3] == ["cargo", "+1.101.0", "fetch"]:
+            assert command == ["cargo", "+1.101.0", "fetch", "--locked"]
             calls.append("fetch")
-        elif command[:3] == ["cargo", "+1.100.1", "build"]:
+        elif command[:3] == ["cargo", "+1.101.0", "build"]:
             assert {"--locked", "--offline", target} <= set(command)
             assert env["EMULEBB_SOURCE_REVISION"] == source
             assert env["EMULEBB_RELEASE_CHANNEL"] == channel

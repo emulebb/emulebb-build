@@ -489,7 +489,7 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
             path = lambda item: "/output/" + item.relative_to(output).as_posix()
             env = {"HOME": "/apk-home", "CARGO_HOME": "/apk-cargo-home", "CARGO_TARGET_DIR": "/apk-cargo-target",
                    "GRADLE_USER_HOME": "/apk-home/gradle", "CARGO_BUILD_JOBS": str(jobs),
-                   "RUSTUP_TOOLCHAIN": "1.100.1",
+                   "RUSTUP_TOOLCHAIN": "1.101.0",
                    "MINIUPNP_ROOT": "/native/miniupnp", "PCPNATPMP_ROOT": "/native/pcpnatpmp",
                    "EMULEBB_SOURCE_REVISION": expected_source_sha, "EMULEBB_RELEASE_VERSION": release_version,
                    "EMULEBB_RELEASE_CHANNEL": channel}
