@@ -18,12 +18,15 @@ from test_android_apk_candidate import evidence as apk_evidence
 from emule_workspace import android_apk_candidate as candidate_apk
 
 
-@pytest.mark.parametrize("fault", [None, "digest", "source", "run", "path", "duplicate"])
+@pytest.mark.parametrize("fault", [None, "six-files", "digest", "source", "run", "path", "duplicate"])
 def test_artifact_envelope_digest_and_flat_inventory_are_verified_before_use(tmp_path, monkeypatch, fault):
     memory = io.BytesIO()
     with pytest.warns(UserWarning, match="Duplicate name") if fault == "duplicate" else nullcontext():
         with zipfile.ZipFile(memory, "w") as archive:
-            for name in ("one", "two", "../three" if fault == "path" else "two" if fault == "duplicate" else "three"):
+            names = ("one", "two", "../three" if fault == "path" else "two" if fault == "duplicate" else "three")
+            if fault == "six-files":
+                names += ("arm64", "armv7", "x86_64")
+            for name in names:
                 archive.writestr(name, b"synthetic public bytes")
     content = memory.getvalue()
     artifact = {"id": 12, "name": "payload", "expired": False, "size_in_bytes": len(content),
@@ -38,12 +41,12 @@ def test_artifact_envelope_digest_and_flat_inventory_are_verified_before_use(tmp
     monkeypatch.setattr(replay.subprocess, "run", download)
     directory = tmp_path / "payload"
     parameters = dict(repository="emulebb/emulebb-rust", source_sha="1" * 40, run_id="123")
-    if fault is not None:
+    if fault not in (None, "six-files"):
         with pytest.raises(RuntimeError): replay._download_diagnostic_artifact(artifact, directory, **parameters)
         assert not (directory / "one").exists()
     else:
         assert replay._download_diagnostic_artifact(artifact, directory, **parameters)["id"] == 12
-        assert {path.name for path in directory.iterdir()} == {"one", "two", "three"}
+        assert {path.name for path in directory.iterdir()} == set(names)
 
 
 @pytest.mark.parametrize(("apk_evidence", "legacy_metadata", "universal", "fault"), [
@@ -54,6 +57,7 @@ def test_artifact_envelope_digest_and_flat_inventory_are_verified_before_use(tmp
                     "unknown-schema", "symlink", "blob-digest", "oversize")),
     *(("stable", False, True, fault) for fault in ("branch", "pull_request", "fork", "in-progress",
         "candidate", "cargo", "signer", "wrong-attempt", "wrong-prefix", "duplicate-job", "floating", "recovery", "rollback")),
+    ("stable", False, True, "missing-standalone"), ("stable", False, True, "changed-standalone"),
     ("stable", True, True, "legacy"), ("stable", False, False, "older-sdk"),
 ], indirect=["apk_evidence"])
 def test_replay_admits_original_authority_then_calls_existing_guest_with_distinct_executor(
@@ -152,8 +156,19 @@ def test_replay_admits_original_authority_then_calls_existing_guest_with_distinc
     def download(artifact, destination, **kwargs):
         destination.mkdir()
         if destination.name == "apk":
-            for name in (names["apk"], names["manifest"], names["sbom"]):
-                (destination / name).write_bytes((root / name).read_bytes())
+            standalone = metadata.get("standaloneApks", {})
+            if stable:
+                assert set(standalone) == set(replay.UNIVERSAL_API28_ABIS)
+            files = [names["apk"], names["manifest"], names["sbom"]]
+            files.extend(record["path"] for record in standalone.values())
+            for name in files:
+                data = (root / name).read_bytes()
+                if name == standalone.get("arm64-v8a", {}).get("path"):
+                    if fault == "missing-standalone":
+                        continue
+                    if fault == "changed-standalone":
+                        data = data[:-1] + bytes([data[-1] ^ 1])
+                (destination / name).write_bytes(data)
         return artifact
     monkeypatch.setattr(replay, "_download_diagnostic_artifact", download)
     def peer(_layout, **kwargs):
@@ -198,7 +213,10 @@ def test_replay_admits_original_authority_then_calls_existing_guest_with_distinc
             key: pins[key] for key in ("emulebbTooling", "emulebbMiniupnp", "emulebbLibpcpnatpmp")}
         assert not any("/artifacts" in endpoint for endpoint in seen)
     if fault is not None:
-        with pytest.raises(RuntimeError): replay.diagnose(layout, **arguments)
+        expected = {"missing-standalone": "Expected a bounded regular Android APK",
+                    "changed-standalone": "Standalone APK differs"}
+        with pytest.raises(RuntimeError, match=expected.get(fault)):
+            replay.diagnose(layout, **arguments)
         if fault == "original-run":
             assert seen == [f"repos/{repository}/actions/runs/{original.workflow['runId']}"]
     else:

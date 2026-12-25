@@ -79,10 +79,11 @@ def test_fdroid_signing_preserves_input_and_observes_single_test_certificate(tmp
     assert len(calls) == 6
 
 
-@pytest.mark.parametrize(("fdroid", "selection"), [
-    (False, "matching"), (False, "guest-default"), (False, "reselect"), (True, "matching"),
+@pytest.mark.parametrize(("fdroid", "selection", "universal"), [
+    (False, "matching", False), (False, "guest-default", False), (False, "reselect", False),
+    (False, "matching", True), (False, "guest-default", True), (True, "matching", False),
 ])
-def test_smoke_uses_private_emulator_and_separates_install_modes(tmp_path, monkeypatch, fdroid, selection):
+def test_smoke_uses_private_emulator_and_separates_install_modes(tmp_path, monkeypatch, fdroid, selection, universal):
     layout = SimpleNamespace(output_root=tmp_path, tests_repo_root=tmp_path, emulebb_rust_repo_root=tmp_path)
     baseline = tmp_path / "tools/stable-profile-baseline.json"
     baseline.parent.mkdir()
@@ -107,6 +108,7 @@ def test_smoke_uses_private_emulator_and_separates_install_modes(tmp_path, monke
     def run(command, **kwargs):
         assert command[command.index("--server-port") + 1] == "6012"
         assert ("--baseline" in command) != fdroid and ("--fdroid" in command) == fdroid
+        assert ("--universal-api28" in command) == universal
         if fdroid:
             assert "--baseline-abi" not in command
         else:
@@ -130,11 +132,14 @@ def test_smoke_uses_private_emulator_and_separates_install_modes(tmp_path, monke
         with pytest.raises(ValueError, match="fresh ARM64"):
             smoke.boot_and_smoke(layout, stable_baseline=None if fdroid else baseline,
                                  baseline_abi=invalid, **options)
-    if not fdroid:
+    if fdroid:
+        with pytest.raises(ValueError, match="fresh ARM64"):
+            smoke.boot_and_smoke(layout, universal_api28=True, **options)
+    else:
         with pytest.raises(ValueError, match="fresh ARM64"):
             smoke.boot_and_smoke(layout, stable_baseline=baseline, baseline_abi="reselect",
                                  **{**options, "abi": "x86_64"})
     report = smoke.boot_and_smoke(layout, stable_baseline=None if fdroid else baseline,
-                                  baseline_abi=selection, **options)
+                                  baseline_abi=selection, universal_api28=universal, **options)
     assert json.loads(report.read_bytes())["status"] == "passed"
     assert json.loads(report.with_name("emulator.json").read_bytes())["api"] == 37

@@ -133,14 +133,15 @@ def _guest_home(output: Path, image: str) -> Path:
 def boot_and_smoke(layout, *, manifest: Path, manifest_sha256: str, source_sha: str, expected_cert_sha256: str,
                    abi: str, image: str = "apk37", sdk_root: Path | None = None, user_home: Path | None = None,
                    avd: str | None = None, stable_baseline: Path | None = None, baseline_payload: Path | None = None,
-                   fdroid: bool = False, capture_webui: bool = False, baseline_abi: str = "matching") -> Path:
+                   fdroid: bool = False, capture_webui: bool = False, baseline_abi: str = "matching",
+                   universal_api28: bool = False) -> Path:
     """Keep the local same-UID upgrade and the separate F-Droid test install out of release qualification."""
     output, harness = layout.output_root.resolve(), layout.tests_repo_root.resolve()
     if (image not in {"min", "apk30", "apk34", "apk37"} or abi not in {"arm64-v8a", "armeabi-v7a", "x86_64"}
             or baseline_abi not in {"matching", "guest-default", "reselect"}
             or baseline_abi == "reselect" and abi == "x86_64"
             or fdroid and (abi != "arm64-v8a" or stable_baseline is not None or baseline_payload is not None
-                           or baseline_abi != "matching")
+                           or baseline_abi != "matching" or universal_api28)
             or not fdroid and stable_baseline is None):
         raise ValueError("Select either a signed GitHub upgrade or a fresh ARM64 F-Droid test install")
     if (manifest.is_symlink() or not manifest.is_file() or not manifest.resolve().is_relative_to(output)
@@ -175,6 +176,8 @@ def boot_and_smoke(layout, *, manifest: Path, manifest_sha256: str, source_sha: 
                           "--baseline-manifest-sha256", prior["manifestSha256"],
                           "--baseline-source-sha", prior["sourceSha"]])
         selection.extend(["--baseline-abi", baseline_abi])
+        if universal_api28:
+            selection.append("--universal-api28")
     if capture_webui:
         selection.append("--capture-webui")
     sdk = (sdk_root or output / "tools/android-windows-smoke").resolve()
