@@ -114,7 +114,11 @@ def test_smoke_uses_private_emulator_and_separates_install_modes(tmp_path, monke
         else:
             assert command[command.index("--baseline-abi") + 1] == selection
         assert "--capture-webui" in command and command[2].endswith("smoke-android-signed-apk.py")
-        Path(command[command.index("--report") + 1]).write_text('{"status":"passed"}')
+        assert ("--route-recovery" in command) == fdroid
+        result = {"status": "passed"}
+        if fdroid:
+            result["candidate"] = {"routeRecovery": {"phase": "complete"}}
+        Path(command[command.index("--report") + 1]).write_text(json.dumps(result))
         return SimpleNamespace(returncode=0)
 
     monkeypatch.setattr(smoke, "owned_emulator", guest)
@@ -125,7 +129,7 @@ def test_smoke_uses_private_emulator_and_separates_install_modes(tmp_path, monke
     monkeypatch.setattr(smoke.subprocess, "run", run)
     options = dict(manifest=manifest, manifest_sha256=hashlib.sha256(manifest.read_bytes()).hexdigest(),
                    source_sha="c" * 40, expected_cert_sha256=signer, abi="arm64-v8a", fdroid=fdroid,
-                   capture_webui=True)
+                   capture_webui=True, route_recovery=fdroid)
     with pytest.raises(ValueError, match="fresh ARM64"):
         smoke.boot_and_smoke(layout, stable_baseline=baseline if fdroid else None, **options)
     for invalid in ("guest-default", "reselect") if fdroid else ("unknown",):

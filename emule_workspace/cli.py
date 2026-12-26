@@ -1340,6 +1340,7 @@ def sign_rust_android_fdroid_test(*, workspace_options, layout, **inputs) -> Non
 @click.option("--universal-api28", is_flag=True, help="Upgrade to the signed universal APK on the requested ABI.")
 @click.option("--fdroid", is_flag=True, help="Use the separately signed, local F-Droid test APK.")
 @click.option("--capture-webui", is_flag=True)
+@click.option("--route-recovery", is_flag=True, help="Exercise isolated emulator Wi-Fi loss and restoration.")
 @_common_options
 def test_rust_android_signed_apk(*, workspace_options, layout, **inputs) -> None:
     """Verify a signed GitHub upgrade or an isolated F-Droid installation."""

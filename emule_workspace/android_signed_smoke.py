@@ -134,7 +134,7 @@ def boot_and_smoke(layout, *, manifest: Path, manifest_sha256: str, source_sha: 
                    abi: str, image: str = "apk37", sdk_root: Path | None = None, user_home: Path | None = None,
                    avd: str | None = None, stable_baseline: Path | None = None, baseline_payload: Path | None = None,
                    fdroid: bool = False, capture_webui: bool = False, baseline_abi: str = "matching",
-                   universal_api28: bool = False) -> Path:
+                   universal_api28: bool = False, route_recovery: bool = False) -> Path:
     """Keep the local same-UID upgrade and the separate F-Droid test install out of release qualification."""
     output, harness = layout.output_root.resolve(), layout.tests_repo_root.resolve()
     if (image not in {"min", "apk30", "apk34", "apk37"} or abi not in {"arm64-v8a", "armeabi-v7a", "x86_64"}
@@ -180,6 +180,8 @@ def boot_and_smoke(layout, *, manifest: Path, manifest_sha256: str, source_sha: 
             selection.append("--universal-api28")
     if capture_webui:
         selection.append("--capture-webui")
+    if route_recovery:
+        selection.append("--route-recovery")
     sdk = (sdk_root or output / "tools/android-windows-smoke").resolve()
     if user_home is None and avd is None and image in {"apk30", "apk34", "apk37"}:
         user_home = _guest_home(output, image)
@@ -198,7 +200,9 @@ def boot_and_smoke(layout, *, manifest: Path, manifest_sha256: str, source_sha: 
                    "--expected-api", str(expected_api), "--abi", abi, "--manifest", str(manifest),
                    "--manifest-sha256", manifest_sha256, "--source-sha", source_sha,
                    "--expected-cert-sha256", expected_cert_sha256, "--report", str(report), *selection]
-        if (subprocess.run(command, env=session.environment).returncode or not report.is_file()
-                or json.loads(report.read_bytes()).get("status") != "passed"):
+        outcome = subprocess.run(command, env=session.environment)
+        result = json.loads(report.read_bytes()) if report.is_file() and not outcome.returncode else {}
+        recovery = result.get("candidate", {}).get("routeRecovery", {})
+        if result.get("status") != "passed" or (route_recovery and recovery.get("phase") != "complete"):
             raise RuntimeError(f"Signed emulator smoke failed. Inspect the local evidence in {report.parent}")
     return report
