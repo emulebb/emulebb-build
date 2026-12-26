@@ -76,6 +76,7 @@ from .setup_commands import run_compare, write_dependency_update_report, write_m
 from .status import write_dependency_status, write_workspace_repo_status, write_workspace_summary
 from .test_runs import (
     RUST_PACKAGE_SMOKE_CHANNELS,
+    RUST_REASK_SCENARIOS,
     invoke_builder_unit_tests,
     invoke_community_core_coverage,
     invoke_fake_kad_trust_soak,
@@ -2681,6 +2682,8 @@ def test_rust_wire_identity(*, ed2k_server_exe: Path, artifacts_dir: Path, works
 @test.command("rust-network-proof")
 @_common_options
 @click.option("--lane", type=click.Choice(["local-cross", "local-kad", "local-protocol", "local-reask", "windows-direct", "windows-consumer", "prepare-corpus"]), required=True)
+@click.option("--reask-scenario", type=click.Choice(RUST_REASK_SCENARIOS),
+              help="Bilateral client UDP case for local-reask. Defaults to v4.")
 @click.option("--inputs", default=None, help="Operator-local safe transfer allowlist for Windows direct mode.")
 @click.option("--release-zip", default=None, help="Exact hosted Windows release ZIP for consumer mode.")
 @click.option("--search-term", default=None, help="Explicit runtime query for consumer mode; not retained in reports.")
@@ -2706,6 +2709,7 @@ def test_rust_wire_identity(*, ed2k_server_exe: Path, artifacts_dir: Path, works
 def test_rust_network_proof(
     *,
     lane: str,
+    reask_scenario: str | None,
     inputs: str | None,
     release_zip: str | None,
     search_term: str | None,
@@ -2728,7 +2732,8 @@ def test_rust_network_proof(
     _locked(
         "test rust-network-proof",
         lambda **kwargs: invoke_rust_network_proof(
-            kwargs["layout"], kwargs["workspace_options"], lane=lane, inputs=inputs,
+            kwargs["layout"], kwargs["workspace_options"], lane=lane, reask_scenario=reask_scenario,
+            inputs=inputs,
             release_zip=release_zip, search_term=search_term,
             replace_running_profile_settings=replace_running_profile_settings,
             restore_operator_executable=restore_operator_executable,

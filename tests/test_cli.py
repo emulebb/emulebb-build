@@ -1370,6 +1370,46 @@ def test_rust_network_proof_help_exposes_consumer_live_lane() -> None:
     assert "--restore-operator-executable" in result.output
 
 
+@pytest.mark.parametrize("scenario", [None, *cli.RUST_REASK_SCENARIOS])
+def test_local_reask_uses_the_scenario_runner_owned_builds(tmp_path, monkeypatch, scenario):
+    from emule_workspace import test_runs
+
+    script = tmp_path / "scripts" / "emulebb-rust-reask-cross-client.py"
+    script.parent.mkdir()
+    script.touch()
+    layout = SimpleNamespace(tests_repo_root=tmp_path, subprocess_environment=lambda: {})
+    commands = []
+    monkeypatch.setattr(cli, "resolve_workspace_options", lambda **_: cli.WorkspaceOptions(workspace_root=tmp_path))
+    monkeypatch.setattr(cli, "load_layout", lambda *_args, **_kwargs: layout)
+    monkeypatch.setattr(cli, "_locked", lambda name, operation: operation)
+    monkeypatch.setattr(test_runs, "os", SimpleNamespace(environ={"X_LOCAL_IP": "192.0.2.17"}))
+    monkeypatch.setattr(test_runs, "get_python_invocation", lambda: SimpleNamespace(command=list))
+    monkeypatch.setattr(test_runs, "run_native", lambda argv, **_: commands.append(argv))
+    args = ["test", "rust-network-proof", "--lane", "local-reask"]
+    if scenario:
+        args.extend(["--reask-scenario", scenario])
+    result = CliRunner().invoke(cli.main, args)
+    assert result.exit_code == 0, result.output
+    assert commands == [[
+        script, "--lan-bind-addr", "192.0.2.17", "--keep-artifacts", "--scenario", scenario or "v4",
+    ]]
+
+
+def test_local_reask_scenarios_do_not_apply_to_other_lanes(tmp_path, monkeypatch):
+    monkeypatch.setattr(cli, "resolve_workspace_options", lambda **_: cli.WorkspaceOptions(workspace_root=tmp_path))
+    monkeypatch.setattr(cli, "load_layout", lambda *_args, **_kwargs: object())
+    events = []
+    lock = SimpleNamespace(acquire=lambda: events.append("acquire") or True,
+                           release=lambda: events.append("release"), delegation_token=None)
+    monkeypatch.setattr(cli, "WorkspaceLock", lambda **kwargs: lock)
+    result = CliRunner().invoke(
+        cli.main, ["test", "rust-network-proof", "--lane", "local-kad", "--reask-scenario", "v1"],
+    )
+    assert result.exit_code != 0
+    assert "--reask-scenario requires --lane local-reask" in result.output
+    assert events == ["acquire", "release"]
+
+
 def test_rust_webui_help_exposes_stateful_playwright_gate() -> None:
     result = CliRunner().invoke(cli.main, ["test", "rust-webui", "--help"])
 

@@ -1016,11 +1016,15 @@ def invoke_release_campaign_report(
 
 
 
+RUST_REASK_SCENARIOS = ("v1", "v2", "v3", "v4", "clear", "encrypted", "queue-full", "file-not-found")
+
+
 def invoke_rust_network_proof(
     layout: WorkspaceLayout,
     options: WorkspaceOptions,
     *,
     lane: str,
+    reask_scenario: str | None = None,
     inputs: str | None,
     release_zip: str | None,
     search_term: str | None,
@@ -1039,6 +1043,8 @@ def invoke_rust_network_proof(
     """Runs one persisted Rust network-proof lane under the workspace lock."""
 
     _assert_test_execution_platform_supported(options)
+    if reask_scenario is not None and lane != "local-reask":
+        raise ValueError("--reask-scenario requires --lane local-reask")
     scripts = {
         "local-cross": "emulebb-rust-emulebb-cross-client.py",
         "local-kad": "emulebb-rust-emulebb-cross-client.py",
@@ -1107,17 +1113,21 @@ def invoke_rust_network_proof(
         lan_ip = os.environ.get("X_LOCAL_IP", "").strip()
         if not lan_ip:
             raise RuntimeError("Local Rust network proof requires inherited X_LOCAL_IP.")
-        mfc_exe = (
-            layout.output_build_root / "app" / "main" / "x64" /
-            "Release" / "diagnostics" / "bin" / "emulebb-diagnostics.exe"
-        )
-        if not mfc_exe.is_file():
-            raise RuntimeError(f"Staged MFC diagnostics executable is missing: {mfc_exe}")
-        args.extend(["--app-exe", mfc_exe, "--lan-bind-addr", lan_ip, "--diagnostics", "--keep-artifacts"])
-        if lane == "local-protocol":
-            args.extend(["--client2-app-exe", mfc_exe])
-        if lane == "local-kad":
-            args.append("--rust-kad-enabled")
+        if lane == "local-reask":
+            # The bilateral runner builds both diagnostic binaries and the server itself.
+            args.extend(["--lan-bind-addr", lan_ip, "--keep-artifacts", "--scenario", reask_scenario or "v4"])
+        else:
+            mfc_exe = (
+                layout.output_build_root / "app" / "main" / "x64" /
+                "Release" / "diagnostics" / "bin" / "emulebb-diagnostics.exe"
+            )
+            if not mfc_exe.is_file():
+                raise RuntimeError(f"Staged MFC diagnostics executable is missing: {mfc_exe}")
+            args.extend(["--app-exe", mfc_exe, "--lan-bind-addr", lan_ip, "--diagnostics", "--keep-artifacts"])
+            if lane == "local-protocol":
+                args.extend(["--client2-app-exe", mfc_exe])
+            if lane == "local-kad":
+                args.append("--rust-kad-enabled")
     python = get_python_invocation()
     run_native(
         python.command(args),
