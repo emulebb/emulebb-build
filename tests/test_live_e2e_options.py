@@ -1510,6 +1510,7 @@ def test_native_transfer_selects_the_current_server_and_only_requested_reader(tm
 
 @pytest.mark.parametrize("suites, expected", [
     (("native-kad-buddy-rotation",), True),
+    (("native-kad-buddy-rendezvous",), True),
     (("native-ed2k-listener-amule",), True),
     (("native-ed2k-listener-stock",), False),
     (("native-kad-verify-amule-enabled", "native-kad-verify-amule-disabled"), True),
