@@ -1206,6 +1206,12 @@ def _stage_amule_linux(layout: WorkspaceLayout, revision: str, export: Path) -> 
         raise RuntimeError("Linux aMule executables differ from their stage")
 
 
+def _archive_amule_linux(repo: Path, revision: str, archive: Path) -> None:
+    """Keep executable script shebangs intact even when the Windows checkout uses CRLF."""
+    git_output(repo, "-c", "core.autocrlf=false", "-c", "core.eol=lf", "archive",
+               "--format=tar", f"--output={archive}", revision)
+
+
 def build_amule_linux(session: BuildSession, *, revision: str | None = None, clean: bool = False) -> None:
     """Build the official static reader. Windows aMule allows only one local core."""
     from .linux_containers import LinuxDocker
@@ -1231,7 +1237,7 @@ def build_amule_linux(session: BuildSession, *, revision: str | None = None, cle
                 git_output(repo, "show", f"{revision}:packaging/linux/build.sh"),
                 git_output(repo, "show", f"{revision}:{recipe}"),
             )
-            git_output(repo, "archive", "--format=tar", f"--output={archive}", revision)
+            _archive_amule_linux(repo, revision, archive)
             command = [*docker.prefix, "docker", "buildx", "build", "--platform", "linux/amd64", "--progress", "plain",
                        "--file", recipe, "--output", "type=local,dest=" + docker.path(export)]
             if clean:

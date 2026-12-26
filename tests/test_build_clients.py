@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import subprocess
+import tarfile
 from dataclasses import replace
 from pathlib import Path
 
@@ -152,6 +153,30 @@ def test_fetch_current_amule_revision_tracks_the_advertised_default_branch(
         with pytest.raises(RuntimeError, match="differs from the advertised upstream commit"):
             build.fetch_current_amule_revision(Path("amule"))
     assert not calls
+
+
+def test_linux_amule_archive_keeps_pinned_script_bytes_under_windows_git(tmp_path):
+    repo = tmp_path / "upstream"
+    repo.mkdir()
+    git = build.git_output
+    git(repo, "init")
+    git(repo, "config", "core.autocrlf", "true")
+    git(repo, "config", "core.eol", "crlf")
+    script = repo / "collect-licenses.sh"
+    data = b"#!/bin/sh\necho notice\n"
+    script.write_bytes(data.replace(b"\n", b"\r\n"))
+    git(repo, "add", "--chmod=+x", script.name)
+    git(repo, "-c", "user.email=fixture@example.org", "-c", "user.name=Fixture",
+        "-c", "commit.gpgsign=false", "commit", "-m", "fixture")
+    revision = git(repo, "rev-parse", "HEAD").strip()
+    script.write_bytes(b"not from the selected commit")
+    target = tmp_path / "source.tar"
+    build._archive_amule_linux(repo, revision, target)
+    with tarfile.open(target, "r:") as files:
+        assert files.getmember(script.name).mode & 0o111
+        assert files.extractfile(script.name).read() == data
+    assert git(repo, "config", "core.autocrlf").strip() == "true"
+    assert script.read_bytes() == b"not from the selected commit"
 
 
 def test_linux_amule_pins_follow_static_build_not_the_legacy_library():
