@@ -33,6 +33,7 @@ from .build import (
     amule_stage_matches,
     app_build_binary_path,
     build_amule_client,
+    build_amule_linux,
     build_apps,
     build_managed_ed2k_server,
     fetch_current_amule_revision,
@@ -421,15 +422,22 @@ def current_multi_client_inputs(
 def current_amule_input(layout: WorkspaceLayout, options: WorkspaceOptions) -> str:
     """Select the current official daemon and matching control tool, including for Kad-only suites."""
     revision = fetch_current_amule_revision(layout.amule_repo_root)
-    if not amule_stage_matches(layout, revision):
-        session = BuildSession(layout, options, "build clients")
-        try:
-            build_amule_client(session, clean=False, revision=revision)
-        finally:
-            session.write_recap()
-        if not amule_stage_matches(layout, revision):
-            raise RuntimeError("The staged aMule binaries do not match the selected upstream revision.")
+    _ensure_amule_stage(layout, options, revision, linux=False)
     return revision
+
+
+def _ensure_amule_stage(layout: WorkspaceLayout, options: WorkspaceOptions, revision: str, *, linux: bool) -> None:
+    """The native rendezvous reader and target must use the same official source."""
+    if amule_stage_matches(layout, revision, linux=linux):
+        return
+    session = BuildSession(layout, options, "build clients")
+    try:
+        build_reader = build_amule_linux if linux else build_amule_client
+        build_reader(session, clean=False, revision=revision)
+    finally:
+        session.write_recap()
+    if not amule_stage_matches(layout, revision, linux=linux):
+        raise RuntimeError("The staged aMule binaries do not match the selected upstream revision.")
 
 
 def _verify_live_rust_stage(layout: WorkspaceLayout) -> None:
@@ -497,6 +505,10 @@ def invoke_live_e2e_suite(layout: WorkspaceLayout, options: WorkspaceOptions, li
                 for name in live_options.suites
             ):
                 amule_revision = current_amule_input(layout, options)
+        if "native-kad-buddy-rendezvous" in live_options.suites:
+            if not amule_revision:
+                raise RuntimeError("The native aMule reader requires a verified official revision.")
+            _ensure_amule_stage(layout, options, amule_revision, linux=True)
 
     if live_options.pre_run_cleanup:
         run_pre_test_cleanup(layout)

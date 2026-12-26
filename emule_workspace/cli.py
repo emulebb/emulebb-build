@@ -1955,7 +1955,7 @@ def build_tests(
     type=click.Choice(["windows", "linux", "macos"]),
     default="windows",
     show_default=True,
-    help="Target OS for emulebb-rust; other clients remain Windows-only.",
+    help="Target OS for emulebb-rust. aMule also supports a static Linux x64 build alongside Windows.",
 )
 @click.option(
     "--client",

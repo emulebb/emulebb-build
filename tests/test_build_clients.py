@@ -154,6 +154,58 @@ def test_fetch_current_amule_revision_tracks_the_advertised_default_branch(
     assert not calls
 
 
+def test_linux_amule_pins_follow_static_build_not_the_legacy_library():
+    wrapper = '\nbuild_static() {\n --build-arg "ALPINE_STATIC_BASE=${ALPINE_STATIC_BASE}"\n' \
+              ' --build-arg "NGTCP2_TARBALL_URL=${NGTCP2_LATEST_TARBALL_URL}"\n' \
+              ' --build-arg "NGTCP2_SHA256=${NGTCP2_LATEST_SHA256}"\n}'
+    versions = ("ALPINE_STATIC_BASE=3.25\nNGTCP2_VERSION=1.9.1\nNGTCP2_LATEST_VERSION=1.27.0\n"
+                "NGTCP2_LATEST_TARBALL_URL=https://example.invalid/v${NGTCP2_LATEST_VERSION}/src\n"
+                "NGTCP2_LATEST_SHA256=" + "c" * 64)
+    recipe = "ARG ALPINE_STATIC_BASE\nARG NGTCP2_TARBALL_URL\nARG NGTCP2_SHA256\n"
+    assert build._amule_static_inputs(versions, wrapper, recipe) == {
+        "ALPINE_STATIC_BASE": "3.25", "NGTCP2_TARBALL_URL": "https://example.invalid/v1.27.0/src",
+        "NGTCP2_SHA256": "c" * 64,
+    }
+    for bad in (versions[:-1], versions.replace("https://", "http://"), versions.replace("LATEST_VERSION=", "ABSENT=")):
+        with pytest.raises(RuntimeError, match="static"):
+            build._amule_static_inputs(bad, wrapper, recipe)
+    with pytest.raises(RuntimeError, match="pins"):
+        build._amule_static_inputs(versions, wrapper, recipe + "ARG ANOTHER_PIN\n")
+
+
+def test_linux_amule_pair_is_separate_and_requires_both_current_elfs(tmp_path):
+    layout = make_layout(tmp_path)
+    revision = "1" * 40
+    export = tmp_path / "export"
+    export.mkdir()
+    for name in ("amuled", "amulecmd"):
+        (export / name).write_bytes(b"\x7fELF\x02\x01" + bytes(12) + b"\x3e\x00" + name.encode())
+    build._stage_amule_linux(layout, revision, export)
+    assert build.amule_stage_matches(layout, revision, linux=True)
+    assert not build.amule_stage_matches(layout, revision)
+    assert not build.amule_stage_matches(layout, "0" * 40, linux=True)
+    stage = layout.output_tools_root / "amule-linux/bin"
+    for name in ("amuled", "amulecmd"):
+        (stage / name).write_bytes(b"other")
+        assert not build.amule_stage_matches(layout, revision, linux=True)
+        build._stage_amule_linux(layout, revision, export)
+    (export / "amulecmd").write_bytes(b"MZ")
+    with pytest.raises(RuntimeError, match="x86-64"):
+        build._stage_amule_linux(layout, revision, export)
+    assert build.amule_stage_matches(layout, revision, linux=True)
+
+
+@pytest.mark.parametrize("os_name", ["windows", "linux"])
+def test_amule_client_uses_the_requested_stage_only(tmp_path, monkeypatch, os_name):
+    layout = make_layout(tmp_path, monkeypatch)
+    options = WorkspaceOptions(workspace_root=layout.emule_workspace_root, platform="x64")
+    calls = []
+    monkeypatch.setattr(build, "build_amule_client", lambda _, *, clean: calls.append(("windows", clean)))
+    monkeypatch.setattr(build, "build_amule_linux", lambda _, *, clean: calls.append(("linux", clean)))
+    build.build_clients(layout, options, BuildClientsOptions(clients=("amule",), target_os=os_name, clean=False))
+    assert calls == [(os_name, False)]
+
+
 def test_stage_amule_runtime_receipt_matches_built_executables(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     layout = make_layout(tmp_path)
     source_root = build.amule_build_source_root(layout)

@@ -61,7 +61,7 @@ def fake_network_context(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
     monkeypatch.setattr(test_runs, "build_apps", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(test_runs, "resolve_current_ed2k_server", lambda _layout: "b" * 40)
     monkeypatch.setattr(test_runs, "verify_managed_ed2k_server", lambda _path, **_kwargs: None)
-    monkeypatch.setattr(test_runs, "amule_stage_matches", lambda *_: True)
+    monkeypatch.setattr(test_runs, "amule_stage_matches", lambda *_, **__: True)
     monkeypatch.setattr(test_runs, "fetch_current_amule_revision", lambda _repo: "a" * 40)
 
     def resolve(*, workspace_root, output_root, test_network, vpn_interface_name=None, require_vpn=False, require_lan=False):
@@ -1523,6 +1523,9 @@ def test_scripted_native_clients_refresh_only_the_official_reader_once(tmp_path,
     monkeypatch.setattr(test_runs, "run_native", lambda command, **kwargs: commands.append(command))
     monkeypatch.setattr(test_runs, "resolve_current_ed2k_server", lambda _: pytest.fail("unneeded server"))
     monkeypatch.setattr(test_runs, "fetch_current_amule_revision", lambda repo: revisions.append(repo) or "a" * 40)
+    stages = []
+    monkeypatch.setattr(test_runs, "amule_stage_matches",
+                        lambda _, rev, *, linux: stages.append((rev, linux)) is None)
     layout = make_layout(tmp_path)
     test_runs.invoke_live_e2e_suite(
         layout, WorkspaceOptions(workspace_root=tmp_path, platform="x64"),
@@ -1530,8 +1533,26 @@ def test_scripted_native_clients_refresh_only_the_official_reader_once(tmp_path,
     )
     command, = commands
     assert revisions == ([layout.amule_repo_root] if expected else [])
+    assert stages == ([("a" * 40, False)] if expected else []) + (
+        [("a" * 40, True)] if "native-kad-buddy-rendezvous" in suites else []
+    )
     assert option_values(command, "--amule-revision") == (["a" * 40] if expected else [])
     assert "--ed2k-server-exe" not in command
+
+
+def test_rendezvous_builds_only_the_missing_reader_and_rechecks_its_pair(tmp_path, monkeypatch):
+    layout = make_layout(tmp_path)
+    options = WorkspaceOptions(workspace_root=tmp_path, platform="x64")
+    built = []
+    monkeypatch.setattr(test_runs, "amule_stage_matches", lambda _, rev, *, linux: not linux or rev in built)
+    monkeypatch.setattr(test_runs, "build_amule_client", lambda *_a, **_k: pytest.fail("unexpected Windows build"))
+    monkeypatch.setattr(test_runs, "build_amule_linux", lambda _, *, clean, revision: built.append(revision))
+    for _ in range(2):
+        test_runs._ensure_amule_stage(layout, options, "a" * 40, linux=True)
+    assert built == ["a" * 40]
+    monkeypatch.setattr(test_runs, "amule_stage_matches", lambda *_a, **_k: False)
+    with pytest.raises(RuntimeError, match="selected upstream revision"):
+        test_runs._ensure_amule_stage(layout, options, "b" * 40, linux=True)
 
 
 @pytest.mark.parametrize("selection", [None, "stock", "amule", "both"])
@@ -2043,7 +2064,7 @@ def test_current_inputs_refresh_stale_default_stages_once_and_preserve_overrides
         assert upstream_tip == "b" * 40
 
     monkeypatch.setattr(test_runs, "verify_managed_ed2k_server", verify)
-    monkeypatch.setattr(test_runs, "amule_stage_matches", lambda _, rev: rev in built)
+    monkeypatch.setattr(test_runs, "amule_stage_matches", lambda _, rev, *, linux: rev in built)
     monkeypatch.setattr(test_runs, "build_managed_ed2k_server",
                         lambda _, *, clean, upstream_tip: built.append(upstream_tip))
     monkeypatch.setattr(test_runs, "build_amule_client", lambda _, *, clean, revision: built.append(revision))

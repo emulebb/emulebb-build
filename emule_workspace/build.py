@@ -248,7 +248,9 @@ def build_clients(layout: WorkspaceLayout, options: WorkspaceOptions, build_opti
     try:
         selected_clients = tuple(dict.fromkeys(build_options.clients or ("emulebb-rust",)))
         for client in selected_clients:
-            if client == "amule":
+            if client == "amule" and build_options.target_os == "linux":
+                build_amule_linux(session, clean=build_options.clean)
+            elif client == "amule":
                 build_amule_client(session, clean=build_options.clean)
             elif client == "emulebb-rust":
                 build_emulebb_rust_client(
@@ -1098,6 +1100,7 @@ AMULE_MSYS2_PACKAGE_SNAPSHOT = (
 )
 
 AMULE_BUILD_TARGET = "x86_64-pc-windows-gnu"
+AMULE_LINUX_TARGET = "x86_64-unknown-linux-musl"
 AMULE_EXPERIMENTAL_CMAKE_FLAGS = (
     "-DENABLE_ALL_EXPERIMENTAL=ON",
     "-DBUILD_FILEVIEW=ON",
@@ -1130,24 +1133,122 @@ def _fetch_reference_revision(repo: Path, official_url: str) -> str:
     return revision
 
 
-def amule_stage_matches(layout: WorkspaceLayout, revision: str) -> bool:
+def amule_stage_matches(layout: WorkspaceLayout, revision: str, *, linux: bool = False) -> bool:
     """Require a current official receipt and matching executables before reuse."""
-    root = staged_amule_root(layout) / "bin"
+    root = (layout.output_tools_root / "amule-linux" if linux else staged_amule_root(layout)) / "bin"
     try:
         receipt = load_json(root / "amule-build.json")
         binaries = receipt.get("binaries")
         if (receipt.get("schema") != "emulebb.amule-build/1"
                 or receipt.get("source_url") != AMULE_UPSTREAM_URL
                 or receipt.get("revision") != revision
-                or receipt.get("target") != AMULE_BUILD_TARGET
+                or receipt.get("target") != (AMULE_LINUX_TARGET if linux else AMULE_BUILD_TARGET)
                 or not isinstance(binaries, dict)):
             return False
-        names = ["amuled.exe", "amulecmd.exe"]
-        if "amule.exe" in binaries or (root / "amule.exe").exists():
+        names = ["amuled", "amulecmd"] if linux else ["amuled.exe", "amulecmd.exe"]
+        if not linux and ("amule.exe" in binaries or (root / "amule.exe").exists()):
             names.append("amule.exe")
         return all(binaries.get(name) == _executable_digest(root / name) for name in names)
     except (OSError, RuntimeError, ValueError):
         return False
+
+
+def _amule_static_inputs(versions: str, wrapper: str, dockerfile: str) -> dict[str, str]:
+    """Resolve the official static recipe without sourcing shell from the checkout."""
+    from string import Template
+
+    values = {}
+    section = wrapper.partition("\nbuild_static() {")[2].partition("\n}")[0]
+    selected = dict(re.findall(r'--build-arg "([A-Z0-9_]+)=\$\{([A-Z0-9_]+)\}"', section))
+    required = re.findall(r"^ARG ([A-Z0-9_]+)$", dockerfile, re.MULTILINE)
+    if not {"ALPINE_STATIC_BASE", "NGTCP2_TARBALL_URL", "NGTCP2_SHA256"}.issubset(required):
+        raise RuntimeError("The current aMule static build has no recognized inputs")
+    try:
+        for name, value in re.findall(r"^([A-Z0-9_]+)=(\S+)$", versions, re.MULTILINE):
+            values[name] = Template(value).substitute(values)
+        inputs = {name: values[selected[name]] for name in required}
+    except (KeyError, ValueError) as error:
+        raise RuntimeError("The current aMule static pins cannot be resolved") from error
+    if any((key.endswith("_SHA256") and re.fullmatch(r"[0-9a-f]{64}", value) is None)
+           or (key.endswith("_URL") and not value.startswith("https://")) for key, value in inputs.items()):
+        raise RuntimeError("The official aMule static input has an invalid URL or SHA-256")
+    return inputs
+
+
+def _stage_amule_linux(layout: WorkspaceLayout, revision: str, export: Path) -> None:
+    """Stage the paired daemon and control tool. An interrupted stage cannot validate stale bytes."""
+    stage = layout.output_tools_root / "amule-linux" / "bin"
+    stage.mkdir(parents=True, exist_ok=True)
+    binaries = {}
+    for name in ("amuled", "amulecmd"):
+        source = export / name
+        if source.is_symlink() or not source.is_file():
+            raise RuntimeError(f"Missing regular Linux aMule executable: {name}")
+        with source.open("rb") as stream:
+            elf = stream.read(20)
+        if elf[:6] != b"\x7fELF\x02\x01" or elf[18:20] != b"\x3e\x00":
+            raise RuntimeError(f"Expected a Linux x86-64 executable for {name}")
+        binaries[name] = _executable_digest(source)
+    for name in binaries:
+        with tempfile.NamedTemporaryFile(dir=stage, delete=False) as temporary:
+            copied = Path(temporary.name)
+        try:
+            shutil.copy2(export / name, copied)
+            copied.chmod(0o755)
+            copied.replace(stage / name)
+        finally:
+            copied.unlink(missing_ok=True)
+    write_json(stage / "amule-build.json", {
+        "schema": "emulebb.amule-build/1", "source_url": AMULE_UPSTREAM_URL,
+        "revision": revision, "target": AMULE_LINUX_TARGET, "binaries": binaries,
+    })
+    if not amule_stage_matches(layout, revision, linux=True):
+        raise RuntimeError("Linux aMule executables differ from their stage")
+
+
+def build_amule_linux(session: BuildSession, *, revision: str | None = None, clean: bool = False) -> None:
+    """Build the official static reader. Windows aMule allows only one local core."""
+    from .linux_containers import LinuxDocker
+
+    if session.options.platform != "x64":
+        raise RuntimeError("The native Linux aMule reader requires --platform x64.")
+    repo = session.layout.amule_repo_root
+    revision = revision or fetch_current_amule_revision(repo)
+    log = session.log_directory / "client-amule-linux-x64.log"
+    started = time.monotonic()
+    succeeded = False
+    try:
+        with (tempfile.TemporaryDirectory(prefix="amule-linux-", dir=log.parent) as work,
+              LinuxDocker("Ubuntu") as docker, log.open("w", encoding="utf-8") as stream):
+            if docker.run("version", "--format", "{{.Server.Os}}/{{.Server.Arch}}", capture=True).stdout.strip() != "linux/amd64":
+                raise RuntimeError("The aMule reader requires native Linux AMD64 Docker")
+            archive = Path(work) / "source.tar"
+            export = Path(work) / "export"
+            export.mkdir()
+            recipe = "packaging/linux/static/Dockerfile"
+            inputs = _amule_static_inputs(
+                git_output(repo, "show", f"{revision}:packaging/linux/versions.env"),
+                git_output(repo, "show", f"{revision}:packaging/linux/build.sh"),
+                git_output(repo, "show", f"{revision}:{recipe}"),
+            )
+            git_output(repo, "archive", "--format=tar", f"--output={archive}", revision)
+            command = [*docker.prefix, "docker", "buildx", "build", "--platform", "linux/amd64", "--progress", "plain",
+                       "--file", recipe, "--output", "type=local,dest=" + docker.path(export)]
+            if clean:
+                command.append("--no-cache")
+            for name, value in inputs.items():
+                command.extend(["--build-arg", f"{name}={value}"])
+            print(f"Building official aMule Linux {revision} with {recipe}. Log {log}", flush=True)
+            print(revision, file=stream, flush=True)
+            with archive.open("rb") as source:
+                result = subprocess.run([*command, "-"], stdin=source, stdout=stream, stderr=subprocess.STDOUT)
+            if result.returncode != 0:
+                raise RuntimeError(f"Upstream Linux aMule build failed with exit code {result.returncode}. See {log}")
+            _stage_amule_linux(session.layout, revision, export)
+            succeeded = True
+    finally:
+        session.add_step(name="CLIENT aMule Linux", succeeded=succeeded, log_path=log, warning_count=0,
+                         duration_seconds=time.monotonic() - started)
 
 
 _AMULE_CODEC_NOTICES = (
