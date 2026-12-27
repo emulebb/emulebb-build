@@ -1513,6 +1513,8 @@ def test_native_transfer_selects_the_current_server_and_only_requested_reader(tm
     (("native-kad-buddy-rendezvous",), True),
     (("native-kad-buddy-promotion",), True),
     (("native-kad-buddy-fallback",), True),
+    (("native-kad-tcp-check-stock",), False),
+    (("native-kad-tcp-check-amule",), True),
     (("native-kad-buddy-fallback", "native-kad-buddy-promotion"), True),
     (("native-kad-stock-buddy-fallback", "native-kad-stock-buddy-promotion"), False),
     (("native-ed2k-smart-id-amule",), True),
