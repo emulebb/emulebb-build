@@ -3533,6 +3533,21 @@ def linux_containers(*, wsl_distro: str, setup_arm64: bool, resource_budget: boo
     _locked("linux containers", verify)(workspace_options=workspace_options, layout=layout)
 
 
+@test.command("rust-armv7-resource")
+@click.option("--archive", type=click.Path(exists=True, dir_okay=False, path_type=Path), required=True)
+@click.option("--archive-sha256", required=True)
+@click.option("--manifest-sha256", required=True)
+@click.option("--inputs", type=click.Path(exists=True, dir_okay=False, path_type=Path), required=True)
+@click.option("--inputs-sha256", required=True)
+@click.option("--preflight", is_flag=True, help="Seal and verify the guest inputs without booting.")
+@_common_options
+def test_rust_armv7_resource(*, workspace_options, layout, **selection) -> None:
+    """Exercise a local ARMv7 development package under one CPU and 256 MiB."""
+    from .test_runs import invoke_rust_armv7_resource
+
+    _locked("test rust-armv7-resource", lambda **kwargs: invoke_rust_armv7_resource(
+        kwargs["layout"], **selection))(workspace_options=workspace_options, layout=layout)
+
 @test.command("rust-library-container")
 @_common_options
 @click.option("--archive", type=click.Path(path_type=Path), required=True)

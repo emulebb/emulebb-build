@@ -116,6 +116,68 @@ def test_registered_network_adapters_use_selected_harness_and_private_vpn_inputs
     })]
 
 
+@pytest.mark.parametrize("case", ["preflight", "workload", "preflight-only", "changed", "unregistered", "wrong"])
+def test_armv7_resource_distinguishes_media_from_workload(tmp_path, monkeypatch, case):
+    import json
+
+    from emule_workspace import local_checks
+
+    layout, _, _ = selected_layout(tmp_path)
+    layout.build_repo_root = layout.tests_repo_root.parent / "emulebb-build"
+    layout.build_repo_root.mkdir()
+    layout.output_root.mkdir(exist_ok=True)
+    archive = layout.output_root / "armv7.tar.zst"
+    inputs = layout.output_root / "armv7-inputs.json"
+    archive.touch()
+    inputs.touch()
+    call_count = 0
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    monkeypatch.setattr(workstreams, "resolve_workstream", lambda *a, **k: None if case == "unregistered" else {})
+    monkeypatch.setattr(test_runs, "_workspace_env", lambda selected: {"held": "1"})
+    monkeypatch.setattr(test_runs, "get_python_invocation", lambda: PythonInvocation(Path("selected-python")))
+
+    def snapshot(sources, *, clean):
+        assert clean and len(sources) == 4
+        revision = "9" if case == "changed" and call_count else "3"
+        return {name: {"revision": revision * 40} for name in sources}
+
+    def run(command, *, cwd, env, **_):
+        nonlocal call_count
+        call_count += 1
+        assert cwd == layout.tests_repo_root and env == {"held": "1"}
+        assert "emule_test_harness.armv7_local_resource" in command
+        assert command[command.index("--source-sha") + 1] == "3" * 40
+        assert ("--preflight" in command) == (case == "preflight")
+        report = layout.output_root / "reports/armv7-local" / command[command.index("--run-id") + 1]
+        (report / "preflight.json").write_text(json.dumps({
+            "status": "verified", "inputsSha256": "6" * 64, "mediaSha256": "4" * 64,
+        }))
+        if case not in ("preflight", "preflight-only"):
+            (report / "runtime").mkdir()
+            (report / "runtime/resource-regression.json").write_text(json.dumps({
+                "status": "passed", "hostLifecycleVerified": True,
+                "mediaReceiptSha256": ("0" if case == "wrong" else "4") * 64,
+                "packageSha256": "7" * 64, "manifestSha256": "8" * 64,
+            }))
+
+    monkeypatch.setattr(local_checks, "_source_snapshot", snapshot)
+    monkeypatch.setattr(test_runs, "run_native", run)
+
+    def prove():
+        return test_runs.invoke_rust_armv7_resource(
+            layout, archive=archive, archive_sha256="7" * 64, manifest_sha256="8" * 64,
+            inputs=inputs, inputs_sha256="6" * 64, preflight=case == "preflight",
+        )
+
+    if case in ("preflight", "workload"):
+        result = json.loads((prove() / "sources.json").read_bytes())
+        assert result["status"] == "passed" and result["preflightOnly"] == (case == "preflight")
+        assert result["publicationEligible"] is False
+    else:
+        with pytest.raises((RuntimeError, FileNotFoundError)):
+            prove()
+    assert call_count == int(case != "unregistered")
+
 @pytest.mark.parametrize("action,replay", [
     ("describe", None), ("prepare", None), ("run", None), ("run", "verified-run"), ("offerfiles-scale", None),
 ])

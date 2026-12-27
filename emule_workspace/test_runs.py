@@ -1475,6 +1475,61 @@ def _invoke_registered_rust_network(layout: WorkspaceLayout, script_name: str, l
                cwd=harness, env=_workspace_env(layout))
 
 
+def invoke_rust_armv7_resource(
+    layout: WorkspaceLayout, *, archive: Path, archive_sha256: str, manifest_sha256: str,
+    inputs: Path, inputs_sha256: str, preflight: bool,
+) -> Path:
+    """Select clean registered sources for the 256 MiB local ARMv7 regression."""
+    from uuid import uuid4
+
+    from .local_checks import _source_snapshot
+    from .workstreams import _safe_path, resolve_workstream
+
+    workspace, output = layout.emule_workspace_root.resolve(), layout.output_root.resolve()
+    if layout.emulebb_rust_repo_root is None or os.environ.get("GITHUB_ACTIONS") == "true":
+        raise RuntimeError("Use a local Rust workstream for the ARMv7 resource test")
+    sources = {"emulebb-build": layout.build_repo_root, "emulebb-rust": layout.emulebb_rust_repo_root,
+               "emulebb-build-tests": layout.tests_repo_root, "emulebb-tooling": layout.tooling_repo_root}
+    sources = {name: _safe_path(workspace, path) for name, path in sources.items()}
+    rust, harness = sources["emulebb-rust"], sources["emulebb-build-tests"]
+    if resolve_workstream(workspace, output, repo=rust) is None:
+        raise RuntimeError("This resource campaign requires a registered Rust workstream")
+    archive, inputs = (_safe_path(output, path.absolute()) for path in (archive, inputs))
+    before = _source_snapshot(sources, clean=True)
+    label = "armv7-" + uuid4().hex
+    report = _safe_path(output, output / "reports/armv7-local" / label)
+    report.mkdir(parents=True)
+    arguments = [
+        "-B", "-m", "emule_test_harness.armv7_local_resource", "--run-id", label,
+        "--rust", rust, "--builder", sources["emulebb-build"], "--tooling", sources["emulebb-tooling"],
+        "--source-sha", before["emulebb-rust"]["revision"], "--harness-sha", before["emulebb-build-tests"]["revision"],
+        "--package", archive, archive_sha256, "--manifest-sha256", manifest_sha256,
+        "--inputs", inputs, inputs_sha256,
+    ]
+    if preflight:
+        arguments.append("--preflight")
+    receipt = {"schema": "emulebb.armv7-local-sources/1", "sources": before, "status": "failed",
+               "preflightOnly": preflight, "publicationEligible": False}
+    print(f"ARMv7 resource evidence: {report}", flush=True)
+    try:
+        run_native(get_python_invocation().command(arguments), label="ARMv7 mixed resource workload",
+                   cwd=harness, env=_workspace_env(layout))
+        if before != _source_snapshot(sources, clean=True):
+            raise RuntimeError("Selected sources changed during ARMv7 validation")
+        evidence = json.loads((report / "preflight.json").read_bytes())
+        if evidence["status"] != "verified" or evidence["inputsSha256"] != inputs_sha256:
+            raise RuntimeError("Missing ARMv7 input proof")
+        if not preflight:
+            result = json.loads((report / "runtime/resource-regression.json").read_bytes())
+            if (result.get("status") != "passed" or result.get("hostLifecycleVerified") is not True
+                    or result.get("mediaReceiptSha256") != evidence["mediaSha256"]
+                    or result.get("packageSha256") != archive_sha256 or result.get("manifestSha256") != manifest_sha256):
+                raise RuntimeError("Missing the verified ARMv7 overlap result")
+        receipt["status"] = "passed"
+        return report
+    finally:
+        (report / "sources.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+
 def invoke_rust_release_package(
     layout: WorkspaceLayout, options: WorkspaceOptions, *, release_dir: Path,
     release_version: str, target_os: str, linux_libc: str | None = None, linux_install: str | None = None,
