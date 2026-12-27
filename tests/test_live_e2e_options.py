@@ -1512,6 +1512,8 @@ def test_native_transfer_selects_the_current_server_and_only_requested_reader(tm
     (("native-kad-buddy-rotation",), True),
     (("native-kad-buddy-rendezvous",), True),
     (("native-kad-buddy-promotion",), True),
+    (("native-ed2k-smart-id-amule",), True),
+    (("native-ed2k-smart-id-stock",), False),
     (("native-ed2k-listener-amule",), True),
     (("native-ed2k-listener-stock",), False),
     (("native-kad-verify-amule-enabled", "native-kad-verify-amule-disabled"), True),
