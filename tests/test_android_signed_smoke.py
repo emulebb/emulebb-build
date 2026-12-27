@@ -10,6 +10,89 @@ import pytest
 from emule_workspace import android_signed_smoke as smoke
 
 
+@pytest.mark.parametrize("fault", ["pass", "origin", "hash", "revision", "replaced"])
+def test_partial_transfer_admits_only_the_apk_producers_peer(tmp_path, monkeypatch, fault):
+    from emule_workspace import android_apk_qualification as owner, android_package, release
+
+    layout = SimpleNamespace(output_root=tmp_path, emulebb_rust_repo_root=tmp_path / "rust")
+    version = "0.1.2"
+    source = {name: {"commit": str(digit) * 40} for digit, name in enumerate(
+        ("emulebbRust", "emulebbBuild", "emulebbTooling", "emulebbMiniupnp", "emulebbLibpcpnatpmp"), start=1)}
+    candidate = {"origin": "local-development" if fault != "origin" else "github-actions", "workflow": None,
+                 "sourceDirty": False, "source": source,
+                 "buildIdentity": {"version": version, "channel": "stable", "sourceRevision": "1" * 40}}
+    current = dict(source, emulebbBuild={"commit": "b" * 40})
+    if fault == "revision":
+        current["emulebbTooling"] = {"commit": "f" * 40}
+    monkeypatch.setattr(release, "_emulebb_rust_artifact_origin", lambda: {"origin": "local-development"})
+    monkeypatch.setattr(release, "_emulebb_rust_package_provenance", lambda *a: {"source": current})
+    monkeypatch.setattr(owner, "_target_profile_schema", lambda rust: 152)
+    folder = tmp_path / "packages/rust-android" / version / "x86_64"
+    folder.mkdir(parents=True)
+    names = android_package.names(version, "x86_64")
+    for item in ("manifest", "archive", "sbom"):
+        (folder / names[item]).write_bytes(item.encode())
+    digest = "0" * 64 if fault == "hash" else smoke._sha256(folder / names["manifest"])
+    calls = []
+
+    def prepare(selected, **kw):
+        assert layout is selected and kw["channel"] == "stable" and kw["abi"] == "x86_64"
+        assert kw["peer_build_ref"] == "2" * 40 and kw["source_sha"] == "1" * 40
+        assert kw["local_materials"] == {key: value["commit"] for key, value in source.items()}
+        assert kw["artifacts"] == folder
+        calls.append(kw["local_directory"])
+        if fault == "replaced":
+            (folder / names["manifest"]).write_text("different")
+        calls[-1].mkdir(parents=True)
+        (calls[-1] / "manifest.json").write_bytes(b"peer")
+        return calls[-1]
+
+    monkeypatch.setattr(owner, "prepare_peer", prepare)
+    if fault == "pass":
+        path, peer_hash, schema = smoke._local_transfer_peer(layout, candidate, digest)
+        assert path.parent == tmp_path / "packages/android-apk-peer"
+        assert schema == 152 and peer_hash == hashlib.sha256(b"peer").hexdigest()
+    else:
+        with pytest.raises((ValueError, RuntimeError), match="signed candidate|transfer sources|original receipt|changed"):
+            smoke._local_transfer_peer(layout, candidate, digest)
+        assert len(calls) == int(fault == "replaced")
+
+
+@pytest.mark.parametrize("universal", [False, True])
+def test_signed_partial_transfer_uses_the_selected_apk_in_the_profile_verifier(monkeypatch, universal):
+    from emule_workspace import android_apk_qualification as owner
+
+    checked = []
+    source = {"apk": {"sha256": "u"}, "standaloneApks": {"x86_64": {"sha256": "x"}}}
+    digest = "u" if universal else "x"
+    result = {
+        "scope": "github-" + ("universal" if universal else "standalone") + "-upgrade-partial",
+        "publishable": False, "peerManifestSha256": "peer", "androidApiLevel": 34,
+        "sameUid": True, "sameBootstrapKey": True, "guestEgress": "non-loopback-ipv4-and-ipv6-blocked",
+        "candidate": {"installedAbi": "x86_64", "apkSha256": digest, "foregroundService": True,
+                      "authenticated": True, "gracefulStop": True}, "profileUpgrade": "proof",
+    }
+    monkeypatch.setattr(owner, "recheck_prepared_peer", lambda *args: checked.append(args))
+    monkeypatch.setattr(owner, "validate_profile_upgrade", lambda *args: checked.append(args))
+
+    def verify():
+        smoke._require_transfer(result, source, "base", "path", "peer", 152, universal=universal)
+
+    verify()
+    assert checked[0] == ("path", "peer")
+    assert checked[1] == ("proof", dict(source, apk={"sha256": digest}), "base", 152)
+    assert source["apk"]["sha256"] == "u"
+    for field, value in (("publishable", True), ("sameUid", False), ("guestEgress", None), ("peerManifestSha256", "new")):
+        prior = result[field]
+        result[field] = value
+        with pytest.raises(RuntimeError, match="incomplete"):
+            verify()
+        result[field] = prior
+    result["candidate"]["apkSha256"] = "x" if universal else "u"
+    with pytest.raises(RuntimeError, match="incomplete"):
+        verify()
+
+
 @pytest.mark.parametrize("api", [30, 34, 37])
 def test_translation_avd_only_uses_the_reviewed_guest_archive(tmp_path, monkeypatch, api):
     from zipfile import ZipFile

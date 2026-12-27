@@ -130,11 +130,68 @@ def _guest_home(output: Path, image: str) -> Path:
     return home
 
 
+def _local_transfer_peer(layout, candidate: dict, manifest_hash: str) -> tuple[Path, str, int]:
+    """Use the APK producer's exact five sources, independently of this local test adapter."""
+    from . import android_package, release
+    from .android_apk_qualification import _target_profile_schema, prepare_peer
+    from .image_security import _material_commits
+
+    output = layout.output_root.resolve()
+    rust = layout.emulebb_rust_repo_root
+    identity = candidate["buildIdentity"]
+    if (release._emulebb_rust_artifact_origin()["origin"] != "local-development"
+            or candidate.get("origin") != "local-development" or candidate.get("sourceDirty") is not False
+            or "workflow" not in candidate or candidate["workflow"] is not None
+            or identity["channel"] != "stable" or not re.fullmatch(r"[0-9a-f]{64}", manifest_hash)):
+        raise ValueError("An installed transfer requires an exact local signed candidate and peer digest")
+    version, source = identity["version"], identity["sourceRevision"]
+    android_package.identity(version, "stable", source)
+    materials = _material_commits(candidate["source"])
+    current = _material_commits(release._emulebb_rust_package_provenance(layout, rust)["source"])
+    if (materials["emulebbRust"] != source
+            or any(current[name] != rev for name, rev in materials.items() if name != "emulebbBuild")):
+        raise RuntimeError("Android transfer sources differ from the selected APK")
+    names = android_package.names(version, "x86_64")
+    artifacts = output / "packages/rust-android" / version / "x86_64"
+    destination = output / "packages/android-apk-peer" / uuid4().hex
+    manifest = artifacts / names["manifest"]
+    if (artifacts.resolve() != artifacts or destination.resolve() != destination
+            or any((artifacts / names[key]).is_symlink() or not (artifacts / names[key]).is_file()
+                   for key in ("archive", "manifest", "sbom"))
+            or not 0 < manifest.stat().st_size <= 1024**2 or _sha256(manifest) != manifest_hash):
+        raise RuntimeError("Require the retained local native package with its original receipt")
+    peer = prepare_peer(layout, artifacts=artifacts, abi="x86_64", version=version, source_sha=source,
+                        peer_build_ref=materials["emulebbBuild"], local_materials=materials,
+                        local_directory=destination, channel="stable")
+    if _sha256(manifest) != manifest_hash:
+        raise RuntimeError("Android native package changed during local admission")
+    return peer, _sha256(peer / "manifest.json"), _target_profile_schema(rust)
+
+
+def _require_transfer(result, source, baseline, peer, digest, target_schema, *, universal):
+    """Bind the result to the selected installed APK, peer and baseline."""
+    from .android_apk_qualification import recheck_prepared_peer, validate_profile_upgrade
+
+    recheck_prepared_peer(peer, digest)
+    selected = source["apk"] if universal else source["standaloneApks"]["x86_64"]
+    expected = "github-universal-upgrade-partial" if universal else "github-standalone-upgrade-partial"
+    installed = result.get("candidate", {})
+    if (result.get("publishable") is not False or result.get("scope") != expected
+            or result.get("peerManifestSha256") != digest or result.get("sameUid") is not True
+            or result.get("sameBootstrapKey") is not True or result.get("androidApiLevel") != 34
+            or result.get("guestEgress") != "non-loopback-ipv4-and-ipv6-blocked"
+            or installed.get("installedAbi") != "x86_64" or installed.get("apkSha256") != selected["sha256"]
+            or not all(installed.get(name) is True for name in ("foregroundService", "authenticated", "gracefulStop"))):
+        raise RuntimeError("Signed emulator transfer evidence is incomplete")
+    validate_profile_upgrade(result.get("profileUpgrade"), {**source, "apk": selected}, baseline, target_schema)
+
+
 def boot_and_smoke(layout, *, manifest: Path, manifest_sha256: str, source_sha: str, expected_cert_sha256: str,
                    abi: str, image: str = "apk37", sdk_root: Path | None = None, user_home: Path | None = None,
                    avd: str | None = None, stable_baseline: Path | None = None, baseline_payload: Path | None = None,
                    fdroid: bool = False, capture_webui: bool = False, baseline_abi: str = "matching",
-                   universal_api28: bool = False, route_recovery: bool = False) -> Path:
+                   universal_api28: bool = False, route_recovery: bool = False,
+                   partial_peer_manifest_sha256: str | None = None) -> Path:
     """Keep the local same-UID upgrade and the separate F-Droid test install out of release qualification."""
     output, harness = layout.output_root.resolve(), layout.tests_repo_root.resolve()
     if (image not in {"min", "apk30", "apk34", "apk37"} or abi not in {"arm64-v8a", "armeabi-v7a", "x86_64"}
@@ -144,6 +201,10 @@ def boot_and_smoke(layout, *, manifest: Path, manifest_sha256: str, source_sha: 
                            or baseline_abi != "matching" or universal_api28)
             or not fdroid and stable_baseline is None):
         raise ValueError("Select either a signed GitHub upgrade or a fresh ARM64 F-Droid test install")
+    if partial_peer_manifest_sha256 is not None and (
+            fdroid or route_recovery or capture_webui or abi != "x86_64"
+            or image != "apk34" or baseline_abi != "matching"):
+        raise ValueError("Partial transfer requires a separate signed API 34 x86_64 upgrade")
     if (manifest.is_symlink() or not manifest.is_file() or not manifest.resolve().is_relative_to(output)
             or not 0 < manifest.stat().st_size <= 65536
             or not re.fullmatch("[a-f0-9]{40}", source_sha) or not re.fullmatch("[a-f0-9]{64}", expected_cert_sha256)):
@@ -178,6 +239,10 @@ def boot_and_smoke(layout, *, manifest: Path, manifest_sha256: str, source_sha: 
         selection.extend(["--baseline-abi", baseline_abi])
         if universal_api28:
             selection.append("--universal-api28")
+    if partial_peer_manifest_sha256 is not None:
+        peer, digest, target_schema = _local_transfer_peer(layout, value, partial_peer_manifest_sha256)
+        selection.extend(["--partial-peer", str(peer), "--partial-peer-sha256", digest,
+                          "--previous-schema", str(prior["schema"]), "--current-schema", str(target_schema)])
     if capture_webui:
         selection.append("--capture-webui")
     if route_recovery:
@@ -205,4 +270,9 @@ def boot_and_smoke(layout, *, manifest: Path, manifest_sha256: str, source_sha: 
         recovery = result.get("candidate", {}).get("routeRecovery", {})
         if result.get("status") != "passed" or (route_recovery and recovery.get("phase") != "complete"):
             raise RuntimeError(f"Signed emulator smoke failed. Inspect the local evidence in {report.parent}")
+        if partial_peer_manifest_sha256 is not None:
+            if (_sha256(manifest) != manifest_sha256 or result.get("manifestSha256") != manifest_sha256
+                    or result.get("baselineManifestSha256") != prior["manifestSha256"]):
+                raise RuntimeError("Signed installation receipts changed during transfer")
+            _require_transfer(result, value, prior, peer, digest, target_schema, universal=universal_api28)
     return report
