@@ -514,8 +514,8 @@ def invoke_live_e2e_suite(layout: WorkspaceLayout, options: WorkspaceOptions, li
                 ed2k_server = current_ed2k_server_input(layout, options, ed2k_server)
             if any(
                 name in {"native-kad-buddy-rotation", "native-kad-buddy-rendezvous",
-                         "native-kad-buddy-promotion", "native-ed2k-listener-amule",
-                         "native-ed2k-smart-id-amule"}
+                         "native-kad-buddy-promotion", "native-kad-buddy-fallback",
+                         "native-ed2k-listener-amule", "native-ed2k-smart-id-amule"}
                 or name.startswith(("native-kad-verify-amule-", "native-kad-source-replay-"))
                 for name in live_options.suites
             ):
