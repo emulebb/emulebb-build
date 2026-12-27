@@ -3700,9 +3700,11 @@ def scan_emulebb_rust_image_child(*, archive: Path, image: str, architecture: st
               help="Verify the channel and exact source revision reported by the running daemon.")
 @click.option("--controlled-gluetun-lease", is_flag=True,
               help="Exercise a local single-platform Debian development image through isolated OpenVPN port changes.")
+@click.option("--controlled-gluetun-nat-pmp", is_flag=True,
+              help="Verify private shared-port NAT-PMP grants and renewals across isolated OpenVPN reconnects.")
 def smoke_emulebb_rust_image(*, archive: Path, image: str, architectures: tuple[str, ...], wsl_distro: str,
                              require_daemon_shutdown_completion: bool, expected_channel: str | None,
-                             controlled_gluetun_lease: bool,
+                             controlled_gluetun_lease: bool, controlled_gluetun_nat_pmp: bool,
                              workspace_options: WorkspaceOptions, layout) -> None:
     """Validate a source-verified OCI archive through Linux/WSL Docker."""
     from .rust_images import smoke_image
@@ -3712,7 +3714,8 @@ def smoke_emulebb_rust_image(*, archive: Path, image: str, architectures: tuple[
                              architectures=architectures, wsl_distro=wsl_distro,
                              expected_channel=expected_channel,
                              require_daemon_shutdown_completion=require_daemon_shutdown_completion,
-                             controlled_gluetun_lease=controlled_gluetun_lease)
+                             controlled_gluetun_lease=controlled_gluetun_lease,
+                             controlled_gluetun_nat_pmp=controlled_gluetun_nat_pmp)
         print(f"Image smoke passed: {report}")
 
     _locked("smoke emulebb-rust image", smoke)(workspace_options=workspace_options, layout=layout)

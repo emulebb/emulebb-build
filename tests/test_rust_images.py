@@ -13,7 +13,8 @@ from emule_workspace import rust_images
 PACKAGE_BUILDER_SHA = "9" * 40
 
 
-def test_local_lease_exercises_tested_archive_and_rejects_mismatched_evidence(tmp_path, monkeypatch):
+@pytest.mark.parametrize("nat_pmp", [False, True])
+def test_local_lease_exercises_tested_archive_and_rejects_mismatched_evidence(tmp_path, monkeypatch, nat_pmp):
     from zipfile import ZipFile
     from emule_workspace.ci_linux_images import PYTHON_IMAGE
 
@@ -34,7 +35,8 @@ def test_local_lease_exercises_tested_archive_and_rejects_mismatched_evidence(tm
         assert kwargs["check"] and "timeout" not in kwargs
         assert arg("--expected-channel") == "development" and arg("--expected-source-sha") == manifest["sourceSha"]
         assert arg("--vpn-guard-mode") == "block" and arg("--image") == arg("--test-image") == manifest["image"]
-        assert command[-3:] == ["--local-lease", str(tmp_path) + "/image.oci.tar", PYTHON_IMAGE]
+        mode = "--local-nat-pmp" if nat_pmp else "--local-lease"
+        assert command[-3:] == [mode, str(tmp_path) + "/image.oci.tar", PYTHON_IMAGE]
         with ZipFile(arg("--bundle")) as bundle:
             assert bundle.read(".env") == b"EMULEBB_IMAGE=local/emulebb-rust:0.1.2-debian\n"
             assert bundle.read("compose.gluetun.example.yaml") == b"clean contents"
@@ -42,7 +44,50 @@ def test_local_lease_exercises_tested_archive_and_rejects_mismatched_evidence(tm
 
     monkeypatch.setattr(rust_images.subprocess, "run", campaign)
     with pytest.raises(RuntimeError, match="Controlled lease evidence"):
-        rust_images._smoke_controlled_lease(layout, docker, "python3", tmp_path / "image.oci.tar", tmp_path, manifest, proof, None)
+        rust_images._smoke_controlled_lease(layout, docker, "python3", tmp_path / "image.oci.tar", tmp_path, manifest, proof, None,
+                                            nat_pmp=nat_pmp)
+
+
+@pytest.mark.parametrize("fault", [
+    None, "old", "internal", "tcp", "udp", "wrong_role", "withdrawal", "udp_only", "empty", "issuer", "port",
+])
+def test_controlled_nat_pmp_requires_independent_translated_and_renewed_ports(fault):
+    addresses = ["10.77.0.240", "10.77.0.241", "10.77.0.242"]
+    evidence = [
+        dict(ed2kHighId=True, kadConnected=True, address=host, port=port, listener=45678, matchingListeners=True,
+             public=f"198.51.100.{i + 7}", tcpRenewals=2, udpRenewals=1, kadContacts=10,
+             matchedPort=["ed2kLogin", "helloAnswer", "inboundPong", "kadExchange"])
+        for i, (host, port) in enumerate(zip(addresses, (45679, 45680, 45680), strict=True))
+    ]
+    resets = [
+        dict(beforeIpv4=addresses[i], afterIpv4=addresses[i + 1], beforeIfindex=i + 4, afterIfindex=i + 5,
+             ipv4Changed=True, kadExchange=True, ed2kHighId=True, sameDaemon=True, authenticatedRestContinuous=True,
+             offTunnelPeerDnsPackets=0, tcpNatPmp=True, udpNatPmp=True)
+        for i in (0, 1)
+    ]
+    withdrawals = [{"index": i + 4, "address": address} for i, address in enumerate(addresses)]
+
+    def verify():
+        rust_images._verify_gateway_assignments(evidence, resets, withdrawals)
+
+    if fault is None:
+        verify()
+        return
+    if fault == "withdrawal":
+        withdrawals.pop()
+    elif fault == "empty":
+        evidence.clear()
+    elif fault == "wrong_role":
+        resets[0].update(udpNatPmp=False)
+    elif fault == "udp_only":
+        evidence[1]["matchedPort"].remove("helloAnswer")
+    else:
+        key, value = {"old": ("address", addresses[0]), "internal": ("listener", 45680),
+                      "tcp": ("tcpRenewals", 0), "udp": ("udpRenewals", True),
+                      "issuer": ("public", "198.51.100.7"), "port": ("port", 45679)}[fault]
+        evidence[1][key] = value
+    with pytest.raises(RuntimeError):
+        verify()
 
 
 @pytest.mark.parametrize("fault", [None, "prefix", "early", "overlap", "cold", "status", "stale", "identity", "missing"])
