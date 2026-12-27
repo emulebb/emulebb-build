@@ -635,8 +635,19 @@ def test_stage_emulebb_rust_linux_runtime_uses_extensionless_binary(tmp_path: Pa
 def test_build_emulebb_rust_linux_client_uses_native_wsl_cargo(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr("emule_workspace.rust_source_cache.ensure_rust_source_cache", lambda *args, **kwargs: None)
     layout = make_layout(tmp_path, monkeypatch)
+    override = tmp_path / "native pcp"
+    monkeypatch.delenv("MINIUPNP_ROOT", raising=False)
+    monkeypatch.setenv("PCPNATPMP_ROOT", str(override))
+
+    def check_cache(selected, *, runner, native_roots, execution_identity, **kwargs):
+        assert selected is layout
+        assert native_roots == ((layout.emule_workspace_root / "repos/third_party/emulebb-miniupnp").resolve(),
+                                override.resolve())
+        assert execution_identity == {"miniupnp": "/mnt/c/emulebb-miniupnp", "pcpnatpmp": "/mnt/c/native pcp"}
+        assert runner(["fetch", "--locked"]) == ""
+
+    monkeypatch.setattr("emule_workspace.rust_source_cache.ensure_rust_source_cache", check_cache)
     repo_root = layout.emulebb_rust_repo_root
     assert repo_root is not None
     write_webui_sources(repo_root)
@@ -644,8 +655,10 @@ def test_build_emulebb_rust_linux_client_uses_native_wsl_cargo(
     npm.write_bytes(b"")
     commands: list[list[str]] = []
 
-    def fake_run(command, *, cwd, stdout, stderr, text, check, env):
+    def fake_run(command, *, text, check, env, **kwargs):
         commands.append(list(command))
+        if kwargs.get("capture_output"):
+            return subprocess.CompletedProcess(command, 0, stdout="")
         if command[0] == "wsl.exe":
             built = layout.output_rust_target_root.parent / "target-wsl" / "x86_64-unknown-linux-gnu" / "release"
             built.mkdir(parents=True)
@@ -668,7 +681,11 @@ def test_build_emulebb_rust_linux_client_uses_native_wsl_cargo(
 
     build.build_emulebb_rust_client(session, clean=True, target_os="linux")
 
-    command = commands[0]
+    cache, command = commands[:2]
+    assert cache[-1].endswith("cargo fetch --locked")
+    for invocation in (cache, command):
+        assert "export MINIUPNP_ROOT=/mnt/c/emulebb-miniupnp && " in invocation[-1]
+        assert "export PCPNATPMP_ROOT='/mnt/c/native pcp' && " in invocation[-1]
     assert command[0:4] == ["wsl.exe", "--", "bash", "-lc"]
     assert "cargo.exe" not in command
     assert "export CARGO_TARGET_DIR=/mnt/c/target-wsl" in command[-1]

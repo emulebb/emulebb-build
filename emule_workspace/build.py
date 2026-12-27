@@ -737,21 +737,22 @@ def _build_emulebb_rust_client(
         wsl_output = wsl_path(session.layout.output_root)
         wsl_target = wsl_path(source_target_root)
         wsl_repo = wsl_path(repo_root)
-        command = [
-            "wsl.exe",
-            "--",
-            "bash",
-            "-lc",
-            " && ".join(
-                (
-                    f"export EMULEBB_WORKSPACE_ROOT={shlex.quote(wsl_workspace)}",
-                    f"export EMULEBB_WORKSPACE_OUTPUT_ROOT={shlex.quote(wsl_output)}",
-                    f"export CARGO_TARGET_DIR={shlex.quote(wsl_target)}",
-                    f"cd {shlex.quote(wsl_repo)}",
-                    f"exec cargo {shlex.join(cargo_arguments)}",
-                )
-            ),
-        ]
+        from .rust_source_cache import inherited_native_roots
+
+        # WHY: a WSL login profile can select a stale or unrelated native
+        # checkout. Bind both builders to the exact inputs in the host receipt.
+        native_roots = inherited_native_roots(session.layout)
+        miniupnp, pcpnatpmp = map(wsl_path, native_roots)
+        wsl_prefix = (
+            f"export EMULEBB_WORKSPACE_ROOT={shlex.quote(wsl_workspace)}",
+            f"export EMULEBB_WORKSPACE_OUTPUT_ROOT={shlex.quote(wsl_output)}",
+            f"export CARGO_TARGET_DIR={shlex.quote(wsl_target)}",
+            f"export MINIUPNP_ROOT={shlex.quote(miniupnp)}",
+            f"export PCPNATPMP_ROOT={shlex.quote(pcpnatpmp)}",
+            f"cd {shlex.quote(wsl_repo)}",
+        )
+        command = ["wsl.exe", "--", "bash", "-lc",
+                   " && ".join((*wsl_prefix, f"exec cargo {shlex.join(cargo_arguments)}"))]
     else:
         cargo_command = "cargo.exe" if os.name == "nt" else "cargo"
         command = [cargo_command, *cargo_arguments]
@@ -762,16 +763,14 @@ def _build_emulebb_rust_client(
     from .rust_source_cache import ensure_rust_source_cache
     if use_wsl:
         def cache_cargo(arguments):
-            script = " && ".join((
-                f"export EMULEBB_WORKSPACE_ROOT={shlex.quote(wsl_workspace)}",
-                f"export EMULEBB_WORKSPACE_OUTPUT_ROOT={shlex.quote(wsl_output)}",
-                f"export CARGO_TARGET_DIR={shlex.quote(wsl_target)}",
-                f"cd {shlex.quote(wsl_repo)}", f"cargo {shlex.join(arguments)}"))
+            script = " && ".join((*wsl_prefix, f"cargo {shlex.join(arguments)}"))
             return subprocess.run(["wsl.exe", "--", "bash", "-lc", script], env=env,
                                   text=True, capture_output=True, check=True,
                                   timeout=None if arguments[0] == "fetch" else 120).stdout
         ensure_rust_source_cache(session.layout, target=source_target_root, runner=cache_cargo,
-                                 execution_source=wsl_repo, execution_target=wsl_target, prefetch=True)
+                                 execution_source=wsl_repo, execution_target=wsl_target,
+                                 native_roots=native_roots, prefetch=True,
+                                 execution_identity={"miniupnp": miniupnp, "pcpnatpmp": pcpnatpmp})
     else:
         ensure_rust_source_cache(session.layout, prefetch=True)
     started_at = time.monotonic()

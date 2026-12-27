@@ -162,6 +162,17 @@ def _normalized(value: str) -> str:
     return value.replace("\\", "/").rstrip("/")
 
 
+def inherited_native_roots(layout) -> tuple[Path, Path]:
+    """Select the same host inputs for the receipt and translated Cargo commands."""
+    from .release import _emulebb_rust_native_source_roots
+
+    for name in ("MINIUPNP_ROOT", "PCPNATPMP_ROOT"):
+        if name in os.environ and not Path(os.environ[name]).is_absolute():
+            raise RuntimeError("Native Cargo input roots must be inherited absolute paths")
+    return _emulebb_rust_native_source_roots(layout)
+
+
+
 def ensure_rust_source_cache(layout, *, target: Path | None = None, runner=None,
                              execution_source: str | None = None,
                              execution_target: str | None = None,
@@ -219,11 +230,7 @@ def ensure_rust_source_cache(layout, *, target: Path | None = None, runner=None,
             or not lock._can_reenter(token)):
         raise RuntimeError("Cargo source-cache fence requires the active workspace lock")
     if not native_roots:
-        from .release import _emulebb_rust_native_source_roots
-        for name in ("MINIUPNP_ROOT", "PCPNATPMP_ROOT"):
-            if name in os.environ and not Path(os.environ[name]).is_absolute():
-                raise RuntimeError("Native Cargo input roots must be inherited absolute paths")
-        native_roots = _emulebb_rust_native_source_roots(layout)
+        native_roots = inherited_native_roots(layout)
     if any(not path.is_absolute() for path in native_roots):
         raise RuntimeError("Native Cargo input roots must be inherited absolute paths")
     # Native overrides are read-only effective inputs, including operator-owned
