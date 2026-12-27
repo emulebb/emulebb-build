@@ -2555,10 +2555,12 @@ def test_rust_rest_openapi(*, workspace_options: WorkspaceOptions, layout) -> No
 
 @test.command("rust-nat-lease")
 @_common_options
-def test_rust_nat_lease(*, workspace_options: WorkspaceOptions, layout) -> None:
-    """Check translated NAT-PMP leases against the selected staged daemon."""
+@click.option("--gluetun-control", is_flag=True,
+              help="Only exercise authenticated forwarded ports on a dedicated loopback port 8000.")
+def test_rust_nat_lease(*, gluetun_control: bool, workspace_options: WorkspaceOptions, layout) -> None:
+    """Check NAT-PMP leases and externally owned assignments on the selected daemon."""
     _locked("test rust-nat-lease", lambda **kwargs: invoke_rust_nat_lease(
-        kwargs["layout"]))(workspace_options=workspace_options, layout=layout)
+        kwargs["layout"], gluetun_control=gluetun_control))(workspace_options=workspace_options, layout=layout)
 
 
 @test.command("rust-windows-vpn")

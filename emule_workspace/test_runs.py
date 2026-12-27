@@ -1475,9 +1475,11 @@ def invoke_rust_windows_vpn(layout: WorkspaceLayout, *, inputs: Path, transition
     )
 
 
-def invoke_rust_nat_lease(layout: WorkspaceLayout) -> None:
-    """Run the isolated translated lease campaign on the selected staged daemon."""
-    _invoke_registered_rust_network(layout, "smoke-rust-nat-lease.py", "Rust NAT-PMP lease qualification")
+def invoke_rust_nat_lease(layout: WorkspaceLayout, *, gluetun_control: bool = False) -> None:
+    """Run the isolated lease campaign on the selected staged daemon."""
+    flags = ("--gluetun-control",) if gluetun_control else ()
+    label = "Rust Gluetun control qualification" if gluetun_control else "Rust NAT-PMP lease qualification"
+    _invoke_registered_rust_network(layout, "smoke-rust-nat-lease.py", label, *flags)
 
 
 def _invoke_registered_rust_network(layout: WorkspaceLayout, script_name: str, label: str,

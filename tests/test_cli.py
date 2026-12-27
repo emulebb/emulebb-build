@@ -1568,8 +1568,9 @@ def test_package_campaign_uses_selected_sources_and_existing_lock(tmp_path, monk
             assert events == ["acquire"]
 
 
-@pytest.mark.parametrize("command", ["rust-rest-openapi", "rust-windows-vpn", "rust-nat-lease"])
-def test_rust_campaign_uses_selected_sources_and_existing_lock(tmp_path, monkeypatch, command):
+@pytest.mark.parametrize("command, gluetun", [("rust-rest-openapi", False), ("rust-windows-vpn", False),
+                                               ("rust-nat-lease", False), ("rust-nat-lease", True)])
+def test_rust_campaign_uses_selected_sources_and_existing_lock(tmp_path, monkeypatch, command, gluetun):
     import os
     from types import SimpleNamespace
     from emule_workspace import workstreams
@@ -1587,6 +1588,10 @@ def test_rust_campaign_uses_selected_sources_and_existing_lock(tmp_path, monkeyp
         private_inputs.write_text("{}", encoding="utf-8")
         arguments.extend(("--inputs", str(private_inputs), "--transition-timeout", "15"))
         expected_options = {"inputs": private_inputs, "transition_timeout": 15}
+    if command == "rust-nat-lease":
+        if gluetun:
+            arguments.append("--gluetun-control")
+        expected_options = {"gluetun_control": gluetun}
     before = os.environ.copy()
     for acquired in (True, False):
         events = []

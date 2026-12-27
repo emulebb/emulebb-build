@@ -114,6 +114,15 @@ def test_registered_network_adapters_use_selected_harness_and_private_vpn_inputs
         "label": "Rust NAT-PMP lease qualification", "cwd": layout.tests_repo_root,
         "env": {"X_LOCAL_IP": "192.0.2.10"},
     })]
+    calls.clear()
+    test_runs.invoke_rust_nat_lease(layout, gluetun_control=True)
+    assert calls == [([
+        "selected-python", "-B", str(nat_script), "--rust-repo", str(layout.emulebb_rust_repo_root),
+        "--gluetun-control",
+    ], {
+        "label": "Rust Gluetun control qualification", "cwd": layout.tests_repo_root,
+        "env": {"X_LOCAL_IP": "192.0.2.10"},
+    })]
 
 
 @pytest.mark.parametrize("case", ["preflight", "workload", "preflight-only", "changed", "unregistered", "wrong"])
