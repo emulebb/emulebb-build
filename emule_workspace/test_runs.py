@@ -516,16 +516,19 @@ def invoke_live_e2e_suite(layout: WorkspaceLayout, options: WorkspaceOptions, li
                 name in {"native-kad-buddy-rotation", "native-kad-buddy-rendezvous",
                          "native-kad-buddy-promotion", "native-kad-buddy-fallback",
                          "native-kad-tcp-check-amule",
+                         "native-kad-buddy-crypt-amule",
                          "native-ed2k-listener-amule", "native-ed2k-smart-id-amule"}
                 or name.startswith(("native-kad-verify-amule-", "native-kad-source-replay-"))
                 for name in live_options.suites
             ):
                 amule_revision = current_amule_input(layout, options)
-        if paired and not amule_revision:
-            amule_revision = fetch_current_amule_revision(layout.amule_repo_root)
         readers = [translators[name] for name in live_options.suites if name in paired]
-        if "native-kad-buddy-rendezvous" in live_options.suites:
+        if {"native-kad-buddy-rendezvous", "native-kad-buddy-crypt-stock",
+                "native-kad-buddy-crypt-amule"}.intersection(live_options.suites):
             readers.append(None)
+        # The stock relay needs only its Linux aMule target on this host.
+        if readers and not amule_revision:
+            amule_revision = fetch_current_amule_revision(layout.amule_repo_root)
         if readers:
             if not amule_revision:
                 raise RuntimeError("The native aMule reader requires a verified official revision.")

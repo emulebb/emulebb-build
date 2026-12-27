@@ -1515,6 +1515,9 @@ def test_native_transfer_selects_the_current_server_and_only_requested_reader(tm
     (("native-kad-buddy-fallback",), True),
     (("native-kad-tcp-check-stock",), False),
     (("native-kad-tcp-check-amule",), True),
+    (("native-kad-buddy-crypt-stock",), True),
+    (("native-kad-buddy-crypt-amule",), True),
+    (("native-kad-buddy-crypt-stock", "native-kad-buddy-crypt-amule", "native-kad-buddy-rendezvous"), True),
     (("native-kad-buddy-fallback", "native-kad-buddy-promotion"), True),
     (("native-kad-stock-buddy-fallback", "native-kad-stock-buddy-promotion"), False),
     (("native-ed2k-smart-id-amule",), True),
@@ -1540,8 +1543,10 @@ def test_scripted_native_clients_refresh_only_the_official_reader_once(tmp_path,
     )
     command, = commands
     assert revisions == ([layout.amule_repo_root] if expected else [])
-    assert stages == ([("a" * 40, False)] if expected else []) + (
-        [("a" * 40, True)] if "native-kad-buddy-rendezvous" in suites else []
+    linux = {"native-kad-buddy-rendezvous", "native-kad-buddy-crypt-stock", "native-kad-buddy-crypt-amule"}
+    windows = expected and suites != ("native-kad-buddy-crypt-stock",)
+    assert stages == ([("a" * 40, False)] if windows else []) + (
+        [("a" * 40, True)] if linux.intersection(suites) else []
     )
     assert option_values(command, "--amule-revision") == (["a" * 40] if expected else [])
     assert "--ed2k-server-exe" not in command
