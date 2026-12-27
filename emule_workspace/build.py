@@ -1132,15 +1132,55 @@ def _fetch_reference_revision(repo: Path, official_url: str) -> str:
     return revision
 
 
-def amule_stage_matches(layout: WorkspaceLayout, revision: str, *, linux: bool = False) -> bool:
+def _amule_linux_bin(layout: WorkspaceLayout, only: str | None) -> Path:
+    root = layout.output_tools_root / "amule-linux"
+    if only is None:
+        return root / "bin"
+    if only not in ("quic", "utp"):
+        raise ValueError("Unknown Linux aMule transport selection")
+    return root / f"{only}-only" / "bin"
+
+
+def _amule_transport_recipe(archive: Path, only: str) -> str:
+    """Keep every pinned source byte. Add a build instruction for one supported CMake option."""
+    from io import BytesIO
+
+    if only not in ("quic", "utp"):
+        raise ValueError("Expected exactly one Linux aMule transport")
+    with tarfile.open(archive, "r:") as files:
+        source = files.getmember("packaging/linux/static/Dockerfile")
+        name = f"emulebb-{only}-only.Dockerfile"
+        if not source.isfile() or source.size > 1024 * 1024 or name in files.getnames():
+            raise RuntimeError("Unexpected static aMule build input")
+        original = files.extractfile(source).read()
+        # Do not silently label a changed upstream recipe as single-transport.
+        for option in (b"UTP", b"QUIC", b"NAT_TRAVERSAL"):
+            prefix = b"-DENABLE_" + option + b"="
+            if original.count(prefix) != 1 or not re.search(rb"(?m)^\s*" + prefix + rb"ON\s+\\$", original):
+                raise RuntimeError("Review the upstream aMule transport options")
+        off = b"-DENABLE_UTP=" if only == "quic" else b"-DENABLE_QUIC="
+        data = original.replace(off + b"ON", off + b"OFF")
+        recipe = tarfile.TarInfo(name)
+        recipe.size = len(data)
+        recipe.mtime = source.mtime
+    with tarfile.open(archive, "a:") as files:
+        files.addfile(recipe, BytesIO(data))
+    return name
+
+
+def amule_stage_matches(layout: WorkspaceLayout, revision: str, *, linux: bool = False,
+                        only: str | None = None) -> bool:
     """Require a current official receipt and matching executables before reuse."""
-    root = (layout.output_tools_root / "amule-linux" if linux else staged_amule_root(layout)) / "bin"
+    if only is not None and not linux:
+        raise ValueError("Transport selection requires Linux aMule")
+    root = _amule_linux_bin(layout, only) if linux else staged_amule_root(layout) / "bin"
     try:
         receipt = load_json(root / "amule-build.json")
         binaries = receipt.get("binaries")
         if (receipt.get("schema") != "emulebb.amule-build/1"
                 or receipt.get("source_url") != AMULE_UPSTREAM_URL
                 or receipt.get("revision") != revision
+                or receipt.get("singleTransport") != only
                 or receipt.get("target") != (AMULE_LINUX_TARGET if linux else AMULE_BUILD_TARGET)
                 or not isinstance(binaries, dict)):
             return False
@@ -1174,9 +1214,9 @@ def _amule_static_inputs(versions: str, wrapper: str, dockerfile: str) -> dict[s
     return inputs
 
 
-def _stage_amule_linux(layout: WorkspaceLayout, revision: str, export: Path) -> None:
+def _stage_amule_linux(layout: WorkspaceLayout, revision: str, export: Path, *, only: str | None = None) -> None:
     """Stage the paired daemon and control tool. An interrupted stage cannot validate stale bytes."""
-    stage = layout.output_tools_root / "amule-linux" / "bin"
+    stage = _amule_linux_bin(layout, only)
     stage.mkdir(parents=True, exist_ok=True)
     binaries = {}
     for name in ("amuled", "amulecmd"):
@@ -1200,8 +1240,9 @@ def _stage_amule_linux(layout: WorkspaceLayout, revision: str, export: Path) -> 
     write_json(stage / "amule-build.json", {
         "schema": "emulebb.amule-build/1", "source_url": AMULE_UPSTREAM_URL,
         "revision": revision, "target": AMULE_LINUX_TARGET, "binaries": binaries,
+        **({"singleTransport": only} if only else {}),
     })
-    if not amule_stage_matches(layout, revision, linux=True):
+    if not amule_stage_matches(layout, revision, linux=True, only=only):
         raise RuntimeError("Linux aMule executables differ from their stage")
 
 
@@ -1211,7 +1252,8 @@ def _archive_amule_linux(repo: Path, revision: str, archive: Path) -> None:
                "--format=tar", f"--output={archive}", revision)
 
 
-def build_amule_linux(session: BuildSession, *, revision: str | None = None, clean: bool = False) -> None:
+def build_amule_linux(session: BuildSession, *, revision: str | None = None, clean: bool = False,
+                      only: str | None = None) -> None:
     """Build the official static reader. Windows aMule allows only one local core."""
     from .linux_containers import LinuxDocker
 
@@ -1219,7 +1261,10 @@ def build_amule_linux(session: BuildSession, *, revision: str | None = None, cle
         raise RuntimeError("The native Linux aMule reader requires --platform x64.")
     repo = session.layout.amule_repo_root
     revision = revision or fetch_current_amule_revision(repo)
-    log = session.log_directory / "client-amule-linux-x64.log"
+    if only is not None and only not in ("quic", "utp"):
+        raise ValueError("Unknown Linux aMule transport selection")
+    label = f"-{only}-only" if only else ""
+    log = session.log_directory / f"client-amule-linux-x64{label}.log"
     started = time.monotonic()
     succeeded = False
     try:
@@ -1237,6 +1282,8 @@ def build_amule_linux(session: BuildSession, *, revision: str | None = None, cle
                 git_output(repo, "show", f"{revision}:{recipe}"),
             )
             _archive_amule_linux(repo, revision, archive)
+            if only:
+                recipe = _amule_transport_recipe(archive, only)
             command = [*docker.prefix, "docker", "buildx", "build", "--platform", "linux/amd64", "--progress", "plain",
                        "--file", recipe, "--output", "type=local,dest=" + docker.path(export)]
             if clean:
@@ -1249,10 +1296,10 @@ def build_amule_linux(session: BuildSession, *, revision: str | None = None, cle
                 result = subprocess.run([*command, "-"], stdin=source, stdout=stream, stderr=subprocess.STDOUT)
             if result.returncode != 0:
                 raise RuntimeError(f"Upstream Linux aMule build failed with exit code {result.returncode}. See {log}")
-            _stage_amule_linux(session.layout, revision, export)
+            _stage_amule_linux(session.layout, revision, export, only=only)
             succeeded = True
     finally:
-        session.add_step(name="CLIENT aMule Linux", succeeded=succeeded, log_path=log, warning_count=0,
+        session.add_step(name=f"CLIENT aMule Linux{label}", succeeded=succeeded, log_path=log, warning_count=0,
                          duration_seconds=time.monotonic() - started)
 
 

@@ -1562,14 +1562,17 @@ def test_two_private_translators_admit_only_the_required_binaries(tmp_path, monk
     monkeypatch.setattr(test_runs, "run_native", lambda command, **kw: calls.append(command))
     monkeypatch.setattr(test_runs, "fetch_current_amule_revision", lambda repo: "b" * 40)
     monkeypatch.setattr(test_runs, "amule_stage_matches",
-                        lambda _, rev, *, linux: receipts.append((rev, linux)) is None)
+                        lambda _, rev, *, linux, only=None: receipts.append((rev, linux, only)) is None)
     options = WorkspaceOptions(workspace_root=tmp_path, platform="x64")
-    suites = ("native-kad-buddy-nat", "native-kad-buddy-nat-restricted", *alongside)
+    suites = ("native-kad-buddy-nat", "native-kad-buddy-nat-restricted",
+              "native-kad-buddy-nat-quic", "native-kad-buddy-nat-utp", *alongside)
     live = LiveE2eOptions(suites=suites, test_network="lan")
 
     test_runs.invoke_live_e2e_suite(layout, options, live)
     assert stages == ([None] if alongside else []) + ["x86_64-unknown-linux-gnu"]
-    assert receipts == ([("b" * 40, False)] if alongside else []) + [("b" * 40, True)]
+    assert receipts == ([("b" * 40, False, None)] if alongside else []) + [
+        ("b" * 40, True, only) for only in (None, "quic", "utp")
+    ]
     assert len(calls) == 1 and option_values(calls[0], "--amule-revision") == ["b" * 40]
 
     calls.clear()

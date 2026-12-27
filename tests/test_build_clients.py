@@ -198,6 +198,37 @@ def test_linux_amule_pins_follow_static_build_not_the_legacy_library():
         build._amule_static_inputs(versions, wrapper, recipe + "ARG ANOTHER_PIN\n")
 
 
+@pytest.mark.parametrize(("only", "off"), [("utp", "QUIC"), ("quic", "UTP")])
+def test_linux_transport_build_only_disables_the_other_supported_option(tmp_path, only, off):
+    dockerfile = tmp_path / "Dockerfile"
+    upstream = "FROM alpine\nRUN cmake \\\n" + "".join(
+        f"    -DENABLE_{name}=ON \\\n" for name in ("UTP", "QUIC", "NAT_TRAVERSAL")
+    ) + "    -DCMAKE_BUILD_TYPE=Release\n"
+    archive = tmp_path / "official.tar"
+
+    def pack(content):
+        dockerfile.write_bytes(content.encode())
+        with tarfile.open(archive, "w:") as files:
+            files.add(dockerfile, arcname="packaging/linux/static/Dockerfile")
+            files.add(dockerfile, arcname="src/test.cpp")
+
+    pack(upstream)
+    name = build._amule_transport_recipe(archive, only)
+    with tarfile.open(archive, "r:") as files:
+        assert files.extractfile("packaging/linux/static/Dockerfile").read() == upstream.encode()
+        assert files.extractfile("src/test.cpp").read() == upstream.encode()
+        assert files.extractfile(name).read() == upstream.replace(f"{off}=ON", f"{off}=OFF").encode()
+    with pytest.raises(RuntimeError, match="input"):
+        build._amule_transport_recipe(archive, only)
+    with pytest.raises(ValueError, match="transport"):
+        build._amule_transport_recipe(archive, "../")
+    for changed in (upstream.replace("UTP=ON", "UTP=OFF"), upstream + "-DENABLE_QUIC=ON",
+                    upstream.replace("NAT_TRAVERSAL=ON", "NAT_TRAVERSAL=NO")):
+        pack(changed)
+        with pytest.raises(RuntimeError, match="transport options"):
+            build._amule_transport_recipe(archive, only)
+
+
 def test_linux_amule_pair_is_separate_and_requires_both_current_elfs(tmp_path):
     layout = make_layout(tmp_path)
     revision = "1" * 40
@@ -214,6 +245,16 @@ def test_linux_amule_pair_is_separate_and_requires_both_current_elfs(tmp_path):
         (stage / name).write_bytes(b"other")
         assert not build.amule_stage_matches(layout, revision, linux=True)
         build._stage_amule_linux(layout, revision, export)
+    assert not build.amule_stage_matches(layout, revision, linux=True, only="quic")
+    build._stage_amule_linux(layout, revision, export, only="quic")
+    assert build.amule_stage_matches(layout, revision, linux=True, only="quic")
+    assert not build.amule_stage_matches(layout, revision, linux=True, only="utp")
+    assert build.amule_stage_matches(layout, revision, linux=True)
+    alternate = build._amule_linux_bin(layout, "quic") / "amule-build.json"
+    alternate.write_bytes((stage / "amule-build.json").read_bytes())
+    assert not build.amule_stage_matches(layout, revision, linux=True, only="quic")
+    with pytest.raises(ValueError, match="Linux"):
+        build.amule_stage_matches(layout, revision, only="quic")
     (export / "amulecmd").write_bytes(b"MZ")
     with pytest.raises(RuntimeError, match="x86-64"):
         build._stage_amule_linux(layout, revision, export)

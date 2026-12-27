@@ -426,17 +426,19 @@ def current_amule_input(layout: WorkspaceLayout, options: WorkspaceOptions) -> s
     return revision
 
 
-def _ensure_amule_stage(layout: WorkspaceLayout, options: WorkspaceOptions, revision: str, *, linux: bool) -> None:
+def _ensure_amule_stage(layout: WorkspaceLayout, options: WorkspaceOptions, revision: str, *,
+                       linux: bool, only: str | None = None) -> None:
     """The native rendezvous reader and target must use the same official source."""
-    if amule_stage_matches(layout, revision, linux=linux):
+    selection = {"only": only} if only is not None else {}
+    if amule_stage_matches(layout, revision, linux=linux, **selection):
         return
     session = BuildSession(layout, options, "build clients")
     try:
         build_reader = build_amule_linux if linux else build_amule_client
-        build_reader(session, clean=False, revision=revision)
+        build_reader(session, clean=False, revision=revision, **selection)
     finally:
         session.write_recap()
-    if not amule_stage_matches(layout, revision, linux=linux):
+    if not amule_stage_matches(layout, revision, linux=linux, **selection):
         raise RuntimeError("The staged aMule binaries do not match the selected upstream revision.")
 
 
@@ -492,8 +494,11 @@ def invoke_live_e2e_suite(layout: WorkspaceLayout, options: WorkspaceOptions, li
             if live_options.suites
             else live_options.profile in {"protocol-parity", "release-expanded", "stabilization-stress"}
         )
-        translators = {"native-kad-buddy-nat", "native-kad-buddy-nat-restricted"}
-        paired = translators.intersection(live_options.suites)
+        translators = {
+            "native-kad-buddy-nat": None, "native-kad-buddy-nat-restricted": None,
+            "native-kad-buddy-nat-quic": "quic", "native-kad-buddy-nat-utp": "utp",
+        }
+        paired = translators.keys() & set(live_options.suites)
         if (not paired or set(live_options.suites) - paired) and (needs_both_inputs or needs_local_server or native_suite):
             _verify_live_rust_stage(layout)
         if paired:
@@ -516,10 +521,14 @@ def invoke_live_e2e_suite(layout: WorkspaceLayout, options: WorkspaceOptions, li
                 amule_revision = current_amule_input(layout, options)
         if paired and not amule_revision:
             amule_revision = fetch_current_amule_revision(layout.amule_repo_root)
-        if paired or "native-kad-buddy-rendezvous" in live_options.suites:
+        readers = [translators[name] for name in live_options.suites if name in paired]
+        if "native-kad-buddy-rendezvous" in live_options.suites:
+            readers.append(None)
+        if readers:
             if not amule_revision:
                 raise RuntimeError("The native aMule reader requires a verified official revision.")
-            _ensure_amule_stage(layout, options, amule_revision, linux=True)
+            for only in dict.fromkeys(readers):
+                _ensure_amule_stage(layout, options, amule_revision, linux=True, only=only)
 
     if live_options.pre_run_cleanup:
         run_pre_test_cleanup(layout)
