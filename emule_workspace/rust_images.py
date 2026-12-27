@@ -360,7 +360,7 @@ def _smoke_controlled_lease(layout, docker, python, archive, reports, manifest, 
                "--vpn-guard-mode", "block", "--local-lease", docker.path(archive.parent) + "/" + archive.name, PYTHON_IMAGE]
     subprocess.run(command, stdout=stream, stderr=subprocess.STDOUT, check=True)
     proof = json.loads((reports / "gluetun-lease.json").read_text(encoding="utf-8"))
-    expected = {"schema": "emulebb.rust.local-gluetun-lease/1", "status": "passed", "cleanup": "passed",
+    expected = {"schema": "emulebb.rust.local-gluetun-lease/2", "status": "passed", "cleanup": "passed",
                 "publicationEligible": False, "archiveSha256": manifest["archiveSha256"], "bundleSha256": _sha256(bundle),
                 "image": manifest["image"], "appSourceRevision": manifest["sourceSha"], "appChannel": "development",
                 "appVersion": manifest["version"], "vpnGuardMode": "block", "peerImage": PYTHON_IMAGE,
@@ -374,6 +374,23 @@ def _smoke_controlled_lease(layout, docker, python, archive, reports, manifest, 
             or not isinstance(observations, list) or len(observations) != 4):
         raise RuntimeError("Controlled lease evidence differs from the local image or recovery contract")
     _verify_local_assignments(observations, resets)
+    _verify_local_transfer(proof.get("transfer"), observations)
+
+
+def _verify_local_transfer(receipt: dict | None, assignments: list[dict]) -> None:
+    """Correlate the two grants and verified bytes with the exact known file across a cold restart."""
+    digest = "7dc3b40b760e472c7c318322356cb81c19ce0f7e263ad22bb4a3b3569fbfbc9e"
+    expected = [
+        {"kind": kind, "sentBytes": size, "source": row["address"], "port": row["port"]}
+        for kind, size, row in (("heldTail", 9_728_000, assignments[1]), ("transferTail", 184_320, assignments[2]))
+    ]
+    if (not isinstance(receipt, dict) or receipt.get("legs") != expected
+            or not isinstance(receipt.get("jobId"), str) or not re.fullmatch(r"[1-9][0-9]{0,18}", receipt["jobId"])
+            or receipt.get("fileHash") != "0dc7dd1252a06aaeb375715468c17bf4"
+            or receipt.get("fileBytes") != 9_912_320 or receipt.get("lastState") != "completed"
+            or receipt.get("initialVerifiedBytes") != 9_728_000 or receipt.get("offlineVerifiedBytes") != 9_728_000
+            or receipt.get("deliveredSha256") != digest or receipt.get("coldSha256") != digest):
+        raise RuntimeError("Incomplete download evidence across a controlled VPN reassignment")
 
 
 def _verify_local_assignments(assignments: list[dict], resets: list[dict]) -> None:

@@ -45,6 +45,38 @@ def test_local_lease_exercises_tested_archive_and_rejects_mismatched_evidence(tm
         rust_images._smoke_controlled_lease(layout, docker, "python3", tmp_path / "image.oci.tar", tmp_path, manifest, proof, None)
 
 
+@pytest.mark.parametrize("fault", [None, "prefix", "early", "overlap", "cold", "status", "stale", "identity", "missing"])
+def test_vpn_transfer_requires_original_prefix_and_distinct_legs(fault):
+    grants = [{}, {"address": "10.77.0.240", "port": 45679}, {"address": "10.77.0.241", "port": 45680}]
+    legs = [dict(kind="heldTail", sentBytes=9_728_000, source="10.77.0.240", port=45679),
+            dict(kind="transferTail", sentBytes=184_320, source="10.77.0.241", port=45680)]
+    digest = "7dc3b40b760e472c7c318322356cb81c19ce0f7e263ad22bb4a3b3569fbfbc9e"
+    proof = dict(jobId="7", fileHash="0dc7dd1252a06aaeb375715468c17bf4", fileBytes=9_912_320, lastState="completed",
+                 initialVerifiedBytes=9_728_000, offlineVerifiedBytes=9_728_000,
+                 deliveredSha256=digest, coldSha256=digest, legs=legs)
+    if fault is None:
+        rust_images._verify_local_transfer(proof, grants)
+        return
+    if fault == "prefix":
+        proof["offlineVerifiedBytes"] -= 1
+    elif fault == "early":
+        legs.reverse()
+    elif fault == "overlap":
+        legs[1]["sentBytes"] += 1
+    elif fault == "cold":
+        proof["coldSha256"] = "0" * 64
+    elif fault == "status":
+        proof["lastState"] = "stopped"
+    elif fault == "stale":
+        legs[1]["port"] = 45679
+    elif fault == "identity":
+        proof["jobId"] = 7
+    else:
+        proof = None
+    with pytest.raises(RuntimeError, match="Incomplete download"):
+        rust_images._verify_local_transfer(proof, grants)
+
+
 @pytest.mark.parametrize("fault", [
     None, "missing", "stale", "old_port", "repeated", "listener", "udp", "mixed", "rest", "restart", "competing",
     "ifindex", "different_host", "isolation", "dns_flags", "malformed", "high_id",
