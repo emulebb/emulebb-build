@@ -13,6 +13,90 @@ from emule_workspace import rust_images
 PACKAGE_BUILDER_SHA = "9" * 40
 
 
+def test_local_lease_exercises_tested_archive_and_rejects_mismatched_evidence(tmp_path, monkeypatch):
+    from zipfile import ZipFile
+    from emule_workspace.ci_linux_images import PYTHON_IMAGE
+
+    templates = tmp_path / "packaging/docker"
+    templates.mkdir(parents=True)
+    for name in ("compose.gluetun.example.yaml", "SETUP.md"):
+        (templates / name).write_bytes(b"clean contents")
+    manifest = {"image": "local/emulebb-rust:0.1.2-debian", "sourceSha": "c" * 40, "version": "0.1.2",
+                "archiveSha256": "d" * 64}
+    proof = {"platform": "linux/amd64", "imageManifestDigest": "sha256:" + "a" * 64, "imageConfigDigest": "sha256:" + "b" * 64}
+    layout = SimpleNamespace(emulebb_rust_repo_root=tmp_path, tests_repo_root=tmp_path)
+    docker = SimpleNamespace(prefix=[], path=str)
+
+    def campaign(command, **kwargs):
+        def arg(name):
+            return command[command.index(name) + 1]
+
+        assert kwargs["check"] and "timeout" not in kwargs
+        assert arg("--expected-channel") == "development" and arg("--expected-source-sha") == manifest["sourceSha"]
+        assert arg("--vpn-guard-mode") == "block" and arg("--image") == arg("--test-image") == manifest["image"]
+        assert command[-3:] == ["--local-lease", str(tmp_path) + "/image.oci.tar", PYTHON_IMAGE]
+        with ZipFile(arg("--bundle")) as bundle:
+            assert bundle.read(".env") == b"EMULEBB_IMAGE=local/emulebb-rust:0.1.2-debian\n"
+            assert bundle.read("compose.gluetun.example.yaml") == b"clean contents"
+        Path(arg("--report-path")).write_text(json.dumps({"status": "passed", "schema": "emulebb.rust.gluetun-controlled-smoke/2"}))
+
+    monkeypatch.setattr(rust_images.subprocess, "run", campaign)
+    with pytest.raises(RuntimeError, match="Controlled lease evidence"):
+        rust_images._smoke_controlled_lease(layout, docker, "python3", tmp_path / "image.oci.tar", tmp_path, manifest, proof, None)
+
+
+@pytest.mark.parametrize("fault", [
+    None, "missing", "stale", "old_port", "repeated", "listener", "udp", "mixed", "rest", "restart", "competing",
+    "ifindex", "different_host", "isolation", "dns_flags", "malformed", "high_id",
+])
+def test_local_gluetun_reader_requires_a_continuous_chain_of_witnesses(fault):
+    addresses = ["10.77.0.240", "10.77.0.240", "10.77.0.241", "10.77.0.242"]
+    ports = [45678, 45679, 45680, 45680]
+    assignments = [
+        dict(ed2kHighId=True, kadConnected=True, address=host, port=port,
+             matchedPort=["ed2kLogin", "helloAnswer", "inboundPong", "kadExchange"])
+        for host, port in zip(addresses, ports, strict=True)
+    ]
+    resets = [
+        dict(beforeIpv4=addresses[i], afterIpv4=addresses[i + 1], beforeIfindex=i + 4, afterIfindex=i + 5,
+             ipv4Changed=True, kadExchange=True, ed2kHighId=True, sameDaemon=True, authenticatedRestContinuous=True,
+             offTunnelPeerDnsPackets=0, tcpNatPmp=False, udpNatPmp=False)
+        for i in (1, 2)
+    ]
+    if fault is None:
+        rust_images._verify_local_assignments(assignments, resets)
+        return
+    if fault == "missing":
+        assignments.pop()
+    elif fault == "mixed":
+        resets[1]["beforeIfindex"] = 22
+    elif fault == "ifindex":
+        resets[0].pop("beforeIfindex")
+    elif fault == "stale":
+        assignments[2]["address"] = assignments[0]["address"]
+    elif fault == "old_port":
+        assignments[1]["port"] = assignments[0]["port"]
+    elif fault == "repeated":
+        assignments[3]["port"] += 1
+    elif fault == "listener":
+        assignments[2]["port"] = True
+    elif fault == "udp":
+        assignments[1]["matchedPort"].remove("inboundPong")
+    elif fault == "malformed":
+        assignments[1]["matchedPort"].append({})
+    elif fault == "high_id":
+        assignments[3]["ed2kHighId"] = 1
+    else:
+        key, value = {
+            "restart": ("sameDaemon", False), "rest": ("authenticatedRestContinuous", False),
+            "competing": ("udpNatPmp", True), "different_host": ("afterIpv4", "10.77.0.250"),
+            "isolation": ("offTunnelPeerDnsPackets", 1), "dns_flags": ("offTunnelPeerDnsPackets", False),
+        }[fault]
+        resets[0][key] = value
+    with pytest.raises(RuntimeError):
+        rust_images._verify_local_assignments(assignments, resets)
+
+
 @pytest.fixture
 def image_inputs(tmp_path, monkeypatch):
     monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
@@ -166,6 +250,9 @@ def test_failed_image_build_invalidates_old_sidecars_and_removes_only_its_worker
     output = tmp_path / "output"
     assets = output / "assets"
     assets.mkdir(parents=True)
+    previous_context = output / "packages/build" / f"emulebb-rust-image-{variant}"
+    previous_context.mkdir(parents=True)
+    (previous_context / "old").write_bytes(b"other staging")
     archive = output / f"artifacts/emulebb-rust-v0.1.0-beta.2-{variant}-multiarch.oci.tar"
     archive.parent.mkdir()
     previous = (archive, archive.with_name(archive.name + ".manifest.json"), archive.with_suffix(".digest"))
@@ -207,6 +294,8 @@ def test_failed_image_build_invalidates_old_sidecars_and_removes_only_its_worker
         rust_images.build_image(rust_root=rust, output_root=output, assets_dir=assets,
                                 version="0.1.0-beta.2", image="local/test:beta", variant=variant,
                                 use_ci_image_mirrors=mirrors)
+    assert (previous_context / "old").read_bytes() == b"other staging"
+    assert list(previous_context.parent.iterdir()) == [previous_context]
     name = calls[0][calls[0].index("--name") + 1]
     assert name.startswith("emulebb-image-")
     assert f"image={rust_images.BUILDKIT_IMAGE}" in calls[0]

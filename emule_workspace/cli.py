@@ -3683,8 +3683,11 @@ def scan_emulebb_rust_image_child(*, archive: Path, image: str, architecture: st
               help="Require daemon SIGTERM, completed teardown and exit zero in the image smoke receipt.")
 @click.option("--expected-channel", type=click.Choice(["development", "candidate", "beta", "nightly", "stable"]),
               help="Verify the channel and exact source revision reported by the running daemon.")
+@click.option("--controlled-gluetun-lease", is_flag=True,
+              help="Exercise a local single-platform Debian development image through isolated OpenVPN port changes.")
 def smoke_emulebb_rust_image(*, archive: Path, image: str, architectures: tuple[str, ...], wsl_distro: str,
                              require_daemon_shutdown_completion: bool, expected_channel: str | None,
+                             controlled_gluetun_lease: bool,
                              workspace_options: WorkspaceOptions, layout) -> None:
     """Validate a source-verified OCI archive through Linux/WSL Docker."""
     from .rust_images import smoke_image
@@ -3693,7 +3696,8 @@ def smoke_emulebb_rust_image(*, archive: Path, image: str, architectures: tuple[
         report = smoke_image(kwargs["layout"], archive=archive, image=image,
                              architectures=architectures, wsl_distro=wsl_distro,
                              expected_channel=expected_channel,
-                             require_daemon_shutdown_completion=require_daemon_shutdown_completion)
+                             require_daemon_shutdown_completion=require_daemon_shutdown_completion,
+                             controlled_gluetun_lease=controlled_gluetun_lease)
         print(f"Image smoke passed: {report}")
 
     _locked("smoke emulebb-rust image", smoke)(workspace_options=workspace_options, layout=layout)
