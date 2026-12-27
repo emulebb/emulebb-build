@@ -1540,6 +1540,45 @@ def test_scripted_native_clients_refresh_only_the_official_reader_once(tmp_path,
     assert "--ed2k-server-exe" not in command
 
 
+@pytest.mark.parametrize("alongside", [(), ("native-kad-buddy-rendezvous",)])
+def test_two_private_translators_admit_only_the_required_binaries(tmp_path, monkeypatch, alongside):
+    from emule_workspace import rust_runtime_stage, workstreams
+
+    root = tmp_path / "workspaces/agents/selected"
+    layout = replace(make_layout(tmp_path), emulebb_rust_repo_root=root / "emulebb-rust",
+                     tests_repo_root=root / "emulebb-build-tests")
+    script = layout.tests_repo_root / "scripts/run-live-e2e-suite.py"
+    script.parent.mkdir(parents=True)
+    script.touch()
+    repositories = {name: {"path": str(root / name)} for name in ("emulebb-rust", "emulebb-build-tests")}
+    monkeypatch.setattr(workstreams, "resolve_workstream", lambda *a, **kw: {"repositories": repositories})
+    stages, calls, receipts = [], [], []
+
+    def verify(selected, *, diagnostics, target=None):
+        assert selected == layout and diagnostics
+        stages.append(target)
+
+    monkeypatch.setattr(rust_runtime_stage, "verify_stage", verify)
+    monkeypatch.setattr(test_runs, "run_native", lambda command, **kw: calls.append(command))
+    monkeypatch.setattr(test_runs, "fetch_current_amule_revision", lambda repo: "b" * 40)
+    monkeypatch.setattr(test_runs, "amule_stage_matches",
+                        lambda _, rev, *, linux: receipts.append((rev, linux)) is None)
+    options = WorkspaceOptions(workspace_root=tmp_path, platform="x64")
+    suites = ("native-kad-buddy-nat", "native-kad-buddy-nat-restricted", *alongside)
+    live = LiveE2eOptions(suites=suites, test_network="lan")
+
+    test_runs.invoke_live_e2e_suite(layout, options, live)
+    assert stages == ([None] if alongside else []) + ["x86_64-unknown-linux-gnu"]
+    assert receipts == ([("b" * 40, False)] if alongside else []) + [("b" * 40, True)]
+    assert len(calls) == 1 and option_values(calls[0], "--amule-revision") == ["b" * 40]
+
+    calls.clear()
+    monkeypatch.setattr(workstreams, "resolve_workstream", lambda *a, **kw: None)
+    with pytest.raises(RuntimeError, match="registered workstream"):
+        test_runs.invoke_live_e2e_suite(layout, options, live)
+    assert not calls
+
+
 def test_rendezvous_builds_only_the_missing_reader_and_rechecks_its_pair(tmp_path, monkeypatch):
     layout = make_layout(tmp_path)
     options = WorkspaceOptions(workspace_root=tmp_path, platform="x64")

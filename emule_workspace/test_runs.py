@@ -440,7 +440,7 @@ def _ensure_amule_stage(layout: WorkspaceLayout, options: WorkspaceOptions, revi
         raise RuntimeError("The staged aMule binaries do not match the selected upstream revision.")
 
 
-def _verify_live_rust_stage(layout: WorkspaceLayout) -> None:
+def _verify_live_rust_stage(layout: WorkspaceLayout, *, linux: bool = False) -> None:
     """Bind the Harness's checkout-relative Rust lookup to the selected native runtime."""
     from .rust_runtime_stage import verify_stage
     from .workstreams import resolve_workstream
@@ -448,13 +448,18 @@ def _verify_live_rust_stage(layout: WorkspaceLayout) -> None:
     rust = layout.emulebb_rust_repo_root
     registration = resolve_workstream(layout.emule_workspace_root, layout.output_root, repo=rust)
     if registration is None:
+        if linux:
+            raise RuntimeError("The private Linux fixture requires a registered workstream.")
         return
     # WHY: A canonical Harness resolves canonical Rust even when Builder selected a worktree.
     repositories = registration["repositories"]
     for name, path in (("emulebb-rust", rust), ("emulebb-build-tests", layout.tests_repo_root)):
         if name not in repositories or Path(repositories[name]["path"]) != path:
             raise RuntimeError("Live native suites require Rust and Harness in the same registered workstream.")
-    verify_stage(layout, diagnostics=True)
+    if linux:
+        verify_stage(layout, diagnostics=True, target="x86_64-unknown-linux-gnu")
+    else:
+        verify_stage(layout, diagnostics=True)
 
 
 def invoke_live_e2e_suite(layout: WorkspaceLayout, options: WorkspaceOptions, live_options: LiveE2eOptions) -> None:
@@ -487,8 +492,12 @@ def invoke_live_e2e_suite(layout: WorkspaceLayout, options: WorkspaceOptions, li
             if live_options.suites
             else live_options.profile in {"protocol-parity", "release-expanded", "stabilization-stress"}
         )
-        if needs_both_inputs or needs_local_server or native_suite:
+        translators = {"native-kad-buddy-nat", "native-kad-buddy-nat-restricted"}
+        paired = translators.intersection(live_options.suites)
+        if (not paired or set(live_options.suites) - paired) and (needs_both_inputs or needs_local_server or native_suite):
             _verify_live_rust_stage(layout)
+        if paired:
+            _verify_live_rust_stage(layout, linux=True)
         if packet_suites and (options.configuration != "Release" or options.platform != "x64"):
             raise RuntimeError("MFC packet diagnostics require Release x64.")
         if needs_both_inputs:
@@ -505,7 +514,9 @@ def invoke_live_e2e_suite(layout: WorkspaceLayout, options: WorkspaceOptions, li
                 for name in live_options.suites
             ):
                 amule_revision = current_amule_input(layout, options)
-        if "native-kad-buddy-rendezvous" in live_options.suites:
+        if paired and not amule_revision:
+            amule_revision = fetch_current_amule_revision(layout.amule_repo_root)
+        if paired or "native-kad-buddy-rendezvous" in live_options.suites:
             if not amule_revision:
                 raise RuntimeError("The native aMule reader requires a verified official revision.")
             _ensure_amule_stage(layout, options, amule_revision, linux=True)
