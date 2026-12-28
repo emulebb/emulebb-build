@@ -2707,6 +2707,9 @@ def test_rust_wire_identity(*, ed2k_server_exe: Path, artifacts_dir: Path, works
 @click.option("--max-transfer-bytes", default=5 * 1024 * 1024 - 1, type=int, show_default=True)
 @click.option("--max-completion-bytes", default=5 * 1024 * 1024 - 1, type=int, show_default=True)
 @click.option("--complete-transfers", is_flag=True, help="Download and SHA-256 verify the allowlisted transfers.")
+@click.option("--disposable-iso-entry", type=click.IntRange(min=1),
+              help="Windows direct only. Select a single allowlisted ISO by one-based row and remove its test data.")
+@click.option("--enable-upnp", is_flag=True, help="Require automatic TCP and UDP mappings for Windows direct.")
 @click.option("--probe-count", default=0, type=int, show_default=True, help="Queue up to 50 allowlisted transfers for bounded source observation.")
 @click.option("--network-timeout-seconds", default=240.0, type=float, show_default=True)
 @click.option("--observe-seconds", default=60.0, type=float, show_default=True)
@@ -2725,6 +2728,8 @@ def test_rust_network_proof(
     max_transfer_bytes: int,
     max_completion_bytes: int,
     complete_transfers: bool,
+    disposable_iso_entry: int | None,
+    enable_upnp: bool,
     probe_count: int,
     network_timeout_seconds: float,
     observe_seconds: float,
@@ -2745,6 +2750,7 @@ def test_rust_network_proof(
             source_root=source_root,
             max_candidates=max_candidates, max_transfer_bytes=max_transfer_bytes,
             max_completion_bytes=max_completion_bytes, complete_transfers=complete_transfers,
+            disposable_iso_entry=disposable_iso_entry, enable_upnp=enable_upnp,
             probe_count=probe_count, network_timeout_seconds=network_timeout_seconds,
             observe_seconds=observe_seconds,
             transfer_timeout_seconds=transfer_timeout_seconds,

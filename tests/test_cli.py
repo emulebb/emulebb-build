@@ -1370,6 +1370,52 @@ def test_rust_network_proof_help_exposes_consumer_live_lane() -> None:
     assert "--restore-operator-executable" in result.output
 
 
+@pytest.mark.parametrize("mapping", [True, False])
+def test_direct_iso_uses_locked_harness(tmp_path, monkeypatch, mapping):
+    from emule_workspace import test_runs
+
+    script = tmp_path / "scripts" / "rust-windows-direct-smoke.py"
+    script.parent.mkdir()
+    script.touch()
+    inputs = tmp_path / "operator.json"
+    layout = SimpleNamespace(tests_repo_root=tmp_path, subprocess_environment=lambda: {})
+    events = []
+    lock = SimpleNamespace(acquire=lambda: events.append("lock") or True,
+                           release=lambda: events.append("unlock"), delegation_token=None)
+    monkeypatch.setattr(cli, "WorkspaceLock", lambda **_: lock)
+    monkeypatch.setattr(cli, "resolve_workspace_options", lambda **_: cli.WorkspaceOptions(workspace_root=tmp_path))
+    monkeypatch.setattr(cli, "load_layout", lambda *_args, **_kwargs: layout)
+    monkeypatch.setattr(test_runs, "get_python_invocation", lambda: SimpleNamespace(command=list))
+    monkeypatch.setattr(test_runs, "run_native", lambda argv, **_: events.append(argv))
+    flag = ["--enable-upnp"] if mapping else []
+    result = CliRunner().invoke(cli.main, [
+        "test", "rust-network-proof", "--lane", "windows-direct", "--inputs", str(inputs),
+        "--complete-transfers", "--disposable-iso-entry", "3", "--transfer-timeout-seconds", "2700", *flag,
+    ])
+    assert result.exit_code == 0, result.output
+    assert events == ["lock", [
+        script, "--inputs", inputs.resolve(), "--observe-seconds", 60.0,
+        "--transfer-timeout-seconds", 2700.0, "--probe-count", 0, "--complete-transfers",
+        "--disposable-iso-entry", 3, *flag,
+    ], "unlock"]
+
+
+@pytest.mark.parametrize("lane, flags", [
+    ("local-kad", ["--enable-upnp"]),
+    ("windows-consumer", ["--disposable-iso-entry", "2", "--complete-transfers"]),
+    ("windows-direct", ["--disposable-iso-entry", "1"]),
+    ("windows-direct", ["--disposable-iso-entry", "2", "--complete-transfers", "--probe-count", "1"]),
+])
+def test_direct_iso_refuses_other_lanes_or_probes(tmp_path, monkeypatch, lane, flags):
+    monkeypatch.setattr(cli, "resolve_workspace_options", lambda **_: cli.WorkspaceOptions(workspace_root=tmp_path))
+    monkeypatch.setattr(cli, "load_layout", lambda *_args, **_kwargs: object())
+    lock = SimpleNamespace(acquire=lambda: True, release=lambda: None, delegation_token=None)
+    monkeypatch.setattr(cli, "WorkspaceLock", lambda **_: lock)
+    result = CliRunner().invoke(cli.main, ["test", "rust-network-proof", "--lane", lane, *flags])
+    assert result.exit_code != 0
+    assert "require --lane windows-direct" in result.output or "without probes" in result.output
+
+
 @pytest.mark.parametrize("scenario", [None, *cli.RUST_REASK_SCENARIOS])
 def test_local_reask_uses_the_scenario_runner_owned_builds(tmp_path, monkeypatch, scenario):
     from emule_workspace import test_runs

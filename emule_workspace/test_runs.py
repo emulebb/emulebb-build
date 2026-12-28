@@ -1060,6 +1060,8 @@ def invoke_rust_network_proof(
     max_transfer_bytes: int,
     max_completion_bytes: int,
     complete_transfers: bool,
+    disposable_iso_entry: int | None = None,
+    enable_upnp: bool = False,
     probe_count: int,
     network_timeout_seconds: float,
     observe_seconds: float,
@@ -1070,6 +1072,10 @@ def invoke_rust_network_proof(
     _assert_test_execution_platform_supported(options)
     if reask_scenario is not None and lane != "local-reask":
         raise ValueError("--reask-scenario requires --lane local-reask")
+    if (disposable_iso_entry is not None or enable_upnp) and lane != "windows-direct":
+        raise ValueError("Port mapping and disposable ISO options require --lane windows-direct")
+    if disposable_iso_entry is not None and (disposable_iso_entry < 1 or not complete_transfers or probe_count):
+        raise ValueError("--disposable-iso-entry needs a positive row and --complete-transfers without probes")
     scripts = {
         "local-cross": "emulebb-rust-emulebb-cross-client.py",
         "local-kad": "emulebb-rust-emulebb-cross-client.py",
@@ -1134,6 +1140,10 @@ def invoke_rust_network_proof(
                      "--transfer-timeout-seconds", transfer_timeout_seconds, "--probe-count", probe_count])
         if complete_transfers:
             args.append("--complete-transfers")
+        if disposable_iso_entry is not None:
+            args.extend(["--disposable-iso-entry", disposable_iso_entry])
+        if enable_upnp:
+            args.append("--enable-upnp")
     else:
         lan_ip = os.environ.get("X_LOCAL_IP", "").strip()
         if not lan_ip:
