@@ -19,8 +19,11 @@ jobs:
       policy_path: manifests/privacy-guard/policy.v1.json
       repo_kind: emulebb-build
       extra_commands: |
+        $env:PYTHONDONTWRITEBYTECODE = '1'
+        $env:PYTEST_ADDOPTS = '-p no:cacheprovider'
         python -m pip install -e .[dev]
         python -m pytest tests/test_ci_workflows.py tests/test_workstreams.py tests/test_local_checks.py tests/test_python_runtime.py tests/test_cli.py tests/test_linux_containers.py tests/test_layout.py tests/test_materialize.py tests/test_public_presence_checks.py
+        python -B -m pytest tests/test_cleanup.py tests/test_bytecode_cleanup.py tests/test_artifact_audit.py
         python -m pytest tests -o "python_files=test_platform_profiles.py test_release_candidate.py test_release.py test_rust_images.py test_builder_unit.py test_artifact_receipts.py test_android_package.py test_rust_runtime_stage.py test_runtime_stage_activation.py test_rust_rest_openapi.py test_rust_source_symlinks.py test_rust_release_package.py"
         python -B -m pytest tests/test_scoop_distribution.py tests/test_nas_distribution.py tests/test_rust_distribution.py tests/test_windows_x86_runner.py
       tooling_ref: 85831c8d6c310fc5a739dd528baaba995bfa1147
@@ -28,6 +31,8 @@ jobs:
   lifecycle-linux:
     name: Portable workstream lifecycle (Linux)
     runs-on: ubuntu-24.04
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
     defaults:
       run:
         shell: bash
@@ -48,6 +53,7 @@ jobs:
           python -B -m pytest
           tests/test_workstreams.py tests/test_locks.py tests/test_cli.py tests/test_ci_workflows.py
           tests/test_public_presence_checks.py
+          tests/test_cleanup.py tests/test_bytecode_cleanup.py tests/test_artifact_audit.py
           -p no:cacheprovider --basetemp "${{ runner.temp }}/workstream-tests"
       - name: Require release contract shell tools
         run: command -v bash && command -v jq
