@@ -14,6 +14,8 @@ import time
 from uuid import uuid4
 import xml.etree.ElementTree as ET
 
+import psutil
+
 from . import storage as s
 from . import storage_plan as plan
 from .artifact_audit import audit_workspace_artifacts
@@ -25,6 +27,7 @@ from .topology import canonical_topology, OPTIONAL_WORKSPACE_PROFILES
 from .workstreams import _git
 
 SCHEMA = "emulebb.workspace-health/1"
+TASK_KEYS = ("dailyTask", "healthTask", "upstreamTask")
 
 
 def _directories(output, relative):
@@ -96,23 +99,52 @@ def _last_daily(output):
     return {"state": "pending"}
 
 
-def _task_matches(xml: bytes, spec: dict) -> bool:
+def _scheduled_task(name):
+    """Read the registered action and the actual result from Windows Task Scheduler."""
+    import pythoncom as com
+
+    # WHY: COM returns the XML and result without localized console parsing.
+    # Use IDispatch directly so a read-only check creates no gen_py cache.
+    def invoke(obj, member, *args, prop=False):
+        flags = com.DISPATCH_PROPERTYGET if prop else com.DISPATCH_METHOD
+        return obj.Invoke(obj.GetIDsOfNames(member), 0, flags, True, *args)
+
+    try:
+        service = com.CoCreateInstance("Schedule.Service", None, com.CLSCTX_INPROC_SERVER, com.IID_IDispatch)
+        invoke(service, "Connect")
+        task = invoke(invoke(service, "GetFolder", "\\"), "GetTask", name)
+        # Scheduler DATE is local wall time. pywin32 attaches a UTC label without converting it.
+        last = invoke(task, "LastRunTime", prop=True).replace(tzinfo=None)
+        return invoke(task, "Xml", prop=True), {
+            "result": invoke(task, "LastTaskResult", prop=True),
+            "running": invoke(task, "State", prop=True) == 4,
+            "lastRun": last.timestamp() if last.year >= 1970 else None,
+        }
+    except com.com_error as exc:
+        raise RuntimeError("Task Scheduler could not read the registered job") from exc
+
+
+def _task_matches(xml: str | bytes, spec: dict, *, daily=False) -> bool:
     """Validate the actual scheduled action, including the bound working directory."""
-    # schtasks emits console text with an XML declaration claiming UTF-16.
-    if xml.startswith(b"<?xml") and os.name == "nt":
-        xml = xml.decode("oem")
     task = ET.fromstring(xml)
+    if task.findtext("./{*}Settings/{*}MultipleInstancesPolicy", "IgnoreNew") != "IgnoreNew":
+        return False
+    if daily and (task.findtext("./{*}Settings/{*}StartWhenAvailable", "false") != "false"
+                  or task.find("./{*}Settings/{*}RestartOnFailure") is not None):
+        return False
     triggers = task.findall("./{*}Triggers/*")
     if len(triggers) != 1 or triggers[0].findtext("{*}Enabled", "true") != "true":
         return False
     trigger = triggers[0]
+    if any(trigger.find("{*}" + tag) is not None for tag in ("Repetition", "EndBoundary", "RandomDelay")):
+        return False
     if spec.get("atLogon"):
         if (not trigger.tag.endswith("LogonTrigger") or trigger.findtext("{*}UserId") != spec["logonUser"]
                 or trigger.findtext("{*}Delay") != spec["delay"]):
             return False
     elif (not trigger.tag.endswith("CalendarTrigger")
           or trigger.findtext("{*}ScheduleByDay/{*}DaysInterval") != "1"
-          or trigger.findtext("{*}StartBoundary", "")[11:16] != spec["timeLocal"]):
+          or trigger.findtext("{*}StartBoundary", "")[11:19] != spec["timeLocal"] + ":00"):
         return False
     principal = task.find("./{*}Principals/{*}Principal")
     if (principal is None or principal.findtext("{*}UserId") != spec["account"]
@@ -133,23 +165,37 @@ def _task_matches(xml: bytes, spec: dict) -> bool:
             and executable == Path(spec["executable"]))
 
 
-def _maintenance(output, config):
+def _task_status(config):
+    """Check all bindings independently so one missing job cannot hide a second failure."""
+    matched, runs, issues = {}, {}, []
+    for key in TASK_KEYS:
+        matched[key] = False
+        try:
+            spec = config[key]
+            xml, run = _scheduled_task(spec["name"])
+            runs[key] = run
+            matched[key] = _task_matches(xml, spec, daily=key == "dailyTask")
+            if not matched[key]:
+                issues.append(f"Missing, disabled or changed scheduled action: {key}")
+            if not run["running"] and (run["result"] != 0 or run["lastRun"] is None):
+                issues.append(f"Scheduled task has no successful last run: {key} (result {run['result']})")
+            elif key != "healthTask" and not run["running"] and not 0 <= time.time() - run["lastRun"] <= 2 * plan.DAY:
+                issues.append(f"Scheduled task has not run in the last 48 hours: {key}")
+        except (ImportError, KeyError, OSError, RuntimeError, ValueError, TypeError, ET.ParseError) as exc:
+            issues.append(f"Unable to verify scheduled task {key}: {exc}")
+    return matched, runs, issues
+
+
+def _maintenance(output, config, *, after_login=False):
     issues = []
     data = {"daily": _last_daily(output), "tasks": {}}
     if data["daily"]["state"] in {"failed", "incomplete"}:
         issues.append("Last daily maintenance run did not complete")
     if config.get("dailyTask") and not 0 <= time.time() - data["daily"].get("finishedAt", 0) <= 2 * plan.DAY:
         issues.append("No completed daily maintenance within 48 hours")
-    if os.name == "nt":
-        for key in ("dailyTask", "healthTask", "upstreamTask"):
-            spec = config.get(key)
-            if spec:
-                query = subprocess.run(["schtasks.exe", "/Query", "/TN", spec["name"], "/XML"],
-                                       capture_output=True, timeout=20)
-                ok = query.returncode == 0 and _task_matches(query.stdout, spec)
-                data["tasks"][key] = ok
-                if not ok:
-                    issues.append(f"Missing, disabled or changed scheduled action: {key}")
+    if os.name == "nt" and (after_login or any(key in config for key in TASK_KEYS)):
+        data["tasks"], data["runs"], failures = _task_status(config)
+        issues.extend(failures)
     review = output / "reports/upstream-review/review.json"
     if os.path.lexists(review):
         info = s._json_object(s._storage_path(output, review))
@@ -162,7 +208,61 @@ def _maintenance(output, config):
                 issues.append("Upstream review timestamp outside the last 48 hours")
     elif config.get("upstreamTask"):
         issues.append("No upstream review report")
+    for key, stamp in (("dailyTask", data["daily"].get("finishedAt")),
+                       ("upstreamTask", data.get("upstream", {}).get("observedAt"))):
+        run = data.get("runs", {}).get(key)
+        if not run or run["running"] or not stamp or not run["lastRun"]:
+            continue
+        observed = datetime.fromisoformat(stamp).timestamp() if key == "upstreamTask" else stamp
+        # WHY: a healthy-looking older snapshot may predate a newer launch.
+        # Scheduler records start times at lower precision than producer clocks.
+        if observed + 60 < run["lastRun"]:
+            issues.append(f"Evidence predates the latest scheduled run: {key}")
     return data, issues
+
+
+def _profile_ok(config):
+    """Check only the operator profile directory and ancestors, never its contents."""
+    key = "EMULEBB_LOCAL_TEST_PROFILE_PATH"
+    profile = config.get("operatorProfile")
+    if profile is None and key not in config["environment"]:
+        return True
+    if (not isinstance(profile, dict) or profile.get("environment") != key
+            or profile.get("owner") != "operator" or profile.get("cleanup") is not False):
+        return False
+    try:
+        path = Path(config["environment"][key])
+        mount = Path(config["identities"][profile["volume"]]["mount"])
+        if not mount.is_absolute() or not path.is_relative_to(mount) or path == mount:
+            return False
+        # WHY: the registered disk mount itself can be a reparse point.
+        # Reject any further redirect between that mount and the private profile.
+        current = mount
+        for part in path.relative_to(mount).parts:
+            current /= part
+            if part == ".." or s._redirected(current.lstat()):
+                return False
+        return path.is_dir()
+    except (OSError, KeyError, TypeError, ValueError):
+        return False
+
+
+def _login_address_ok():
+    """Verify the inherited bind address without recording operator network data."""
+    import socket
+
+    address = os.environ.get("X_LOCAL_IP")
+    if not address:
+        return False
+    if os.name == "nt":
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as key:
+            if winreg.QueryValueEx(key, "X_LOCAL_IP")[0] != address:
+                return False
+    interfaces = psutil.net_if_stats()
+    return any(entry.family == socket.AF_INET and entry.address == address
+               for name, entries in psutil.net_if_addrs().items()
+               if name in interfaces and interfaces[name].isup for entry in entries)
 
 
 def _runs(output):
@@ -202,12 +302,19 @@ def health(layout, *, online=False, after_login=False):
         doc, volumes, _ = plan.placement(layout)
         config = doc["storage"]
         rows = []
+        if not _profile_ok(config):
+            errors.append("Operator profile missing, redirected or outside its registered volume")
         if after_login:
-            if not os.environ.get("X_LOCAL_IP"):
-                errors.append("Login environment missing X_LOCAL_IP")
+            try:
+                valid = _login_address_ok()
+            except (OSError, psutil.Error):
+                valid = False
+            if not valid:
+                errors.append("Login X_LOCAL_IP missing, changed or unavailable on active interfaces")
             for key, path in config["environment"].items():
                 if key not in os.environ or Path(os.environ[key]) != Path(path):
                     errors.append(f"Login environment mismatch: {key}")
+        check("maintenance", lambda: _maintenance(output, config, after_login=after_login))
         with redirect_stdout(io.StringIO()):
             plan._audit(output, doc, volumes, lambda **row: rows.append(row), strict=True)
         for row in rows:
@@ -216,7 +323,6 @@ def health(layout, *, online=False, after_login=False):
         free = shutil.disk_usage(output).free
         if free < config["limitsGiB"]["maintenance"] * s.GIB:
             warnings.append("SSD below maintenance threshold")
-        check("maintenance", lambda: _maintenance(output, config))
         return {"managed": True, "ssdFree": free, "volumes": [row for row in rows if "volume" in row]}, []
 
     def tools():

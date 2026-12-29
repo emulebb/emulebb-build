@@ -21,9 +21,54 @@ def test_task_requires_exact_action_account_and_trigger(tmp_path):
     <Arguments>-B health</Arguments></Exec></Actions></Task>""".encode()
     assert h._task_matches(xml, spec)
     for before, after in ((b"test-owner", b"other"), (b"04:45", b"05:45"), (b"health", b"daily"),
+                          (b"<CalendarTrigger>", b"<CalendarTrigger><Repetition/>"),
+                          (b"</Task>", b"<Settings><MultipleInstancesPolicy>Parallel</MultipleInstancesPolicy></Settings></Task>"),
                           (b"</Task>", b"<Settings><Enabled>false</Enabled></Settings></Task>"),
                           (b"</Actions>", b"<Exec/></Actions>")):
         assert not h._task_matches(xml.replace(before, after), spec)
+    for unsafe in (b"<StartWhenAvailable>true</StartWhenAvailable>", b"<RestartOnFailure/>"):
+        changed = xml.replace(b"</Task>", b"<Settings>" + unsafe + b"</Settings></Task>")
+        assert not h._task_matches(changed, spec, daily=True)
+
+
+def test_schedule_checks_report_missing_binding_and_failed_launch_together(monkeypatch):
+    monkeypatch.setattr(h, "_task_matches", lambda *_a, **_kw: True)
+    runs = {
+        "storage": {"running": False, "result": 1, "lastRun": h.time.time()},
+        "login": {"running": True, "result": 267009, "lastRun": h.time.time()},
+    }
+    monkeypatch.setattr(h, "_scheduled_task", lambda name: ("xml", runs[name]))
+    config = {"dailyTask": {"name": "storage"}, "healthTask": {"name": "login"}}
+    matched, _, issues = h._task_status(config)
+    assert matched == {"dailyTask": True, "healthTask": True, "upstreamTask": False}
+    assert len(issues) == 2 and "dailyTask" in issues[0] and "upstreamTask" in issues[1]
+    runs["storage"].update(result=0, lastRun=h.time.time() - 3 * h.plan.DAY)
+    assert "48 hours" in h._task_status(config)[2][0]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows task results")
+def test_manual_success_cannot_mask_missing_scheduled_evidence(tmp_path, monkeypatch):
+    now = h.time.time()
+    monkeypatch.setattr(h, "_last_daily", lambda _: {"state": "passed", "finishedAt": now - 3600})
+    runs = {"dailyTask": {"running": False, "lastRun": now, "result": 0}}
+    monkeypatch.setattr(h, "_task_status", lambda _: ({}, runs, []))
+    assert "predates" in h._maintenance(tmp_path, {"dailyTask": {"name": "storage"}})[1][0]
+
+
+def test_profile_requires_an_existing_protected_directory_on_registered_volume(tmp_path):
+    key = "EMULEBB_LOCAL_TEST_PROFILE_PATH"
+    mount = tmp_path / "mount"
+    path = mount / "operator"
+    config = {"environment": {key: str(path)}, "identities": {"disk": {"mount": str(mount)}},
+              "operatorProfile": dict(volume="disk", owner="operator", cleanup=False, environment=key)}
+    assert not h._profile_ok(config)
+    path.mkdir(parents=True)
+    assert h._profile_ok(config)
+    config["operatorProfile"]["cleanup"] = True
+    assert not h._profile_ok(config)
+    config["operatorProfile"]["cleanup"] = False
+    config["environment"][key] = str(tmp_path)
+    assert not h._profile_ok(config)
 
 
 def test_daily_needs_completed_apply(tmp_path):
