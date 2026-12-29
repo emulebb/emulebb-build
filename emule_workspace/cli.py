@@ -1750,15 +1750,15 @@ def cleanup(
 @click.argument("action", type=click.Choice(["audit", "build-cache", "scratch", "archive", "daily", "restore", "consolidate"]))
 @click.option("--apply", is_flag=True, help="Execute the verified plan. Default is preview.")
 @click.option("--cold", is_flag=True, help="Explicitly retire recent, idle cross-target caches too.")
-@click.option("--item", help="Select one exact relative archive item.")
+@click.option("--item", help="Select one relative archive item, or a failed scratch journal filename.")
 def storage_command(*, workspace_options, layout, action, apply, cold, item):
     """Maintain registered local storage under the shared workspace lock."""
     from .storage_plan import run
 
     if cold and action != "build-cache":
         raise click.UsageError("--cold requires build-cache")
-    if (action == "restore" and not item) or (item and action not in {"archive", "restore"}):
-        raise click.UsageError("Use --item for restore or to limit archive")
+    if (action == "restore" and not item) or (item and action not in {"archive", "restore", "scratch"}):
+        raise click.UsageError("Use --item for restore, archive or scratch recovery")
     _locked("storage", lambda **kw: run(kw["layout"], action, apply=apply, cold=cold, item=item))(
         workspace_options=workspace_options, layout=layout)
 

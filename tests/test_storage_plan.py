@@ -147,3 +147,48 @@ def test_check_cleanup_accepts_only_owned_pytest_siblings(tmp_path):
     link.symlink_to(outside, target_is_directory=True)
     assert not list(p._legacy_pytest(tmp_path, future, registered))
     assert outside.exists()
+
+
+def test_resume_checks_requires_old_owned_files_and_failure_receipt(tmp_path):
+    root = tmp_path / "output"
+    name = "20261001T122343Z-abcde012"
+    key = f"tmp/local-check/{name}"
+    folder = root / key
+    folder.mkdir(parents=True)
+    marker = folder / "emulebb-build-push-paths.json"
+    marker.write_text("[]")
+    report = root / "reports/local-check/emulebb-build" / name
+    report.mkdir(parents=True)
+    (report / "sources.json").write_text(json.dumps(dict(stage="push", plan=[])))
+    journal = root / "reports/storage-maintenance/20261212T121212-00112233.jsonl"
+    journal.parent.mkdir()
+    journal.write_text("\n".join(json.dumps(row) for row in (
+        dict(action="scratch", apply=True), dict(candidate=key, bytes=2), dict(failed=key))))
+    now = max(time.time(), 1_800_000_000) + 8*p.DAY
+    assert [d for d, _ in p._retry_checks(root, journal.name, now)] == [folder]
+    os.utime(marker, (now, now))
+    with pytest.raises(ValueError, match="recent"):
+        list(p._retry_checks(root, journal.name, now))
+    with pytest.raises(ValueError, match="filename"):
+        list(p._retry_checks(root, "../bad", now))
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows read-only unlink behavior")
+def test_check_fixture_hardlinks_never_change_an_external_link(tmp_path):
+    import stat
+    for external in (True, False):
+        run = tmp_path / "tmp/local-check" / str(external)
+        run.mkdir(parents=True)
+        original = run / "first"
+        original.write_bytes(b"object")
+        alias = (tmp_path if external else run) / "second"
+        alias.hardlink_to(original)
+        original.chmod(stat.S_IREAD)
+        if external:
+            with pytest.raises(PermissionError):
+                p.s.remove_storage_tree(tmp_path, run)
+            assert alias.stat().st_file_attributes & stat.FILE_ATTRIBUTE_READONLY
+            alias.chmod(stat.S_IWRITE)
+        else:
+            p.s.remove_storage_tree(tmp_path, run)
+            assert not run.exists()

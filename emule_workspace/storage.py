@@ -219,6 +219,26 @@ def _storage_path(root: Path, path: Path) -> Path:
     raise RuntimeError("Storage path escapes its managed boundary")
 
 
+def _fixture_links(path: Path) -> dict[tuple[int, int], int]:
+    """Count identities inside one owned check tree without following reparse points."""
+    found = {}
+    pending = [path]
+    while pending:
+        with os.scandir(pending.pop()) as entries:
+            for entry in entries:
+                info = entry.stat(follow_symlinks=False)
+                if _redirected(info):
+                    continue
+                if stat.S_ISDIR(info.st_mode):
+                    pending.append(entry.path)
+                elif stat.S_ISREG(info.st_mode):
+                    native = os.lstat(entry.path)
+                    if native.st_nlink > 1:
+                        key = (native.st_dev, native.st_ino)
+                        found[key] = found.get(key, 0) + 1
+    return found
+
+
 def remove_storage_tree(root: Path, path: Path) -> None:
     """Remove an owned tree with verified boundaries and no link traversal."""
 
@@ -229,16 +249,26 @@ def remove_storage_tree(root: Path, path: Path) -> None:
     target = str(safe)
     if os.name == "nt" and not target.startswith("\\\\?\\"):
         target = "\\\\?\\UNC\\" + target[2:] if target.startswith("\\\\") else "\\\\?\\" + target
+    links = None
+
     def retry_fixture_unlink(function, name, error):
-        # WHY: Git makes loose test objects read-only. Never change the attributes
-        # of a linked file, another checkout or a general output tree.
+        nonlocal links
+        # WHY: git clones used by one check share read-only objects. Never alter
+        # attributes unless every link belongs to that exact disposable run.
         if (os.name != "nt" or function is not os.unlink or not isinstance(error, PermissionError)
                 or not safe.is_relative_to(root / "tmp")):
             raise error
         info = os.lstat(name)
-        if (_redirected(info) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+        if (_redirected(info) or not stat.S_ISREG(info.st_mode) or info.st_nlink < 1
                 or not info.st_file_attributes & stat.FILE_ATTRIBUTE_READONLY):
             raise error
+        if info.st_nlink > 1:
+            if safe.parent != root / "tmp/local-check" or not info.st_ino:
+                raise error
+            if links is None:
+                links = _fixture_links(safe)
+            if links.get((info.st_dev, info.st_ino)) != info.st_nlink:
+                raise error
         os.chmod(name, stat.S_IWRITE)
         os.unlink(name)
 
@@ -342,7 +372,7 @@ def _check_usage(path: Path, *, direct_pytest=False) -> Usage | None:
                 target = parent / target
             if (target.parent == parent and target.name.startswith(link.name.removesuffix("current"))
                     and target.name[len(link.name.removesuffix("current")):].isdigit()
-                    and not _redirected(target.lstat()) and target.is_dir()):
+                    and (not os.path.lexists(target) or (not _redirected(target.lstat()) and target.is_dir()))):
                 links += 1
         if links != usage.links:
             return None

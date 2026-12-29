@@ -209,6 +209,52 @@ def _scratch(root, now, record):
             record(skipped=path.relative_to(root).as_posix(), reason="held, ambiguous or recent check")
 
 
+def _retry_checks(root, journal, now):
+    """Resume an interrupted check deletion only with matching failure and completion receipts."""
+    if not re.fullmatch(r"\d{8}T\d{6}-[0-9a-f]{8}\.jsonl", journal):
+        raise ValueError("Expected a scratch journal filename")
+    receipt = s._storage_path(root, root / "reports/storage-maintenance" / journal)
+    parent = s._storage_path(root, root / "tmp/local-check")
+    if s._held(parent) or s._held(parent.parent):
+        raise ValueError("Retained scratch root")
+    with receipt.open(encoding="utf-8") as stream:
+        header = json.loads(next(stream))
+        if header.get("action") != "scratch" or header.get("apply") is not True:
+            raise ValueError("Expected a scratch application journal")
+        planned = {}
+        for line in stream:
+            row = json.loads(line)
+            if "candidate" in row:
+                planned[row["candidate"]] = row["bytes"]
+            if "failed" not in row:
+                continue
+            key = row["failed"]
+            if not re.fullmatch(r"tmp/local-check/\d{8}T\d{6}Z-[0-9a-f]{8}", key) or key not in planned:
+                raise ValueError("Unexpected recovery candidate")
+            path = root / key
+            if not os.path.lexists(path):
+                continue
+            usage = s._check_usage(s._storage_path(root, path))
+            age = _completed_check(root, path, now)
+            if (not usage or not age or usage.bytes > planned[key]
+                    or path.name[:15] >= time.strftime("%Y%m%dT%H%M%S", time.gmtime(now-age))):
+                raise ValueError("Changed, held or unresolved check")
+            # WHY: deleting part of a tree updates directory timestamps. File
+            # freshness and retained proof still have to pass the original cutoff.
+            pending = [path]
+            while pending:
+                with os.scandir(pending.pop()) as entries:
+                    for entry in entries:
+                        info = entry.stat(follow_symlinks=False)
+                        if s._redirected(info):
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            pending.append(entry.path)
+                        elif info.st_mtime >= now - age:
+                            raise ValueError("Check contains recent files")
+            yield path, usage
+
+
 def _retire(root, candidates, apply, record, *, builds=False):
     count = total = failed = 0
     for path, usage in candidates:
@@ -389,9 +435,10 @@ def run(layout, action, *, apply, cold, item):
                 _idle()
                 _retire(root, _caches(root, cold, time.time()), apply, record, builds=True)
         if action in {"scratch", "daily"}:
-            if action == "scratch":
+            if action == "scratch" and not item:
                 _retire(root, _legacy_pytest(root, time.time(), doc["storage"]["outputChildren"]), apply, record)
-            _retire(root, _scratch(root, time.time(), record), apply, record)
+            checks = _retry_checks(root, item, time.time()) if item else _scratch(root, time.time(), record)
+            _retire(root, checks, apply, record)
         if action in {"archive", "restore", "daily"}:
             from .storage_archive import maintain
             maintain(root, doc, volumes, guest, apply, record, item, restoring=action == "restore",
