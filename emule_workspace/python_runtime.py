@@ -272,6 +272,7 @@ def run_script(arguments: list[str]) -> int:
 
 def main() -> None:
     """Bootstrap before importing dependencies, otherwise select owned execution."""
+    browser_cache = None
     if sys.argv[1:2] == ["bootstrap-python"]:
         parser = argparse.ArgumentParser(prog="python -m emule_workspace bootstrap-python")
         parser.add_argument("--update-lock", action="store_true", help="Explicitly regenerate the reviewed dependency lock")
@@ -294,13 +295,23 @@ def main() -> None:
             raise SystemExit(subprocess.call([str(executable), "-B", "-m", "emule_workspace", *sys.argv[1:]]))
         if platform.python_version() != python_version() or platform.python_implementation() != "CPython":
             raise RuntimeError("The private workspace interpreter needs reinstallation")
+        # WHY: the Windows Python harness and staged Node WebUI use different
+        # browser revisions. Playwright keeps both in one cache by package identity.
+        if sys.platform == "win32" and "PLAYWRIGHT_BROWSERS_PATH" not in os.environ:
+            browser_cache = output_root() / "cache" / "ms-playwright"
+            if browser_cache.resolve() != browser_cache:
+                raise RuntimeError("Redirected workspace Playwright cache")
     from .cli import main as cli_main
     # Python's -B flag does not propagate to helpers launched by build tools.
     previous = os.environ.get("PYTHONDONTWRITEBYTECODE")
     os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
     try:
+        if browser_cache is not None:
+            os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(browser_cache)
         cli_main()
     finally:
+        if browser_cache is not None:
+            os.environ.pop("PLAYWRIGHT_BROWSERS_PATH", None)
         if previous is None:
             os.environ.pop("PYTHONDONTWRITEBYTECODE", None)
         else:

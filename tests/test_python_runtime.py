@@ -281,6 +281,32 @@ def test_cli_child_python_disables_source_bytecode_and_restores_environment(monk
     assert runtime.os.environ["PYTHONDONTWRITEBYTECODE"] == ""
 
 
+@pytest.mark.parametrize("host, override", [("win32", None), ("win32", "0"), ("linux", None)])
+def test_local_browser_cache_is_scoped_to_the_windows_command(installation, monkeypatch, host, override):
+    from emule_workspace import cli
+
+    _, _, output = installation
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    monkeypatch.delenv("PLAYWRIGHT_BROWSERS_PATH", raising=False)
+    if override is not None:
+        monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", override)
+    monkeypatch.setattr(runtime.sys, "platform", host)
+    monkeypatch.setattr(runtime.sys, "argv", ["emule_workspace", "audit-artifacts"])
+    monkeypatch.setattr(runtime, "selected_python", lambda: Path(runtime.sys.prefix) / "Scripts/python.exe")
+    monkeypatch.setattr(runtime, "python_version", runtime.platform.python_version)
+
+    def child():
+        expected = str(output.resolve() / "cache/ms-playwright") if host == "win32" and override is None else override
+        assert runtime.os.environ.get("PLAYWRIGHT_BROWSERS_PATH") == expected
+        raise SystemExit(1)
+
+    monkeypatch.setattr(cli, "main", child)
+    with pytest.raises(SystemExit):
+        runtime.main()
+    assert runtime.os.environ.get("PLAYWRIGHT_BROWSERS_PATH") == override
+    assert not (output / "cache").exists()
+
+
 def test_child_python_uses_the_active_interpreter_without_resolving_venv_links(monkeypatch):
     selected = "/owned/venv/bin/python"
     monkeypatch.setattr(process.sys, "executable", selected)
