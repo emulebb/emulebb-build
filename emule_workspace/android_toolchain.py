@@ -1170,8 +1170,8 @@ def probe_emulator_guest(layout, *, image: str, wsl_distro: str = "Ubuntu", tls_
         from .android_validation import validate_android
         from .release import _sha256
 
-        # Both pinned tool images, the native target and one fresh AVD coexist.
-        # Refuse low capacity rather than deleting unrelated runner/host data.
+        # Budget for both pinned images, compilation and one fresh AVD.
+        # Hosted TLS runs release their private Cargo tree before boot.
         capacity = {"freeBytes": shutil.disk_usage(output).free, "requiredFreeBytes": 20 * 1024**3}
         if capacity["freeBytes"] < capacity["requiredFreeBytes"]:
             raise RuntimeError("Android TLS runtime requires at least 20 GiB free before compiling and booting")
@@ -1246,7 +1246,8 @@ def probe_emulator_guest(layout, *, image: str, wsl_distro: str = "Ubuntu", tls_
              "imageId": image_id, "selectedGuest": image,
              **(origin if local_apk_payload is not None else _emulebb_rust_artifact_origin())}
     if tls_startup:
-        value["tls"] = {"status": "failed", "payloadManifestSha256": payload_identity, "capacityBefore": capacity}
+        value["tls"] = {"status": "failed", "payloadManifestSha256": payload_identity, "capacityBefore": capacity,
+                        "freeBytesBeforeBoot": shutil.disk_usage(directory).free}
     apk_case_names = frozenset()
     apk_failure_stages, apk_failure_codes, apk_navigation_controls = frozenset(), frozenset(), frozenset()
     apk_post_failure_error_categories = frozenset()
@@ -1469,7 +1470,8 @@ def probe_emulator_guest(layout, *, image: str, wsl_distro: str = "Ubuntu", tls_
                     or any(startup["shutdown"].get(key) is not True for key in ("identityVerified", "graceful", "forwardRemoved"))
                     or any(startup.get(key) != "not-run" for key in ("webuiReadiness", "apkQualification", "physicalDeviceQualification"))):
                 raise RuntimeError("Android guest did not prove fresh-profile authenticated production REST and graceful shutdown")
-            value["tls"] = {**execution, "payloadManifestSha256": payload_identity, "capacityBefore": capacity}
+            value["tls"] = {**execution, "payloadManifestSha256": payload_identity, "capacityBefore": capacity,
+                            "freeBytesBeforeBoot": value["tls"]["freeBytesBeforeBoot"]}
         # Publish an allowlisted result only; private AVDs and emulator logs can
         # contain local authentication material and must never be uploaded.
         value.update(status="passed", guest=expected, kvm=True)

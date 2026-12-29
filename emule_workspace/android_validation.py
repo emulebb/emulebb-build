@@ -6,13 +6,15 @@ Runtime qualification belongs to the Android package/emulator harness.
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 import re
 import shlex
 import shutil
 import struct
+from tempfile import TemporaryDirectory
 import tomllib
 from uuid import uuid4
 
@@ -349,6 +351,20 @@ def require_rust_toolchain(source: Path) -> None:
         )
 
 
+@contextmanager
+def _compile_root(output: Path, *, hosted: bool, tls_payload: bool) -> Iterator[Path]:
+    """Retain ordinary Cargo caches, isolating only the one-shot hosted TLS build."""
+    if not (hosted and tls_payload):
+        yield output
+        return
+    # WHY: the guest needs a fresh 12 GiB data partition after compilation.
+    # Reclaim only our own throwaway targets and registry, never a shared cache.
+    parent = _safe_path(output, output / "tmp")
+    parent.mkdir(exist_ok=True)
+    with TemporaryDirectory(prefix="android-tls-build-", dir=parent) as directory:
+        yield Path(directory)
+
+
 def validate_android(layout, *, abis: tuple[str, ...] = ("arm64-v8a", "x86_64"), wsl_distro: str = "Ubuntu",
                      release_version: str | None = None, channel: str = "development",
                      expected_source_sha: str | None = None, tls_payload: bool = False,
@@ -390,15 +406,17 @@ def validate_android(layout, *, abis: tuple[str, ...] = ("arm64-v8a", "x86_64"),
              "runtimeExecution": "not-run", "version": version, "channel": channel,
              "checks": [], "elf": {}, "binaries": {}, "runtimeDependencies": {}}
     try:
-        with LinuxDocker(wsl_distro) as docker:
+        hosted = provenance["origin"] == "github-actions"
+        with (_compile_root(output, hosted=hosted, tls_payload=tls_payload) as build_root,
+              LinuxDocker(wsl_distro) as docker):
             user = _builder_user(docker)
             uid, gid = user.split(":")
             if uid == "0":
                 raise RuntimeError("Android compilation requires a non-root Linux/WSL operator")
             owner = f"uid-{uid}-gid-{gid}"
-            home = output / "cache/rust-android-home" / owner
-            cargo_home = output / "cache/cargo-android" / owner
-            target_dir = output / "builds/rust" / ("target-android-" + owner)
+            home = build_root / "cache/rust-android-home" / owner
+            cargo_home = build_root / "cache/cargo-android" / owner
+            target_dir = build_root / "builds/rust" / ("target-android-" + owner)
             for path in (home, cargo_home, target_dir):
                 if not path.resolve().is_relative_to(output):
                     raise RuntimeError("Android build paths must remain inside the operator output root")
@@ -488,6 +506,10 @@ def validate_android(layout, *, abis: tuple[str, ...] = ("arm64-v8a", "x86_64"),
                     value["tlsPayload"] = _export_tls_payload(
                         docker, base, image, output, report.parent, provenance, {**artifacts, "runtime": binary},
                         version=version, channel=channel)
+                    if hosted:
+                        # Retain the validated runtime path after releasing the compiler directory.
+                        retained = output / value["tlsPayload"]["path"]
+                        value["binaries"][abi]["path"] = retained.with_name("emulebb-rust").relative_to(output).as_posix()
         release._assert_emulebb_rust_package_provenance(layout, rust, provenance)
         value["status"] = "passed"
     except BaseException as error:

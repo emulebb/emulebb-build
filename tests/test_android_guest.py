@@ -324,7 +324,8 @@ def test_shared_boot_owner_enforces_identity_isolation_and_source_freeze(tmp_pat
         return
     if tls:
         from emule_workspace import android_validation
-        monkeypatch.setattr(subject.shutil, "disk_usage", lambda path: SimpleNamespace(free=30 * 1024**3))
+        monkeypatch.setattr(subject.shutil, "disk_usage",
+                            lambda path: SimpleNamespace(free=(30 if path == output else 17) * 1024**3))
         layout.emulebb_rust_repo_root = workspace / "repos/emulebb-rust"
         payload_root = output / "tls-payload"
         payload_root.mkdir()
@@ -444,6 +445,8 @@ def test_shared_boot_owner_enforces_identity_isolation_and_source_freeze(tmp_pat
         assert "--tls-source-sha" in captured and "--tls-manifest-sha256" in captured
         assert str(payload_root) + ",target=/tls-payload,readonly" in " ".join(captured)
         assert value["tls"]["status"] == ("passed" if outcome == "tls-success" else "failed")
+        assert value["tls"]["capacityBefore"]["freeBytes"] == 30 * 1024**3
+        assert value["tls"]["freeBytesBeforeBoot"] == 17 * 1024**3
     prepare.assert_called_once_with(layout, **({"image": image} if apk_role else {"images": (image,)}), wsl_distro="Ubuntu")
     unused_prepare.assert_not_called()
 

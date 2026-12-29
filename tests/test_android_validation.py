@@ -310,7 +310,9 @@ def test_checks_remain_locked_offline_and_include_canonical_target_lints(tmp_pat
 
 @pytest.mark.parametrize("fail", [False, True])
 @pytest.mark.parametrize("is_hosted", [False, True])
-def test_prefetch_covers_host_dependencies_and_failures_never_report_success(tmp_path, monkeypatch, fail, is_hosted):
+@pytest.mark.parametrize("tls_payload", [False, True])
+def test_prefetch_covers_host_dependencies_and_failures_never_report_success(
+        tmp_path, monkeypatch, fail, is_hosted, tls_payload):
     guarded = []
     monkeypatch.setattr("emule_workspace.rust_source_cache.ensure_rust_source_cache",
                         lambda layout, **kwargs: guarded.append(kwargs))
@@ -337,7 +339,16 @@ def test_prefetch_covers_host_dependencies_and_failures_never_report_success(tmp
         return output / "toolchain.json"
     monkeypatch.setattr(android, "prepare_toolchain", prepare_toolchain)
     monkeypatch.setattr(android, "_builder_user", lambda *args: "1000:1000")
-    monkeypatch.setattr(android, "validation_plan", lambda *args: [])
+    provenance["workflow"] = None
+    plan = [("workspace-test-link", ["test", "--no-run"])] if tls_payload else []
+    monkeypatch.setattr(android, "validation_plan", lambda *args: plan)
+    monkeypatch.setattr(android, "_tls_test_executables", lambda _, output, target: {
+        "core": target / "synthetic-core", "daemon": target / "synthetic-daemon",
+    })
+    monkeypatch.setattr(android, "_runtime_dependencies", lambda *args: {"bundled": []})
+    sentinel = output / "tmp" / "other-job"
+    sentinel.parent.mkdir()
+    sentinel.write_bytes(b"keep")
     def audited_fixture(path, *args):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b"Synthetic compiled fixture")
@@ -361,19 +372,29 @@ def test_prefetch_covers_host_dependencies_and_failures_never_report_success(tmp
     monkeypatch.setattr(android, "run_owned_container", execute)
     if fail:
         with pytest.raises(RuntimeError, match="prefetch failed"):
-            android.validate_android(layout, use_ci_image_mirrors=is_hosted)
+            android.validate_android(layout, abis=("x86_64",), tls_payload=tls_payload, use_ci_image_mirrors=is_hosted)
     else:
-        android.validate_android(layout, use_ci_image_mirrors=is_hosted)
+        android.validate_android(layout, abis=("x86_64",), tls_payload=tls_payload, use_ci_image_mirrors=is_hosted)
     assert commands[0][-3:] == ["cargo", "fetch", "--locked"]
     assert "--target" not in commands[0]
     assert len(guarded) == (0 if fail else 1)
     if guarded:
         assert guarded[0]["execution_source"] == "/source"
-        assert guarded[0]["execution_target"].startswith("/output/builds/rust/target-android-")
+        expected = "/output/tmp/android-tls-build-" if is_hosted and tls_payload else "/output/builds/rust/target-android-"
+        assert guarded[0]["execution_target"].startswith(expected)
+    assert sentinel.read_bytes() == b"keep" and list(sentinel.parent.iterdir()) == [sentinel]
+    if is_hosted and tls_payload:
+        assert not (output / "builds").exists() and not (output / "cache").exists()
     report = json.loads(next((output / "reports/rust-android").rglob("validation.json")).read_text())
     assert report["status"] == ("failed" if fail else "passed")
     assert report["runtimeExecution"] == "not-run"
     assert report["checks"][0]["status"] == ("failed" if fail else "passed")
+    if tls_payload and not fail:
+        manifest = next(output.glob("reports/rust-android/*/tls-payload/manifest.json"))
+        runtime = output / report["binaries"]["x86_64"]["path"]
+        assert runtime.read_bytes() == b"Synthetic compiled fixture"
+        assert (runtime == manifest.with_name("emulebb-rust")) == is_hosted
+        assert (manifest.parent / "core-tests").is_file() and (manifest.parent / "daemon-tests").is_file()
 
 
 @pytest.mark.parametrize("channel", ["nightly", "stable"])
