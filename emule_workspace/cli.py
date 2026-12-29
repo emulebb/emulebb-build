@@ -1766,14 +1766,14 @@ def storage_command(*, workspace_options, layout, action, apply, cold, item):
 @main.command("audit-artifacts")
 @_common_options
 def audit_artifacts(*, workspace_options: WorkspaceOptions, layout) -> None:
-    """Fail when generated build artifacts are present below repos or workspaces."""
+    """Check workspace boundaries, worktrees, ignored files and generated output."""
 
     def run(**kwargs):
         target_layout = kwargs["layout"]
         findings = audit_workspace_artifacts(target_layout)
         print_artifact_audit(target_layout, findings)
         if findings:
-            raise click.ClickException("Generated build artifacts remain below repos or workspaces.")
+            raise click.ClickException("Review workspace findings. Preserve unknown files and active work.")
 
     _locked("audit-artifacts", run)(workspace_options=workspace_options, layout=layout)
 

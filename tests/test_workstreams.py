@@ -209,6 +209,23 @@ def create(layout, selected="alpha", repositories=("emulebb-rust",)):
     return ws.create_workstream(layout, selected, f"chore/{selected}", "parent", repositories)
 
 
+def test_artifact_audit_checks_registered_and_ignored_paths_without_cleanup(layout):
+    from emule_workspace.artifact_audit import audit_workspace_artifacts
+
+    registration = create(layout, repositories=("emulebb-build",))
+    repo = Path(registration["repositories"]["emulebb-build"]["path"])
+    (layout.build_repo_root / ".git/info/exclude").write_text("private.log\nvm-lab.local.json\n")
+    (layout.build_repo_root / "vm-lab.local.json").write_text("operator input")
+    assert not audit_workspace_artifacts(layout)
+    (repo / "private.log").write_text("ignored")
+    (repo / "new.py").write_text("work in progress")
+    extra = repo.parent / "stray"
+    extra.mkdir()
+    assert {f.path for f in audit_workspace_artifacts(layout)} == {repo / "private.log", repo / "new.py", extra}
+    assert (repo / "new.py").read_text() == "work in progress"
+    assert extra.is_dir()
+
+
 def test_check_sources_reads_only_registered_worktrees_without_rust(layout, monkeypatch):
     registration = create(layout, repositories=("emulebb-build", "emulebb-tooling"))
     paths = {name: Path(entry["path"]) for name, entry in registration["repositories"].items()}

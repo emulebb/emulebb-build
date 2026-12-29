@@ -71,6 +71,16 @@ default to `repos\\emulebb-rust`. Read the nearest repo-local `AGENTS.md` and on
 the annexes triggered by the task. Do not sweep the workspace or load unrelated
 MFC, live, release, or fork policy.
 
+Keep the source root limited to `repos`, `workspaces`, generated `AGENTS.md`
+and `workspace.props`. Use only managed checkouts, generated contracts and
+approved local inputs inside those boundaries. Never leave downloads, logs,
+caches, scratch files or empty worktree folders, even in ignored paths.
+Use `EMULEBB_WORKSPACE_OUTPUT_ROOT` for outputs and unique temporary paths.
+Use Python `-B`, disable local tool caches and clean your own scratch on exit.
+The parent retires registered worktrees through Builder. Before handoff run
+`python -B -m emule_workspace audit-artifacts` from the selected Builder.
+Preserve and report unknown files, operator inputs and other agents' work.
+
 Pull support repos into scope only when their current files or state are needed.
 For Rust work, this normally means `repos\\emulebb-rust` plus
 `repos\\emulebb-build-tests` for harness/live/profile work,

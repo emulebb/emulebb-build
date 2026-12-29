@@ -186,7 +186,7 @@ def assert_no_workspace_generated_artifacts(layout: WorkspaceLayout) -> None:
     findings = audit_workspace_artifacts(layout)
     print_artifact_audit(layout, findings)
     if findings:
-        raise RuntimeError("Generated artifacts found under repos or workspaces. Move them under EMULEBB_WORKSPACE_OUTPUT_ROOT.")
+        raise RuntimeError("Review workspace findings. Generated output belongs under EMULEBB_WORKSPACE_OUTPUT_ROOT.")
 
 
 def ensure_canonical_app_anchor(layout: WorkspaceLayout) -> None:
@@ -258,13 +258,13 @@ def validate_workspace(
     assert_generated_workspace_manifest(layout)
     assert_generated_repo_role_manifest(layout)
     assert_root_agents_file(layout)
+    assert_no_workspace_generated_artifacts(layout)
     assert_app_layout(layout)
     assert_compare_targets(layout)
     assert_workspace_hooks_installed(layout)
     ensure_canonical_app_anchor(layout)
     run_policy_audits(layout)
     assert_required_test_helpers(layout)
-    assert_no_workspace_generated_artifacts(layout)
     if include_product_family:
         validate_product_family_repos(layout, tier=product_family_tier)
     print("Workspace validation passed.")

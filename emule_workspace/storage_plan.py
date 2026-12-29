@@ -443,3 +443,12 @@ def run(layout, action, *, apply, cold, item):
             from .storage_archive import maintain
             maintain(root, doc, volumes, guest, apply, record, item, restoring=action == "restore",
                      limit=20 if action == "daily" else None)
+        if action == "daily":
+            # Source findings can be another agent's work in progress. Report
+            # them after output maintenance and never remove source paths.
+            from .artifact_audit import audit_workspace_artifacts, print_artifact_audit
+            findings = audit_workspace_artifacts(layout)
+            print_artifact_audit(layout, findings)
+            record(workspaceFindings=len(findings))
+            for finding in findings:
+                record(path=str(finding.path.relative_to(layout.emule_workspace_root)), reason=finding.reason)

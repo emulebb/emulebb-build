@@ -9,7 +9,11 @@
 
 Everything below is this repo's local deltas only:
 
-- `python -m emule_workspace` is the authoritative orchestration surface.
+- `python -B -m emule_workspace` is the authoritative orchestration surface.
+- Changes to workspace paths must update topology, the generated root agent
+  instructions, the artifact audit and the operations policy together. Test
+  clean setup and repeat sync. Run `audit-artifacts` before handoff and
+  preserve unrecognized files for their owner.
 - Keep orchestration topology-driven from the generated workspace manifest and
   repo-local `deps.json`.
 - Do not add direct app-project build instructions to docs; route operators

@@ -85,6 +85,7 @@ jobs:
     timeout-minutes: ${{ inputs.timeout_minutes }}
     env:
       EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
+      PYTHONDONTWRITEBYTECODE: "1"
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
 
     steps:

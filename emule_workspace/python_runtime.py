@@ -295,4 +295,13 @@ def main() -> None:
         if platform.python_version() != python_version() or platform.python_implementation() != "CPython":
             raise RuntimeError("The private workspace interpreter needs reinstallation")
     from .cli import main as cli_main
-    cli_main()
+    # Python's -B flag does not propagate to helpers launched by build tools.
+    previous = os.environ.get("PYTHONDONTWRITEBYTECODE")
+    os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
+    try:
+        cli_main()
+    finally:
+        if previous is None:
+            os.environ.pop("PYTHONDONTWRITEBYTECODE", None)
+        else:
+            os.environ["PYTHONDONTWRITEBYTECODE"] = previous

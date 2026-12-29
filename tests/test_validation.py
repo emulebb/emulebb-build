@@ -158,7 +158,10 @@ def test_required_workspace_paths_include_topology_managed_repos(
 
 
 def test_validation_artifact_audit_accepts_clean_workspace(tmp_path: Path) -> None:
-    (tmp_path / "repos" / "emulebb-rust").mkdir(parents=True)
+    from emule_workspace.workstreams import _git
+    repo = tmp_path / "repos" / "emulebb-rust"
+    repo.mkdir(parents=True)
+    _git(repo, "init")
     layout = SimpleNamespace(emule_workspace_root=tmp_path)
 
     validation.assert_no_workspace_generated_artifacts(layout)

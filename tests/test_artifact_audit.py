@@ -17,8 +17,30 @@ def test_artifact_audit_flags_repo_local_build_outputs(tmp_path: Path) -> None:
     findings = artifact_audit.audit_workspace_artifacts(layout)
 
     assert leak in {finding.path for finding in findings}
-    assert cache not in {finding.path for finding in findings}
+    assert cache.parent in {finding.path for finding in findings}
     assert source not in {finding.path for finding in findings}
+
+
+def test_workspace_boundary_accepts_only_owned_paths(tmp_path: Path) -> None:
+    layout = make_layout(tmp_path)
+    for path in ("AGENTS.md", "workspace.props", "workspaces/workspace/deps.json",
+                 "workspaces/workspace/repo-roles.json", artifact_audit.INVENTORY):
+        write_file(tmp_path / path)
+    assert not artifact_audit.audit_workspace_artifacts(layout)
+    loose = {write_file(tmp_path / name) for name in (
+        "package.json", "repos/forgotten.log", "workspaces/.local/vm-lab/old.json",
+        "workspaces/workspace/leftover", "workspaces/workspace/app/debug.txt")}
+    for directory in ("workspaces/agents/retired", "repos/third_party/unknown", "archives"):
+        (tmp_path / directory).mkdir(parents=True)
+        loose.add(tmp_path / directory)
+    assert {f.path for f in artifact_audit.audit_workspace_artifacts(layout)} == loose
+    assert all(path.exists() for path in loose)
+
+
+def test_license_extension_is_not_a_library(tmp_path: Path) -> None:
+    license_file = tmp_path / "repos/amule/packaging/licenses/gettext/COPYING.LIB"
+    assert not artifact_audit._is_generated_file(license_file, tmp_path)
+    assert artifact_audit._is_generated_file(tmp_path / "COPYING.LIB", tmp_path)
 
 
 def test_audit_artifacts_command_fails_on_findings(tmp_path: Path, monkeypatch) -> None:

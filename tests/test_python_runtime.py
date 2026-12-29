@@ -263,6 +263,24 @@ def test_bootstrap_recomputes_the_environment_after_updating_the_lock(installati
     assert executable == runtime.environment_python(after)
 
 
+def test_cli_child_python_disables_source_bytecode_and_restores_environment(monkeypatch):
+    from emule_workspace import cli
+
+    monkeypatch.setattr(runtime.sys, "argv", ["emule_workspace", "audit-artifacts"])
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "")
+    monkeypatch.setattr(runtime, "python_version", runtime.platform.python_version)
+
+    def child():
+        assert runtime.os.environ["PYTHONDONTWRITEBYTECODE"] == "1"
+        raise SystemExit(1)
+
+    monkeypatch.setattr(cli, "main", child)
+    with pytest.raises(SystemExit):
+        runtime.main()
+    assert runtime.os.environ["PYTHONDONTWRITEBYTECODE"] == ""
+
+
 def test_child_python_uses_the_active_interpreter_without_resolving_venv_links(monkeypatch):
     selected = "/owned/venv/bin/python"
     monkeypatch.setattr(process.sys, "executable", selected)
