@@ -21,6 +21,7 @@ from . import storage_plan as plan
 from .artifact_audit import audit_workspace_artifacts
 from .artifact_receipts import RECEIPT, local_check_receipt
 from .materialize import ROOT_AGENTS_CONTENT
+from .locks import owner_alive
 from .reference_health import reference_status
 from .tool_retirement import inspect_tools
 from .topology import canonical_topology, OPTIONAL_WORKSPACE_PROFILES
@@ -273,10 +274,18 @@ def _runs(output):
         if not os.path.lexists(path / RECEIPT):
             counts["prior"] += 1
             continue
-        row = local_check_receipt(output, path)
+        try:
+            row = local_check_receipt(output, path)
+        except (OSError, RuntimeError, ValueError):
+            counts["invalid"] += 1
+            problems.append(f"Unverified check receipts: {path.name}")
+            continue
         counts[row["state"]] += 1
-        if row["state"] == "running" and row["pid"] not in s._running_pids():
-            problems.append(f"Interrupted check: {path.name}")
+        if row["state"] == "running":
+            active = owner_alive(row["pid"], row.get("processBirth"))
+            if active is not True:
+                detail = "Interrupted check" if active is False else "Unverified check owner"
+                problems.append(f"{detail}: {path.name}")
     return dict(counts), problems
 
 

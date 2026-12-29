@@ -51,6 +51,21 @@ class Usage:
     errors: int = 0
     newest: float = 0
     held: bool = False
+    identity: tuple[int, int, int] | None = None
+
+
+def _identity(info: os.stat_result) -> tuple[int, int, int]:
+    return info.st_dev, info.st_ino, info.st_mtime_ns
+
+
+def _retained(root: Path, path: Path) -> bool:
+    """Honor holds on every managed parent, including the output root."""
+    for parent in path.parents:
+        if _held(parent):
+            return True
+        if parent == root:
+            return False
+    return True
 
 
 def _redirected(info: os.stat_result) -> bool:
@@ -62,7 +77,13 @@ def _redirected(info: os.stat_result) -> bool:
 def _scan(path: Path, *, redirects: list[Path] | None = None) -> Usage:
     """Measure logical bytes without following links or resolving every file."""
 
-    usage = Usage()
+    try:
+        info = path.lstat()
+    except OSError:
+        return Usage(errors=1)
+    if _redirected(info) or not stat.S_ISDIR(info.st_mode):
+        return Usage(errors=1)
+    usage = Usage(identity=_identity(info))
     pending = [path]
     while pending:
         current = pending.pop()
@@ -328,7 +349,7 @@ def _scratch_roots(root: Path, cutoff: float, pids: set[int]):
             _storage_path(root, parent)
         except (OSError, RuntimeError):
             continue
-        if _held(parent):
+        if _held(parent) or _retained(root, parent):
             continue
         for path, info in _directories(parent):
             if info.st_mtime >= cutoff:
@@ -341,13 +362,14 @@ def _scratch_roots(root: Path, cutoff: float, pids: set[int]):
                 if re.fullmatch(r"[0-9a-f]{32}", path.name) is None:
                     continue
                 marker = path / ".run.json"
-                if marker.exists() or marker.is_symlink():
-                    record = _json_object(marker)
-                    if record is None or record.get("status") not in {"running", "failed"}:
-                        continue
-                    pid = record.get("pid")
-                    if type(pid) is not int or pid < 1 or (record["status"] == "running" and pid in pids):
-                        continue
+                # WHY: an interrupted setup can leave a UUID directory before
+                # the producer records ownership. A name alone proves nothing.
+                record = _json_object(marker)
+                if record is None or record.get("status") not in {"running", "failed"}:
+                    continue
+                pid = record.get("pid")
+                if type(pid) is not int or pid < 1 or (record["status"] == "running" and pid in pids):
+                    continue
             usage = _scan(path)
             yield path, usage, usage.newest < cutoff and not (usage.errors or usage.links or usage.held)
 
@@ -500,7 +522,7 @@ def _report_payloads(root: Path, cutoff: float):
             _storage_path(root, family)
         except (OSError, RuntimeError):
             continue
-        if _held(family):
+        if _held(family) or _retained(root, family):
             continue
         runs = sorted(((path, info) for path, info in _directories(family)
                        if RUN_ID.fullmatch(path.name)), key=lambda item: item[0].name, reverse=True)
@@ -548,7 +570,25 @@ def _report_payloads(root: Path, cutoff: float):
                                 continue
                     except OSError:
                         continue
-                    yield target, Usage(bytes=payload.st_size, files=1), True
+                    yield target, Usage(bytes=payload.st_size, files=1, identity=_identity(payload)), True
+
+
+def _remove_unchanged(root: Path, path: Path, usage: Usage, *, tree: bool) -> bool:
+    """Recheck identity and retention at the destructive boundary."""
+    checked = _storage_path(root, path)
+    info = checked.lstat()
+    if (not info.st_ino or usage.identity != _identity(info) or _retained(root, checked)
+            or usage.errors or usage.held or usage.links):
+        return False
+    if tree:
+        if usage != _scan(checked):
+            return False
+        remove_storage_tree(root, checked)
+    else:
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or usage.bytes != info.st_size:
+            return False
+        checked.unlink()
+    return True
 
 
 def _over_budget(usage: dict[str, Usage], free: int) -> bool:
@@ -608,11 +648,11 @@ def maintain_storage(root: Path, *, apply: bool) -> CleanupRunSummary:
                         status = "planned"
                         if apply:
                             try:
-                                if name == "rust-test-scratch":
-                                    remove_storage_tree(root, path)
+                                if _remove_unchanged(root, path, usage, tree=name == "rust-test-scratch"):
+                                    status = "removed"
                                 else:
-                                    _storage_path(root, path).unlink()
-                                status = "removed"
+                                    status = "skipped"
+                                    row["reason"] = "changed or retained since inspection"
                             except (OSError, RuntimeError) as exc:
                                 status = "failed"
                                 row["error"] = str(exc)

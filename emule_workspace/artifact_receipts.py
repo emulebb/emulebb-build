@@ -12,6 +12,7 @@ import time
 from uuid import uuid4
 
 from .release_support import _safe_path
+from .locks import process_birth
 from . import storage
 
 RECEIPT = ".artifact.json"
@@ -90,7 +91,8 @@ def owned_run(root: Path, *, producer: str, repo: str, stage: str, run_id: str, 
     """Exclusively create both directories and commit the evidence before releasing scratch."""
     running = {"schema": SCHEMA, "producer": producer, "repo": repo, "stage": stage,
                "workstream": workstream, "runId": run_id, "owner": uuid4().hex,
-               "pid": os.getpid(), "startedAt": int(time.time()), "finishedAt": None, "state": "running"}
+               "pid": os.getpid(), "processBirth": process_birth(), "startedAt": int(time.time()),
+               "finishedAt": None, "state": "running"}
     running["scratch"], running["reports"] = _layout(running)
     scratch = _safe_path(root, root / running["scratch"])
     reports = _safe_path(root, root / running["reports"])

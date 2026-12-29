@@ -52,6 +52,22 @@ def test_report_survives_scratch_and_uses_terminal_state(tmp_path, error, state,
     assert receipts.read_receipt(tmp_path, reports) == row
 
 
+def test_health_distinguishes_reused_process_ids_and_keeps_unverified_scratch(tmp_path, monkeypatch):
+    from emule_workspace import workspace_health
+
+    scratch = tmp_path / "tmp/local-check" / RUN
+    with check(tmp_path):
+        row = receipts.local_check_receipt(tmp_path, scratch)
+        assert row["processBirth"] > 0
+        assert workspace_health._runs(tmp_path) == ({"running": 1}, [])
+        for active, expected in ((False, "Interrupted check"), (None, "Unverified check owner")):
+            monkeypatch.setattr(workspace_health, "owner_alive", lambda pid, birth: active)
+            counts, errors = workspace_health._runs(tmp_path)
+            assert counts["running"] == 1 and expected in errors[0]
+            assert receipts.local_check_retention(tmp_path, scratch, 10**10) is None
+    assert workspace_health._runs(tmp_path) == ({"passed": 1}, [])
+
+
 @pytest.mark.parametrize("damage", ["scratch", "report", "tamper", "traversal", "relocated", "redirect", "held"])
 def test_preserve_ambiguous_or_held_scratch(tmp_path, damage, request):
     with check(tmp_path) as owner:

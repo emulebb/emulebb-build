@@ -83,6 +83,55 @@ def test_preview_keeps_files_and_apply_removes_only_stale_generated_scratch(outp
     held.unlink()
 
 
+def test_uuid_alone_never_authorizes_rust_cleanup(output):
+    unknown = old_file(managed(output, "a") / "operator-data")
+    assert not list(storage._scratch_roots(output, NOW - storage.SCRATCH_AGE, {41}))
+    assert storage.maintain_storage(output, apply=True).candidates == 0
+    assert unknown.is_file()
+
+
+def test_parent_hold_added_after_planning_blocks_both_cleanup_paths(output):
+    from emule_workspace import storage_plan
+    tree = managed(output, "c")
+    marker = old_file(tree / ".run.json", b'{"status":"failed","pid":42}')
+    usage = storage._scan(tree)
+    hold = output / "tmp/.retain"
+    hold.touch()
+    try:
+        events = []
+        assert not storage._remove_unchanged(output, tree, usage, tree=True)
+        storage_plan._retire(output, [(tree, usage)], True, lambda **row: events.append(row))
+        assert "skipped" in events[-1]
+        assert marker.exists()
+    finally:
+        hold.unlink()
+
+
+def test_replaced_tree_with_matching_sizes_and_dates_survives(output):
+    from emule_workspace import storage_plan
+    tree = managed(output, "b")
+    old_file(tree / "data")
+    usage = storage._scan(tree)
+    tree.rename(tree.with_name("original"))
+    replacement = old_file(tree / "data")
+    assert usage.bytes == storage._scan(tree).bytes
+    assert not storage._remove_unchanged(output, tree, usage, tree=True)
+    storage_plan._retire(output, [(tree, usage)], True, lambda **_: None)
+    assert replacement.is_file()
+
+
+def test_replaced_fixture_survives_even_with_matching_timestamp(output):
+    family = output / "reports/deterministic-two-client-transfer"
+    for day in (1, 2, 3):
+        completed(family / f"2026010{day}T120000Z-test")
+    (target, usage, eligible), = storage._report_payloads(output, NOW - storage.REPORT_AGE)
+    assert eligible
+    target.rename(target.with_name("original"))
+    old_file(target, b"changed")
+    assert not storage._remove_unchanged(output, target, usage, tree=False)
+    assert target.read_bytes() == b"changed"
+
+
 def test_completed_harness_keeps_two_newest_latest_and_held_runs(output):
     family = output / "reports" / "deterministic-two-client-transfer"
     newest = [completed(family / f"2026010{day}T120000Z-test") for day in (4, 5)]

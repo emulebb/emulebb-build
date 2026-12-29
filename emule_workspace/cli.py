@@ -1798,7 +1798,7 @@ def refresh_references(*, workspace_options, layout):
 
 @main.command("storage")
 @_common_options
-@click.argument("action", type=click.Choice(["audit", "build-cache", "scratch", "archive", "daily", "restore", "consolidate"]))
+@click.argument("action", type=click.Choice(["audit", "build-cache", "scratch", "snapshots", "archive", "daily", "restore", "consolidate"]))
 @click.option("--apply", is_flag=True, help="Execute the verified plan. Default is preview.")
 @click.option("--cold", is_flag=True, help="Explicitly retire recent, idle cross-target caches too.")
 @click.option("--item", help="Select one relative archive item, or a failed scratch journal filename.")

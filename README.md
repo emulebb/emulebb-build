@@ -41,7 +41,7 @@ directories. Check for unexpected siblings before asking Builder to remove one.
 
 Run checks from the registered Builder companion when present. Otherwise
 use canonical Builder with the registered workstream selector where supported.
-Use the first command for a registered workstream and the last two only on
+Use the first command for a registered workstream and the storage commands only on
 hosts with registered storage. Check Git status separately from the audit.
 
 ```powershell
@@ -49,6 +49,7 @@ python -B -m emule_workspace workstream readiness <workstream-id> --json
 python -B -m emule_workspace audit-artifacts
 python -B -m emule_workspace health --online --save
 python -B -m emule_workspace storage audit
+python -B -m emule_workspace storage snapshots
 python -B -m emule_workspace storage daily
 ```
 
@@ -75,6 +76,9 @@ its reserve. Use that figure for planning new writes. A disk at its reserve
 can still supply retained inputs. Recheck capacity under the disk lease
 before migration. Never redirect a workload just because another disk is free.
 
+The snapshot preview lists eligible temporary Linux source clones in a
+private maintenance journal. It keeps the run receipts and preserves failed,
+modified, held or unrecoverable clones. Review the journal before `--apply`.
 The daily command previews maintenance unless passed `--apply`. Its working
 directory must survive checkout retirement. Rebind scheduled tasks to the
 integrated Builder and check the private inventory before removal. Inspect

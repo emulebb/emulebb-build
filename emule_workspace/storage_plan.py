@@ -328,8 +328,9 @@ def _retire(root, candidates, apply, record, *, builds=False):
                 current = s._check_usage(checked) if _completed_check(root, checked, time.time()) else None
             else:
                 current = s._scan(checked)
-            if usage != current:
-                record(skipped=rel, reason="changed")
+            if (usage != current or not usage.identity or not usage.identity[1] or usage.errors
+                    or usage.held or s._retained(root, checked)):
+                record(skipped=rel, reason="changed or retained since inspection")
                 continue
             try:
                 s.remove_storage_tree(root, path)
@@ -559,6 +560,9 @@ def run(layout, action, *, apply, cold, item):
                 _retire(root, _legacy_pytest(root, time.time(), doc["storage"]["outputChildren"]), apply, record)
             checks = _retry_checks(root, item, time.time()) if item else _scratch(root, time.time(), record)
             _retire(root, checks, apply, record)
+        if action in {"snapshots", "daily"}:
+            from .storage_snapshots import maintain as maintain_snapshots
+            maintain_snapshots(layout, apply=apply, record=record, limit=20 if action == "daily" else None)
         if action in {"archive", "restore", "daily"}:
             from .storage_archive import maintain
             maintain(root, doc, volumes, guest, apply, record, item, restoring=action == "restore",

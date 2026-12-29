@@ -7,6 +7,7 @@ import json
 import os
 import secrets
 import socket
+import stat
 import sys
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -18,6 +19,28 @@ from .config import WorkspaceOptions
 from .layout import WorkspaceLayout
 
 WORKSPACE_LOCK_TOKEN_ENV = "EMULEBB_WORKSPACE_LOCK_TOKEN"
+
+
+def process_birth() -> float:
+    """Return the OS creation time of this producer, independent of PID reuse."""
+    import psutil
+    return psutil.Process(os.getpid()).create_time()
+
+
+def owner_alive(pid, birth=None) -> bool | None:
+    """Return None when the owner cannot be verified. Never infer exit from access denial."""
+    import psutil
+    if type(pid) is not int or not 0 < pid <= 0xFFFFFFFF:
+        return None
+    if birth is not None and (type(birth) not in (int, float) or not 0 < birth < float("inf")):
+        return None
+    try:
+        process = psutil.Process(pid)
+        return birth is None or process.create_time() == birth
+    except psutil.NoSuchProcess:
+        return False
+    except (OSError, OverflowError, ValueError, psutil.Error):
+        return None
 
 
 @contextmanager
@@ -64,7 +87,7 @@ def lifecycle_file_lock(path: Path):
 
 @dataclass
 class WorkspaceLock:
-    """Legacy-compatible single-owner workspace command lock."""
+    """Single-owner workspace command lock with delegated child support."""
 
     layout: WorkspaceLayout
     command: str
@@ -83,6 +106,10 @@ class WorkspaceLock:
     def acquire(self) -> bool:
         """Attempts to acquire the workspace lock without waiting."""
 
+        if self.acquired:
+            raise RuntimeError("Workspace lock already acquired by this instance")
+        if self.metadata_path.parent.resolve() != self.metadata_path.parent.absolute():
+            raise RuntimeError("Redirected workspace lock directory")
         inherited_token = os.environ.get(WORKSPACE_LOCK_TOKEN_ENV, "")
         if inherited_token and self._can_reenter(inherited_token):
             self.acquired = True
@@ -93,11 +120,20 @@ class WorkspaceLock:
         if not self._acquire_named_mutex():
             return False
 
+        try:
+            return self._claim()
+        finally:
+            if not self.acquired:
+                self._release_named_mutex()
+
+    def _claim(self) -> bool:
         self.metadata_path.parent.mkdir(parents=True, exist_ok=True)
         delegation_token = secrets.token_urlsafe(32)
         metadata = {
             "command": self.command,
             "pid": os.getpid(),
+            "process_birth": process_birth(),
+            "host_platform": sys.platform,
             "machine_name": socket.gethostname(),
             "started_utc": datetime.now(timezone.utc).isoformat(),
             "workspace_root": str(self.layout.emule_workspace_root),
@@ -106,20 +142,24 @@ class WorkspaceLock:
             "platform": self.options.platform,
             "delegation_token": delegation_token,
         }
-        try:
-            handle = os.open(self.metadata_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        except FileExistsError:
+        if os.path.lexists(self.metadata_path):
             if not self._metadata_is_stale():
-                self._release_named_mutex()
                 return False
-            self.metadata_path.unlink(missing_ok=True)
-            handle = os.open(self.metadata_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        except Exception:
-            self._release_named_mutex()
+            self.metadata_path.unlink()
+        try:
+            stream = self.metadata_path.open("x", encoding="utf-8", newline="\n")
+        except FileExistsError:
+            return False
+        owned = None
+        try:
+            with stream:
+                owned = os.fstat(stream.fileno())
+                json.dump(metadata, stream, indent=2)
+                stream.write("\n")
+        except BaseException:
+            if owned is not None and os.path.lexists(self.metadata_path) and os.path.samestat(owned, self.metadata_path.lstat()):
+                self.metadata_path.unlink()
             raise
-        with os.fdopen(handle, "w", encoding="utf-8", newline="\n") as stream:
-            json.dump(metadata, stream, indent=2)
-            stream.write("\n")
         self.acquired = True
         self._delegation_token = delegation_token
         return True
@@ -135,14 +175,25 @@ class WorkspaceLock:
             self._reentrant = False
             return
         try:
-            metadata = json.loads(self.metadata_path.read_text(encoding="utf-8"))
+            metadata = self._owner()
+            if (metadata.get("pid") == os.getpid()
+                    and metadata.get("delegation_token") == self._delegation_token):
+                self.metadata_path.unlink(missing_ok=True)
+        finally:
+            self.acquired = False
+            self._delegation_token = None
+            self._release_named_mutex()
+
+    def _owner(self) -> dict:
+        try:
+            info = self.metadata_path.lstat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 65536
+                    or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                raise ValueError("Unverified workspace lock metadata")
+            record = json.loads(self.metadata_path.read_text(encoding="utf-8"))
+            return record if isinstance(record, dict) else {}
         except (FileNotFoundError, json.JSONDecodeError):
-            metadata = {}
-        if int(metadata.get("pid", -1)) == os.getpid():
-            self.metadata_path.unlink(missing_ok=True)
-        self.acquired = False
-        self._delegation_token = None
-        self._release_named_mutex()
+            return {}
 
     @property
     def delegation_token(self) -> str | None:
@@ -153,10 +204,9 @@ class WorkspaceLock:
     def active_owner_text(self) -> str:
         """Returns a human-readable description of the current lock owner."""
 
-        try:
-            metadata = json.loads(self.metadata_path.read_text(encoding="utf-8"))
-        except (FileNotFoundError, json.JSONDecodeError):
-            return "another eMule workspace command"
+        metadata = self._owner()
+        if not metadata:
+            return "unreadable or incomplete workspace owner record"
         return (
             f"'{metadata.get('command')}' "
             f"(PID {metadata.get('pid')} on {metadata.get('machine_name')}, "
@@ -171,9 +221,23 @@ class WorkspaceLock:
         return f"Global\\eMuleBuild-{digest}"
 
     def _acquire_named_mutex(self) -> bool:
-        """Acquires the workspace Windows named mutex when running on Windows."""
+        """Serialize ownership changes even when two commands observe a stale owner."""
 
         if sys.platform != "win32":
+            import fcntl
+            # WHY: concurrent stale-record removal can otherwise unlink the
+            # replacement owner's metadata. Lock the stable directory inode.
+            self.metadata_path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(self.metadata_path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                os.close(fd)
+                return False
+            except BaseException:
+                os.close(fd)
+                raise
+            self._mutex_handle = fd
             return True
 
         import ctypes
@@ -192,15 +256,18 @@ class WorkspaceLock:
 
         wait_result = wait_for_single_object(handle, 0)
         if wait_result not in (0x00000000, 0x00000080):
-            kernel32.CloseHandle(handle)
+            kernel32.CloseHandle(ctypes.c_void_p(handle))
             return False
         self._mutex_handle = int(handle)
         return True
 
     def _release_named_mutex(self) -> None:
-        """Releases the Windows named mutex when this process owns it."""
+        """Release the OS guard even when metadata publication failed."""
 
-        if self._mutex_handle is None or sys.platform != "win32":
+        if self._mutex_handle is None:
+            return
+        if sys.platform != "win32":
+            os.close(self._mutex_handle)
             self._mutex_handle = None
             return
 
@@ -215,48 +282,23 @@ class WorkspaceLock:
     def _metadata_is_stale(self) -> bool:
         """Returns whether lock metadata belongs to a missing local process."""
 
-        try:
-            metadata = json.loads(self.metadata_path.read_text(encoding="utf-8"))
-        except (FileNotFoundError, json.JSONDecodeError):
-            return True
+        record = self._owner()
+        if not record:
+            raise ValueError("Incomplete workspace owner record. Inspect the active command lock before retrying.")
+        return self._owner_alive(record) is False
 
-        pid = int(metadata.get("pid", -1))
-        machine_name = str(metadata.get("machine_name") or "")
-        if pid <= 0 or machine_name.lower() != socket.gethostname().lower():
-            return False
-        if sys.platform == "win32":
-            return not _windows_process_exists(pid)
-        try:
-            os.kill(pid, 0)
-        except OSError:
-            return True
-        return False
+    def _owner_alive(self, metadata):
+        if (str(metadata.get("machine_name", "")).casefold() != socket.gethostname().casefold()
+                or metadata.get("host_platform", sys.platform) != sys.platform
+                or Path(str(metadata.get("workspace_root", ""))) != self.layout.emule_workspace_root):
+            return None
+        return owner_alive(metadata.get("pid"), metadata.get("process_birth"))
 
     def _can_reenter(self, inherited_token: str) -> bool:
         """Returns whether this command is a delegated child of the active owner."""
 
-        try:
-            metadata = json.loads(self.metadata_path.read_text(encoding="utf-8"))
-        except (FileNotFoundError, json.JSONDecodeError):
-            return False
+        metadata = self._owner()
         return (
-            secrets.compare_digest(str(metadata.get("delegation_token") or ""), inherited_token)
-            and str(metadata.get("workspace_root") or "").lower()
-            == str(self.layout.emule_workspace_root).lower()
-            and not self._metadata_is_stale()
+            bool(inherited_token) and secrets.compare_digest(str(metadata.get("delegation_token") or ""), inherited_token)
+            and self._owner_alive(metadata) is True
         )
-
-
-def _windows_process_exists(pid: int) -> bool:
-    """Checks whether a Windows process id is still present."""
-
-    import subprocess
-
-    completed = subprocess.run(
-        ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        text=True,
-        check=False,
-    )
-    return str(pid) in completed.stdout
