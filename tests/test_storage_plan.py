@@ -180,10 +180,39 @@ def test_workstream_output_requires_live_registration_and_owned_names(tmp_path):
 
     assert drift() == [str(runtime.parent)]
     (receipts / "topic.json").write_text('{"schema":1,"id":"topic","repositories":{"emulebb-rust":{}}}')
-    assert not drift()
+    assert drift() == [str(receipts / "topic.json"), str(runtime.parent)]
     (runtime.parent / "stray").touch()
     (receipts / "stale.tmp").touch()
-    assert drift() == [str(receipts / "stale.tmp"), str(runtime.parent)]
+    assert drift() == [str(receipts / "stale.tmp"), str(receipts / "topic.json"), str(runtime.parent)]
+
+
+@pytest.mark.parametrize("strict", [True, False])
+def test_tool_families_require_explicit_ownership_and_direct_paths(tmp_path, strict):
+    tools = tmp_path / "tools"
+    (tools / "node").mkdir(parents=True)
+    config = {"outputChildren": {"tools": "managed", "cache": "managed"}, "legacy": {}}
+
+    def audit():
+        p._audit(tmp_path, {"storage": config}, {}, lambda **_: None, strict=strict)
+
+    audit()
+    (tools / "local-sdk").mkdir()
+    with pytest.raises(ValueError, match="Unregistered"):
+        audit()
+    config["toolOwners"] = {"local-sdk": "test lab"}
+    audit()
+    (tools / "uv").touch()
+    with pytest.raises(ValueError, match="Unregistered"):
+        audit()
+    (tools / "uv").unlink()
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    try:
+        (cache / "redirect").symlink_to(tools, target_is_directory=True)
+    except OSError:
+        pytest.skip("Directory symlinks unavailable")
+    with pytest.raises(ValueError, match="Unregistered"):
+        audit()
 
 
 def test_stale_session_cannot_fall_back_to_ssd(tmp_path, monkeypatch):

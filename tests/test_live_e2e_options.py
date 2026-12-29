@@ -384,7 +384,7 @@ def test_live_e2e_forwards_dependency_resolution_options(tmp_path: Path, monkeyp
     layout = make_layout(tmp_path)
     monkeypatch.setattr(test_runs, "run_native", fake_run_native)
 
-    cache_root = r"state\arr-cache"
+    cache_root = layout.output_cache_root / "test-tools-cache"
     prowlarr_exe = r"tools\Prowlarr\Prowlarr.exe"
     radarr_exe = r"tools\Radarr\Radarr.exe"
     sonarr_exe = r"tools\Sonarr\Sonarr.exe"
@@ -396,7 +396,7 @@ def test_live_e2e_forwards_dependency_resolution_options(tmp_path: Path, monkeyp
             profile="package-helpers",
             dependency_mode="auto-download",
             dependency_channel="latest",
-            dependency_cache_root=cache_root,
+            dependency_cache_root=str(cache_root),
             refresh_dependencies=True,
             prowlarr_exe=prowlarr_exe,
             radarr_exe=radarr_exe,
@@ -410,12 +410,23 @@ def test_live_e2e_forwards_dependency_resolution_options(tmp_path: Path, monkeyp
     assert option_values(command, "--profile") == ["package-helpers"]
     assert option_values(command, "--dependency-mode") == ["auto-download"]
     assert option_values(command, "--dependency-channel") == ["latest"]
-    assert option_values(command, "--dependency-cache-root") == [str((layout.emule_workspace_root / cache_root).resolve())]
+    assert option_values(command, "--dependency-cache-root") == [str(cache_root)]
     assert "--refresh-dependencies" in command
     assert option_values(command, "--prowlarr-exe") == [str((layout.emule_workspace_root / prowlarr_exe).resolve())]
     assert option_values(command, "--radarr-exe") == [str((layout.emule_workspace_root / radarr_exe).resolve())]
     assert option_values(command, "--sonarr-exe") == [str((layout.emule_workspace_root / sonarr_exe).resolve())]
     assert option_values(command, "--ed2k-server-exe") == [str((layout.emule_workspace_root / ed2k_server_exe).resolve())]
+
+
+def test_live_e2e_rejects_unmanaged_dependency_cache_before_launch(tmp_path, monkeypatch):
+    layout = make_layout(tmp_path)
+    monkeypatch.setattr(test_runs, "run_native", lambda *args, **kwargs: pytest.fail("unexpected launch"))
+    for cache in (Path("arr-cache"), tmp_path / "arr-cache", layout.output_cache_root / "other"):
+        with pytest.raises(ValueError, match="--dependency-cache-root"):
+            test_runs.invoke_live_e2e_suite(
+                layout, WorkspaceOptions(workspace_root=tmp_path, platform="x64"),
+                LiveE2eOptions(profile="package-helpers", dependency_cache_root=str(cache)),
+            )
 
 
 def test_live_e2e_forwards_search_ui_live_stress_options(tmp_path: Path, monkeypatch) -> None:

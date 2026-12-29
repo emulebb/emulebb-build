@@ -13,6 +13,7 @@ from pathlib import Path, PurePosixPath
 import platform
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -57,8 +58,9 @@ def output_root() -> Path:
     root, output = Path(root_value), Path(output_value)
     if not root.is_absolute() or not output.is_absolute() or not root.is_dir() or not output.is_dir():
         raise RuntimeError("Workspace and output roots must be existing absolute directories")
-    root, output = root.resolve(), output.resolve()
-    if output.is_relative_to(root) or not _is_workspace_builder(root):
+    if root.resolve() != root or output.resolve() != output:
+        raise RuntimeError("Workspace and output roots must be direct directories")
+    if output.is_relative_to(root) or root.is_relative_to(output) or not _is_workspace_builder(root):
         raise RuntimeError("Bootstrap requires the canonical builder or its managed worktree and an output root outside the workspace")
     return output
 
@@ -88,13 +90,36 @@ def _is_workspace_builder(root: Path) -> bool:
         return False
 
 
+def _private_path(output: Path, relative: str | Path, *, file: bool = False) -> Path:
+    """Check write destinations before the private environment or its dependencies exist."""
+    path = output / relative
+    if not output.is_absolute() or not path.is_relative_to(output) or ".." in path.parts:
+        raise RuntimeError(f"Invalid workspace Python path: {path}")
+    current = output
+    for part in path.relative_to(output).parts:
+        current /= part
+        try:
+            info = current.lstat()
+        except FileNotFoundError:
+            break
+        if (getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                or stat.S_ISLNK(info.st_mode)):
+            raise RuntimeError(f"Redirected workspace Python path: {current}")
+        if file and current == path:
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise RuntimeError(f"Expected an independent workspace Python file: {path}")
+        elif not stat.S_ISDIR(info.st_mode):
+            raise RuntimeError(f"Expected a workspace Python directory: {current}")
+    return path
+
+
 def environment_root(output: Path) -> Path:
     """Isolate reviewed dependency inputs as well as host and interpreter pins."""
     # WHY: a workstream lock update must not replace the canonical hook runtime.
     fingerprint = hashlib.sha256(
         json.dumps(environment_inputs(), sort_keys=True).encode("utf-8")
     ).hexdigest()[:16]
-    return output / "tools/python/workspace" / host_target() / python_version() / fingerprint
+    return _private_path(output, Path("tools/python/workspace") / host_target() / python_version() / fingerprint)
 
 
 def environment_python(environment: Path) -> Path:
@@ -119,7 +144,7 @@ def selected_python() -> Path:
     output = output_root()
     environment = environment_root(output)
     executable = environment_python(environment)
-    marker = environment / "emulebb-environment.json"
+    marker = _private_path(output, environment / "emulebb-environment.json", file=True)
     try:
         recorded = json.loads(marker.read_text(encoding="utf-8"))
         valid = (recorded.get("schema") == "emulebb.workspace-python/1"
@@ -211,10 +236,10 @@ def ensure_uv(output: Path) -> Path:
         raise RuntimeError("The reviewed uv version or digest is invalid")
     executable = "uv.exe" if os.name == "nt" else "uv"
     filename = f"uv-{target}." + ("zip" if os.name == "nt" else "tar.gz")
-    archive = output / "cache/workspace-python" / version / filename
+    archive = _private_path(output, Path("cache/workspace-python") / version / filename, file=True)
+    installed = _private_path(output, Path("tools/uv") / version / target / executable, file=True)
     download_verified(f"https://github.com/astral-sh/uv/releases/download/{version}/{filename}", archive, expected)
     binary = _uv_binary(archive, executable)
-    installed = output / "tools/uv" / version / target / executable
     installed.parent.mkdir(parents=True, exist_ok=True)
     if not installed.is_file() or hashlib.sha256(installed.read_bytes()).digest() != hashlib.sha256(binary).digest():
         installed.write_bytes(binary)
@@ -228,6 +253,9 @@ def ensure_uv(output: Path) -> Path:
 def bootstrap(*, update_lock: bool = False, reinstall: bool = False) -> Path:
     """Install managed CPython and synchronize only reviewed locked dependencies."""
     output = output_root()
+    for folder in ("tools/python/managed", "tools/python/bin", "cache/uv", "tmp/workspace-python"):
+        _private_path(output, folder)
+    environment_root(output)
     if reinstall and Path(sys.base_prefix).resolve().is_relative_to((output / "tools/python/managed").resolve()):
         raise RuntimeError("Run private interpreter reinstallation from the external bootstrap Python")
     uv = ensure_uv(output)
@@ -260,7 +288,8 @@ def bootstrap(*, update_lock: bool = False, reinstall: bool = False) -> Path:
             or Path(probe["prefix"]).resolve() != environment.resolve()):
         raise RuntimeError("The managed workspace interpreter does not match the selected environment")
     marker = {"schema": "emulebb.workspace-python/1", "python": probe["version"], "host": host_target(), "inputs": environment_inputs()}
-    (environment / "emulebb-environment.json").write_text(json.dumps(marker, indent=2) + "\n", encoding="utf-8")
+    receipt = _private_path(output, environment / "emulebb-environment.json", file=True)
+    receipt.write_text(json.dumps(marker, indent=2) + "\n", encoding="utf-8")
     print(f"Workspace Python {probe['version']}: {executable}", flush=True)
     return executable
 

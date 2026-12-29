@@ -48,6 +48,17 @@ def test_policy_audits_receive_workspace_root_through_environment(
             "EMULEBB_WORKSPACE_OUTPUT_ROOT": output_root,
         }
 
+    expected = [call["command"][-1] for call in calls]
+    calls.clear()
+    layout.build_repo_root = tmp_path / "workspaces/agents/topic/emulebb-build"
+    validation.run_policy_audits(layout)
+    assert len(calls) == 1
+    command = calls[0]["command"]
+    assert command[command.index("--workstream"):] == ["--workstream", "topic", *expected]
+    layout.tests_repo_root = tmp_path / "workspaces/agents/other/emulebb-build-tests"
+    with pytest.raises(RuntimeError, match="different workstreams"):
+        validation.run_policy_audits(layout)
+
 
 def test_validation_reanchors_clean_canonical_app_anchor(
     tmp_path: Path,

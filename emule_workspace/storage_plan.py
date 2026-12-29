@@ -13,6 +13,8 @@ import time
 from uuid import uuid4
 
 from . import storage as s
+from .config import canonical_cargo_target
+from .workstream_storage import workstream_drift as _workstream_drift
 from .rust_source_cache import RECEIPT, SCHEMA
 
 INVENTORY = Path("workspaces/.local/vm-lab/vm-io-volumes.local.json")
@@ -116,7 +118,7 @@ def placement(layout):
                 if installed.get(name) != Path(expected) or not (Path(expected) / "ext4.vhdx").is_file():
                     raise ValueError(f"Registered WSL location changed or is missing: {name}")
     if (Path(env["EMULEBB_WORKSPACE_ROOT"]) != workspace or Path(env["EMULEBB_WORKSPACE_OUTPUT_ROOT"]) != root
-            or Path(os.environ["CARGO_TARGET_DIR"]) != root / "builds/rust/target"
+            or Path(os.environ["CARGO_TARGET_DIR"]) != canonical_cargo_target(root)
             or root.is_relative_to(workspace) or workspace.is_relative_to(root)):
         raise ValueError("Unexpected source, output or target root")
     volumes = {k: _direct(Path(v["root"])) for k, v in doc["volumes"].items()}
@@ -418,36 +420,14 @@ def _consolidate(doc, volumes, guest, apply, record):
                 record(relocated=raw)
 
 
-def _workstream_drift(root: Path, family: Path):
-    """Only lifecycle receipts and registered Rust runtime stages own these namespaces."""
-    from .workstreams import _id
-    directory = family / "workstreams"
-    if not os.path.lexists(directory):
-        return
-    if s._redirected(directory.lstat()) or not directory.is_dir():
-        yield str(directory)
-        return
-    for child in directory.iterdir():
-        if s._redirected(child.lstat()):
-            yield str(child)
-            continue
-        if family.name == "tmp":
-            if child.name == ".lifecycle.lock" and child.is_file():
-                continue
-            try:
-                valid = child.suffix == ".json" and child.is_file() and _id(child.stem)
-            except ValueError:
-                valid = False
-            if not valid:
-                yield str(child)
-            # The artifact audit verifies each registration and its source paths.
-        elif not child.is_dir() or s._runtime_registration(root, child.name) != "registered":
-            yield str(child)
-        else:
-            runtime = child / "emulebb-rust"
-            if (set(child.iterdir()) != {runtime} or s._redirected(runtime.lstat())
-                    or not runtime.is_dir()):
-                yield str(child)
+def _tool_owner(name: str, config: dict) -> str | None:
+    """Recognize standard tool families and named host-specific assignments only."""
+    if name in s.SHARED_TOOLS:
+        return s.SHARED_TOOLS[name]
+    if name in {"compare", "workstreams", "amule", "amule-linux", "ed2k-server", "emulebb-rust"}:
+        return "Builder runtime"
+    owner = config.get("toolOwners", {}).get(name)
+    return owner.strip() if isinstance(owner, str) and owner.strip() else None
 
 
 def _audit(root, doc, volumes, record, *, strict=False):
@@ -511,7 +491,8 @@ def _audit(root, doc, volumes, record, *, strict=False):
             drift.append(str(child))
             continue
         if child.name in {"tools", "tmp"}:
-            drift.extend(_workstream_drift(root, child))
+            workspace = config.get("environment", {}).get("EMULEBB_WORKSPACE_ROOT")
+            drift.extend(_workstream_drift(root, child, workspace=workspace))
             retired = (("playwright-browsers",) if child.name == "tools"
                        else ("local-check-pytest", "local-check-harness-pytest"))
             for name in retired:
@@ -521,7 +502,15 @@ def _audit(root, doc, volumes, record, *, strict=False):
             for name in PIN_FOLDERS:
                 if os.path.lexists(child / name):
                     drift.append(f"SSD copy of registered pinned inputs: {name}")
-        if not strict:
+        if child.name in {"tools", "cache"}:
+            for path in child.iterdir():
+                owner = _tool_owner(path.name, config) if child.name == "tools" else "cache"
+                redirected = s._redirected(path.lstat())
+                if not owner or redirected or not path.is_dir():
+                    drift.append(str(path))
+                if not strict:
+                    record(path=str(path), owner=owner or "unregistered", redirected=redirected)
+        elif not strict:
             for path in child.iterdir():
                 record(path=str(path), owner=child.name, redirected=s._redirected(path.lstat()))
     print(f"Audited SSD and {len(volumes)} mechanical volumes, {len(drift)} placement exceptions", flush=True)

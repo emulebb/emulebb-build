@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import sys
 
 import pytest
 
+from emule_workspace.config import canonical_cargo_target, resolve_required_cargo_target_dir
+from emule_workspace.layout import build_ci_layout
 from emule_workspace.process import _validate_cargo_target_dir, run_native
 
 
@@ -54,6 +57,48 @@ def test_nonexistent_cargo_target_dir_is_rejected(tmp_path: Path) -> None:
 
     with pytest.raises(RuntimeError, match="existing directory"):
         _validate_cargo_target_dir(["cargo", "build"], env)
+
+
+def test_cargo_bootstrap_can_plan_a_missing_direct_target(tmp_path, monkeypatch):
+    output = tmp_path / "output"
+    output.mkdir()
+    target = output / "builds/rust/target"
+    monkeypatch.setenv("CARGO_TARGET_DIR", str(target))
+    assert canonical_cargo_target(output) == target
+    assert build_ci_layout(output_root=output).output_rust_target_root == target
+    with pytest.raises(ValueError, match="existing directory"):
+        resolve_required_cargo_target_dir(output)
+    assert not list(output.iterdir())
+
+
+@pytest.mark.parametrize("component", ["builds", "builds/rust", "builds/rust/target"])
+def test_cargo_rejects_redirected_target_components(tmp_path, monkeypatch, component):
+    output = tmp_path / "output"
+    target = output / "builds/rust/target"
+    link = output / component
+    link.parent.mkdir(parents=True)
+    outside = tmp_path / "unmanaged"
+    (outside / target.relative_to(link)).mkdir(parents=True)
+    env = {"EMULEBB_WORKSPACE_OUTPUT_ROOT": str(output), "CARGO_TARGET_DIR": str(target)}
+    monkeypatch.setenv("CARGO_TARGET_DIR", str(target))
+    if os.name == "nt":
+        import _winapi
+        _winapi.CreateJunction(str(outside), str(link))
+    else:
+        link.symlink_to(outside, target_is_directory=True)
+    try:
+        assert target.is_dir()
+        with pytest.raises(ValueError, match="direct directory"):
+            resolve_required_cargo_target_dir(output)
+        with pytest.raises(ValueError, match="direct directory"):
+            _ = build_ci_layout(output_root=output).output_rust_target_root
+        with pytest.raises(RuntimeError, match="direct directory"):
+            _validate_cargo_target_dir(["cargo", "build"], env)
+    finally:
+        if os.name == "nt":
+            link.rmdir()
+        else:
+            link.unlink()
 
 
 def test_non_cargo_commands_are_not_modified(tmp_path: Path) -> None:

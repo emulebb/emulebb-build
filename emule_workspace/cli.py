@@ -269,7 +269,8 @@ def _live_e2e_options(function: F) -> F:
     @click.option("--keep-admin-fixtures", is_flag=True, help="Leave admin VHD fixture files after a live suite for inspection.")
     @click.option("--dependency-mode", type=click.Choice(["cache-only", "auto-download", "off"]), default="cache-only", show_default=True)
     @click.option("--dependency-channel", type=click.Choice(["pinned", "latest"]), default="pinned", show_default=True)
-    @click.option("--dependency-cache-root", default=None, help="Workspace-owned cache root for portable live-test dependencies.")
+    @click.option("--dependency-cache-root", default=None,
+                  help="Optional absolute path check for EMULEBB_WORKSPACE_OUTPUT_ROOT/cache/test-tools-cache.")
     @click.option("--refresh-dependencies", is_flag=True, help="Refresh cached portable live-test dependencies before running selected suites.")
     @click.option("--prowlarr-exe", default=None, help="Explicit Prowlarr executable for package-helper live tests.")
     @click.option("--radarr-exe", default=None, help="Explicit Radarr executable for package-helper live tests.")

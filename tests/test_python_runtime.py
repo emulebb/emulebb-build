@@ -212,6 +212,32 @@ def test_executable_read_does_not_extract_archive_paths(tmp_path, kind):
     assert not (tmp_path.parent / "outside.txt").exists()
 
 
+@pytest.mark.parametrize("folder", ["tools/python", "tools/python/workspace", "cache/uv", "tmp/workspace-python"])
+def test_bootstrap_rejects_redirects_before_install(installation, monkeypatch, folder):
+    root, _, output = installation
+    path = output / folder
+    path.parent.mkdir(parents=True)
+    try:
+        path.symlink_to(root, target_is_directory=True)
+    except OSError:
+        pytest.skip("Directory symlinks unavailable")
+    monkeypatch.setattr(runtime, "ensure_uv", lambda _: pytest.fail("Install must not start"))
+    with pytest.raises(RuntimeError, match="Redirected"):
+        runtime.bootstrap()
+
+
+def test_manager_cannot_overwrite_a_shared_file(installation):
+    root, _, output = installation
+    original = root / "operator-file"
+    original.write_bytes(b"keep")
+    dest = output / "tools/uv/manager"
+    dest.parent.mkdir(parents=True)
+    dest.hardlink_to(original)
+    with pytest.raises(RuntimeError, match="independent"):
+        runtime._private_path(output, dest, file=True)
+    assert original.read_bytes() == b"keep"
+
+
 def test_bootstrap_does_not_change_system_paths_or_install_global_launchers(installation, monkeypatch):
     _, _, output = installation
     commands = []

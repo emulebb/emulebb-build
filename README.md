@@ -51,7 +51,17 @@ python -B -m emule_workspace storage audit
 python -B -m emule_workspace storage daily
 ```
 
-The storage audit lists each disk's assigned workloads and capacity above
+To check a registered batch, run
+`python -B -m emule_workspace validate --workstream <workstream-id>`.
+This checks registered sources and preserves canonical paths for everything
+outside the registration. Validation checks source hygiene again on exit.
+Repeat validation from canonical Builder after integration.
+
+The storage audit verifies runtime receipts, direct cache directories and
+tool ownership. Register additional host tool families in the private
+inventory's `storage.toolOwners` before installation. Keep the inherited
+Cargo target and its parents free of redirects.
+The audit lists each disk's assigned workloads and capacity above
 its reserve. Use that figure for planning new writes. A disk at its reserve
 can still supply retained inputs. Recheck capacity under the disk lease
 before migration. Never redirect a workload just because another disk is free.

@@ -10,7 +10,6 @@ import os
 import platform
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import time
 import urllib.error
@@ -54,7 +53,7 @@ from .network_context import (
     resolve_workspace_network_context,
     validate_lan_ip,
 )
-from .process import find_tool, get_python_invocation, run_native
+from .process import get_python_invocation, run_native
 from .rust_affected import affected_rust_packages
 from .rust_source_cache import ensure_rust_source_cache
 from .toolchain import bind_rust_validation_tools, rust_validation_tools
@@ -468,6 +467,13 @@ def invoke_live_e2e_suite(layout: WorkspaceLayout, options: WorkspaceOptions, li
     """Runs the aggregate live E2E suite."""
 
     _assert_live_e2e_execution_platform_supported(options)
+    if live_options.dependency_cache_root is not None:
+        from .workstreams import _safe_path
+
+        cache_root = layout.output_cache_root / "test-tools-cache"
+        if Path(os.path.expandvars(live_options.dependency_cache_root)) != cache_root:
+            raise ValueError("--dependency-cache-root must match EMULEBB_WORKSPACE_OUTPUT_ROOT/cache/test-tools-cache")
+        _safe_path(layout.output_cache_root.parent, cache_root)
     effective_test_network = _live_e2e_effective_test_network(live_options)
     amule_revision = None
     ed2k_server = (
@@ -762,8 +768,8 @@ def invoke_live_e2e_suite(layout: WorkspaceLayout, options: WorkspaceOptions, li
     _append_optional_flag(args, live_options.keep_admin_fixtures, "--keep-admin-fixtures")
     args.extend(["--dependency-mode", live_options.dependency_mode])
     args.extend(["--dependency-channel", live_options.dependency_channel])
-    if live_options.dependency_cache_root:
-        args.extend(["--dependency-cache-root", _resolve_workspace_path_argument(layout, live_options.dependency_cache_root)])
+    if live_options.dependency_cache_root is not None:
+        args.extend(["--dependency-cache-root", str(cache_root)])
     _append_optional_flag(args, live_options.refresh_dependencies, "--refresh-dependencies")
     if live_options.prowlarr_exe:
         args.extend(["--prowlarr-exe", _resolve_workspace_path_argument(layout, live_options.prowlarr_exe)])

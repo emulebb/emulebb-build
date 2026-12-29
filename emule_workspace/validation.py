@@ -232,6 +232,21 @@ def run_policy_audits(layout: WorkspaceLayout) -> None:
     if not audit_path.is_file():
         raise RuntimeError(f"Missing required policy audit: {audit_path}")
     python = get_python_invocation()
+    from .workstreams import REPOSITORY_FIELDS
+    boundary = layout.emule_workspace_root / "workspaces/agents"
+    ids = {path.parent.name for field in REPOSITORY_FIELDS.values()
+           if (path := getattr(layout, field, None)) is not None and path.parent.parent == boundary}
+    if ids:
+        if len(ids) != 1:
+            raise RuntimeError("Policy audits cannot combine different workstreams")
+        # Revalidate the registration once in Tooling for the whole audit batch.
+        run_native(
+            python.command([audit_path, "--workstream", ids.pop(), *(name for _, name in audit_names)]),
+            label="registered workstream policy audits",
+            cwd=layout.emule_workspace_root,
+            env=layout.subprocess_environment(),
+        )
+        return
     for label, audit_name in audit_names:
         run_native(
             python.command([audit_path, audit_name]),
@@ -268,6 +283,8 @@ def validate_workspace(
     assert_required_test_helpers(layout)
     if include_product_family:
         validate_product_family_repos(layout, tier=product_family_tier)
+    # A child audit can import checkout-local helpers after the initial scan.
+    assert_no_workspace_generated_artifacts(layout)
     print("Workspace validation passed.")
 
 
