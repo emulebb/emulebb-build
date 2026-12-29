@@ -394,7 +394,19 @@ def _audit(root, doc, volumes, record, *, strict=False):
     known = {"emulebb-lab", ".emulebb-guest-volume.lease"}
     for name, volume in volumes.items():
         disk = shutil.disk_usage(volume)
-        record(volume=name, path=str(volume), free=disk.free, capacity=disk.total)
+        # WHY: a nearly full disk may still hold required replay inputs. Keep
+        # it visible without blocking cleanup on independent healthy disks.
+        reserve = config.get("reservePercent", 10)
+        headroom = max(0, int(disk.free - disk.total * reserve / 100))
+        roles = sorted([key for key in ROLE if config[key] == name]
+                       + [workload for workload, target in doc.get("workloads", {}).items() if target == name])
+        record(volume=name, path=str(volume), free=disk.free, capacity=disk.total,
+               reservePercent=reserve, aboveReserveBytes=headroom, assigned=roles)
+        if not strict:
+            print(f"{name}: {headroom/s.GIB:.1f} GiB above {reserve}% reserve, "
+                  f"{', '.join(roles) or 'no assigned workloads'}", flush=True)
+        if roles and not headroom:
+            print(f"Warning: {name} has no space above reserve for assigned writes", flush=True)
         allowed = known | {label for key, (_, label) in ROLE.items() if config[key] == name}
         for child in volume.iterdir():
             entry = config["legacy"].get(str(child))

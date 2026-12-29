@@ -160,6 +160,27 @@ def test_audit_refuses_redirected_or_malformed_managed_directories(tmp_path, str
         audit()
 
 
+def test_audit_distinguishes_headroom_from_free_space(tmp_path, monkeypatch, capsys):
+    from types import SimpleNamespace
+    root, disk, other = (tmp_path / name for name in ("output", "disk", "other"))
+    for path in (root, disk, other):
+        path.mkdir()
+    config = {"outputChildren": {}, "legacy": {}, "archiveVolume": "one", "cacheVolume": "one",
+              "reservePercent": 15}
+    doc = {"storage": config, "workloads": {"openbsd": "one"}}
+    rows = []
+    monkeypatch.setattr(p.shutil, "disk_usage", lambda path: SimpleNamespace(
+        total=1000, free=175 if path == disk else 100))
+    p._audit(root, doc, {"one": disk, "two": other}, lambda **row: rows.append(row))
+    assert rows[0]["assigned"] == ["archiveVolume", "cacheVolume", "openbsd"]
+    assert rows[0]["aboveReserveBytes"] == 25
+    assert rows[1]["assigned"] == [] and rows[1]["aboveReserveBytes"] == 0
+    assert "Warning" not in capsys.readouterr().out
+    doc["workloads"]["netbsd"] = "two"
+    p._audit(root, doc, {"one": disk, "two": other}, lambda **_: None, strict=True)
+    assert "two has no space above reserve" in capsys.readouterr().out
+
+
 def test_audit_refuses_unknown_placements(tmp_path):
     disk = tmp_path / "disk"
     root = tmp_path / "output"

@@ -48,6 +48,11 @@ python -B -m emule_workspace storage audit
 python -B -m emule_workspace storage daily
 ```
 
+The storage audit lists each disk's assigned workloads and capacity above
+its reserve. Use that figure for planning new writes. A disk at its reserve
+can still supply retained inputs. Recheck capacity under the disk lease
+before migration. Never redirect a workload just because another disk is free.
+
 The daily command previews maintenance unless passed `--apply`. Its working
 directory must survive checkout retirement. Rebind scheduled tasks to the
 integrated Builder and check the private inventory before removal. Inspect
