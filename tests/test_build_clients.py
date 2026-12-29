@@ -68,7 +68,12 @@ def test_build_amule_msys2_command_enters_repo_and_runs_windows_recipe(tmp_path:
     assert build.windows_path_to_msys(repo) in command
 
 
-def test_amule_notices_only_supplement_known_packages_in_the_build_tree(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("version", "revision"), [
+    ("4.3", "e9b88125dc21393b3fd8d68e98083bdfb89778a8"),
+    ("4.4", "8a37c0476b0399002f45c371bfafaea1c3176838"),
+    ("4.40", None),
+])
+def test_amule_notices_only_supplement_known_packages_in_the_build_tree(tmp_path, monkeypatch, version, revision):
     layout = make_layout(tmp_path)
     msys = tmp_path / "msys"
     wx = msys / "clang64/share/licenses/wxWidgets3.3"
@@ -86,16 +91,23 @@ def test_amule_notices_only_supplement_known_packages_in_the_build_tree(tmp_path
         cached.write_text("verified")
 
     monkeypatch.setattr(build, "download_verified", notice)
-    for package, version, url, digest in build._AMULE_CODEC_NOTICES:
-        entry = database / f"mingw-w64-clang-x86_64-{package}-{version}-1"
+    for package in ("libx264-0.165.r3222.b35605a", f"x265-{version}"):
+        entry = database / f"mingw-w64-clang-x86_64-{package}-1"
         entry.mkdir(parents=True)
         (entry / "desc").touch()
     (licenses / "libx264").mkdir()
     (licenses / "libx264/COPYING").write_text("upstream")
     build.prepare_amule_license_fallbacks(layout, msys)
-    assert calls == [build._AMULE_CODEC_NOTICES[1][2:]]
+    if revision:
+        assert calls == [(
+            f"https://raw.githubusercontent.com/Multicorewareinc/x265/{revision}/COPYING",
+            "d8afb1bcc7a2cfc603683b168d6987ef0a48e59e0da3693bf55c5d33b67e2b49",
+        )]
+        assert (licenses / "x265/COPYING").read_text() == "verified"
+    else:
+        assert not calls
+        assert not (licenses / "x265").exists()
     assert (licenses / "wxwidgets3.3-msw-libs/licence.txt").read_text() == "installed"
-    assert (licenses / "x265/COPYING").read_text() == "verified"
     assert (licenses / "libx264/COPYING").read_text() == "upstream"
     assert not (layout.amule_repo_root / "packaging/licenses").exists()
 

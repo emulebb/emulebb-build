@@ -1310,6 +1310,10 @@ _AMULE_CODEC_NOTICES = (
     ("x265", "4.3",
      "https://raw.githubusercontent.com/Multicorewareinc/x265/e9b88125dc21393b3fd8d68e98083bdfb89778a8/COPYING",
      "d8afb1bcc7a2cfc603683b168d6987ef0a48e59e0da3693bf55c5d33b67e2b49"),
+    # MSYS2 4.4-1 still omits COPYING. Verified against its x265_4.4.tar.gz source.
+    ("x265", "4.4",
+     "https://raw.githubusercontent.com/Multicorewareinc/x265/8a37c0476b0399002f45c371bfafaea1c3176838/COPYING",
+     "d8afb1bcc7a2cfc603683b168d6987ef0a48e59e0da3693bf55c5d33b67e2b49"),
 )
 
 
