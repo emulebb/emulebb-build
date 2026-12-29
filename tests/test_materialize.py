@@ -10,6 +10,29 @@ from emule_workspace.setup_commands import ComparePreset
 from emule_workspace.topology import AppRepo, ManagedRepo, WorkspaceTopology, canonical_topology
 
 
+def test_setup_and_repeat_sync_keep_agent_guidance_current(tmp_path):
+    root = tmp_path / "source"
+    topology = canonical_topology()
+    instructions = root / "AGENTS.md"
+    materialize.ensure_root_layout(root, topology, "workspace")
+    expected = materialize.ROOT_AGENTS_CONTENT.encode("ascii")
+    assert instructions.read_bytes() == expected
+    instructions.write_text("stale generated guidance\n", encoding="ascii")
+    materialize.ensure_root_layout(root, topology, "workspace")
+    assert instructions.read_bytes() == expected
+
+
+def test_workspace_entrypoints_keep_generated_output_out_of_source():
+    readme = (Path(materialize.__file__).parents[1] / "README.md").read_text(encoding="utf-8")
+    for text in (materialize.ROOT_AGENTS_CONTENT, readme):
+        assert "python -B -m emule_workspace audit-artifacts" in text
+        assert "python -m emule_workspace" not in text
+        assert "WORKSPACE-OPERATIONS-POLICY.md" in text
+        assert "EMULEBB_WORKSPACE_OUTPUT_ROOT" in text
+        assert "workspaces/workspace/state/" not in text.replace("\\", "/")
+        assert "workspaces/<workspace>/state/" not in text.replace("\\", "/")
+
+
 def test_rust_only_setup_does_not_clone_mfc_or_prepare_its_worktrees(tmp_path, monkeypatch):
     cloned = []
     for name in ("ensure_required_tools", "ensure_root_layout", "overlay_seed_artifacts", "write_workspace_props",

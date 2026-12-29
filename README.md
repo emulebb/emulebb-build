@@ -36,8 +36,10 @@ Keep the source root limited to `repos`, `workspaces`, `AGENTS.md` and
 Follow the source hygiene and output storage sections of
 `repos/emulebb-tooling/docs/reference/WORKSPACE-OPERATIONS-POLICY.md`.
 
-Run these checks from the selected Builder checkout. Use the registered
-workstream ID for readiness and run storage commands on inventoried hosts.
+Run checks from the registered Builder companion when present. Otherwise
+use canonical Builder with the registered workstream selector where supported.
+Use the first command for a registered workstream and the last two only on
+hosts with registered storage. Check Git status separately from the audit.
 
 ```powershell
 python -B -m emule_workspace workstream readiness <workstream-id> --json
@@ -46,7 +48,9 @@ python -B -m emule_workspace storage audit
 python -B -m emule_workspace storage daily
 ```
 
-The daily command previews maintenance unless passed `--apply`. Inspect
+The daily command previews maintenance unless passed `--apply`. Its working
+directory must survive checkout retirement. Rebind scheduled tasks to the
+integrated Builder and check the private inventory before removal. Inspect
 `deliveryTools` for the resolved Go, Node, npm and cargo-deny versions and
 paths. Rust owns the pins in `tools/ci-toolchain.json`. Keep private tools
 under `EMULEBB_WORKSPACE_OUTPUT_ROOT/tools/<tool>/<version>` with executables
@@ -90,11 +94,11 @@ setup. The optional `public-presence` profile adds only the root
 organization Pages site and organization profile repositories. The retired Go
 server is not managed or materialized by any profile.
 
-For Rust development, use `python -m emule_workspace materialize --profile rust-only`
+For Rust development, use `python -B -m emule_workspace materialize --profile rust-only`
 on a fresh workspace. This selects the Rust sources and shared test tools,
 including MiniUPnP and PCP/NAT-PMP. It omits the MFC worktrees and the six
 MFC-only dependency forks. An ordinary `sync` retains the selected source
-profile. Use `python -m emule_workspace sync --profile mfc-harness` when you
+profile. Use `python -B -m emule_workspace sync --profile mfc-harness` when you
 need the MFC builds, harness scenarios, or the full mixed-workspace audit.
 Existing checkouts remain available on disk when switching profiles. Setup
 without an explicit source profile keeps the legacy mixed default for
@@ -106,7 +110,7 @@ it as the canonical app anchor, and it is expected to stay detached at
 `workspaces\workspace\app\...`, especially `emulebb-main` for the mainline branch.
 
 Canonical managed app variants use short variant keys in
-`python -m emule_workspace` commands. The worktree folder and branch names stay
+`python -B -m emule_workspace` commands. The worktree folder and branch names stay
 descriptive, but they are not CLI variant keys:
 
 | Variant key | Worktree | Branch |
@@ -131,34 +135,34 @@ official upstream source used by local deterministic test lanes.
 Python-first commands:
 
 ```powershell
-python -m emule_workspace materialize
-python -m emule_workspace sync
-python -m emule_workspace sync --profile public-presence --optional-only
-python -m emule_workspace status
-python -m emule_workspace dep-updates
-python -m emule_workspace compare
-python -m emule_workspace env-check
-python -m emule_workspace dep-status
-python -m emule_workspace validate
-python -m emule_workspace cleanup
-python -m emule_workspace build libs
-python -m emule_workspace build app
-python -m emule_workspace build tests
-python -m emule_workspace build clients
-python -m emule_workspace build all
-python -m emule_workspace test python
-python -m emule_workspace test public-presence --repo emulebb-pages
-python -m emule_workspace test all
-python -m emule_workspace test live-diff
-python -m emule_workspace test protocol-parity
-python -m emule_workspace test live-e2e
-python -m emule_workspace test windows-vm
-python -m emule_workspace test rust-webui
-python -m emule_workspace test rust-network-proof --lane windows-consumer --help
-python -m emule_workspace test community-core-coverage
-python -m emule_workspace full
-python -m emule_workspace package-release
-python -m emule_workspace vm-lab prepare
+python -B -m emule_workspace materialize
+python -B -m emule_workspace sync
+python -B -m emule_workspace sync --profile public-presence --optional-only
+python -B -m emule_workspace status
+python -B -m emule_workspace dep-updates
+python -B -m emule_workspace compare
+python -B -m emule_workspace env-check
+python -B -m emule_workspace dep-status
+python -B -m emule_workspace validate
+python -B -m emule_workspace cleanup
+python -B -m emule_workspace build libs
+python -B -m emule_workspace build app
+python -B -m emule_workspace build tests
+python -B -m emule_workspace build clients
+python -B -m emule_workspace build all
+python -B -m emule_workspace test python
+python -B -m emule_workspace test public-presence --repo emulebb-pages
+python -B -m emule_workspace test all
+python -B -m emule_workspace test live-diff
+python -B -m emule_workspace test protocol-parity
+python -B -m emule_workspace test live-e2e
+python -B -m emule_workspace test windows-vm
+python -B -m emule_workspace test rust-webui
+python -B -m emule_workspace test rust-network-proof --lane windows-consumer --help
+python -B -m emule_workspace test community-core-coverage
+python -B -m emule_workspace full
+python -B -m emule_workspace package-release
+python -B -m emule_workspace vm-lab prepare
 ```
 
 For an existing workspace, `sync --profile public-presence --optional-only`
@@ -267,7 +271,7 @@ GitHub artifact ZIPs, and writes a diagnostic report under the inherited output
 root. Release files generated during replay are temporary.
 
 ```powershell
-python -m emule_workspace replay-rust-nightly --run-id 45465191861 --attempt 3
+python -B -m emule_workspace replay-rust-nightly --run-id 45465191861 --attempt 3
 ```
 
 Pass `--expected-candidate-sha256` with an independently recorded manifest
@@ -287,26 +291,22 @@ can start.
 
 ## Cleanup
 
-`cleanup` prunes generated workspace artifacts only from known output roots. It
-does not run broad `git clean`, does not remove tracked files, and defaults to a
-dry run:
+Use `audit-artifacts` to inspect source hygiene. For a routine cleanup preview
+run the following command and inspect the candidates before adding `--apply`.
 
 ```powershell
-python -m emule_workspace cleanup
-python -m emule_workspace cleanup --apply
+python -B -m emule_workspace cleanup
 ```
 
-The default `routine` profile targets old scratch artifacts under
-`workspaces\workspace\state\test-artifacts`, heavyweight payloads and
-timestamped reports under `workspaces\workspace\state\test-reports`, old
-`workspaces\workspace\state\build-logs` runs, and Python test caches. Legacy
-`workspaces\workspace\state\live-e2e-artifacts` runs are also pruned when they
-age out, but new harness output should not be written there. Build outputs and
-superseded release rehearsal state require explicit flags:
+The default `routine` profile checks generated artifacts, report payloads,
+profiling data and build logs under `EMULEBB_WORKSPACE_OUTPUT_ROOT`. It can
+also select Python and test caches in source checkouts and old reports in
+the Harness checkout. Review ownership and retained evidence first. Preview
+build outputs and superseded release state separately with these flags.
 
 ```powershell
-python -m emule_workspace cleanup --include-build-outputs
-python -m emule_workspace cleanup --include-release-state
+python -B -m emule_workspace cleanup --include-build-outputs
+python -B -m emule_workspace cleanup --include-release-state
 ```
 
 ### Workspace storage
@@ -329,23 +329,23 @@ are written under `EMULEBB_WORKSPACE_OUTPUT_ROOT/reports/storage`.
 
 Dependencies and app builds honor the selected invocation parameters:
 
-- `-Config Debug|Release`
-- `-Platform x64|ARM64`
-- `-BuildOutputMode Full|Warnings|ErrorsOnly`
-- `-Clean`
+- `--config Debug|Release`
+- `--platform x64|ARM64`
+- `--build-output-mode Full|Warnings|ErrorsOnly`
+- `--clean` on build commands that support it
 - `Win32` is not part of the active workspace build matrix
 
 Examples:
 
-- `build-app -Config Debug -Platform x64` builds only `Debug|x64`
-- `build-libs -Config Release -Platform ARM64` builds only `Release|ARM64`
-- `build-all` and `full` use the same selected target instead of expanding to a hidden multi-target matrix
+- `build app --config Debug --platform x64` builds only `Debug|x64`
+- `build libs --config Release --platform ARM64` builds only `Release|ARM64`
+- `build all` and `full` use the selected target
 
 Build commands default to a quiet filtered console view plus a short step recap.
-Use `-BuildOutputMode Full` when you want raw MSBuild output for troubleshooting.
-Use `-Clean` when you explicitly want rebuild/cleanup behavior; normal runs stay incremental.
+Use `--build-output-mode Full` for raw MSBuild output when troubleshooting.
+Use `--clean` for an explicit rebuild. Normal runs stay incremental.
 Build runs write text logs, MSBuild binary logs, and a machine-readable recap under
-`workspaces\<workspace>\state\build-logs\`.
+`EMULEBB_WORKSPACE_OUTPUT_ROOT/logs/builds/<run>`.
 Build and test run directories use UTC `YYYYMMDDTHHMMSSZ` prefixes. Build recaps
 are named `build-result.json`; certification and release-campaign recaps are
 named `certification-result.json` and `release-campaign-run-result.json`.
@@ -367,12 +367,11 @@ needed.
 | `EMULEBB_CMAKE_GENERATOR` | Visual Studio CMake dependency builds | Active Visual Studio generator | Force a specific CMake generator such as `Visual Studio 18 2026` or `Ninja` for dependency-build toolchain diagnosis. |
 | `EMULEBB_CMAKE_PLATFORM` | Visual Studio CMake dependency builds | The requested build platform (`x64` or `ARM64`) | Override the CMake generator platform (`-A`); set empty to omit the platform argument. |
 
-Use these only at the shell or CI-job boundary:
+The operator or CI job supplies these settings at launch. Preserve inherited
+values and inspect the selected environment before building.
 
 ```powershell
-$env:EMULEBB_MSYS2_ROOT = Join-Path $env:SystemDrive 'Tools\msys64'
-$env:EMULEBB_VS_PLATFORM_TOOLSET = 'v143'
-python -m emule_workspace env-check
+python -B -m emule_workspace env-check
 ```
 
 If a build succeeds only with an override, record the variable and value in the
@@ -389,30 +388,29 @@ primary stabilized acceptance path for the end-to-end canonical workflow.
 
 Live-diff examples:
 
-- `live-diff -Config Debug -Platform x64` uses the configured defaults (`main` vs `community`)
-- `live-diff -Config Debug -Platform x64 -TestRunVariant main -BaselineVariant community` compares main against the parity/regression baseline
-- `live-diff -Config Release -Platform x64 -TestRunVariant broadband -BaselineVariant community` compares broadband behavior against the parity/regression baseline
+- `test live-diff --config Debug --platform x64` uses the configured defaults (`main` vs `community`)
+- `test live-diff --test-run-variant main --baseline-variant community` selects both variants explicitly
 
 Live E2E examples:
 
-- `live-e2e -Config Release -Platform x64` runs the full maintained UI, REST API, and live-wire lane, including the default six-term server/Kad release search matrix and one paused live search-result download trigger
-- `python -m emule_workspace test live-e2e --profile beta-green --fail-fast` runs the short beta gate: REST contract coverage, REST smoke stress, shared-directories REST, and reduced Prowlarr/eMuleBB search resilience
-- `python -m emule_workspace test live-e2e --profile controller-surface --fail-fast` runs the focused controller API surface gate: native `/api/v1`, qBittorrent-compatible `/api/v2`, and Torznab/Arr
-- `python -m emule_workspace test live-e2e --profile beta-release --fail-fast` extends the beta gate with Radarr and Sonarr full acquisition plus cold-start dump stress
-- `live-e2e -Config Release -Platform x64 -RestDownloadTriggerCount 0` disables the REST live download trigger for diagnosis
-- `live-e2e -Config Release -Platform x64 -LiveSuite preference-ui -LiveSuite rest-api` runs a focused subset
-- `live-e2e -Config Release -Platform x64 -SkipLiveSeedRefresh` reuses the checked-in live seed files for offline diagnosis
+- `test live-e2e --config Release --platform x64` runs the UI, REST API and live-wire lane
+- `python -B -m emule_workspace test live-e2e --profile beta-green --fail-fast` runs the short beta gate: REST contract coverage, REST smoke stress, shared-directories REST, and reduced Prowlarr/eMuleBB search resilience
+- `python -B -m emule_workspace test live-e2e --profile controller-surface --fail-fast` runs the focused controller API surface gate: native `/api/v1`, qBittorrent-compatible `/api/v2`, and Torznab/Arr
+- `python -B -m emule_workspace test live-e2e --profile beta-release --fail-fast` extends the beta gate with Radarr and Sonarr full acquisition plus cold-start dump stress
+- `test live-e2e --rest-download-trigger-count 0` disables the REST live download trigger for diagnosis
+- `test live-e2e --suite preference-ui --suite rest-api` runs a focused subset
+- `test live-e2e --skip-live-seed-refresh` reuses existing live seed state
 
 Headless Rust client build example:
 
-- `python -m emule_workspace build clients --client emulebb-rust --config Release --platform x64` builds `repos\emulebb-rust` through Cargo and stages `emulebb-rust.exe` under `EMULEBB_WORKSPACE_OUTPUT_ROOT\tools\emulebb-rust\bin`.
+- `python -B -m emule_workspace build clients --client emulebb-rust --config Release --platform x64` builds `repos\emulebb-rust` through Cargo and stages `emulebb-rust.exe` under `EMULEBB_WORKSPACE_OUTPUT_ROOT\tools\emulebb-rust\bin`.
 - `python -B -m emule_workspace fetch-rust-android-tools` verifies pinned Linux Android SDK, NDK, JDK, Gradle and CLI archives. Registered hosts use `EMULEBB_COLD_CACHE_ROOT/android-tool-inputs` and `EMULEBB_COLD_CACHE_ROOT/android-emulator-inputs`. Standalone and unmanaged builds use the selected output's `cache` directory. Each fetch verifies bytes before updating its receipt. Fetching does not install the SDK or accept licenses.
-- `python -m emule_workspace prepare-rust-android-toolchain` installs those inputs into a disposable Docker image and probes Java, Gradle, Android CLI, ADB and both API-28 NDK compilers offline as the actual non-root Linux/WSL operator. The native CLI uses an immutable version URL and checksum; the SDK's first-use launcher cannot fetch an unreviewed update. Changes to Android toolchain owners or pins require this check before push. Receipts and failure logs remain below the output root; APK compilation and device qualification are separate gates.
-- `python -m emule_workspace validate-rust-android` runs the toolchain probe, fetches locked Cargo dependencies, then performs canonical Clippy/diagnostics checks, workspace test linking and a release executable link for `arm64-v8a` and `x86_64` with networking disabled. It checks the actual ELF CPU, Bionic loader and 16KB load alignment. Rust implementation changes and Android build/toolchain changes require this gate before push. This is compilation evidence; it does not execute Android tests or produce a qualified APK. Clean source identities, failures and logs are retained below `EMULEBB_WORKSPACE_OUTPUT_ROOT/reports/rust-android`.
-- `python -m emule_workspace validate-rust-android-ci --abi <abi>` runs that same validator and workspace lock on explicit GitHub checkouts without a materialized workspace manifest. It requires inherited workspace/output/Cargo paths and `EMULEBB_RUST_REPO`, `EMULEBB_TOOLING_REPO`, `MINIUPNP_ROOT` and `PCPNATPMP_ROOT`. Local runs use `validate-rust-android`; hosted receipts retain the actual GitHub run identity.
-- `python -m emule_workspace fetch-rust-android-emulator-tools` verifies the pinned Linux x86_64 emulator archive as data. Add `--image min` for the API-28 AOSP image and `--image current` for the current API-37.2 16KB image. These inputs have a separate manifest/cache so ordinary local compile checks do not download system images. Fetching does not boot a device, accept licenses, or qualify Android/ChromeOS runtime behavior; hardware-accelerated emulator execution belongs on a capable Linux runner.
-- `python -m emule_workspace prepare-rust-android-emulator` installs the emulator into an isolated Ubuntu 26.04 Docker image and executes its version probe offline as the non-root Linux/WSL user. Optional `--image min`/`--image current` inputs also receive installed API/revision/ABI/page-size-variant checks. The content-addressed image identity, failure logs and receipts remain under `EMULEBB_WORKSPACE_OUTPUT_ROOT/reports/android-emulator`. Emulator-owner changes require the tools-only probe before push; it does not download guest images or claim a guest boot. Runtime qualification requires usable KVM on the selected runner.
-- `python -m emule_workspace package-emulebb-rust-linux --libc gnu --architecture amd64 --smoke` builds a source-inventoried GNU archive and DEB through Linux/WSL Docker. Repeat with `--architecture arm64` for the cross build; its network lifecycle requires a native ARM64 runner because QEMU user-mode cannot translate `SO_BINDTOIFINDEX`.
+- `python -B -m emule_workspace prepare-rust-android-toolchain` installs those inputs into a disposable Docker image and probes Java, Gradle, Android CLI, ADB and both API-28 NDK compilers offline as the actual non-root Linux/WSL operator. The native CLI uses an immutable version URL and checksum; the SDK's first-use launcher cannot fetch an unreviewed update. Changes to Android toolchain owners or pins require this check before push. Receipts and failure logs remain below the output root; APK compilation and device qualification are separate gates.
+- `python -B -m emule_workspace validate-rust-android` runs the toolchain probe, fetches locked Cargo dependencies, then performs canonical Clippy/diagnostics checks, workspace test linking and a release executable link for `arm64-v8a` and `x86_64` with networking disabled. It checks the actual ELF CPU, Bionic loader and 16KB load alignment. Rust implementation changes and Android build/toolchain changes require this gate before push. This is compilation evidence; it does not execute Android tests or produce a qualified APK. Clean source identities, failures and logs are retained below `EMULEBB_WORKSPACE_OUTPUT_ROOT/reports/rust-android`.
+- `python -B -m emule_workspace validate-rust-android-ci --abi <abi>` runs that same validator and workspace lock on explicit GitHub checkouts without a materialized workspace manifest. It requires inherited workspace/output/Cargo paths and `EMULEBB_RUST_REPO`, `EMULEBB_TOOLING_REPO`, `MINIUPNP_ROOT` and `PCPNATPMP_ROOT`. Local runs use `validate-rust-android`; hosted receipts retain the actual GitHub run identity.
+- `python -B -m emule_workspace fetch-rust-android-emulator-tools` verifies the pinned Linux x86_64 emulator archive as data. Add `--image min` for the API-28 AOSP image and `--image current` for the current API-37.2 16KB image. These inputs have a separate manifest/cache so ordinary local compile checks do not download system images. Fetching does not boot a device, accept licenses, or qualify Android/ChromeOS runtime behavior; hardware-accelerated emulator execution belongs on a capable Linux runner.
+- `python -B -m emule_workspace prepare-rust-android-emulator` installs the emulator into an isolated Ubuntu 26.04 Docker image and executes its version probe offline as the non-root Linux/WSL user. Optional `--image min`/`--image current` inputs also receive installed API/revision/ABI/page-size-variant checks. The content-addressed image identity, failure logs and receipts remain under `EMULEBB_WORKSPACE_OUTPUT_ROOT/reports/android-emulator`. Emulator-owner changes require the tools-only probe before push; it does not download guest images or claim a guest boot. Runtime qualification requires usable KVM on the selected runner.
+- `python -B -m emule_workspace package-emulebb-rust-linux --libc gnu --architecture amd64 --smoke` builds a source-inventoried GNU archive and DEB through Linux/WSL Docker. Repeat with `--architecture arm64` for the cross build; its network lifecycle requires a native ARM64 runner because QEMU user-mode cannot translate `SO_BINDTOIFINDEX`.
 - Add `--test-scope full` to compile all workspace test targets. Native CPUs execute the complete workspace suite; cross CPUs execute the portable-library and durability subset, with native network execution still required on GitHub. The artifact manifest records compilation and execution coverage separately.
 - `package-emulebb-rust-image-local --release-version <version>` collects both verified local GNU DEBs and exports a local OCI archive. Use `--assets-dir <verified-deb-directory>` for explicit inputs, or `--architecture amd64` / `--architecture arm64` for a focused build. Local and GitHub image builds share the pinned BuildKit worker, source/SBOM verification, retained diagnostics, and reusable layer cache. Builders never publish; GitHub promotion workflows own released images and artifacts.
 - `smoke-emulebb-rust-image --archive <oci-archive> --image <built-tag>` loads the verified bytes into Linux/WSL Docker and runs the shared per-platform first-run, authentication, ownership, WebUI, health, and graceful-stop checks. Use the same `--architecture` selection as the build. This command verifies the archive's source and checksum before launching and retains fresh receipts below the output root.
@@ -420,7 +418,7 @@ Headless Rust client build example:
 
 Rust eD2K index-server build example:
 
-- `python -m emule_workspace build ed2k-server --config Release --platform x64` builds the Linux-only `repos\ed2k-server` reference through WSL on Windows (or native Cargo on Linux) and stages `ed2k-server` under `EMULEBB_WORKSPACE_OUTPUT_ROOT\tools\ed2k-server\bin`. It does not launch the server or select it for test campaigns.
+- `python -B -m emule_workspace build ed2k-server --config Release --platform x64` builds the Linux-only `repos\ed2k-server` reference through WSL on Windows (or native Cargo on Linux) and stages `ed2k-server` under `EMULEBB_WORKSPACE_OUTPUT_ROOT\tools\ed2k-server\bin`. It does not launch the server or select it for test campaigns.
 
 Windows local validation owns one bounded WSL session when the push plan
 requires Linux or Android checks. It keeps that session through the source-cache
@@ -454,14 +452,14 @@ when the current local kernel lacks ARM64 execution support.
 
 Python test examples:
 
-- `python-tests` runs the default fast pytest collection
-- `python-tests -PythonTestPath tests/python/test_auto_browse_live.py -PythonTestExpression pending -PythonTestQuiet` runs one focused pytest expression
+- `test python` runs the default fast pytest collection
+- `test python --path <harness-test-path> --expression pending --quiet` runs a focused pytest selection
 
 Windows VM package-smoke examples:
 
 - Copy `vm-lab.example.json` to ignored `vm-lab.local.json`, set Windows 10/11 ISO paths, and set `EMULEBB_VM_TEST_PASSWORD` in the shell.
-- `python -m emule_workspace vm-lab prepare --matrix win10,win11` prepares Hyper-V guests and the `emulebb-clean` checkpoint.
-- `python -m emule_workspace test windows-vm --matrix win10,win11 --profile package-smoke --release-version 0.7.3-rc.1 --skip-build` restores each guest, copies the release ZIP, runs local package smoke, collects artifacts, and restores the clean checkpoint.
+- `python -B -m emule_workspace vm-lab prepare --matrix win10,win11` prepares Hyper-V guests and the `emulebb-clean` checkpoint.
+- `python -B -m emule_workspace test windows-vm --matrix win10,win11 --profile package-smoke --release-version 0.7.3-rc.1 --skip-build` restores each guest, copies the release ZIP, runs local package smoke, collects artifacts, and restores the clean checkpoint.
 - Host VM orchestration is owned here; guest-side package-smoke harness templates are loaded from `repos\emulebb-build-tests\emule_test_harness`.
 
 ## Validation And Test Model
@@ -497,16 +495,13 @@ The test flows use the manifest-configured app variants:
 - test run target: `main`
 - live-diff baseline target: `community`
 
-The tracing harness variant is part of the canonical buildable app set, but it
-is not the default test-run or baseline target unless explicitly selected.
-
-`build-tests` honors the selected `-Config` value for both `x64` and `ARM64`.
-`test` honors the selected `-Config` value, but requires `-Platform x64`.
+`build tests` honors the selected `--config` value for both `x64` and `ARM64`.
+Native app test execution requires `--platform x64`.
 
 ## Implementation Notes
 
-- ARM64 Crypto++ overrides are generated under `workspaces\<workspace>\state\`
-  instead of the workspace root.
+- ARM64 Crypto++ overrides are generated under
+  `EMULEBB_WORKSPACE_OUTPUT_ROOT/builds/arm64-overrides`.
 - Tool-install fallbacks are allowed where they are genuinely about tool
   discovery, such as standard Perl or Visual Studio install locations.
 - Workspace-specific hardcoded local paths are not part of the supported model.
