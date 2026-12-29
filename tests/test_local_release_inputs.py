@@ -148,6 +148,51 @@ def test_coordinated_refresh_binds_expected_intent_and_both_caller_blobs(tmp_pat
         local.verify_receipt(tmp_path, tmp_path, sha, split, None, coordinated_refresh=expected)
 
 
+def test_rest_preflight_uses_outgoing_pins_and_rejects_digest_or_metadata_drift(tmp_path, monkeypatch):
+    import hashlib
+
+    rust, harness, tooling = "1" * 40, "2" * 40, "3" * 40
+    contract = b"openapi: 3.1.0\n"
+    digest = hashlib.sha256(contract).hexdigest()
+    manifest = {"inputs": {"emulebb-tooling": tooling, "emulebb-build-tests": harness},
+                "openapi_sha256": digest}
+
+    def git(repo, *args):
+        return {
+            ("emulebb-rust", "show", f"{rust}:tools/ci-toolchain.json"): json.dumps(manifest).encode(),
+            ("emulebb-build-tests", "cat-file", "-t", harness): b"commit",
+            ("emulebb-tooling", "cat-file", "-t", tooling): b"commit",
+            ("emulebb-tooling", "show", f"{tooling}:{local.OPENAPI}"): contract,
+        }[repo.name, *args]
+
+    def checkout(repo, revision, destination):
+        if repo.name == "emulebb-rust":
+            assert revision == rust
+            destination.mkdir()
+            return
+        assert revision == harness
+        checker = destination / "scripts/check-rust-openapi-routes.py"
+        checker.parent.mkdir(parents=True)
+        checker.write_text("import sys\nfrom pathlib import Path\n"
+                           f"assert Path(sys.argv[sys.argv.index('--openapi')+1]).read_bytes() == {contract!r}\n"
+                           f"print({json.dumps(report)!r})\n", encoding="utf-8")
+
+    monkeypatch.setattr(local, "_git", git)
+    monkeypatch.setattr(local, "_checkout", checkout)
+    report = {"missingPaths": []}
+    assert local.check_rest_inputs(tmp_path, tmp_path, rust)["openapiSha256"] == digest
+    report["missingPaths"].append("/bans")
+    with pytest.raises(RuntimeError, match="missingPaths.*bans"):
+        local.check_rest_inputs(tmp_path, tmp_path, rust)
+    manifest["openapi_sha256"] = "a" * 64
+    with pytest.raises(RuntimeError, match=digest):
+        local.check_rest_inputs(tmp_path, tmp_path, rust)
+    manifest["inputs"]["emulebb-tooling"] = "main"
+    with pytest.raises(RuntimeError, match="full emulebb-tooling"):
+        local.check_rest_inputs(tmp_path, tmp_path, rust)
+    assert not list((tmp_path / "tmp").iterdir())
+
+
 def test_openapi_preflight_preserves_the_proposed_rust_source_layout(tmp_path, monkeypatch):
     rust_sha, harness_sha = "a" * 40, "b" * 40
 

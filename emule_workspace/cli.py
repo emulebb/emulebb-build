@@ -3982,6 +3982,20 @@ def assemble_emulebb_rust_release_ci(*, release_version: str, assets_dir: Path,
     print(f"Rust release checksums: {sums}")
 
 
+@main.command("check-rust-rest-inputs")
+@_common_options
+@click.option("--rust-sha", required=True, help="Full outgoing Rust revision in the local Git object store.")
+def check_rust_rest_inputs(*, rust_sha: str, workspace_options: WorkspaceOptions, layout) -> None:
+    """Check the exact pinned REST inventory offline, without compiling the application."""
+    from .local_release_inputs import check_rest_inputs
+
+    try:
+        evidence = check_rest_inputs(layout.emule_workspace_root, layout.output_root, rust_sha)
+    except (KeyError, ValueError, RuntimeError, OSError, subprocess.SubprocessError) as error:
+        raise click.ClickException(f"Pinned REST preflight failed: {error}") from error
+    click.echo(json.dumps(evidence, sort_keys=True))
+
+
 @main.command("check-rust-release-inputs")
 @_common_options
 @click.option("--rust-sha", required=True, help="Full proposed Rust commit SHA in the local Git object store.")

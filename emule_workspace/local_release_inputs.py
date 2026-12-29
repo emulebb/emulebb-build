@@ -264,6 +264,31 @@ def _check_openapi(workspace: Path, output: Path, rust_sha: str, harness_sha: st
                 "driftReportSha256": hashlib.sha256(result.stdout).hexdigest()}
 
 
+def check_rest_inputs(workspace: Path, output: Path, rust_sha: str) -> dict:
+    """Repeat the pinned CI router check locally without starting a daemon or building packages."""
+    if not re.fullmatch(r"[0-9a-f]{40}", rust_sha):
+        raise ValueError("Pass the proposed Rust commit as a full lowercase SHA")
+    repos = workspace / "repos"
+    manifest = json.loads(_git(repos / "emulebb-rust", "show", f"{rust_sha}:tools/ci-toolchain.json"))
+    # WHY: the workstream docs can already match new routes while CI still checks
+    # an older contract. Read both providers from the outgoing commit, never HEAD.
+    inputs = manifest["inputs"]
+    for name in ("emulebb-build-tests", "emulebb-tooling"):
+        revision = inputs.get(name)
+        if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}", revision):
+            raise RuntimeError(f"Rust CI requires a full {name} commit SHA")
+        if _git(repos / name, "cat-file", "-t", revision).strip() != b"commit":
+            raise RuntimeError(f"Rust CI {name} pin must name a commit")
+    tooling = inputs["emulebb-tooling"]
+    contract = _git(repos / "emulebb-tooling", "show", f"{tooling}:{OPENAPI}")
+    digest = hashlib.sha256(contract).hexdigest()
+    if digest != manifest.get("openapi_sha256"):
+        raise RuntimeError(f"OpenAPI at Tooling {tooling} has SHA-256 {digest}, "
+                           f"expected {manifest.get('openapi_sha256')}. Refresh the Rust CI pins together.")
+    evidence = _check_openapi(workspace, output, rust_sha, inputs["emulebb-build-tests"], contract)
+    return {**evidence, "rustSha": rust_sha, "toolingSha": tooling, "openapiSha256": digest}
+
+
 def _release_workflow(content: bytes) -> dict:
     try:
         release = yaml.safe_load(content)

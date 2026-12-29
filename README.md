@@ -452,12 +452,20 @@ Live E2E examples:
 - `test live-e2e --suite preference-ui --suite rest-api` runs a focused subset
 - `test live-e2e --skip-live-seed-refresh` reuses existing live seed state
 
+For Rust changes to REST, settings, or their CI contract, the push check reads
+the outgoing commit and its pinned Harness and OpenAPI from local Git objects.
+Reproduce it with `python -B -m emule_workspace check-rust-rest-inputs --rust-sha <full-commit>`
+and add `--workstream <id>` for a registered batch. On drift, compare the
+router against the intended contract and refresh the provider revisions and
+OpenAPI digest together. The check needs no network, runtime or compilation.
+Hosted CI still verifies checkout access and actual daemon responses.
+
 Headless Rust client build example:
 
 - `python -B -m emule_workspace build clients --client emulebb-rust --config Release --platform x64` builds `repos\emulebb-rust` through Cargo and stages `emulebb-rust.exe` under `EMULEBB_WORKSPACE_OUTPUT_ROOT\tools\emulebb-rust\bin`.
 - `python -B -m emule_workspace fetch-rust-android-tools` verifies pinned Linux Android SDK, NDK, JDK, Gradle and CLI archives. Registered hosts use `EMULEBB_COLD_CACHE_ROOT/android-tool-inputs` and `EMULEBB_COLD_CACHE_ROOT/android-emulator-inputs`. Standalone and unmanaged builds use the selected output's `cache` directory. Each fetch verifies bytes before updating its receipt. Fetching does not install the SDK or accept licenses.
 - `python -B -m emule_workspace prepare-rust-android-toolchain` installs those inputs into a disposable Docker image and probes Java, Gradle, Android CLI, ADB and both API-28 NDK compilers offline as the actual non-root Linux/WSL operator. The native CLI uses an immutable version URL and checksum; the SDK's first-use launcher cannot fetch an unreviewed update. Changes to Android toolchain owners or pins require this check before push. Receipts and failure logs remain below the output root; APK compilation and device qualification are separate gates.
-- `python -B -m emule_workspace validate-rust-android` runs the toolchain probe, fetches locked Cargo dependencies, then performs canonical Clippy/diagnostics checks, workspace test linking and a release executable link for `arm64-v8a` and `x86_64` with networking disabled. It checks the actual ELF CPU, Bionic loader and 16KB load alignment. Rust implementation changes and Android build/toolchain changes require this gate before push. This is compilation evidence; it does not execute Android tests or produce a qualified APK. Clean source identities, failures and logs are retained below `EMULEBB_WORKSPACE_OUTPUT_ROOT/reports/rust-android`.
+- `python -B -m emule_workspace validate-rust-android` runs the toolchain probe, fetches locked Cargo dependencies, then performs canonical Clippy/diagnostics checks, workspace test linking and a release executable link for `arm64-v8a` and `x86_64` with networking disabled. It checks the actual ELF CPU, Bionic loader and 16KB load alignment. Rust implementation and Android toolchain changes require Android qualification before integration. This is compilation evidence; it does not execute Android tests or produce a qualified APK. Clean source identities, failures and logs are retained below `EMULEBB_WORKSPACE_OUTPUT_ROOT/reports/rust-android`.
 - `python -B -m emule_workspace validate-rust-android-ci --abi <abi>` runs that same validator and workspace lock on explicit GitHub checkouts without a materialized workspace manifest. It requires inherited workspace/output/Cargo paths and `EMULEBB_RUST_REPO`, `EMULEBB_TOOLING_REPO`, `MINIUPNP_ROOT` and `PCPNATPMP_ROOT`. Local runs use `validate-rust-android`; hosted receipts retain the actual GitHub run identity.
 - `python -B -m emule_workspace fetch-rust-android-emulator-tools` verifies the pinned Linux x86_64 emulator archive as data. Add `--image min` for the API-28 AOSP image and `--image current` for the current API-37.2 16KB image. These inputs have a separate manifest/cache so ordinary local compile checks do not download system images. Fetching does not boot a device, accept licenses, or qualify Android/ChromeOS runtime behavior; hardware-accelerated emulator execution belongs on a capable Linux runner.
 - `python -B -m emule_workspace prepare-rust-android-emulator` installs the emulator into an isolated Ubuntu 26.04 Docker image and executes its version probe offline as the non-root Linux/WSL user. Optional `--image min`/`--image current` inputs also receive installed API/revision/ABI/page-size-variant checks. The content-addressed image identity, failure logs and receipts remain under `EMULEBB_WORKSPACE_OUTPUT_ROOT/reports/android-emulator`. Emulator-owner changes require the tools-only probe before push; it does not download guest images or claim a guest boot. Runtime qualification requires usable KVM on the selected runner.
@@ -471,7 +479,7 @@ Rust eD2K index-server build example:
 
 - `python -B -m emule_workspace build ed2k-server --config Release --platform x64` builds the Linux-only `repos\ed2k-server` reference through WSL on Windows (or native Cargo on Linux) and stages `ed2k-server` under `EMULEBB_WORKSPACE_OUTPUT_ROOT\tools\ed2k-server\bin`. It does not launch the server or select it for test campaigns.
 
-Windows local validation owns one bounded WSL session when the push plan
+Full Windows local validation owns one bounded WSL session when the plan
 requires Linux or Android checks. It keeps that session through the source-cache
 fence, host checks, platform stages and final source verification. The selected
 Harness process helper supplies PID-backed launch and caller-owned stdin; its source

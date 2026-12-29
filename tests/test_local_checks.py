@@ -1055,3 +1055,22 @@ def test_owned_wsl_lifetime_spans_source_fence_host_and_final_identity_check(tmp
     assert events.index("enter") < events.index("source-fence") < events.index("host")
     assert events[-2:] == ["plan-complete", "stop"]
     assert len(snapshots) == 2 and all("emulebb-build-tests" in sources for sources in snapshots)
+
+
+def test_push_checks_pinned_rest_only_for_affected_committed_rust_paths(tmp_path, monkeypatch):
+    repo = tmp_path / "repos/emulebb-rust"
+    (repo / "tools").mkdir(parents=True)
+    (repo / "tools/check_rest_contract.py").touch()
+    monkeypatch.setattr(local_checks, "git", lambda *args: "e" * 40)
+
+    def rest(stage, path):
+        plan = check_plan(repo, {path}, stage, tmp_path, tmp_path / "out", workstream="delivery")
+        return [args for _, args in plan if "check-rust-rest-inputs" in args]
+
+    for path in ("crates/emulebb-rest/src/error_code.rs", "crates/emulebb-settings/src/surface.rs",
+                 "tools/ci-toolchain.json", ".github/workflows/ci-contracts.yml"):
+        command, = rest("push", path)
+        assert command[-4:] == ["--rust-sha", "e" * 40, "--workstream", "delivery"]
+        assert not rest("commit", path)
+    assert not rest("push", "crates/emulebb-core/src/lib.rs")
+    assert not rest("push", "README.md")

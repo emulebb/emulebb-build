@@ -309,6 +309,14 @@ def check_plan(repo: Path, paths: set[str], stage: str, root: Path, output: Path
     locks = "tools/check_local_cargo_locks.py"
     if repo.name == "emulebb-rust" and stage != "commit" and ((repo / locks).is_file() or locks in paths):
         commands.append((repo, [py, "-B", locks, "--paths-file", str(selected_paths)]))
+    if (repo.name == "emulebb-rust" and stage == "push" and (repo / "tools/check_rest_contract.py").is_file()
+            and any(path.startswith(("crates/emulebb-rest/src/", "crates/emulebb-settings/src/"))
+                    or path in {"tools/ci-toolchain.json", "tools/check_rest_contract.py",
+                               "tools/check_release_preflight.py", ".github/workflows/ci-contracts.yml"}
+                    for path in paths)):
+        commands.append((builder, [py, "-B", "-m", "emule_workspace", "check-rust-rest-inputs",
+                                   "--rust-sha", git(repo, "rev-parse", "HEAD"),
+                                   *(["--workstream", workstream] if workstream else [])]))
     workflow_changed = any(p.startswith(".github/workflows/") for p in paths)
     preflight = tooling / "scripts" / "rust-delivery-preflight.py"
     if repo.name == "emulebb-rust" and (workflow_changed or stage == "full" or
