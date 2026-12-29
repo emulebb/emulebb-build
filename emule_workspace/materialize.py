@@ -595,22 +595,27 @@ def remove_legacy_app_dependency_links(root: Path, topology: WorkspaceTopology) 
 
 
 def overlay_seed_artifacts(root: Path, topology: WorkspaceTopology, seed_root: str | None, workspace_name: str) -> None:
-    """Copies optional third-party artifact seeds into managed dependency repos."""
+    """Stage optional third-party inputs separately from the dependency clones."""
+    from .release_support import _safe_path
 
     if not seed_root:
         return
     resolved_seed_root = Path(seed_root).expanduser().resolve()
     if not resolved_seed_root.is_dir():
         raise RuntimeError(f"Artifacts seed root '{resolved_seed_root}' does not exist.")
-    _workspace_root, output_root = resolve_required_workspace_roots()
-    overlay_state_path = output_root / "artifacts" / "materialize" / workspace_name / "artifact-seed-overlays.json"
+    staging = _setup_output(root, "artifacts/materialize", workspace_name)
+    # Old overlay receipts describe files in source checkouts. Never replay
+    # that ownership against the external staging area.
+    overlay_state_path = _safe_path(staging, staging / "staged-seeds.json")
     previous = load_seed_overlay_state(overlay_state_path)
-    current: dict[str, list[str]] = {}
+    current = {name: list(files) for name, files in previous.items()}
     for repo in topology.third_party_repos:
-        source = resolved_seed_root / repo.name
+        source = _safe_path(resolved_seed_root, resolved_seed_root / repo.name)
         if not source.is_dir():
             continue
-        destination = root / repo.relative_path
+        destination = _safe_path(staging, staging / "seeds" / repo.name)
+        if destination.is_relative_to(source) or source.is_relative_to(destination):
+            raise ValueError("Artifact seed input and staging directories overlap")
         copied = overlay_seed_directory(source, destination, previous.get(repo.name, ()))
         current[repo.name] = sorted(copied)
     write_seed_overlay_state(overlay_state_path, current)
@@ -640,26 +645,28 @@ def write_seed_overlay_state(path: Path, payload: dict[str, list[str]]) -> None:
 
 def overlay_seed_directory(source: Path, destination: Path, previous_files: tuple[str, ...]) -> tuple[str, ...]:
     """Copies one seed directory and removes files from the previous seed overlay."""
+    from .release_support import _safe_path
 
     destination.mkdir(parents=True, exist_ok=True)
-    current_files = tuple(
-        sorted(
-            str(path.relative_to(source)).replace("/", "\\")
-            for path in source.rglob("*")
-            if path.is_file()
-        )
-    )
+    current_files = tuple(sorted(path.relative_to(source).as_posix() for path in source.rglob("*") if path.is_file()))
     current_set = set(current_files)
+    copies = []
+    for relative_file in current_files:
+        original = _safe_path(source, source / relative_file)
+        target = _safe_path(destination, destination / relative_file)
+        if target.exists() and (relative_file not in previous_files or not target.is_file() or target.stat().st_nlink > 1):
+            raise RuntimeError(f"Refusing to overwrite an unowned seed file: {target}")
+        copies.append((original, target))
     for relative_file in previous_files:
         if relative_file in current_set:
             continue
-        stale_path = (destination / relative_file).resolve()
-        if destination.resolve() not in stale_path.parents:
-            raise RuntimeError(f"Refusing to remove artifact seed outside destination: {stale_path}")
-        if stale_path.is_file() or stale_path.is_symlink():
+        stale_path = _safe_path(destination, destination / relative_file)
+        if stale_path.is_file():
             stale_path.unlink()
             prune_empty_seed_dirs(stale_path.parent, destination)
-    shutil.copytree(source, destination, dirs_exist_ok=True)
+    for original, target in copies:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(original, target)
     return current_files
 
 

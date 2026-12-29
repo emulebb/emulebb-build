@@ -1553,7 +1553,7 @@ def rust_runtime_stage(*, action, rust_repo, target, flavor, workspace_options, 
 
 @main.command()
 @click.option("--workspace-name", default=None, help="Workspace name. Defaults to canonical topology.")
-@click.option("--artifacts-seed-root", default=None, help="Optional third-party artifact seed root.")
+@click.option("--artifacts-seed-root", default=None, help="Stage third-party inputs under output artifacts/materialize.")
 @click.option(
     "--profile",
     "profiles",
@@ -1578,7 +1578,7 @@ def materialize(*, workspace_name: str | None, artifacts_seed_root: str | None, 
 
 @main.command()
 @click.option("--workspace-name", default=None, help="Workspace name. Defaults to canonical topology.")
-@click.option("--artifacts-seed-root", default=None, help="Optional third-party artifact seed root.")
+@click.option("--artifacts-seed-root", default=None, help="Stage third-party inputs under output artifacts/materialize.")
 @click.option(
     "--profile",
     "profiles",

@@ -407,18 +407,21 @@ def test_seed_overlay_tracks_and_removes_stale_seed_files(tmp_path: Path, monkey
     monkeypatch.setenv("EMULEBB_WORKSPACE_OUTPUT_ROOT", str(output_root))
     seed_root = tmp_path / "seed"
     source = seed_root / "eMule-demo-lib"
-    destination = root / "repos" / "third_party" / "eMule-demo-lib"
+    checkout = root / "repos" / "third_party" / "eMule-demo-lib"
+    staging = output_root / "artifacts/materialize/workspace"
+    destination = staging / "seeds/eMule-demo-lib"
     source_file = source / "bin" / "seed.dll"
     source_file.parent.mkdir(parents=True)
     source_file.write_text("one\n", encoding="utf-8")
-    preserved_file = destination / "src" / "preserved.cpp"
+    preserved_file = checkout / "src" / "preserved.cpp"
     preserved_file.parent.mkdir(parents=True)
     preserved_file.write_text("keep\n", encoding="utf-8")
 
     materialize.overlay_seed_artifacts(root, topology, str(seed_root), "workspace")
 
     assert (destination / "bin" / "seed.dll").read_text(encoding="utf-8") == "one\n"
-    assert (output_root / "artifacts" / "materialize" / "workspace" / "artifact-seed-overlays.json").is_file()
+    assert (staging / "staged-seeds.json").is_file()
+    assert not (checkout / "bin").exists()
     assert not (root / "workspaces" / "workspace" / "state" / "artifact-seed-overlays.json").exists()
     source_file.unlink()
     replacement_file = source / "include" / "seed.h"
@@ -429,6 +432,13 @@ def test_seed_overlay_tracks_and_removes_stale_seed_files(tmp_path: Path, monkey
 
     assert not (destination / "bin" / "seed.dll").exists()
     assert (destination / "include" / "seed.h").read_text(encoding="utf-8") == "#pragma once\n"
+    assert not (checkout / "include").exists()
+    foreign = destination / "keep.txt"
+    foreign.write_text("operator input")
+    (source / "keep.txt").write_text("seed")
+    with pytest.raises(RuntimeError, match="unowned seed file"):
+        materialize.overlay_seed_artifacts(root, topology, str(seed_root), "workspace")
+    assert foreign.read_text() == "operator input"
     assert preserved_file.read_text(encoding="utf-8") == "keep\n"
 
 
