@@ -221,7 +221,10 @@ def probe_gradle(layout, *, wsl_distro: str = "Ubuntu") -> Path:
     with LinuxDocker(wsl_distro) as docker:
         home = output / "cache/android-apk-gradle-probe"
         home.mkdir(parents=True, exist_ok=True)
-        relative = lambda path: "/output/" + path.relative_to(output).as_posix()
+
+        def relative(path):
+            return "/output/" + path.relative_to(output).as_posix()
+
         run_owned_container(docker, ["--rm", "--platform", "linux/amd64", "--user", _builder_user(docker),
             "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
             "--tmpfs", "/tmp:rw,exec,nosuid,nodev,size=512m,mode=1777",
@@ -377,7 +380,10 @@ def _sign(docker, *, base: list[str], image: str, scratch: Path, output: Path,
         mount = ["--mount", f"type=bind,source={docker.path(secret_root)},target=/signing,readonly"]
         forwarding = [argument for name in passwords for argument in ("--env", name)]
         tools = "/opt/android-tools/sdk/build-tools/" + tool_inputs()["assets"]["build-tools"]["version"]
-        path = lambda item: "/output/" + item.relative_to(output).as_posix()
+
+        def path(item):
+            return "/output/" + item.relative_to(output).as_posix()
+
         # WHY: Supported Android versions start at API 28. Preserve the audited ZIP layout
         # and omit JAR signing entries so apksigcopier can reproduce the release signature.
         run_owned_container(docker, [*base, *mount, *forwarding, "--network", "none", image,
@@ -471,8 +477,7 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
     report = {"schema": "emulebb.android.apk-build/1", "status": "failed",
               "source": provenance["source"], "runtimeExecution": "not-run", "checks": []}
     from .rust_source_cache import container_cargo_jobs
-    jobs = container_cargo_jobs(cargo_jobs)
-    report["cargoJobs"] = jobs
+    jobs = container_cargo_jobs(cargo_jobs) if cargo_jobs is not None or "CARGO_BUILD_JOBS" in os.environ else None
     try:
         project = scratch / "android"
         shutil.copytree(rust / "android", project, ignore=shutil.ignore_patterns(".gradle", "build", "local.properties"))
@@ -482,6 +487,9 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
                        env={name: value for name, value in os.environ.items()
                             if name not in {*SIGNING_ENV, "EMULEBB_ANDROID_KEYSTORE_BASE64"}})
         with LinuxDocker(wsl_distro) as docker:
+            if jobs is None:
+                jobs = container_cargo_jobs(docker=None if reproducibility_input else docker)
+            report["cargoJobs"] = jobs
             user = _builder_user(docker)
             if user.split(":")[0] == "0":
                 raise RuntimeError("APK production requires a non-root operator")
@@ -503,7 +511,10 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
                 (home, "/apk-home", False), (cargo_home, "/apk-cargo-home", False),
                 (target, "/apk-cargo-target", False))
                 for argument in ("--mount", f"type=bind,source={docker.path(host)},target={guest}" + (",readonly" if readonly else ""))]
-            path = lambda item: "/output/" + item.relative_to(output).as_posix()
+
+            def path(item):
+                return "/output/" + item.relative_to(output).as_posix()
+
             env = {"HOME": "/apk-home", "CARGO_HOME": "/apk-cargo-home", "CARGO_TARGET_DIR": "/apk-cargo-target",
                    "GRADLE_USER_HOME": "/apk-home/gradle", "CARGO_BUILD_JOBS": str(jobs),
                    "RUSTUP_TOOLCHAIN": "1.101.0",

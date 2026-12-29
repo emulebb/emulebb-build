@@ -72,6 +72,21 @@ This checks registered sources and preserves canonical paths for everything
 outside the registration. Validation checks source hygiene again on exit.
 Repeat validation from canonical Builder after integration.
 
+Use one Cargo invocation for related integration targets in the same package.
+This shares the workspace lock, source check, dependency fetch and scratch
+directory. Cargo can build independent targets in parallel. Use one target
+for `--filter` or `--ignored`.
+
+```powershell
+python -B -m emule_workspace test rust-unit --package emulebb-core --test-target profile_persistence --test-target search_persistence --workstream <workstream-id>
+```
+
+Health reports CPU availability, available RAM and the automatic native
+job budget. Local Windows Rust tests and Rust dev/full checks reduce jobs
+when memory is tight. WSL container builds also check Docker capacity and
+guest memory. Explicit job settings take precedence. See the operations
+policy for limits and exceptions.
+
 The storage audit verifies runtime receipts, direct cache directories and
 tool ownership. Register additional host tool families in the private
 inventory's `storage.toolOwners` before installation. Keep the inherited

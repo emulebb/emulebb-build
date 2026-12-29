@@ -1644,7 +1644,7 @@ def _build_linux_artifacts(layout, docker: LinuxDocker, *, libc: str, architectu
     ]
     target_root = "/output/" + target_directory.relative_to(output).as_posix()
     from .rust_source_cache import container_cargo_jobs, ensure_rust_source_cache
-    cargo_jobs = container_cargo_jobs()
+    cargo_jobs = container_cargo_jobs(docker=docker)
     print(f"Cargo jobs (Linux {architecture}/{libc}): {cargo_jobs}", flush=True)
     environment = [*hosted_environment, "--env", f"CARGO_TARGET_DIR={target_root}", "--env", "MINIUPNP_ROOT=/native/miniupnp",
                    "--env", "PCPNATPMP_ROOT=/native/pcpnatpmp", "--env", f"CARGO_BUILD_JOBS={cargo_jobs}",
@@ -1719,7 +1719,6 @@ def _build_linux_artifacts(layout, docker: LinuxDocker, *, libc: str, architectu
                        *user_options, *environment, builder, "readelf", "-h", "-l", "-d", f"{target_root}/{target}/release/emulebb-rust", capture=True).stdout
     (log_root / "elf.txt").write_text(audit, encoding="utf-8")
     validate_elf_audit(audit, libc=libc, architecture=architecture)
-    initializer = binary.with_name("emulebb-profile-init")
     initializer_audit = docker.run("run", "--rm", "--network", "none", "--platform", f"linux/{build_arch}",
                                    *mounts, *user_options, *environment, builder, "readelf", "-h", "-l", "-d",
                                    f"{target_root}/{target}/release/emulebb-profile-init", capture=True).stdout
@@ -1770,7 +1769,7 @@ def _build_linux_artifacts(layout, docker: LinuxDocker, *, libc: str, architectu
                 "testCompilation": "workspace" if test_scope == "full" else "selected-libraries",
                 "testExecution": "workspace" if test_scope == "full" and not cross else "selected-libraries",
                 "testProfile": "test", "testPlan": test_plan, "qualityPlan": quality_plan,
-                "resolvedToolchain": tools, "builderBase": base,
+                "resolvedToolchain": tools,
                 "builderRecipeSha256": release._sha256(context / "Dockerfile"),
                 "cargoLockSha256": release._sha256(rust / "Cargo.lock"),
                 "files": release._staged_package_file_hashes(stage),

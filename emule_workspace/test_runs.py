@@ -1647,38 +1647,45 @@ _LIBTEST_SUMMARY = re.compile(r"^test result: (?:ok|FAILED)\. (\d+) passed; (\d+
 
 
 def validate_rust_test_target(
-    test_target: str | None, packages: tuple[str, ...], *, library_only: bool, affected_since: str | None,
+    test_target: str | tuple[str, ...] | None, packages: tuple[str, ...], *, library_only: bool, affected_since: str | None,
     ignored_only: bool = False, test_filter: str | None = None,
-) -> None:
-    """Scope opt-in tests to one named binary and one exact filter."""
-    if ignored_only and ((test_target is None and not library_only) or not (test_filter or "").strip()):
+) -> tuple[str, ...]:
+    """Batch explicit targets while keeping diagnostic filters scoped to one binary."""
+    targets = (test_target,) if isinstance(test_target, str) else test_target or ()
+    if len(targets) > 1 and (ignored_only or test_filter is not None):
+        raise ValueError("Use a single --test-target with --ignored or --filter.")
+    if ignored_only and ((not targets and not library_only) or not (test_filter or "").strip()):
         raise ValueError("--ignored requires --lib or --test-target and a non-empty exact --filter.")
-    if test_target is None and not ignored_only:
-        return
-    if test_target is not None and (library_only or affected_since is not None):
+    if not targets and not ignored_only:
+        return ()
+    if targets and (library_only or affected_since is not None):
         raise ValueError("--test-target cannot be combined with --lib or --affected-since.")
     if ignored_only and affected_since is not None:
         raise ValueError("--ignored cannot be combined with --affected-since.")
     if len(packages) != 1 or not packages[0] or any(char in packages[0] for char in "*?[]"):
         option = "--ignored" if ignored_only else "--test-target"
         raise ValueError(f"{option} requires exactly one explicit --package.")
-    if test_target is not None and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", test_target) is None:
+    if any(not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", target) for target in targets):
         raise ValueError("--test-target requires an exact Cargo integration target name.")
+    if len(set(targets)) != len(targets):
+        raise ValueError("Repeated --test-target names must be distinct.")
+    return targets
 
 
 def invoke_rust_unit_tests(
     layout: WorkspaceLayout, *, packages: tuple[str, ...] = (), library_only: bool = False,
     refresh_workspace_lock: bool = False,
     features: tuple[str, ...] = (), test_filter: str | None = None, nocapture: bool = False,
-    affected_since: str | None = None, test_target: str | None = None, ignored_only: bool = False,
+    affected_since: str | None = None, test_target: str | tuple[str, ...] | None = None, ignored_only: bool = False,
 ) -> None:
     """Run Rust tests with per-run scratch, preserving it only for diagnosis."""
     from uuid import uuid4
+    from .build_capacity import limit_native_jobs
     from .storage import remove_storage_tree
     from .workstreams import _safe_path
 
-    validate_rust_test_target(test_target, packages, library_only=library_only, affected_since=affected_since,
-                              ignored_only=ignored_only, test_filter=test_filter)
+    targets = validate_rust_test_target(test_target, packages, library_only=library_only, affected_since=affected_since,
+                                        ignored_only=ignored_only, test_filter=test_filter)
     if affected_since is not None and (packages or refresh_workspace_lock):
         raise ValueError("--affected-since cannot be combined with --package or --refresh-workspace-lock.")
     extra_args = []
@@ -1704,6 +1711,7 @@ def invoke_rust_unit_tests(
     marker = None
     try:
         environment = dict(_workspace_env(layout))
+        limit_native_jobs(environment)
         output = layout.output_root.resolve()
         scratch_root = output / "tmp/rust-unit"
         scratch = _safe_path(output, scratch_root / uuid4().hex)
@@ -1739,8 +1747,8 @@ def invoke_rust_unit_tests(
                 print("Running library unit tests for developer feedback.", flush=True)
             args.extend([argument for name in selected_packages for argument in ("-p", name)]
                         if selected_packages else ["--workspace"])
-            if test_target is not None:
-                args.extend(["--test", test_target])
+            for target in targets:
+                args.extend(["--test", target])
             ensure_rust_source_cache(layout, prefetch=True)
             run_native(
                 [*args, *extra_args],

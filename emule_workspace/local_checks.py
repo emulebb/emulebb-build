@@ -577,6 +577,9 @@ def run_checks(*, repo: Path, stage: str, remote: str, updates: str | None, root
     child_env = identity_environment.copy()
     if cargo_jobs is not None:
         child_env["CARGO_BUILD_JOBS"] = str(cargo_jobs)
+    elif stage in {"dev", "full"} and repo.name == "emulebb-rust":
+        from .build_capacity import limit_native_jobs
+        limit_native_jobs(child_env)
     child_env.update(TEMP=str(scratch), TMP=str(scratch), TMPDIR=str(scratch),
                      PYTHONDONTWRITEBYTECODE="1",
                      PYTHONPYCACHEPREFIX=str(output / "cache" / "pycache"),

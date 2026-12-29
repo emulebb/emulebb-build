@@ -157,7 +157,16 @@ def test_rust_unit_exact_target_uses_workspace_lock(tmp_path, monkeypatch):
     result = runner.invoke(cli.main, base + package)
     assert result.exit_code == 0, result.output
     assert lock_calls == ["test rust-unit"]
-    assert calls == [(layout, ("emulebb-core",), "kad_swarm")]
+    assert calls == [(layout, ("emulebb-core",), ("kad_swarm",))]
+    batch = base + package + ["--test-target", "profile_persistence"]
+    for extra in (["--filter", "specific"], ["--ignored"], ["--test-target", "kad_swarm"],
+                  ["--test-target", "other*"]):
+        assert runner.invoke(cli.main, batch + extra).exit_code == 2
+    assert lock_calls == ["test rust-unit"]
+    result = runner.invoke(cli.main, batch)
+    assert result.exit_code == 0, result.output
+    assert lock_calls == ["test rust-unit", "test rust-unit"]
+    assert calls[-1] == (layout, ("emulebb-core",), ("kad_swarm", "profile_persistence"))
 
 
 def test_rust_unit_ignored_requires_named_target_and_exact_filter_before_lock(tmp_path, monkeypatch):

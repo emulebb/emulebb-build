@@ -20,6 +20,7 @@ from . import storage as s
 from . import storage_plan as plan
 from .artifact_audit import audit_workspace_artifacts
 from .artifact_receipts import RECEIPT, local_check_receipt
+from .build_capacity import host_capacity
 from .materialize import ROOT_AGENTS_CONTENT
 from .locks import owner_alive
 from .reference_health import reference_status
@@ -346,6 +347,7 @@ def health(layout, *, online=False, after_login=False):
         return result, result["blockers"]
 
     check("sources", lambda: _source_status(layout))
+    check("capacity", lambda: (host_capacity(), []))
     check("storage", disks)
     check("checks", lambda: _runs(output))
     check("references", lambda: reference_status(layout, online))

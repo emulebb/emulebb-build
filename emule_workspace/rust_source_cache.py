@@ -31,8 +31,12 @@ MAX_BYTES = 256 * 1024 * 1024
 MAX_ARTIFACT_DIRECTORIES = 5 * 20_000
 
 
-def container_cargo_jobs(override: int | None = None) -> int:
-    """Use an explicit invocation budget, or the current validated default."""
+def container_cargo_jobs(override: int | None = None, *, docker=None) -> int:
+    """Prefer explicit overrides. Only auto-size local WSL container builds."""
+    if (override is None and "CARGO_BUILD_JOBS" not in os.environ
+            and os.environ.get("GITHUB_ACTIONS") != "true" and getattr(docker, "prefix", None)):
+        from .build_capacity import wsl_cargo_jobs
+        return wsl_cargo_jobs(docker)
     value = str(override) if override is not None else os.environ.get("CARGO_BUILD_JOBS", "4")
     if not re.fullmatch(r"[1-9][0-9]*", value):
         raise ValueError("CARGO_BUILD_JOBS must be a positive integer")

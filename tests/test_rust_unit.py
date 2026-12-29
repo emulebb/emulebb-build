@@ -41,6 +41,27 @@ def test_rust_unit_passes_exact_target_to_existing_cargo_run(tmp_path, monkeypat
     assert cache == [(layout, {"prefetch": True})]
 
 
+def test_batch_uses_one_cache_check_one_command_and_one_scratch(tmp_path, monkeypatch):
+    layout = _layout(tmp_path)
+    checks, calls = [], []
+    monkeypatch.setattr(test_runs, "_workspace_env", lambda _: {})
+    monkeypatch.setattr(test_runs, "ensure_rust_source_cache", lambda *a, **kw: checks.append(kw))
+
+    def run(command, *, env, **kwargs):
+        path = Path(env["EMULEBB_RUST_TEST_SCRATCH"])
+        assert path.is_dir()
+        calls.append((command, path))
+
+    monkeypatch.setattr(test_runs, "run_native", run)
+    test_runs.invoke_rust_unit_tests(layout, packages=("emulebb-core",),
+                                    test_target=("profile_persistence", "search_persistence"))
+    assert checks == [{"prefetch": True}]
+    (command, scratch), = calls
+    assert command == ["cargo", "test", "--locked", "-p", "emulebb-core",
+                       "--test", "profile_persistence", "--test", "search_persistence"]
+    assert not scratch.exists()
+
+
 @pytest.mark.parametrize(("passed", "ignored"), [(1, 0), (0, 1), (0, 0)])
 @pytest.mark.parametrize("library", [False, True])
 def test_ignored_rust_unit_selects_one_exact_test_and_requires_execution(tmp_path, monkeypatch, passed, ignored, library):

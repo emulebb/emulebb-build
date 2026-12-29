@@ -1773,6 +1773,10 @@ def workspace_health_command(*, workspace_options, layout, online, after_login, 
                    f"{len(data.get('tools', {}).get('items', []))} tools")
         if "ssdFree" in data.get("storage", {}):
             click.echo(f"Output free {data['storage']['ssdFree']/1024**3:.2f} GiB")
+        if capacity := data.get("capacity"):
+            click.echo(f"Host CPUs {capacity['cpus']}, RAM available {capacity['availableBytes']/1024**3:.1f} "
+                       f"of {capacity['totalBytes']/1024**3:.1f} GiB, "
+                       f"automatic native Cargo budget {capacity['nativeJobLimit']} jobs")
         state = data.get("maintenance", {})
         if state:
             click.echo(f"Daily maintenance {state['daily']['state']}, "
@@ -2673,7 +2677,8 @@ def test_rust_release_package(*, release_dir, release_version, target_os, linux_
 @click.option("--package", "packages", multiple=True,
               help="Limit to selected Rust workspace packages. Repeat to test them together.")
 @click.option("--lib", "library_only", is_flag=True, help="Run only library unit tests for fast developer feedback.")
-@click.option("--test-target", metavar="NAME", help="Run one Cargo integration test target. Requires one --package.")
+@click.option("--test-target", multiple=True, metavar="NAME",
+              help="Repeat to build and run several exact integration targets together for one --package.")
 @click.option("--affected-since", metavar="REF",
               help="Partial developer feedback for Rust packages affected since this Git ref.")
 @click.option("--features", multiple=True, help="Enable Cargo features in this test run. Repeat as needed.")
@@ -2684,7 +2689,7 @@ def test_rust_release_package(*, release_dir, release_version, target_os, linux_
 @click.option("--nocapture", is_flag=True, help="Show Rust test output during diagnostics.")
 @click.option("--refresh-workspace-lock", is_flag=True,
               help="Authoring only: resolve workspace lock changes, including new dependencies, before locked tests.")
-def test_rust_unit(*, packages: tuple[str, ...], library_only: bool, test_target: str | None,
+def test_rust_unit(*, packages: tuple[str, ...], library_only: bool, test_target: tuple[str, ...],
                    affected_since: str | None, refresh_workspace_lock: bool,
                    features: tuple[str, ...], test_filter: str | None, nocapture: bool, ignored_only: bool,
                    workspace_options: WorkspaceOptions, layout) -> None:
@@ -2700,7 +2705,7 @@ def test_rust_unit(*, packages: tuple[str, ...], library_only: bool, test_target
     _locked(
         "test rust-unit",
         lambda **kwargs: invoke_rust_unit_tests(
-            kwargs["layout"], packages=packages, library_only=library_only, test_target=test_target,
+            kwargs["layout"], packages=packages, library_only=library_only, test_target=test_target or None,
             refresh_workspace_lock=refresh_workspace_lock, features=features, test_filter=test_filter, nocapture=nocapture,
             affected_since=affected_since, ignored_only=ignored_only,
         ),

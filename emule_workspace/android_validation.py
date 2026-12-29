@@ -384,7 +384,7 @@ def validate_android(layout, *, abis: tuple[str, ...] = ("arm64-v8a", "x86_64"),
                       "--mount", f"type=bind,source={docker.path(miniupnp)},target=/native/miniupnp,readonly",
                       "--mount", f"type=bind,source={docker.path(pcpnatpmp)},target=/native/pcpnatpmp,readonly"]
             from .rust_source_cache import container_cargo_jobs, ensure_rust_source_cache
-            cargo_jobs = container_cargo_jobs()
+            cargo_jobs = container_cargo_jobs(docker=docker)
             print(f"Cargo jobs (Android): {cargo_jobs}", flush=True)
             child = {"HOME": "/output/" + home.relative_to(output).as_posix(),
                      "CARGO_HOME": "/output/" + cargo_home.relative_to(output).as_posix(),
