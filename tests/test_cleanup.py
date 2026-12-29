@@ -216,10 +216,12 @@ def test_cleanup_selects_generated_state_paths_with_trailing_space_or_dot(tmp_pa
         / "shared-rest-exact-names. "
     )
     trailing_space_dir.parent.mkdir(parents=True)
-    os.mkdir("\\\\?\\" + str(trailing_space_dir))
+    # POSIX accepts the exact names directly. Only Windows needs the extended path prefix.
+    prefix = "\\\\?\\" if os.name == "nt" else ""
+    os.mkdir(prefix + str(trailing_space_dir))
     trailing_dot_file = layout.output_root / "artifacts" / "suite" / "run" / "result."
     trailing_dot_file.parent.mkdir(parents=True)
-    with open("\\\\?\\" + str(trailing_dot_file), "wb") as stream:
+    with open(prefix + str(trailing_dot_file), "wb") as stream:
         stream.write(b"x" * 10)
 
     candidates = plan_cleanup(layout, CleanupOptions())
@@ -232,6 +234,30 @@ def test_cleanup_selects_generated_state_paths_with_trailing_space_or_dot(tmp_pa
     for candidate in candidates:
         if candidate.path in {trailing_space_dir, trailing_dot_file}:
             cleanup._delete_candidate(candidate)
+            assert not os.path.lexists(prefix + str(candidate.path))
+
+
+@pytest.mark.parametrize("under_output", [False, True])
+def test_cleanup_preserves_redirected_path_between_plan_and_apply(tmp_path: Path, monkeypatch, under_output):
+    layout = make_layout(tmp_path)
+    owned = layout.output_root / "tmp" if under_output else layout.build_repo_root
+    owned.mkdir(parents=True)
+    retained = write_file(tmp_path / "operator" / "input", 9)
+    redirect = owned / "formerly-generated"
+    try:
+        redirect.symlink_to(retained)
+    except OSError as error:
+        pytest.skip(f"File symlinks unavailable: {error}")
+    candidate = cleanup.CleanupCandidate(redirect, "file", "generated", "stale plan", 0, 1)
+    # Simulate a candidate replaced by a link after the dry-run snapshot.
+    monkeypatch.setattr(cleanup, "plan_cleanup", lambda *_: [candidate])
+    removed = []
+    monkeypatch.setattr(cleanup, "_delete_candidate", removed.append)
+    with pytest.raises(cleanup.CleanupFailedError, match="Redirected storage path"):
+        cleanup.cleanup_workspace(layout, CleanupOptions(apply=True))
+    assert not removed
+    assert retained.stat().st_size == 9
+    assert not cleanup._safe_output_candidate(layout, candidate)
 
 
 def test_delete_candidate_uses_windows_long_path_prefix(tmp_path: Path, monkeypatch) -> None:

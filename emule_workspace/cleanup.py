@@ -113,7 +113,15 @@ def cleanup_workspace(layout: WorkspaceLayout, options: CleanupOptions) -> Clean
 
             candidates = remove_bytecode(layout, options, candidates)
         else:
+            from .storage import _storage_path
+
             for candidate in candidates:
+                # WHY: a generated path can be replaced between discovery and application.
+                # Check its entire managed chain again before touching the directory entry.
+                root = _output_root(layout)
+                if not candidate.path.is_relative_to(root):
+                    root = layout.emule_workspace_root
+                _storage_path(root, candidate.path)
                 _delete_candidate(candidate)
     except Exception as exc:
         summary = _cleanup_summary(options, candidates, status="failed", error=str(exc))
@@ -195,7 +203,10 @@ def _safe_output_candidate(layout, row: CleanupCandidate) -> bool:
     root = _output_root(layout)
     path = row.path
     if not path.is_relative_to(root):
-        return not path.resolve().is_relative_to(root.resolve())
+        try:
+            return not storage._storage_path(layout.emule_workspace_root, path).is_relative_to(root.resolve())
+        except (OSError, RuntimeError):
+            return False
     parts = path.relative_to(root).parts
     if not parts or parts[0] in {"profiles", "archives", "tools"}:
         return False
@@ -834,7 +845,8 @@ def _delete_candidate(candidate: CleanupCandidate) -> None:
 
 
 def _delete_path(path: Path) -> str:
-    resolved = str(path.resolve())
+    # Never follow the final entry to its target when translating long Windows paths.
+    resolved = str(path.absolute())
     if os.name != "nt" or resolved.startswith("\\\\?\\"):
         return resolved
     if resolved.startswith("\\\\"):
