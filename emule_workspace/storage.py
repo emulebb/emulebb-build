@@ -74,7 +74,15 @@ def _redirected(info: os.stat_result) -> bool:
     )
 
 
-def _scan(path: Path, *, redirects: list[Path] | None = None) -> Usage:
+def _native_tree(path: Path) -> str:
+    """Preserve exact Windows names under a checked absolute root without resolving links."""
+    target = str(path.absolute())
+    if os.name == "nt" and not target.startswith("\\\\?\\"):
+        target = "\\\\?\\UNC\\" + target[2:] if target.startswith("\\\\") else "\\\\?\\" + target
+    return target
+
+
+def _scan(path: Path, *, redirects: list[Path] | None = None, inventory: bool = False) -> Usage:
     """Measure logical bytes without following links or resolving every file."""
 
     try:
@@ -91,6 +99,11 @@ def _scan(path: Path, *, redirects: list[Path] | None = None) -> Usage:
             with os.scandir(current) as entries:
                 for entry in entries:
                     try:
+                        # Ordinary Win32 paths could select a different sibling. Keep
+                        # ambiguous names out of every cleanup admission and recheck.
+                        if os.name == "nt" and not inventory and entry.name.endswith((" ", ".")):
+                            usage.errors += 1
+                            continue
                         info = entry.stat(follow_symlinks=False)
                         usage.newest = max(usage.newest, info.st_mtime)
                         usage.held |= entry.name.lower() == HOLD
@@ -125,14 +138,15 @@ def _directory_usage(children: dict[str, Usage]) -> Usage:
 
 def _inventory(root: Path, *, measured: dict[str, dict[str, Usage] | None] | None = None) -> dict[str, Usage]:
     result = {}
-    for child in root.iterdir():
+    # Only the read-only inventory can account for an exact trailing dot or space.
+    for child in Path(_native_tree(root)).iterdir():
         try:
             info = child.lstat()
             if _redirected(info):
                 result[child.name] = Usage(links=1)
             elif stat.S_ISDIR(info.st_mode):
                 children = measured.get(child.name) if measured else None
-                result[child.name] = _directory_usage(children) if children is not None else _scan(child)
+                result[child.name] = _directory_usage(children) if children is not None else _scan(child, inventory=True)
             elif stat.S_ISREG(info.st_mode):
                 result[child.name] = Usage(bytes=info.st_size, files=1)
             else:
@@ -246,7 +260,7 @@ def _storage_path(root: Path, path: Path) -> Path:
 def _fixture_links(path: Path) -> dict[tuple[int, int], int]:
     """Count identities inside one owned check tree without following reparse points."""
     found = {}
-    pending = [path]
+    pending = [Path(_native_tree(path))]
     while pending:
         with os.scandir(pending.pop()) as entries:
             for entry in entries:
@@ -270,9 +284,7 @@ def remove_storage_tree(root: Path, path: Path) -> None:
     if not safe.is_dir():
         raise RuntimeError(f"Storage tree is not a directory: {safe}")
     # WHY: modern shutil.rmtree unlinks a nested Windows junction without traversing its target.
-    target = str(safe)
-    if os.name == "nt" and not target.startswith("\\\\?\\"):
-        target = "\\\\?\\UNC\\" + target[2:] if target.startswith("\\\\") else "\\\\?\\" + target
+    target = _native_tree(safe)
     links = None
 
     def retry_fixture_unlink(function, name, error):

@@ -83,6 +83,31 @@ def test_preview_keeps_files_and_apply_removes_only_stale_generated_scratch(outp
     held.unlink()
 
 
+@pytest.mark.skipif(os.name != "nt", reason="requires Win32 name normalization")
+def test_inventory_measures_exact_windows_fixtures_without_admitting_cleanup(tmp_path):
+    tree = tmp_path / "tree"
+    normal = tree / "fixture"
+    normal.mkdir(parents=True)
+    (normal / "data").write_bytes(b"normal")
+    # Create via the native namespace independently of the helper under test.
+    exact = Path("\\\\?\\" + str(tree)) / "fixture. "
+    exact.mkdir()
+    try:
+        payload = exact / "data. "
+        payload.write_bytes(b"exact")
+        try:
+            inventory = storage._inventory(tmp_path)["tree"]
+            assert (inventory.files, inventory.bytes, inventory.errors) == (2, 11, 0)
+            assert storage._scan(tree).errors == 1
+            assert storage._check_usage(tree) is None
+            assert (normal / "data").read_bytes() == b"normal"
+            assert payload.read_bytes() == b"exact"
+        finally:
+            payload.unlink(missing_ok=True)
+    finally:
+        exact.rmdir()
+
+
 def test_uuid_alone_never_authorizes_rust_cleanup(output):
     unknown = old_file(managed(output, "a") / "operator-data")
     assert not list(storage._scratch_roots(output, NOW - storage.SCRATCH_AGE, {41}))
