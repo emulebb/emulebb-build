@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 
 from . import storage as s
@@ -21,6 +22,43 @@ def track(area, path):
         owned = path.name.startswith("emulebb-core-") and s.LEGACY_SCRATCH.fullmatch(path.name)
         return path.name not in _SCRATCH and not owned
     return area == "cache" or (area == "logs" and path.name != "builds")
+
+
+def _windows_ids(parent):
+    """Enumerate identities through the parent without opening private children."""
+    import ntsecuritycon
+    import pywintypes
+    import win32file as win
+
+    share = win.FILE_SHARE_READ | win.FILE_SHARE_WRITE | win.FILE_SHARE_DELETE
+    flags = win.FILE_FLAG_BACKUP_SEMANTICS | win.FILE_FLAG_OPEN_REPARSE_POINT
+    result = {}
+    try:
+        handle = win.CreateFile(str(parent), ntsecuritycon.FILE_LIST_DIRECTORY, share,
+                                None, win.OPEN_EXISTING, flags, None)
+        try:
+            while entries := win.GetFileInformationByHandleEx(handle, win.FileIdBothDirectoryInfo):
+                for entry in entries:
+                    result[entry["FileName"]] = entry["FileId"] & ((1 << 64) - 1)
+        finally:
+            handle.Close()
+    except pywintypes.error as exc:
+        raise OSError(f"Cannot enumerate directory identities under {parent}") from exc
+    return result
+
+
+def identity(path, info, listings):
+    # WHY: lstat can fall back to FindFirstFile for ACL-protected pytest
+    # scratch. The limited task then sees zero IDs while the owner sees real IDs.
+    device, inode = info.st_dev, info.st_ino
+    if os.name == "nt" and not (device and inode):
+        parent = path.parent
+        if parent not in listings:
+            listings[parent] = _windows_ids(parent)
+        device, inode = parent.stat().st_dev, listings[parent].get(path.name)
+    if not inode:
+        raise ValueError(f"Missing directory identity for {path}")
+    return [device, inode]
 
 
 def _baseline(root, pin):

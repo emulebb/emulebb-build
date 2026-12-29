@@ -517,7 +517,7 @@ def _audit(root, doc, volumes, record, *, strict=False):
                 drift.append(raw)
         elif not source.exists():
             drift.append(raw)
-    identities = {}
+    identities, listings = {}, {}
     for child in root.iterdir():
         owner = config["outputChildren"].get(child.name, "unregistered")
         record(path=str(child), owner=owner)
@@ -548,7 +548,7 @@ def _audit(root, doc, volumes, record, *, strict=False):
                 if not owner:
                     drift.append(str(path))
                 elif stat.S_ISDIR(info.st_mode) and storage_review.track(child.name, path):
-                    identities[path.relative_to(root).as_posix()] = [info.st_dev, info.st_ino]
+                    identities[path.relative_to(root).as_posix()] = storage_review.identity(path, info, listings)
                 if not strict:
                     record(path=str(path), owner=owner or "unregistered", redirected=s._redirected(info))
         elif not strict:

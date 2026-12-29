@@ -248,6 +248,24 @@ def test_workstream_output_requires_live_registration_and_owned_names(tmp_path):
     assert drift() == [str(receipts / "stale.tmp"), str(receipts / "topic.json"), str(runtime.parent)]
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows directory enumeration")
+def test_limited_task_uses_real_directory_ids_across_enumeration_pages(tmp_path):
+    from types import SimpleNamespace
+    from emule_workspace import storage_review
+
+    listings = {}
+    limited = SimpleNamespace(st_dev=0, st_ino=0)
+    paths = [tmp_path / f"restricted-fixture-{index}" for index in range(40)]
+    for path in paths:
+        path.mkdir()
+    for path in paths:
+        expected = storage_review.identity(path, path.lstat(), {})
+        assert storage_review.identity(path, limited, listings) == expected
+    assert list(listings) == [tmp_path]
+    with pytest.raises(ValueError, match="Missing directory identity"):
+        storage_review.identity(tmp_path / "missing", limited, listings)
+
+
 @pytest.mark.parametrize("strict", [True, False])
 def test_output_loose_files_are_reported_without_touching_guards(tmp_path, strict):
     config = {"outputChildren": dict.fromkeys(("tmp", "logs", "cache", "tools"), "managed"), "legacy": {}}
