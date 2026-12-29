@@ -21,6 +21,7 @@ def test_cache_receipt_boundaries(tmp_path):
     assert [x for x, _ in p._caches(tmp_path, True, now + 7200)] == [owned]
     (owned / ".retain").touch()
     assert not list(p._caches(tmp_path, True, now + 20*p.DAY))
+    (owned / ".retain").unlink()
 
 
 @pytest.mark.parametrize("item", ["../other", "reports/..", "reports/storage", "reports/distribution-phase-4",
@@ -65,6 +66,7 @@ def test_archive_roundtrip(tmp_path, monkeypatch, name):
     (source / ".retain").touch()
     with pytest.raises(ValueError):
         a._members(source)
+    (source / ".retain").unlink()
 
 
 def test_task_working_directory_requires_rebinding_before_retirement(tmp_path):
@@ -274,9 +276,11 @@ def test_archive_selects_only_completed_expired_unheld_runs(tmp_path):
         status = "failed" if i == 0 else "passed"
         (path / "live-e2e-suite-result.json").write_text(json.dumps(dict(suite=family.name, status=status)))
         if i == 1:
-            (path / ".retain").touch()
+            marker = path / ".retain"
+            marker.touch()
     eligible = list(pth.name for pth, _ in a._runs(tmp_path, time.time()+10*p.DAY))
     assert eligible == ["20261001T122343Z-run", "20261001T122342Z-run"]
+    marker.unlink()
 
 
 def test_discard_check_limits_fixture_links_to_the_owned_run(tmp_path):

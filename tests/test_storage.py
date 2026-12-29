@@ -79,6 +79,8 @@ def test_preview_keeps_files_and_apply_removes_only_stale_generated_scratch(outp
     assert applied.categories["rust-test-scratch"]["removed"] == 2
     assert not eligible.exists() and not failed.exists()
     assert all(path.exists() for path in (active, held, running, fresh, protected, ambiguous))
+    # A synthetic hold must not retain the entire successful validation run.
+    held.unlink()
 
 
 def test_completed_harness_keeps_two_newest_latest_and_held_runs(output):
@@ -86,7 +88,7 @@ def test_completed_harness_keeps_two_newest_latest_and_held_runs(output):
     newest = [completed(family / f"2026010{day}T120000Z-test") for day in (4, 5)]
     held_run = family / "20260103T120000Z-test"
     held = completed(held_run)
-    old_file(held_run / "diagnostics" / ".retain")
+    marker = old_file(held_run / "diagnostics" / ".retain")
     eligible = completed(family / "20260102T120000Z-test")
     replaced = completed(family / "20260101T120000Z-test")
     old_file(replaced, b"replace")
@@ -105,6 +107,7 @@ def test_completed_harness_keeps_two_newest_latest_and_held_runs(output):
     assert inventory["verifiedRepeatablePayloadBytes"] == 7
     assert inventory["families"][family.name]["classification"] == "verified-fixtures-only"
     assert inventory["families"]["stable-release"]["classification"] == "evidence-or-unclassified"
+    marker.unlink()
 
 
 def test_under_budget_does_not_plan_removal(output, monkeypatch):
@@ -138,6 +141,10 @@ def test_reparse_point_and_out_of_root_paths_are_safe(output, tmp_path):
         with pytest.raises((RuntimeError, OSError)):
             storage.remove_storage_tree(output, path)
     assert payload.read_bytes() == b"outside"
+    if os.name == "nt":
+        junction.rmdir()
+    else:
+        junction.unlink()
 
 
 def test_partial_failure_is_reported_and_leaves_other_candidates_reclaimable(output, monkeypatch):
@@ -229,3 +236,7 @@ def test_storage_does_not_inventory_through_tools_redirect(output, tmp_path):
     assert result["before"]["tools"]["links"] == 1
     assert result["retainedTools"] == {"state": "unavailable", "families": {}, "managedRuntimeStages": []}
     assert file.read_bytes() == b"private"
+    if os.name == "nt":
+        tools.rmdir()
+    else:
+        tools.unlink()
