@@ -30,11 +30,12 @@ def test_reject_unowned(item):
         a._relative(item)
 
 
-def test_archive_roundtrip(tmp_path, monkeypatch):
+@pytest.mark.parametrize("name", ["reports/distribution-phase-1", "archives/retired-20261110"])
+def test_archive_roundtrip(tmp_path, monkeypatch, name):
     monkeypatch.setattr(a.s, "FREE_FLOOR", 0)
     root, base = tmp_path / "output", tmp_path / "vault"
     base.mkdir()
-    rel = a._relative("reports/distribution-phase-1")
+    rel = a._relative(name)
     source = root / rel
     (source / "empty").mkdir(parents=True)
     sample = source / "nested" / "sample.dat"
@@ -78,6 +79,17 @@ def test_task_working_directory_requires_rebinding_before_retirement(tmp_path):
     _check_storage_task(root, target.parent / "emulebb-rust")
 
 
+def test_retirement_batch_requires_explicit_selection(tmp_path):
+    batch = tmp_path / "archives/retired-20261110"
+    batch.mkdir(parents=True)
+    (batch / "log").touch()
+    assert not list(a._runs(tmp_path, time.time() + 100*a.DAY))
+    for name in ("archives/retired-20261110/..", "archives/retired-20261110/log",
+                 "archives/retired-2026111", "archives/retired-repos", "tmp/retired-20261110"):
+        with pytest.raises(ValueError):
+            a._relative(name)
+
+
 def test_guest_archives_require_exact_retired_names():
     for name in ("tmp/distribution-phase-2-windows-x86", "tools/android-x86-phase2"):
         assert a._relative(name).as_posix() == name
@@ -116,6 +128,36 @@ def test_audit_rejects_duplicate_ssd_pins_and_unknown_cold_cache(tmp_path):
         with pytest.raises(ValueError, match="Unregistered"):
             p._audit(output, {"storage": config}, {"one": disk}, lambda **_: None)
         path.rmdir()
+
+
+@pytest.mark.parametrize("strict", [True, False])
+def test_audit_refuses_redirected_or_malformed_managed_directories(tmp_path, strict):
+    disk, root = tmp_path / "disk", tmp_path / "output"
+    root.mkdir()
+    lab, vault = disk / "emulebb-lab", disk / "emulebb-archive"
+    lab.mkdir(parents=True)
+    vault.mkdir()
+    config = {"outputChildren": {"tools": "managed"}, "legacy": {}, "archiveVolume": "one", "cacheVolume": "two"}
+
+    def audit():
+        p._audit(root, {"storage": config}, {"one": disk}, lambda **_: None, strict=strict)
+
+    for path in (root / "tools", lab / "media", vault / "reports"):
+        path.touch()
+        with pytest.raises(ValueError, match="Unregistered"):
+            audit()
+        path.unlink()
+    (vault / "unexpected").mkdir()
+    with pytest.raises(ValueError, match="Unregistered"):
+        audit()
+    (vault / "unexpected").rmdir()
+    audit()
+    try:
+        (root / "tools").symlink_to(tmp_path / "absent", target_is_directory=True)
+    except OSError:
+        pytest.skip("Cannot create symlinks on this host")
+    with pytest.raises(ValueError, match="Unregistered"):
+        audit()
 
 
 def test_audit_refuses_unknown_placements(tmp_path):

@@ -17,6 +17,11 @@ from .rust_source_cache import RECEIPT, SCHEMA
 
 INVENTORY = Path("workspaces/.local/vm-lab/vm-io-volumes.local.json")
 PIN_FOLDERS = {"android-tool-inputs", "android-emulator-inputs", "android-emulator-authoring"}
+VOLUME_FOLDERS = {
+    "emulebb-lab": {"media", "bases", "runs"},
+    "emulebb-cache": PIN_FOLDERS,
+    "emulebb-archive": {"archives", "reports", "tmp", "tools"},
+}
 
 DAY = 86400
 CROSS = re.compile(r"target-(?:android(?:-apk)?|linux-(?:gnu|musl)-(?:amd64|arm64))-uid-\d+-gid-\d+")
@@ -398,13 +403,14 @@ def _audit(root, doc, volumes, record, *, strict=False):
             record(path=str(child), owner=entry["disposition"] if entry else "volume")
         for label in allowed - {".emulebb-guest-volume.lease"}:
             parent = volume / label
-            if parent.exists():
+            if os.path.lexists(parent):
+                if s._redirected(parent.lstat()) or not parent.is_dir():
+                    drift.append(str(parent))
+                    continue
                 s._storage_path(volume, parent)
                 for folder in parent.iterdir():
                     record(path=str(folder), owner=label)
-                    if label == "emulebb-lab" and folder.name not in {"media", "bases", "runs"}:
-                        drift.append(str(folder))
-                    if label == "emulebb-cache" and (folder.name not in PIN_FOLDERS
+                    if (folder.name not in VOLUME_FOLDERS[label]
                             or s._redirected(folder.lstat()) or not folder.is_dir()):
                         drift.append(str(folder))
     for raw, row in config["legacy"].items():
@@ -416,15 +422,21 @@ def _audit(root, doc, volumes, record, *, strict=False):
                 drift.append(raw)
         elif not source.exists():
             drift.append(raw)
-    for name in PIN_FOLDERS:
-        if os.path.lexists(root / "cache" / name):
-            drift.append(f"SSD copy of registered pinned inputs: {name}")
     for child in root.iterdir():
         owner = config["outputChildren"].get(child.name, "unregistered")
         record(path=str(child), owner=owner)
         if owner == "unregistered":
             drift.append(child.name)
-        if owner == "managed" and not strict and child.is_dir() and not s._redirected(child.lstat()):
+        if owner != "managed":
+            continue
+        if s._redirected(child.lstat()) or not child.is_dir():
+            drift.append(str(child))
+            continue
+        if child.name == "cache":
+            for name in PIN_FOLDERS:
+                if os.path.lexists(child / name):
+                    drift.append(f"SSD copy of registered pinned inputs: {name}")
+        if not strict:
             for path in child.iterdir():
                 record(path=str(path), owner=child.name, redirected=s._redirected(path.lstat()))
     print(f"Audited SSD and {len(volumes)} mechanical volumes, {len(drift)} placement exceptions", flush=True)

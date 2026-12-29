@@ -1,10 +1,11 @@
-"""Verified offline archives of closed report trees. No arbitrary source paths."""
+"""Verified offline archives of closed output trees. No arbitrary source paths."""
 from __future__ import annotations
 
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import tarfile
@@ -19,14 +20,14 @@ FORMAT = "emulebb.report-archive/1"
 
 
 def _relative(item):
-    if item in RETIRED_GUESTS:
+    if item in RETIRED_GUESTS or re.fullmatch(r"archives/retired-[0-9]{8}", item):
         return Path(item)
     parts = item.split("/")
     if (len(parts) == 2 and parts[0] == "reports" and parts[1] in HISTORICAL
             or len(parts) == 3 and parts[0] == "reports" and parts[1] in s.REPORT_SUITES
             and s.RUN_ID.fullmatch(parts[2]) and not parts[2].endswith(".")):
         return Path(*parts)
-    raise ValueError("Expected an approved historical family, retired guest or timestamped report run")
+    raise ValueError("Expected an approved historical family, retirement batch, guest or timestamped report run")
 
 
 def _members(source):
@@ -293,7 +294,7 @@ def maintain(root, doc, volumes, guest, apply, record, item, restoring=False, li
                 result = archive(root, base, rel, snapshot, max(10, plan["reservePercent"]))
                 record(archived=rel.as_posix(), manifest=result)
         if count % 20 == 0 or selected:
-            print(f"{count} reports, {total / s.GIB:.2f} GiB logical", flush=True)
+            print(f"{count} archive items, {total / s.GIB:.2f} GiB logical", flush=True)
     print(f"Archive eligible {count}, {total / s.GIB:.2f} GiB logical", flush=True)
     if selected and not count:
         raise ValueError("Report is not eligible for archival")
