@@ -319,6 +319,17 @@ def test_amule_build_source_root_is_output_owned(tmp_path: Path) -> None:
     assert not source_root.is_relative_to(layout.amule_repo_root)
 
 
+def test_amule_cleanup_preserves_unregistered_output(tmp_path):
+    layout = make_layout(tmp_path)
+    source = build.amule_build_source_root(layout)
+    source.mkdir(parents=True)
+    marker = source / "operator-data"
+    marker.touch()
+    with pytest.raises(RuntimeError, match="Could not retire"):
+        build.remove_amule_build_worktree(layout)
+    assert marker.exists()
+
+
 def test_amule_build_worktree_is_removed_after_use(tmp_path: Path) -> None:
     layout = make_layout(tmp_path)
     repo = layout.amule_repo_root

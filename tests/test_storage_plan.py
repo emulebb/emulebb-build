@@ -284,10 +284,15 @@ def test_local_check_receipts_and_holds(tmp_path):
     report.mkdir(parents=True)
     (report / "sources.json").write_text(json.dumps(dict(stage="push", plan=[{}])))
     results = report / "results.json"
-    now = time.time() + 4*p.DAY
+    now = time.time() + 8*p.DAY
     for code, days in ((1, 7), (0, 1)):
         results.write_text(json.dumps([dict(returncode=code)]))
         assert p._completed_check(root, folder, now) == days*p.DAY
+        if code:
+            assert p._completed_check(root, folder, now - 4*p.DAY) is None
+        (report / ".retain").touch()
+        assert p._completed_check(root, folder, now) is None
+        (report / ".retain").unlink()
     hold = folder / ".retain"
     hold.touch()
     p.s.discard_check_scratch(root, folder)

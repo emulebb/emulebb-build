@@ -733,6 +733,8 @@ def test_validation_inputs_are_consumers_not_the_lifecycle_catalog(tmp_path, mon
 
 
 def test_each_commit_check_has_independent_inputs(tmp_path, monkeypatch):
+    from emule_workspace.artifact_receipts import read_receipt
+
     repo = tmp_path / "repos/emulebb-build"
     repo.mkdir(parents=True)
     monkeypatch.setattr(local_checks, "git", lambda repo, *args: str(repo) if args[0] == "rev-parse" else "")
@@ -751,6 +753,9 @@ def test_each_commit_check_has_independent_inputs(tmp_path, monkeypatch):
     for path in inputs:
         report = tmp_path / "output/reports/local-check/emulebb-build" / path.parent.name
         assert json.loads((report / "identity.json").read_text())["paths"] == ["sample.py"]
+        record = read_receipt(tmp_path / "output", report)
+        assert record["state"] == "passed" and record["stage"] == "commit"
+        assert record["runId"] == path.parent.name
 
 
 def test_checks_do_not_export_hook_repository_context_to_test_children(tmp_path, monkeypatch):
@@ -860,6 +865,34 @@ def test_invalid_resume_leaves_no_run_directories(tmp_path, monkeypatch):
                                 output=output, resume=tmp_path / "other")
     assert not (output / "tmp/local-check").exists()
     assert not (output / "reports/local-check").exists()
+
+
+@pytest.mark.parametrize("mode", ["startup", "exit", "cancelled", "final-source-check"])
+def test_local_check_records_failure_and_interruption_for_retirement(tmp_path, monkeypatch, mode):
+    from emule_workspace.artifact_receipts import local_check_receipt
+
+    root, output, repo, _ = _synthetic_check_runner(tmp_path, monkeypatch, {"README.md"})
+    monkeypatch.setattr(local_checks, "check_plan", lambda *args: [(repo, ["check"])])
+
+    def execute(command, **kwargs):
+        scratch = Path(kwargs["env"]["TMP"])
+        assert local_check_receipt(output, scratch)["state"] == "running"
+        assert not list(scratch.glob("*-paths.json"))
+        if mode == "startup":
+            raise OSError("cannot launch")
+        if mode == "cancelled":
+            raise KeyboardInterrupt
+        if mode == "final-source-check":
+            monkeypatch.setattr(local_checks, "git", lambda *_: "b" * 40)
+        return subprocess.CompletedProcess(command, 1 if mode == "exit" else 0)
+
+    monkeypatch.setattr(local_checks.subprocess, "run", execute)
+    with pytest.raises(KeyboardInterrupt if mode == "cancelled" else RuntimeError):
+        local_checks.run_checks(repo=repo, stage="full", remote="origin", updates=None, root=root, output=output)
+    scratch, = (output / "tmp/local-check").iterdir()
+    row = local_check_receipt(output, scratch)
+    assert row["state"] == ("cancelled" if mode == "cancelled" else "failed")
+    assert (output / row["reports"] / "results.json").exists()
 
 
 @pytest.mark.parametrize("parent", ["tmp", "reports"])

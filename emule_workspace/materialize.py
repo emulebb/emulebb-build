@@ -92,6 +92,9 @@ Keep active output under `EMULEBB_WORKSPACE_OUTPUT_ROOT`. Use a unique
 directory under its `tmp` for each run. Use Python `-B`, disable in-tree
 tool caches, preserve required evidence and clean your own scratch on exit.
 Use only registered placements for archives, cold inputs and VM disks.
+Before a storage handoff run `python -B -m emule_workspace health --online`
+from the selected Builder. For sign-in or disk recovery follow the Tooling
+guide `docs/reference/GUIDE-WORKSPACE-RECOVERY.md`.
 The parent retires worktrees through Builder from outside the retiring
 workstream. Preserve unexplained instruction drift before sync.
 Check Git status separately. Before handoff run

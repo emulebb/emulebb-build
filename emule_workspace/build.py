@@ -1347,7 +1347,9 @@ def build_amule_client(session: BuildSession, *, clean: bool, revision: str | No
     bash = msys2_root / "usr" / "bin" / "bash.exe"
     revision = revision or fetch_current_amule_revision(session.layout.amule_repo_root)
     source_root = amule_build_source_root(session.layout)
-    remove_amule_build_worktree(session.layout)
+    from .release_support import _safe_path
+    if os.path.lexists(_safe_path(session.layout.output_root, source_root)):
+        raise RuntimeError(f"Review the pre-existing aMule build tree before rebuilding: {source_root}")
     if clean:
         for path in (
             amule_build_output_root(session.layout),
@@ -1358,8 +1360,10 @@ def build_amule_client(session: BuildSession, *, clean: bool, revision: str | No
 
     log_path = session.log_directory / "client-amule-build-release-x64.log"
     started_at = time.monotonic()
+    owned = None
     try:
         prepare_amule_build_worktree(session.layout, revision=revision)
+        owned = source_root.lstat()
         _verify_amule_build_source(source_root, revision)
         script_path = source_root / "packaging" / "windows" / "build.sh"
         if not script_path.is_file():
@@ -1371,8 +1375,8 @@ def build_amule_client(session: BuildSession, *, clean: bool, revision: str | No
             stream.write(f"MSYS2 bash: {bash}\n")
             stream.write(f"aMule source: {source_root}\n")
             stream.write(f"aMule revision: {revision}\n")
-            stream.write(f"MSYSTEM: CLANG64\n")
-            stream.write(f"WINDOWS_MSYSTEM: CLANG64\n")
+            stream.write("MSYSTEM: CLANG64\n")
+            stream.write("WINDOWS_MSYSTEM: CLANG64\n")
             stream.write(f"{bash} -lc {build_command}\n\n")
             stream.flush()
             completed = subprocess.run(
@@ -1405,7 +1409,10 @@ def build_amule_client(session: BuildSession, *, clean: bool, revision: str | No
         )
         raise
     finally:
-        remove_amule_build_worktree(session.layout)
+        if owned is not None:
+            if not os.path.samestat(owned, source_root.lstat()):
+                raise RuntimeError(f"Temporary aMule build directory was replaced: {source_root}")
+            remove_amule_build_worktree(session.layout)
 
 
 def resolve_msys2_root() -> Path:
@@ -1532,12 +1539,9 @@ def prepare_amule_build_worktree(layout: WorkspaceLayout, *, revision: str) -> P
 
 
 def remove_amule_build_worktree(layout: WorkspaceLayout) -> None:
-    """Removes the temporary aMule build worktree and prunes its registration."""
-
-    source_root = amule_build_source_root(layout)
-    output_root = layout.output_root.resolve()
-    if not source_root.resolve().is_relative_to(output_root):
-        raise RuntimeError(f"Refusing to remove aMule build worktree outside the output root: {source_root}")
+    """Remove only this build's worktree. Preserve failures and unrelated registrations."""
+    from .storage import _storage_path
+    source_root = _storage_path(layout.output_root, amule_build_source_root(layout))
 
     completed = subprocess.run(
         ["git", "-C", str(layout.amule_repo_root), "worktree", "remove", "--force", str(source_root)],
@@ -1545,14 +1549,8 @@ def remove_amule_build_worktree(layout: WorkspaceLayout) -> None:
         text=True,
         check=False,
     )
-    if completed.returncode != 0 and source_root.exists():
-        remove_tree_if_present(source_root)
-    subprocess.run(
-        ["git", "-C", str(layout.amule_repo_root), "worktree", "prune"],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
+    if completed.returncode != 0:
+        raise RuntimeError(f"Could not retire aMule worktree {source_root}: {completed.stderr.strip()}")
 
 
 def _verify_amule_build_source(source_root: Path, revision: str) -> None:

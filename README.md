@@ -47,9 +47,18 @@ hosts with registered storage. Check Git status separately from the audit.
 ```powershell
 python -B -m emule_workspace workstream readiness <workstream-id> --json
 python -B -m emule_workspace audit-artifacts
+python -B -m emule_workspace health --online --save
 python -B -m emule_workspace storage audit
 python -B -m emule_workspace storage daily
 ```
+
+Health reports dirty checkouts, artifact drift, reference receipts, pins,
+registered storage, local checks and scheduled maintenance. Use `--json`
+for automation and `--after-login` to check inherited storage settings.
+The default reference comparison is offline. Use `--online` before qualification.
+Run `python -B -m emule_workspace refresh-references` to rebuild stale managed
+stages. Review source drift separately. See Tooling's
+`docs/reference/GUIDE-WORKSPACE-RECOVERY.md` for the clean-disk and sign-in checks.
 
 To check a registered batch, run
 `python -B -m emule_workspace validate --workstream <workstream-id>`.

@@ -1748,6 +1748,54 @@ def cleanup(
     )
 
 
+@main.command("health")
+@_common_options
+@click.option("--online", is_flag=True, help="Compare references with official upstream heads.")
+@click.option("--after-login", is_flag=True, help="Also verify inherited operator settings.")
+@click.option("--save", is_flag=True, help="Replace the private health snapshot for this mode.")
+@click.option("--json", "as_json", is_flag=True)
+def workspace_health_command(*, workspace_options, layout, online, after_login, save, as_json):
+    """Check sources, managed paths, tools, reference binaries and scheduled maintenance."""
+    from .workspace_health import health, save_health
+
+    def run(**_):
+        report = health(layout, online=online, after_login=after_login)
+        if save:
+            save_health(layout.output_root, report, after_login=after_login)
+        return report
+
+    data = _locked("health", run)(workspace_options=workspace_options, layout=layout)
+    if as_json:
+        click.echo(json.dumps(data, indent=2))
+    else:
+        click.echo(f"Checked {len(data.get('sources', {}))} checkouts, "
+                   f"{len(data.get('references', {}))} references and "
+                   f"{len(data.get('tools', {}).get('items', []))} tools")
+        if "ssdFree" in data.get("storage", {}):
+            click.echo(f"Output free {data['storage']['ssdFree']/1024**3:.2f} GiB")
+        state = data.get("maintenance", {})
+        if state:
+            click.echo(f"Daily maintenance {state['daily']['state']}, "
+                       f"upstream observations pending {state.get('upstream', {}).get('pending', 'unknown')}")
+        for key in ("warnings", "errors"):
+            for message in data[key]:
+                click.echo(f"{key.upper()}  {message}")
+        click.echo("PASS" if data["ok"] else "FAIL")
+    if not data["ok"]:
+        raise click.exceptions.Exit(1)
+
+
+@main.command("refresh-references")
+@_common_options
+def refresh_references(*, workspace_options, layout):
+    """Rebuild stale managed aMule and Rust server stages against the official heads."""
+    from .reference_health import refresh
+    if workspace_options.configuration != "Release" or workspace_options.platform != "x64":
+        raise click.UsageError("Reference stages require Release x64.")
+    _locked("refresh-references", lambda **_: refresh(layout, workspace_options))(
+        workspace_options=workspace_options, layout=layout)
+
+
 @main.command("storage")
 @_common_options
 @click.argument("action", type=click.Choice(["audit", "build-cache", "scratch", "archive", "daily", "restore", "consolidate"]))

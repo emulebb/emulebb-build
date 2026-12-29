@@ -352,6 +352,31 @@ def _scratch_roots(root: Path, cutoff: float, pids: set[int]):
             yield path, usage, usage.newest < cutoff and not (usage.errors or usage.links or usage.held)
 
 
+def _fixture_junction(parent: Path, link: Path) -> bool:
+    """Recognize only test-owned sibling aliases. Read the substitution path without following it."""
+    if os.name != "nt" or not link.is_junction() or not link.is_relative_to(parent):
+        return False
+    target = Path(str(link.readlink()).removeprefix("\\\\?\\"))
+    parts = link.relative_to(parent).parts
+    if not parts or not parts[0].startswith("test_"):
+        return False
+    if (parts[0].startswith("test_ancestor_redirected_after") and len(parts) == 8
+            and parts[1:6] == ("output", "tools", "workstreams", "sample", "emulebb-rust")
+            and parts[-1] == "bin"):
+        # Workstream retirement deliberately replaces bin with a link to
+        # output/foreign under the very same synthetic output directory.
+        if target != parent / parts[0] / "output/foreign":
+            return False
+    elif len(parts) != 2 or target.parent != link.parent or (link.name, target.name) not in {
+        ("alias", "actual media"), ("alias", "replacement"), ("canonical", "vanished-target")
+    }:
+        return False
+    if not os.path.lexists(target):
+        return True
+    info = target.lstat()
+    return stat.S_ISDIR(info.st_mode) and not _redirected(info)
+
+
 def _check_usage(path: Path, *, direct_pytest=False) -> Usage | None:
     redirects = []
     usage = _scan(path, redirects=redirects)
@@ -360,12 +385,15 @@ def _check_usage(path: Path, *, direct_pytest=False) -> Usage | None:
     if usage.links:
         # Some tests deliberately create symlinks to other synthetic inputs.
         # Only admit those inside a receipt-owned pytest run. Never resolve
-        # through a link or treat a junction as a disposable fixture.
+        # through a link. Restrict junctions to documented sibling fixtures.
         parent = path if direct_pytest else path / "pytest"
         if not parent.exists() or _redirected(parent.lstat()):
             return None
         links = 0
         for link in redirects:
+            if not direct_pytest and _fixture_junction(parent, link):
+                links += 1
+                continue
             if not link.is_relative_to(parent) or not link.is_symlink():
                 return None
             target = link.readlink()
@@ -381,7 +409,8 @@ def _check_usage(path: Path, *, direct_pytest=False) -> Usage | None:
                 if direct_pytest or not link.relative_to(parent).parts[0].startswith("test_"):
                     return None
                 current = parent
-                for part in target.relative_to(parent).parts:
+                parts = target.relative_to(parent).parts
+                for index, part in enumerate(parts):
                     # Native source fixtures use sibling-relative file links.
                     # Check every hop before folding a parent component.
                     if part == "..":
@@ -390,8 +419,29 @@ def _check_usage(path: Path, *, direct_pytest=False) -> Usage | None:
                         current = current.parent
                         continue
                     current /= part
-                    if os.path.lexists(current) and _redirected(current.lstat()):
+                    if not os.path.lexists(current) or not _redirected(current.lstat()):
+                        continue
+                    if current not in redirects or not current.is_symlink():
                         return None
+                    # Terminal links (including deliberate cycles) have their own
+                    # check. An intermediate link must name a direct physical
+                    # directory inside the same fixture. Never fold .. over it.
+                    if index + 1 == len(parts):
+                        continue
+                    physical = Path(str(current.readlink()).removeprefix("\\\\?\\"))
+                    if not physical.is_absolute():
+                        physical = current.parent / physical
+                    fixture = parent / link.relative_to(parent).parts[0]
+                    if not physical.is_relative_to(fixture) or ".." in physical.parts:
+                        return None
+                    current = fixture
+                    for name in physical.relative_to(fixture).parts:
+                        current /= name
+                        if not os.path.lexists(current):
+                            return None
+                        info = current.lstat()
+                        if not stat.S_ISDIR(info.st_mode) or _redirected(info):
+                            return None
                 if current == parent:
                     return None
                 links += 1
@@ -405,13 +455,22 @@ def _check_usage(path: Path, *, direct_pytest=False) -> Usage | None:
     return usage
 
 
-def discard_check_scratch(root: Path, path: Path) -> None:
+def discard_check_scratch(root: Path, path: Path, *, owner: str | None = None) -> None:
     """Discard only this process's successful local check after its receipts are durable."""
+    from .artifact_receipts import RECEIPT, local_check_receipt
+
     if path.parent != root / "tmp/local-check" or not re.fullmatch(r"\d{8}T\d{6}Z-[a-f0-9]{8}", path.name):
         raise ValueError("Unexpected check scratch identity")
     _storage_path(root, path)
-    if not any(_held(p) for p in (root, path.parent.parent, path.parent)) and _check_usage(path):
-        remove_storage_tree(root, path)
+    if any(_held(p) for p in (root, path.parent.parent, path.parent)) or not _check_usage(path):
+        return
+    if owner is not None or os.path.lexists(path / RECEIPT):
+        row = local_check_receipt(root, path)
+        if row["owner"] != owner or row["pid"] != os.getpid() or row["state"] != "passed":
+            raise ValueError(f"Local check scratch has no matching successful owner: {path}")
+        if _held(root / row["reports"]):
+            return
+    remove_storage_tree(root, path)
 
 
 def _passed_result(path: Path, suite: str) -> dict | None:

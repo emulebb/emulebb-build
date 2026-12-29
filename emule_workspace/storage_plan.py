@@ -181,6 +181,9 @@ def _caches(root, cold, now):
 
 
 def _completed_check(root, path, now):
+    from .artifact_receipts import RECEIPT as RUN_RECEIPT, local_check_retention
+    if os.path.lexists(path / RUN_RECEIPT):
+        return local_check_retention(root, path, now)
     if not re.fullmatch(r"\d{8}T\d{6}Z-[0-9a-f]{8}", path.name):
         return None
     markers = list(path.glob("*-paths.json"))
@@ -190,6 +193,8 @@ def _completed_check(root, path, now):
     if not match:
         return None
     report = s._storage_path(root, root / "reports/local-check" / match[1] / path.name)
+    if s._held(report) or s._redirected(markers[0].lstat()) or not markers[0].is_file():
+        return None
     identity = s._json_object(report / "sources.json")
     if not identity or identity.get("stage") != match[2] or not isinstance(identity.get("plan"), list):
         return None
@@ -203,8 +208,9 @@ def _completed_check(root, path, now):
     if not isinstance(rows, list) or not rows or not all(isinstance(row, dict) for row in rows):
         return None
     if any(type(row.get("returncode")) is int and row["returncode"] != 0 for row in rows):
-        return 7 * DAY
-    if len(rows) == len(identity["plan"]) and all(row.get("returncode") == 0 for row in rows):
+        return 7 * DAY if results.stat().st_mtime < now - 7 * DAY else None
+    if len(rows) == len(identity["plan"]) and all(type(row.get("returncode")) is int and row["returncode"] == 0
+                                                 for row in rows):
         return DAY
     return None
 
@@ -317,7 +323,12 @@ def _retire(root, candidates, apply, record, *, builds=False):
         if apply:
             if builds:
                 _idle()
-            if usage != s._scan(s._storage_path(root, path)):
+            checked = s._storage_path(root, path)
+            if rel.startswith("tmp/local-check/"):
+                current = s._check_usage(checked) if _completed_check(root, checked, time.time()) else None
+            else:
+                current = s._scan(checked)
+            if usage != current:
                 record(skipped=rel, reason="changed")
                 continue
             try:
@@ -349,9 +360,11 @@ def _journal(root, action, apply):
             stream.flush()
         before = shutil.disk_usage(root).free
         print(f"Storage {action} apply={apply}, {before/s.GIB:.2f} GiB free. Journal {dest}", flush=True)
-        record(action=action, apply=apply, freeBefore=before)
+        record(action=action, apply=apply, freeBefore=before, producer="Builder storage",
+               schema="emulebb.storage-run/1", startedAt=time.time(), pid=os.getpid())
         try:
             yield record
+            record(completed=True, finishedAt=time.time())
         except BaseException as exc:
             record(error=str(exc))
             raise
@@ -551,6 +564,15 @@ def run(layout, action, *, apply, cold, item):
             maintain(root, doc, volumes, guest, apply, record, item, restoring=action == "restore",
                      limit=20 if action == "daily" else None)
         if action == "daily":
+            from .tool_retirement import inspect_tools
+            inventory = inspect_tools(layout)
+            record(toolInventory=inventory)
+            for tool in inventory["items"]:
+                if tool["status"] == "eligible":
+                    record(retiringTool=tool["path"])
+                    if apply:
+                        inspect_tools(layout, retire=tool["path"])
+                        record(retiredTool=tool["path"])
             # Source findings can be another agent's work in progress. Report
             # them after output maintenance and never remove source paths.
             from .artifact_audit import _relative_to_workspace, audit_workspace_artifacts, print_artifact_audit

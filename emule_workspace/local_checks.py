@@ -557,7 +557,8 @@ def run_checks(*, repo: Path, stage: str, remote: str, updates: str | None, root
     run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid4().hex[:8]
     scratch = _safe_path(output, output / "tmp" / "local-check" / run_id)
     reports = _safe_path(output, output / "reports" / "local-check" / repo.name / run_id)
-    paths_file = scratch / f"{repo.name}-{stage}-paths.json"
+    # Keep receipt-owned runs distinct from older checks inferred from a *-paths.json name.
+    paths_file = scratch / "selected.json"
     plan = check_plan(repo, paths, stage, root, output, source_paths,
                       registration["id"] if registration else None, paths_file)
     owns_wsl = stage == "full" and _windows_host() and wsl_validation_requirements(plan) is not None
@@ -602,78 +603,79 @@ def run_checks(*, repo: Path, stage: str, remote: str, updates: str | None, root
             if row["returncode"] != 0:
                 break
             reused.append(row)
-    reports.mkdir(parents=True)
-    (reports / "identity.json").write_text(json.dumps(identity, indent=2) + "\n", encoding="utf-8")
-    (reports / "sources.json").write_text(json.dumps({"stage": stage, "head": checked_head,
-                                                      "workstream": registration["id"] if registration else None,
-                                                      "sources": snapshot,
-                                                      "toolchainPins": toolchain_pins,
-                                                      "plan": [{"cwd": str(cwd), "command": command} for cwd, command in plan]},
-                                                     indent=2) + "\n", encoding="utf-8")
-    if stage == "full" and registration and any(
-            "tools/rust_quality_gate.py" in command and "--registered-stage" in command for _, command in plan):
-        capabilities = require_runtime_stage_capabilities(source_paths)
-        (reports / "runtime-capabilities.json").write_text(json.dumps(capabilities, indent=2) + "\n", encoding="utf-8")
-    from .linux_containers import WslValidationSession
-    lifetime = WslValidationSession(source_paths["emulebb-build-tests"], reports) if owns_wsl else nullcontext()
-    with lifetime as wsl:
-        _safe_path(output, scratch).mkdir(parents=True)
-        paths_file.write_text(json.dumps(sorted(paths)), encoding="utf-8")
-        if repo.name == "emulebb-rust" and stage == "full" and any(
-                not (path.endswith(".md") or path.startswith("docs/")) for path in paths):
-            # WHY: the delegated Rust gate invokes Cargo directly. Fence its selected
-            # checkout before the first Cargo freshness decision, under this owner.
-            from .layout import load_layout
-            from .workstreams import apply_workstream_layout
-            from .rust_source_cache import ensure_rust_source_cache
-            cargo_layout = load_layout(root, output_root=output)
-            if registration:
-                cargo_layout = apply_workstream_layout(cargo_layout, registration)
-            ensure_rust_source_cache(cargo_layout, prefetch=True)
-        for index, (cwd, command) in enumerate(plan):
-            if index < len(reused):
-                results.append({**reused[index], "reusedFrom": str(resume)})
-                (reports / "results.json").write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
-                print(f"Reused local {stage} check {index}", flush=True)
-                continue
+    from .artifact_receipts import owned_run
+    with owned_run(output, producer="local-check", repo=repo.name, stage=stage, run_id=run_id,
+                   workstream=registration["id"] if registration else None) as owner:
+        (reports / "identity.json").write_text(json.dumps(identity, indent=2) + "\n", encoding="utf-8")
+        (reports / "sources.json").write_text(json.dumps({"stage": stage, "head": checked_head,
+                                                          "workstream": registration["id"] if registration else None,
+                                                          "sources": snapshot,
+                                                          "toolchainPins": toolchain_pins,
+                                                          "plan": [{"cwd": str(cwd), "command": command} for cwd, command in plan]},
+                                                         indent=2) + "\n", encoding="utf-8")
+        if stage == "full" and registration and any(
+                "tools/rust_quality_gate.py" in command and "--registered-stage" in command for _, command in plan):
+            capabilities = require_runtime_stage_capabilities(source_paths)
+            (reports / "runtime-capabilities.json").write_text(json.dumps(capabilities, indent=2) + "\n", encoding="utf-8")
+        from .linux_containers import WslValidationSession
+        lifetime = WslValidationSession(source_paths["emulebb-build-tests"], reports) if owns_wsl else nullcontext()
+        with lifetime as wsl:
+            paths_file.write_text(json.dumps(sorted(paths)), encoding="utf-8")
+            if repo.name == "emulebb-rust" and stage == "full" and any(
+                    not (path.endswith(".md") or path.startswith("docs/")) for path in paths):
+                # WHY: the delegated Rust gate invokes Cargo directly. Fence its selected
+                # checkout before the first Cargo freshness decision, under this owner.
+                from .layout import load_layout
+                from .workstreams import apply_workstream_layout
+                from .rust_source_cache import ensure_rust_source_cache
+                cargo_layout = load_layout(root, output_root=output)
+                if registration:
+                    cargo_layout = apply_workstream_layout(cargo_layout, registration)
+                ensure_rust_source_cache(cargo_layout, prefetch=True)
+            for index, (cwd, command) in enumerate(plan):
+                if index < len(reused):
+                    results.append({**reused[index], "reusedFrom": str(resume)})
+                    (reports / "results.json").write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
+                    print(f"Reused local {stage} check {index}", flush=True)
+                    continue
+                if wsl is not None:
+                    wsl.check(f"before-check-{index}")
+                print(f"Local {stage}: {' '.join(command)}", flush=True)
+                log_path = reports / f"{index:02d}.log"
+                started = perf_counter()
+                result = None
+                error = None
+                try:
+                    with log_path.open("w", encoding="utf-8") as log:
+                        result = subprocess.run(command, cwd=cwd, env=child_env, stdout=log, stderr=subprocess.STDOUT)
+                except OSError as exc:
+                    error = str(exc)
+                    raise RuntimeError(f"Cannot start required local check {command[0]}: {exc}") from exc
+                finally:
+                    results.append({"command": command, "returncode": result.returncode if result else None,
+                                    "log": str(log_path), "elapsed_seconds": round(perf_counter() - started, 3),
+                                    "error": error})
+                    (reports / "results.json").write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
+                print(f"Local check finished in {results[-1]['elapsed_seconds']:.3f}s", flush=True)
+                if result.returncode:
+                    print("\n".join(log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-25:]))
+                    raise RuntimeError(f"Local check failed ({result.returncode}); evidence: {log_path}")
+                if wsl is not None:
+                    wsl.check(f"after-check-{index}")
+            if stage != "commit":
+                # WHY: a clean commit made during validation changes the checked source
+                # without leaving a dirty tree. Its gates must run before it can push.
+                if git(repo, "rev-parse", "HEAD") != checked_head:
+                    raise RuntimeError("HEAD changed during validation; validate the intended commit before pushing")
+                if stage != "dev" and git(repo, "status", "--porcelain"):
+                    raise RuntimeError("Validation changed the worktree; review changes before pushing")
+                if _source_snapshot(source_paths, clean=stage != "dev") != snapshot:
+                    raise RuntimeError("Participating sources changed during validation; validate the intended revisions")
             if wsl is not None:
-                wsl.check(f"before-check-{index}")
-            print(f"Local {stage}: {' '.join(command)}", flush=True)
-            log_path = reports / f"{index:02d}.log"
-            started = perf_counter()
-            result = None
-            error = None
-            try:
-                with log_path.open("w", encoding="utf-8") as log:
-                    result = subprocess.run(command, cwd=cwd, env=child_env, stdout=log, stderr=subprocess.STDOUT)
-            except OSError as exc:
-                error = str(exc)
-                raise RuntimeError(f"Cannot start required local check {command[0]}: {exc}") from exc
-            finally:
-                results.append({"command": command, "returncode": result.returncode if result else None,
-                                "log": str(log_path), "elapsed_seconds": round(perf_counter() - started, 3),
-                                "error": error})
-                (reports / "results.json").write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
-            print(f"Local check finished in {results[-1]['elapsed_seconds']:.3f}s", flush=True)
-            if result.returncode:
-                print("\n".join(log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-25:]))
-                raise RuntimeError(f"Local check failed ({result.returncode}); evidence: {log_path}")
-            if wsl is not None:
-                wsl.check(f"after-check-{index}")
-        if stage != "commit":
-            # WHY: a clean commit made during validation changes the checked source
-            # without leaving a dirty tree. Its gates must run before it can push.
-            if git(repo, "rev-parse", "HEAD") != checked_head:
-                raise RuntimeError("HEAD changed during validation; validate the intended commit before pushing")
-            if stage != "dev" and git(repo, "status", "--porcelain"):
-                raise RuntimeError("Validation changed the worktree; review changes before pushing")
-            if _source_snapshot(source_paths, clean=stage != "dev") != snapshot:
-                raise RuntimeError("Participating sources changed during validation; validate the intended revisions")
-        if wsl is not None:
-            wsl.check("plan-complete")
+                wsl.check("plan-complete")
     from .storage import discard_check_scratch
     try:
-        discard_check_scratch(output, scratch)
+        discard_check_scratch(output, scratch, owner=owner)
         if scratch.exists():
             print(f"Preserved validation scratch for review: {scratch}")
     except (OSError, RuntimeError, ValueError) as exc:

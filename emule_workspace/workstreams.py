@@ -623,12 +623,12 @@ def _check_storage_task(root: Path, checkout: Path) -> None:
     if not inventory.is_file():
         return
     document = json.loads(_safe_path(root, inventory).read_text(encoding="utf-8-sig"))
-    task = document.get("storage", {}).get("dailyTask")
-    if not task:
-        return
-    working = Path(task.get("workingDirectory", ""))
-    if not working.is_absolute() or working.resolve().is_relative_to(checkout.resolve()):
-        raise RuntimeError("Rebind the daily storage task and update its local inventory before retiring this checkout")
+    for key in ("dailyTask", "healthTask", "upstreamTask"):
+        task = document.get("storage", {}).get(key)
+        if task:
+            working = Path(task.get("workingDirectory", ""))
+            if not working.is_absolute() or working.resolve().is_relative_to(checkout.resolve()):
+                raise RuntimeError(f"Rebind {key} and update its local inventory before retiring this checkout")
 
 
 def _remove_repository(layout, workstream_id: str, name: str, owner: str, *, retire_runtime) -> dict[str, Any]:
