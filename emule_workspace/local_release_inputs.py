@@ -396,11 +396,11 @@ def _check_inputs(workspace: Path, output: Path, rust_sha: str, *, local_image: 
             if local_image is None:
                 attestation = prepared_native_ci.verify_attestation(image, builder_sha)
             else:
-                from .linux_containers import LinuxDocker
+                from .linux_containers import LinuxDocker, docker_server_field
                 from .local_prepared_image import verify_local_prepared_image
 
                 with LinuxDocker() as docker:
-                    architecture = docker.run("version", "--format", "{{.Server.Arch}}", capture=True, timeout=30).stdout.strip()
+                    architecture = docker_server_field(docker)
                     local_image_evidence = verify_local_prepared_image(
                         docker, output, local_image, source_sha=builder_sha, architecture=architecture, builder_repo=builder,
                     )

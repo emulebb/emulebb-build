@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from . import ci_linux_images as images
 from .git_environment import git_environment
-from .linux_containers import LinuxDocker, run_owned_container
+from .linux_containers import LinuxDocker, docker_server_field, run_owned_container
 from .release import _sha256
 from .release_candidate import DIGEST, SHA, _checked_checkout, _fields, _positive, _read
 from .rust_images import BUILDKIT_IMAGE
@@ -53,7 +53,6 @@ def build_local_prepared_image(output: Path, checkout: Path, source_sha: str) ->
         raise RuntimeError("Run local image production from the selected Builder checkout")
     output = output.resolve()
     report = _safe_path(output, output / "reports/local-prepared-image" / uuid4().hex)
-    report.mkdir(parents=True)
     architecture = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}.get(platform.machine().lower())
     if architecture is None:
         raise RuntimeError("Local prepared image requires a supported native CPU")
@@ -65,12 +64,13 @@ def build_local_prepared_image(output: Path, checkout: Path, source_sha: str) ->
     tag = f"local/emulebb-prepared:{source_sha}-{architecture}-{report.name[:12]}"
 
     with LinuxDocker() as docker:
-        server = json.loads(docker.run("version", "--format", "{{json .Server}}", capture=True, timeout=30).stdout)
+        server = json.loads(docker_server_field(docker, "{{json .Server}}"))
         _fields(server, {"Version": "29.10.2", "Arch": architecture, "Os": "linux"}, "Native prepared image Docker")
         buildx = docker.run("buildx", "version", capture=True, timeout=30).stdout.split()
         if "v0.39.1" not in buildx:
             raise RuntimeError("Local prepared image requires Buildx v0.39.1")
         context = docker.path(checkout).rstrip("/")
+        report.mkdir(parents=True)
         result_path = docker.path(report).rstrip("/") + "/" + metadata.name
         args = images.native_build_arguments(architecture, metadata, source_sha, use_mirrors=False)[1:]
         args[args.index("--file") + 1] = context + "/" + images.RECIPE

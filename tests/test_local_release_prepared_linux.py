@@ -68,6 +68,8 @@ def test_local_prepared_linux_checks_and_packages_only_the_exact_native_image(in
     calls = []
 
     class Docker:
+        prefix = []
+
         def __enter__(self):
             return self
 

@@ -16,7 +16,7 @@ import yaml
 
 from . import prepared_native_ci as prepared
 from .config import resolve_required_workspace_roots
-from .linux_containers import LinuxDocker, _builder_user, run_owned_container
+from .linux_containers import LinuxDocker, _builder_user, docker_server_field, run_owned_container
 from .platform_profiles import package_layout
 from .release import _sha256, _sha256sums_text, matches_rust_nightly
 from .release_candidate import SHA, _fields, _positive, _read, _validate_package, package_sbom
@@ -204,7 +204,7 @@ def package_local_prepared_linux(output: Path, sources: dict[str, Path], *, rust
     work_output = report / "output"
     (work_output / "builds/rust/target").mkdir(parents=True, exist_ok=False)
     with LinuxDocker() as docker:
-        architecture = docker.run("version", "--format", "{{.Server.Arch}}", capture=True, timeout=30).stdout.strip()
+        architecture = docker_server_field(docker)
         host = {"amd64": "amd64", "x86_64": "amd64", "arm64": "arm64", "aarch64": "arm64"}.get(platform.machine().lower())
         if host is None or host != architecture:
             raise RuntimeError("Local GNU packaging requires AMD64 or ARM64 Docker matching the operator CPU")

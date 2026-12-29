@@ -119,6 +119,14 @@ def linux_quality_plan(rust_root: Path, target: str, *, diagnostics_only: bool =
     return plan
 
 
+def docker_server_field(docker: LinuxDocker, template: str = "{{.Server.Arch}}") -> str:
+    """Read a Docker server field, allowing for a cold WSL distribution and socket activation."""
+    # WHY: the first read may boot both WSL and dockerd. Allow that work once
+    # per probe without replaying a command or changing package execution limits.
+    timeout = 120 if docker.prefix else 30
+    return docker.run("version", "--format", template, capture=True, timeout=timeout).stdout.strip()
+
+
 def _builder_user(docker) -> str:
     """Use the actual Linux operator identity without inheriting host credentials."""
     values = [subprocess.check_output([*docker.prefix, "id", option], text=True, timeout=30).strip()
