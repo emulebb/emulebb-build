@@ -140,7 +140,7 @@ def materialize_workspace(
                                  persist_environment=True)
         legacy_status_path = root / "workspaces" / resolved_workspace_name / "state" / "EMULE-STATUS.md"
         legacy_status_path.unlink(missing_ok=True)
-        log_line(root, "Materialize complete.")
+        log_line(root, resolved_workspace_name, "Materialize complete.")
 
 
 def sync_workspace(
@@ -215,7 +215,7 @@ def _sync_workspace_unlocked(*, root: Path, topology: WorkspaceTopology, workspa
     ensure_root_layout(root, topology, resolved_workspace_name)
     for repo in topology.all_repos():
         repo_path = ensure_repo_clone(root, repo)
-        log_line(root, f"Repo ready: {repo.name} [{repo_path}]")
+        log_line(root, resolved_workspace_name, f"Repo ready: {repo.name} [{repo_path}]")
     overlay_seed_artifacts(root, topology, artifacts_seed_root, resolved_workspace_name)
     write_workspace_props(root)
     write_workspace_manifest(root, topology, resolved_workspace_name)
@@ -223,11 +223,11 @@ def _sync_workspace_unlocked(*, root: Path, topology: WorkspaceTopology, workspa
     if include_worktrees and topology.includes_mfc:
         ensure_app_worktrees(root, topology)
         remove_legacy_app_dependency_links(root, topology)
-    write_compare_launchers(root, topology)
+    write_compare_launchers(root, topology, resolved_workspace_name)
     install_workspace_hooks(root, topology)
     if persist_environment:
         set_workspace_root_environment(root)
-    log_line(root, "Sync complete.")
+    log_line(root, resolved_workspace_name, "Sync complete.")
 
 
 def _sync_optional_only(root: Path, workspace_name: str, profiles: tuple[str, ...]) -> None:
@@ -421,11 +421,12 @@ def ensure_root_layout(root: Path, topology: WorkspaceTopology, workspace_name: 
 
     root.mkdir(parents=True, exist_ok=True)
     for relative_path in topology.root_directories:
-        (root / relative_path).mkdir(parents=True, exist_ok=True)
+        (root / relative_path.replace("\\", "/")).mkdir(parents=True, exist_ok=True)
     (root / "AGENTS.md").write_text(ROOT_AGENTS_CONTENT, encoding="ascii", newline="\n")
     workspace_root = root / "workspaces" / workspace_name
-    for relative_path in ("app", "artifacts", "logs", "scripts", "state"):
-        (workspace_root / relative_path).mkdir(parents=True, exist_ok=True)
+    workspace_root.mkdir(parents=True, exist_ok=True)
+    if topology.includes_mfc:
+        (workspace_root / "app").mkdir(exist_ok=True)
 
 
 def ensure_repo_clone(root: Path, repo: ManagedRepo) -> Path:
@@ -714,12 +715,26 @@ def write_repo_role_manifest(root: Path, topology: WorkspaceTopology, workspace_
     write_json(path, build_repo_role_manifest(topology, workspace_name))
 
 
-def write_compare_launchers(root: Path, topology: WorkspaceTopology) -> None:
+def _setup_output(root: Path, category: str, workspace_name: str) -> Path:
+    """Keep setup products outside sources, including when rerunning full sync."""
+    from .release_support import _safe_path
+
+    inherited, output = resolve_required_workspace_roots()
+    if inherited != root or output.is_relative_to(root):
+        raise RuntimeError("Setup requires the inherited workspace and external output")
+    if not workspace_name or Path(workspace_name).name != workspace_name or workspace_name == "..":
+        raise ValueError("Expected one workspace directory name")
+    return _safe_path(output, output / category / workspace_name)
+
+
+def write_compare_launchers(root: Path, topology: WorkspaceTopology, workspace_name: str) -> None:
     """Writes simple compare launchers that route back through the Python CLI."""
 
     from .setup_commands import compare_presets
 
-    compare_root = root / "analysis" / "compare"
+    from .release_support import _safe_path
+
+    compare_root = _setup_output(root, "tools/compare", workspace_name)
     compare_root.mkdir(parents=True, exist_ok=True)
     presets = compare_presets(root, topology)
     expected_launchers = {
@@ -728,21 +743,23 @@ def write_compare_launchers(root: Path, topology: WorkspaceTopology) -> None:
     }
     for launcher in compare_root.rglob("*.cmd"):
         if launcher not in expected_launchers:
-            launcher.unlink()
+            _safe_path(compare_root, launcher).unlink()
     for directory in sorted(
         (path for path in compare_root.rglob("*") if path.is_dir()),
         key=lambda path: len(path.parts),
         reverse=True,
     ):
         try:
-            directory.rmdir()
+            _safe_path(compare_root, directory).rmdir()
         except OSError:
             pass
-    _write_cmd(compare_root / "open-compare-menu.cmd", "python -m emule_workspace compare\n")
+    command = 'python -B -m emule_workspace compare'
+    prefix = 'cd /d "%EMULEBB_WORKSPACE_ROOT%\\repos\\emulebb-build" || exit /b 1\n'
+    _write_cmd(_safe_path(compare_root, compare_root / "open-compare-menu.cmd"), prefix + command + "\n")
     for preset in presets:
         _write_cmd(
-            compare_root / f"{preset.key}.cmd",
-            f'python -m emule_workspace compare "{preset.key}"\n',
+            _safe_path(compare_root, compare_root / f"{preset.key}.cmd"),
+            prefix + f'{command} "{preset.key}"\n',
         )
 
 
@@ -800,10 +817,13 @@ def set_workspace_root_environment(root: Path) -> None:
     print("Restart existing shells to pick up the persisted user environment value.")
 
 
-def log_line(root: Path, message: str) -> None:
-    """Appends one setup log line under the workspace root."""
+def log_line(root: Path, workspace_name: str, message: str) -> None:
+    """Append full setup logs beside the optional setup log."""
+    from .release_support import _safe_path
 
-    log_path = root / SETUP_LOG_FILE_NAME
+    folder = _setup_output(root, "logs/setup", workspace_name)
+    folder.mkdir(parents=True, exist_ok=True)
+    log_path = _safe_path(folder, folder / SETUP_LOG_FILE_NAME)
     with log_path.open("a", encoding="utf-8", newline="\n") as stream:
         stream.write(message + "\n")
 

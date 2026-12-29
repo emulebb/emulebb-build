@@ -391,7 +391,6 @@ def canonical_topology(*, profiles: Iterable[str] = ()) -> WorkspaceTopology:
     topology = WorkspaceTopology(
         profiles=selected_profiles,
         root_directories=(
-            "archives",
             "repos",
             "repos\\third_party",
             "workspaces",

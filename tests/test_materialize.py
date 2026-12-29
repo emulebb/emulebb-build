@@ -335,7 +335,10 @@ def test_print_repo_provenance_reports_head_and_branch(tmp_path: Path, monkeypat
 def test_compare_launcher_sync_removes_stale_generated_entries(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    compare_root = tmp_path / "analysis" / "compare"
+    root = tmp_path / "workspace"
+    output = tmp_path / "output"
+    monkeypatch.setattr(materialize, "resolve_required_workspace_roots", lambda: (root, output))
+    compare_root = output / "tools/compare/workspace"
     stale_directory = compare_root / "retired-source"
     stale_directory.mkdir(parents=True)
     (compare_root / "retired-source-vs-main.cmd").write_text("stale\n", encoding="utf-8")
@@ -366,7 +369,13 @@ def test_compare_launcher_sync_removes_stale_generated_entries(
     )
     monkeypatch.setattr("emule_workspace.setup_commands.compare_presets", lambda _root, _topology: presets)
 
-    materialize.write_compare_launchers(tmp_path, topology)
+    materialize.ensure_root_layout(root, canonical_topology(), "workspace")
+    materialize.write_compare_launchers(root, topology, "workspace")
+    materialize.log_line(root, "workspace", "Setup complete")
+    assert {p.name for p in root.iterdir()} == {"repos", "workspaces", "AGENTS.md"}
+    assert {p.name for p in (root / "workspaces/workspace").iterdir()} == {"app"}
+    assert (output / "logs/setup/workspace" / materialize.SETUP_LOG_FILE_NAME).is_file()
+    assert "python -B" in (compare_root / "open-compare-menu.cmd").read_text()
 
     assert not (compare_root / "retired-source-vs-main.cmd").exists()
     assert not stale_directory.exists()
