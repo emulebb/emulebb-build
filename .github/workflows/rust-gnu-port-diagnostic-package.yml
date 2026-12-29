@@ -32,6 +32,8 @@ on:
         value: ${{ jobs.package.outputs.artifact_digest }}
       artifact_name:
         value: ${{ jobs.package.outputs.artifact_name }}
+      cpu:
+        value: ${{ jobs.package.outputs.cpu }}
       package_sha:
         value: ${{ jobs.package.outputs.package_sha }}
       builder_sha:
@@ -67,6 +69,7 @@ jobs:
       manifest_sha: ${{ steps.package.outputs.manifest_sha }}
       openapi_sha: ${{ steps.package.outputs.openapi_sha }}
       artifact_name: ${{ steps.target.outputs.artifact_name }}
+      cpu: ${{ steps.target.outputs.cpu }}
       package_sha: ${{ steps.package.outputs.package_sha }}
       builder_sha: ${{ steps.target.outputs.builder_sha }}
       tooling: ${{ steps.source.outputs.tooling }}
@@ -117,12 +120,22 @@ jobs:
             echo '::error::Select an exclusive Builder diagnostic or the exact Rust release caller'
             exit 1
           fi
-          select_archive_diagnostic() {
+          select_guest_port() {
             cpu="$1"
             lane="$cpu"
+            # WHY: A Builder diagnostic never authorizes a numbered archive. Require
+            # the CPU selected by the exact full Stable dispatch before building it.
+            if [[ "$mode" == stable ]]; then
+              jq -e --arg key "gnu_$cpu" --arg source "$SOURCE_SHA" --arg ref "$GITHUB_REF" \
+                --arg tag "rust-v$RELEASE_VERSION" '
+                .inputs as $i | $i[$key] == "true" and $i.platform_profile == "full" and $i.ref == $source and
+                (($i.stable_rehearsal == "true" and ($i.publish_stable // "") == "") or
+                 ($ref == "refs/heads/main" and $i.stable_rehearsal != "true" and $i.publish_stable == $tag))
+              ' "$GITHUB_EVENT_PATH" > /dev/null
+              return
+            fi
             local selector="${cpu}-package"
-            if [[ ( "$cpu" == armv7 || "$cpu" == riscv64 || "$cpu" == i686 || "$cpu" == ppc64le ) &&
-                  "$GNU_PACKAGE_SELECTION" == "${cpu}-runtime" ]]; then
+            if [[ "$GNU_PACKAGE_SELECTION" == "${cpu}-runtime" ]]; then
               selector="${cpu}-runtime"
             fi
             if [[ "$mode" != diagnostic ||
@@ -136,16 +149,17 @@ jobs:
           case "$TARGET" in
             s390x-unknown-linux-gnu) cpu=s390x; lane=ibm-z ;;
             loongarch64-unknown-linux-gnu) cpu=loong64; lane=loongarch ;;
-            armv7-unknown-linux-gnueabihf) select_archive_diagnostic armv7 ;;
-            i686-unknown-linux-gnu) select_archive_diagnostic i686 ;;
-            powerpc64le-unknown-linux-gnu) select_archive_diagnostic ppc64le ;;
-            riscv64gc-unknown-linux-gnu) select_archive_diagnostic riscv64 ;;
+            armv7-unknown-linux-gnueabihf) select_guest_port armv7 ;;
+            i686-unknown-linux-gnu) select_guest_port i686 ;;
+            powerpc64le-unknown-linux-gnu) select_guest_port ppc64le ;;
+            riscv64gc-unknown-linux-gnu) select_guest_port riscv64 ;;
             *)
               echo '::error::Unsupported GNU package target'
               exit 1
               ;;
           esac
           printf 'ASSET_CPU=%s\n' "$cpu" >> "$GITHUB_ENV"
+          printf 'cpu=%s\n' "$cpu" >> "$GITHUB_OUTPUT"
           printf 'artifact_name=%s-%s-package-%s\nbuilder_sha=%s\n' \
             "$lane" "$mode" "$GITHUB_RUN_ATTEMPT" "$BUILDER_WORKFLOW_SHA" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1

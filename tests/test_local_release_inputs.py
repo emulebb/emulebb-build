@@ -65,11 +65,12 @@ def coordinated_callers():
         "optional-scoop": "release-scoop",
         "ibm-z-guest": "rust-ibm-z-diagnostic",
         "loongarch-guest": "rust-loongarch-install",
+        **{f"gnu-{cpu}-guest": "rust-gnu-port-guest" for cpu in ("armv7", "riscv64", "ppc64le", "i686")},
         "bsd-packages": "rust-bsd-stable-candidates",
     }
     for job, workflow in workflows.items():
         inputs = {"builder_ref": builder, "harness_ref": "${{ needs.prepare.outputs.harness_ref }}"}
-        if job in {"ibm-z-guest", "loongarch-guest", "bsd-packages"}:
+        if job.endswith("-guest") or job == "bsd-packages":
             inputs = {"builder_sha": builder, "harness_sha": harness}
         jobs[job] = {"uses": f"emulebb/emulebb-build/.github/workflows/{workflow}.yml@{builder}", "with": inputs}
     steps = [{"uses": "actions/checkout@" + "d" * 40, "with": {"path": role, "repository": repo, "ref": sha}}
@@ -87,6 +88,8 @@ def coordinated_callers():
     ("oci", "EMULEBB_OCI_BUILD_REF"),
     ("native-image", "EMULEBB_LINUX_PREPARED_IMAGE"),
     ("missing-slot", "loongarch-guest.with.harness_sha"),
+    ("missing-gnu", "gnu-armv7-guest.uses"),
+    ("gnu-harness", "gnu-riscv64-guest.with.harness_sha"),
     ("missing-fedora-slot", "release-fedora.yml retained-diagnostic harness checkout"),
 ])
 def test_coordinated_provider_gate_rejects_omissions(coordinated_callers, fault, message):
@@ -104,6 +107,10 @@ def test_coordinated_provider_gate_rejects_omissions(coordinated_callers, fault,
         release["env"]["EMULEBB_LINUX_PREPARED_IMAGE"] = expected[2].replace("c" * 64, "d" * 64)
     elif fault == "missing-slot":
         del release["jobs"]["loongarch-guest"]["with"]["harness_sha"]
+    elif fault == "missing-gnu":
+        del release["jobs"]["gnu-armv7-guest"]
+    elif fault == "gnu-harness":
+        release["jobs"]["gnu-riscv64-guest"]["with"]["harness_sha"] = "d" * 40
     else:
         fedora["retained-diagnostic"]["steps"] = fedora["retained-diagnostic"]["steps"][:1]
     with pytest.raises(RuntimeError, match=message):

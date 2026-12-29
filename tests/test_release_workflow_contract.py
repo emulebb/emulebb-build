@@ -18,7 +18,7 @@ from emule_workspace.rust_release_version import matches_rust_nightly
 from emule_workspace.release_workflow_contract import (
     APK_PREFLIGHT_ARGUMENTS, APK_PREFLIGHT_CHECKOUTS, CHECKOUTS, RELEASE_PREFLIGHT_CHECKOUTS, RELEASE_PREFLIGHT_COMMAND,
     RELEASE_BASE_INPUTS, RELEASE_READBACK_JOB, REQUIRED_DEPENDENCIES,
-    _check_distribution_jobs, _check_release_readback, check_nightly,
+    _check_distribution_jobs, _check_release_readback, _check_stable_hold, check_nightly,
     WINDOWS_X86_CANDIDATE_CONDITION, WINDOWS_X86_CANDIDATE_JOB, check_workflow,
     WINDOWS_X86_GUEST_CHECKOUTS, WINDOWS_X86_GUEST_CONDITION, WINDOWS_X86_GUEST_JOB,
 )
@@ -26,7 +26,7 @@ from emule_workspace.release_workflow_contract import (
 
 @pytest.mark.parametrize("workflow", [
     "rust-openbsd-install.yml", "rust-netbsd-toolchain.yml", "rust-dragonfly-toolchain.yml",
-    "rust-freebsd-arm64-diagnostic.yml", "rust-ibm-z-diagnostic.yml",
+    "rust-freebsd-arm64-diagnostic.yml", "rust-ibm-z-diagnostic.yml", "rust-gnu-port-guest.yml",
 ])
 def test_release_guest_setup_uses_only_the_signed_ubuntu_sources(workflow):
     root = Path(__file__).resolve().parents[1] / ".github/workflows"
@@ -640,6 +640,54 @@ def test_numbered_stable_rejects_automatic_tag_publication():
         check_workflow(workflow)
 
 
+def _approval_env():
+    return {
+        "GH_TOKEN": "${{ secrets.GITHUB_TOKEN }}", "GITHUB_WORKFLOW_SHA": "${{ github.workflow_sha }}",
+        "SOURCE_SHA": "${{ needs.prepare.outputs.source_sha }}", "STABLE_TAG": "${{ inputs.publish_stable }}",
+        "CANDIDATE_SHA": "${{ needs.seal-distributions.outputs.candidate_sha256 }}",
+    }
+
+
+def test_stable_hold_is_dispatch_only_and_bound_to_the_sealed_candidate():
+    dispatch = {"await_stable_tag": {"type": "boolean", "default": False}}
+    ports = {"id": "ports", "env": {"AWAIT_STABLE_TAG": "${{ inputs.await_stable_tag || false }}"},
+             "run": "python -I -B tools/stable_tag_gate.py absent"}
+    checkout = {"uses": "actions/checkout@" + "a" * 40,
+                "with": {"ref": "${{ github.workflow_sha }}", "persist-credentials": False}}
+    wait = {"name": "Wait for the bound Stable tag", "env": _approval_env(),
+            "run": "python -I -B tools/stable_tag_gate.py await"}
+    hold = {
+        "name": "Hold the sealed Stable candidate for an approved tag",
+        "needs": ["prepare", "seal-distributions"], "runs-on": "ubuntu-24.04", "timeout-minutes": 150,
+        "permissions": {"contents": "read"}, "steps": [checkout, wait],
+        "if": "!cancelled() && inputs.await_stable_tag && github.event_name == 'workflow_dispatch' && "
+              "github.ref == 'refs/heads/main' && needs.prepare.result == 'success' && "
+              "needs.prepare.outputs.channel == 'stable' && needs.prepare.outputs.publish == 'true' && "
+              "needs.prepare.outputs.platform_profile == 'full' && needs.seal-distributions.result == 'success'",
+    }
+
+    def check(job, inputs=dispatch, reusable=None):
+        errors = []
+        jobs = {
+            "prepare": {"steps": [ports]}, "hold-stable-candidate": job,
+            "seal-distributions": {"outputs": {"candidate_sha256": "${{ steps.candidate.outputs.candidate_sha256 }}"}},
+            "publish-image": {"outputs": {"candidate_sha256": "${{ steps.published.outputs.candidate_sha256 }}"}},
+        }
+        _check_stable_hold(jobs, inputs, reusable or {}, errors)
+        return errors
+
+    assert not check(hold)
+    assert check(hold, {})
+    assert check(hold, reusable=dispatch)
+    assert check(hold, {"await_stable_tag": {"type": "boolean", "default": True}})
+    for change in ({"needs": ["prepare"]}, {"runs-on": "self-hosted"}, {"permissions": {"contents": "write"}},
+                   {"if": "always()"}, {"continue-on-error": True},
+                   {"steps": [checkout | {"with": {"ref": "main"}}, wait]},
+                   {"steps": [checkout, wait | {"continue-on-error": True}]},
+                   {"steps": [checkout, wait | {"env": _approval_env() | {"CANDIDATE_SHA": "other"}}]}):
+        assert check(hold | change)
+
+
 def test_release_readback_binds_the_final_candidate_and_isolates_permissions():
     request = "!cancelled() && needs.prepare.outputs.publish == 'true'"
     release_dir = "${{ runner.temp }}/emulebb-rust-out/release/rust-v${{ env.RELEASE_VERSION }}"
@@ -668,6 +716,25 @@ def test_release_readback_binds_the_final_candidate_and_isolates_permissions():
     errors = []
     _check_release_readback(jobs, request, errors)
     assert errors == []
+
+    staged = deepcopy(jobs)
+    staged["hold-stable-candidate"] = {}
+    readback = staged[RELEASE_READBACK_JOB]
+    readback["needs"].append("hold-stable-candidate")
+    approval = ("((inputs.await_stable_tag && needs.hold-stable-candidate.result == 'success') || "
+                "(!inputs.await_stable_tag && needs.hold-stable-candidate.result == 'skipped'))")
+    readback["if"] = job["if"].replace(request, request + " && " + approval)
+    readback["steps"].insert(-1, {
+        "name": "Confirm the approved Stable candidate", "if": "${{ inputs.await_stable_tag }}",
+        "env": _approval_env(), "run": "python -I -B emulebb-rust/tools/stable_tag_gate.py confirm",
+    })
+    _check_release_readback(staged, request, errors)
+    assert errors == []
+    for change in ({"needs": job["needs"]}, {"if": job["if"]}, {"steps": job["steps"]},
+                   {"if": readback["if"].replace("!inputs.await_stable_tag && ", "")}):
+        failures = []
+        _check_release_readback({**staged, RELEASE_READBACK_JOB: readback | change}, request, failures)
+        assert failures
 
     job["continue-on-error"] = True
     job["steps"][0]["with"]["ref"] = "main"
@@ -887,6 +954,71 @@ def test_catalog_workflows_require_same_run_base_and_read_only_permissions(stabl
     assert any(error.startswith("gluetun-controlled:") for error in errors)
 
 
+def test_stable_gnu_additions_fail_closed_on_missing_selection_transfer_or_guest():
+    from emule_workspace.linux_port_preflight import PORTS
+    from emule_workspace.release_workflow_contract import _check_stable_gnu_additions
+
+    builder, harness = "a" * 40, "b" * 40
+    cpus = ("armv7", "riscv64", "ppc64le", "i686")
+    targets = {port.asset_arch: target for target, port in PORTS.items()}
+    dispatch = {"publish_stable": {"type": "string"}, "stable_rehearsal": {"type": "boolean"}}
+    env = {"EMULEBB_RELEASE_VALIDATOR_REF": builder, "EMULEBB_BUILD_TESTS_REF": harness}
+    ports = {
+        "id": "ports",
+        "env": {"GNU_ADDITIONS": ("${{ inputs.gnu_armv7 || inputs.gnu_riscv64 || "
+                                  "inputs.gnu_ppc64le || inputs.gnu_i686 || false }}")},
+        "run": 'if [[ "$GNU_ADDITIONS" == true ]]; then\n'
+               '  if [[ "$VALIDATED_CHANNEL" != stable || "$RELEASE_PLATFORM_PROFILE" != full || '
+               '"$APPROVED_SOURCE" != "$SOURCE_SHA" ]]; then exit 1; fi\nfi',
+    }
+    jobs = {
+        "prepare": {"steps": [ports], "outputs": {"port_mode": "${{ steps.ports.outputs.mode }}"}},
+        "seal-distributions": {"needs": [f"gnu-{cpu}-guest" for cpu in cpus]},
+    }
+    workflow = {"on": {"workflow_dispatch": {"inputs": dispatch}}, "env": env, "jobs": jobs}
+    for cpu in cpus:
+        dispatch["gnu_" + cpu] = {"type": "boolean", "default": False}
+        env["EMULEBB_STABLE_GNU_" + cpu.upper()] = "${{ inputs.gnu_" + cpu + " || false }}"
+        jobs[f"gnu-{cpu}-guest"] = {
+            "uses": f"emulebb/emulebb-build/.github/workflows/rust-gnu-port-guest.yml@{builder}",
+            "needs": ["prepare", "verify-source"],
+            "if": (f"inputs.gnu_{cpu} && needs.prepare.outputs.channel == 'stable' && "
+                   "needs.prepare.outputs.platform_profile == 'full' && needs.prepare.outputs.port_mode != 'none' && "
+                   "needs.prepare.outputs.source_sha == github.sha"),
+            "permissions": {"contents": "read", "actions": "read"},
+            "with": {
+                "source_sha": "${{ needs.prepare.outputs.source_sha }}",
+                "release_version": "${{ needs.prepare.outputs.release_version }}",
+                "release_channel": "${{ needs.prepare.outputs.channel }}",
+                "exclusive": False, "target": targets[cpu], "builder_sha": builder, "harness_sha": harness,
+            },
+        }
+    errors = []
+    assert not _check_stable_gnu_additions({}, errors)
+    assert _check_stable_gnu_additions(workflow, errors)
+    assert not errors
+    for fault in ("missing-job", "wrong-target", "wrong-guard", "omitted", "default", "secrets", "disabled"):
+        broken = deepcopy(workflow)
+        calls = broken["jobs"]
+        if fault == "missing-job":
+            del calls["gnu-armv7-guest"]
+        elif fault == "wrong-target":
+            calls["gnu-riscv64-guest"]["with"]["target"] = targets["i686"]
+        elif fault == "wrong-guard":
+            calls["gnu-ppc64le-guest"]["if"] = calls["gnu-riscv64-guest"]["if"]
+        elif fault == "omitted":
+            calls["seal-distributions"]["needs"].remove("gnu-i686-guest")
+        elif fault == "default":
+            broken["on"]["workflow_dispatch"]["inputs"]["gnu_armv7"]["default"] = True
+        elif fault == "secrets":
+            calls["gnu-armv7-guest"]["secrets"] = "inherit"
+        else:
+            calls["prepare"]["steps"][0]["env"]["GNU_ADDITIONS"] = "false"
+        errors = []
+        assert _check_stable_gnu_additions(broken, errors)
+        assert len(errors) == 1, (fault, errors)
+
+
 def test_gluetun_recovery_requires_both_same_run_native_reports():
     workflow_path = Path(__file__).resolve().parents[1] / ".github/workflows/rust-nas-candidate.yml"
     jobs = yaml.safe_load(workflow_path.read_text(encoding="utf-8"))["jobs"]
@@ -999,7 +1131,7 @@ def test_manual_universal2_replay_is_isolated_and_keeps_both_native_checks():
         assert caller["with"][key] == "${{ inputs.retained_diagnostic == '" + mode + "' }}"
     assert "inputs.retained_diagnostic == 'macos-universal2' ||" in caller["if"]
     for name, job in wrapper["jobs"].items():
-        if name in {"gnu-package", "gnu-runtime", "verify-gnu-runtime"}:
+        if name in {"gnu-package", "gnu-runtime"}:
             assert "gnu-package-admission" in job["needs"]
         elif name != "qualify":
             assert "inputs.retained_diagnostic == 'none'" in job["if"], name
@@ -1366,7 +1498,7 @@ def test_gnu_readiness_dispatch_keeps_media_and_package_independent():
     assert restore["with"]["digest-mismatch"] == "error"
 
 
-def test_gnu_package_diagnostic_reuses_the_existing_producer_without_enabling_release():
+def test_gnu_package_diagnostic_keeps_exclusive_nonpublishing_callers():
     root = Path(__file__).resolve().parents[1] / ".github/workflows"
     workflow = yaml.safe_load((root / "rust-distribution-candidates.yml").read_bytes())
     assert set(workflow[True]) == {"workflow_dispatch"}
@@ -1382,8 +1514,12 @@ def test_gnu_package_diagnostic_reuses_the_existing_producer_without_enabling_re
     assert "github.ref != 'refs/heads/main'" in admission["if"]
     assert "github.ref_name != github.event.repository.default_branch" in admission["if"]
     assert call["needs"] == "gnu-package-admission"
-    assert "if" not in call
+    assert call["if"] == "needs.gnu-package-admission.outputs.runtime_port == ''"
     assert call["uses"] == "./.github/workflows/rust-gnu-port-diagnostic-package.yml"
+    replay = jobs["gnu-runtime"]
+    assert replay["if"] == "needs.gnu-package-admission.outputs.runtime_port != ''"
+    assert replay["needs"] == call["needs"] and replay["with"] == call["with"]
+    assert replay["uses"] == "./.github/workflows/rust-gnu-port-guest.yml"
     assert call["with"] == {
         "source_sha": "${{ needs.gnu-package-admission.outputs.source_sha }}",
         "release_version": "${{ needs.gnu-package-admission.outputs.release_version }}",
@@ -1392,7 +1528,7 @@ def test_gnu_package_diagnostic_reuses_the_existing_producer_without_enabling_re
         "exclusive": True,
     }
     for name, other in jobs.items():
-        if name not in {"gnu-package-admission", "gnu-package", "gnu-runtime", "verify-gnu-runtime"}:
+        if name not in {"gnu-package-admission", "gnu-package", "gnu-runtime"}:
             assert re.search(
                 r"inputs\.gnu_port_preflight\s*==\s*'(none|ibm-z|loongarch64|riscv64|armv7)'"
                 r"|!endsWith\(inputs\.gnu_port_preflight, '-package'\)", other["if"],
@@ -1404,17 +1540,22 @@ def test_gnu_package_diagnostic_reuses_the_existing_producer_without_enabling_re
     step = next(item for item in producer["jobs"]["package"]["steps"] if item.get("id") == "target")
     assert "github.repository == 'emulebb/emulebb-build'" in step["env"]["DIAGNOSTIC"]
     assert "inputs.exclusive" in step["env"]["DIAGNOSTIC"]
-    guard = step["run"].split("select_archive_diagnostic() {", 1)[1].split("\n}", 1)[0]
+    guard = step["run"].split("select_guest_port() {", 1)[1].split("\n}", 1)[0]
     assert 'if [[ "$mode" != diagnostic ||' in guard
     assert '"$GITHUB_WORKFLOW_REF" != "emulebb/emulebb-build/.github/workflows/rust-distribution-candidates.yml@$GITHUB_REF"' in guard
     assert 'local selector="${cpu}-package"' in guard
-    assert '[[ ( "$cpu" == armv7 || "$cpu" == riscv64 || "$cpu" == i686 || "$cpu" == ppc64le ) &&' in guard
+    assert 'if [[ "$mode" == stable ]]; then' in guard
+    assert 'github.repository == \'emulebb/emulebb-rust\' && !inputs.exclusive' in step["env"]["STABLE"]
+    assert "emulebb/emulebb-rust/.github/workflows/release.yml@" in step["env"]["STABLE"]
+    assert '[[ "$SOURCE_SHA" == "$GITHUB_SHA" && "$SOURCE_SHA" == "$GITHUB_WORKFLOW_SHA" ]]' in step["run"]
+    assert '[[ "$BUILDER_PIN" == "$BUILDER_WORKFLOW_SHA"' in step["run"]
+    assert '--arg key "gnu_$cpu"' in guard and '$i[$key] == "true"' in guard
     assert '"$GNU_PACKAGE_SELECTION" == "${cpu}-runtime" ]]' in guard
     assert '"$GNU_PACKAGE_SELECTION" != "$selector"' in guard
     assert '"$GNU_PACKAGE_REQUEST" != "$RELEASE_VERSION@$SOURCE_SHA"' in guard
     assert "exit 1" in guard
     for selector, target in GNU_PACKAGE_ONLY_TARGETS.items():
-        assert f"{target}) select_archive_diagnostic {selector.removesuffix('-package')} ;;" in step["run"]
+        assert f"{target}) select_guest_port {selector.removesuffix('-package')} ;;" in step["run"]
     assert "s390x-unknown-linux-gnu) cpu=s390x; lane=ibm-z ;;" in step["run"]
     assert "loongarch64-unknown-linux-gnu) cpu=loong64; lane=loongarch ;;" in step["run"]
 
@@ -1471,28 +1612,78 @@ def test_gnu_exclusive_dispatch_rejects_wrong_target_mixed_and_mismatched_inputs
         )
 
 
+@pytest.mark.parametrize("port", ["armv7", "riscv64", "ppc64le", "i686"])
+@pytest.mark.parametrize("branch,publish", [("feature/guest", False), ("main", False), ("main", True)])
+def test_gnu_producer_requires_the_matching_stable_dispatch(tmp_path, port, branch, publish):
+    bash = shutil.which("bash")
+    if not bash or not shutil.which("jq") or (os.name == "nt" and not Path(bash).with_name("sh.exe").exists()):
+        pytest.skip("requires Bash and jq on the test host")
+    workflow = Path(__file__).resolve().parents[1] / ".github/workflows/rust-gnu-port-diagnostic-package.yml"
+    steps = yaml.safe_load(workflow.read_bytes())["jobs"]["package"]["steps"]
+    script = next(step["run"] for step in steps if step.get("id") == "target")
+    source = "a" * 40
+    env = {
+        **os.environ, "SOURCE_SHA": source, "GITHUB_SHA": source, "GITHUB_WORKFLOW_SHA": source,
+        "TARGET": GNU_PACKAGE_ONLY_TARGETS[f"{port}-package"], "BUILDER_PIN": "b" * 40, "BUILDER_WORKFLOW_SHA": "b" * 40,
+        "HARNESS_PIN": "c" * 40, "DIAGNOSTIC": "false", "NIGHTLY": "false", "STABLE": "true",
+        "RELEASE_VERSION": "0.1.2", "RELEASE_CHANNEL": "stable", "GITHUB_EVENT_PATH": "event.json",
+        "GITHUB_REF": f"refs/heads/{branch}", "GITHUB_RUN_ATTEMPT": "2", "GITHUB_ENV": "environment", "GITHUB_OUTPUT": "outputs",
+    }
+    inputs = {"ref": source, f"gnu_{port}": "true", "platform_profile": "full",
+              "stable_rehearsal": "false" if publish else "true", "publish_stable": "rust-v0.1.2" if publish else ""}
+    faults = [
+        ({f"gnu_{port}": "false"}, {}), ({"ref": "e" * 40}, {}), ({"platform_profile": "windows-linux"}, {}),
+        ({"publish_stable": "rust-v0.1.1"}, {}), ({"stable_rehearsal": "false", "publish_stable": ""}, {}),
+        ({}, {"BUILDER_PIN": "d" * 40}), ({}, {"GITHUB_WORKFLOW_SHA": "d" * 40}),
+        ({}, {"NIGHTLY": "true", "STABLE": "false", "RELEASE_CHANNEL": "nightly"}),
+    ]
+    if branch != "main":
+        faults.append(({"stable_rehearsal": "false", "publish_stable": "rust-v0.1.2"}, {}))
+    for changes, overrides in [*faults, ({}, {})]:
+        (tmp_path / "event.json").write_text(json.dumps({"inputs": inputs | changes}), encoding="utf-8")
+        result = subprocess.run([bash, "-c", script], cwd=tmp_path, env=env | overrides, capture_output=True, text=True)
+        output = tmp_path / "outputs"
+        if changes or overrides:
+            assert result.returncode != 0 and not output.exists(), (changes, overrides)
+        else:
+            assert result.returncode == 0, result.stderr
+            assert output.read_text().splitlines() == [f"cpu={port}", f"artifact_name={port}-stable-package-2",
+                                                       f"builder_sha={env['BUILDER_PIN']}"]
+
+
 @pytest.mark.parametrize("port", ["armv7", "riscv64", "i686", "ppc64le"])
-def test_gnu_runtime_admits_only_the_matching_target_with_the_reviewed_harness(tmp_path, port):
+@pytest.mark.parametrize("mode", ["diagnostic", "stable"])
+def test_gnu_runtime_admits_only_the_matching_target_with_the_reviewed_harness(tmp_path, port, mode):
     bash = shutil.which("bash")
     if not bash or (os.name == "nt" and not Path(bash).with_name("sh.exe").exists()):
         pytest.skip("requires Bash on the test host")
-    workflow = Path(__file__).resolve().parents[1] / ".github/workflows/rust-distribution-candidates.yml"
-    runtime = yaml.safe_load(workflow.read_bytes())["jobs"]["gnu-runtime"]
+    workflow = Path(__file__).resolve().parents[1] / ".github/workflows/rust-gnu-port-guest.yml"
+    runtime = yaml.safe_load(workflow.read_bytes())["jobs"]["guest"]
     script = next(step["run"] for step in runtime["steps"] if step.get("id") == "authority")
     branch = "fix/gnu-replay"
     ref = f"refs/heads/{branch}"
+    stable = mode == "stable"
+    repo = "emulebb/emulebb-rust" if stable else "emulebb/emulebb-build"
+    caller = "release.yml" if stable else "rust-distribution-candidates.yml"
+    sha = "a" * 40 if stable else "b" * 40
     env = {
-        **os.environ, "GITHUB_REPOSITORY": "emulebb/emulebb-build", "GITHUB_EVENT_NAME": "workflow_dispatch",
+        **os.environ, "GITHUB_REPOSITORY": repo, "GITHUB_EVENT_NAME": "workflow_dispatch", "PORT_MODE": mode,
         "GITHUB_REF_TYPE": "branch", "GITHUB_REF": ref, "GITHUB_REF_NAME": branch, "DEFAULT_BRANCH": "main",
-        "GITHUB_WORKFLOW_REF": f"emulebb/emulebb-build/.github/workflows/{workflow.name}@{ref}",
-        "GITHUB_SHA": "b" * 40, "GITHUB_WORKFLOW_SHA": "b" * 40, "BUILDER_SHA": "b" * 40,
-        "SOURCE_SHA": "a" * 40, "HARNESS_SHA": runtime["env"]["HARNESS_SHA"], "TOOLING_SHA": "c" * 40,
+        "GITHUB_WORKFLOW_REF": f"{repo}/.github/workflows/{caller}@{ref}", "BUILDER_WORKFLOW_SHA": "b" * 40,
+        "GITHUB_SHA": sha, "GITHUB_WORKFLOW_SHA": sha, "BUILDER_SHA": "b" * 40, "SELECTION": f"{port}-runtime",
+        "EXCLUSIVE": "false" if stable else "true", "RELEASE_CHANNEL": "stable" if stable else "nightly",
+        "SOURCE_SHA": "a" * 40, "HARNESS_SHA": "f" * 40, "TOOLING_SHA": "c" * 40,
         "MINIUPNP_SHA": "d" * 40, "PCP_SHA": "e" * 40, "GNU_RUNTIME_PORT": port,
-        "ARTIFACT_NAME": f"{port}-diagnostic-package-1", "GITHUB_RUN_ATTEMPT": "1", "ARTIFACT_ID": "123",
+        "ARTIFACT_NAME": f"{port}-{mode}-package-1", "GITHUB_RUN_ATTEMPT": "1", "ARTIFACT_ID": "123",
         "GITHUB_OUTPUT": "outputs", "GITHUB_ENV": "environment", "RUNNER_TEMP": ".",
         **{key: "f" * 64 for key in ("OPENAPI_SHA", "ARTIFACT_DIGEST", "PACKAGE_SHA", "MANIFEST_SHA")},
     }
     other = "i686" if port == "armv7" else "armv7"
+    for changes in ({"ARTIFACT_NAME": f"{port}-{mode}-package-2"}, {"BUILDER_WORKFLOW_SHA": "e" * 40},
+                    {"ARTIFACT_NAME": f"{port}-{'diagnostic' if stable else 'stable'}-package-1"}):
+        altered = env | {"GNU_RUNTIME_TARGET": GNU_DIAGNOSTIC_TARGETS[f"{port}-runtime"]} | changes
+        result = subprocess.run([bash, "-c", script], cwd=tmp_path, env=altered, capture_output=True, text=True)
+        assert result.returncode != 0 and not (tmp_path / "outputs").exists()
     for selected in (other, port):
         env["GNU_RUNTIME_TARGET"] = GNU_DIAGNOSTIC_TARGETS[f"{selected}-runtime"]
         result = subprocess.run([bash, "-c", script], cwd=tmp_path, env=env, capture_output=True, text=True)
@@ -1505,27 +1696,42 @@ def test_gnu_runtime_admits_only_the_matching_target_with_the_reviewed_harness(t
 
 
 def test_gnu_runtime_is_opt_in_and_independently_reads_back_same_attempt_artifacts():
-    workflow = Path(__file__).resolve().parents[1] / ".github/workflows/rust-distribution-candidates.yml"
-    jobs = yaml.safe_load(workflow.read_bytes())["jobs"]
-    runtime, readback = jobs["gnu-runtime"], jobs["verify-gnu-runtime"]
-    assert runtime["needs"] == ["gnu-package-admission", "gnu-package"]
-    assert readback["needs"] == ["gnu-package-admission", "gnu-package", "gnu-runtime"]
+    root = Path(__file__).resolve().parents[1] / ".github/workflows"
+    workflow = yaml.safe_load((root / "rust-gnu-port-guest.yml").read_bytes())
+    ibm = yaml.safe_load((root / "rust-ibm-z-diagnostic.yml").read_bytes())
+    assert set(workflow[True]) == {"workflow_call"}
+    assert workflow[True]["workflow_call"]["outputs"] == ibm[True]["workflow_call"]["outputs"]
+    assert workflow["permissions"] == {"actions": "read", "contents": "read"}
+    jobs = workflow["jobs"]
+    package, runtime, readback = jobs["package"], jobs["guest"], jobs["verify"]
+    assert package["uses"] == "./.github/workflows/rust-gnu-port-diagnostic-package.yml"
+    assert package["with"] == {
+        key: "${{ inputs." + key + " }}" for key in (
+            "target", "source_sha", "release_version", "release_channel", "exclusive", "builder_sha", "harness_sha",
+        )
+    }
+    assert runtime["needs"] == "package"
+    assert readback["needs"] == ["package", "guest"]
     for job in (runtime, readback):
-        assert job["if"] == "endsWith(inputs.gnu_port_preflight, '-runtime')"
-        assert job["env"]["GNU_RUNTIME_PORT"] == "${{ needs.gnu-package-admission.outputs.runtime_port }}"
+        assert job["env"]["GNU_RUNTIME_PORT"] == "${{ needs.package.outputs.cpu }}"
         assert job["permissions"] == {"actions": "read", "contents": "read"}
         for checkout in (step for step in job["steps"] if step.get("uses", "").startswith("actions/checkout@")):
             assert checkout["with"]["persist-credentials"] is False
-    pins = {name: value for name, value in runtime["env"].items() if name.endswith("HARNESS_SHA")}
-    assert pins == {"HARNESS_SHA": "9538b8c38b622e367b5a8df26565873d00c9cc2b"}
-    assert readback["env"]["HARNESS_SHA"] == "${{ needs.gnu-runtime.outputs.harness_sha }}"
-    assert readback["env"]["BASE_SHA"] == "${{ needs.gnu-runtime.outputs.base_sha }}"
-    assert readback["env"]["GUEST_DIGEST"] == "${{ needs.gnu-runtime.outputs.artifact_digest }}"
+            if checkout["with"]["path"] == "builder":
+                assert checkout["with"]["repository"] == "emulebb/emulebb-build"
+                assert checkout["with"]["ref"] == "${{ env.BUILDER_SHA }}"
+    assert runtime["env"]["HARNESS_SHA"] == (
+        "${{ github.repository == 'emulebb/emulebb-build' && '9538b8c38b622e367b5a8df26565873d00c9cc2b' || inputs.harness_sha }}"
+    )
+    assert readback["env"]["HARNESS_SHA"] == "${{ needs.guest.outputs.harness_sha }}"
+    assert readback["env"]["BASE_SHA"] == "${{ needs.guest.outputs.base_sha }}"
+    assert readback["env"]["GUEST_DIGEST"] == "${{ needs.guest.outputs.artifact_digest }}"
+    assert readback["outputs"]["receipt_sha"] == "${{ steps.verify.outputs.receipt_sha }}"
     steps = {step["name"]: step for step in runtime["steps"] if "name" in step}
-    authority = steps["Admit the exact diagnostic and immutable replay authorities"]["run"]
+    authority = steps["Admit the exact caller and immutable replay authorities"]["run"]
     assert 'test "$GITHUB_SHA" = "$GITHUB_WORKFLOW_SHA"' in authority
     assert "HARNESS_SHA=" not in authority
-    assert 'test "$ARTIFACT_NAME" = "$GNU_RUNTIME_PORT-diagnostic-package-$GITHUB_RUN_ATTEMPT"' in authority
+    assert 'test "$ARTIFACT_NAME" = "$GNU_RUNTIME_PORT-$PORT_MODE-package-$GITHUB_RUN_ATTEMPT"' in authority
     checkout = steps["Checkout the trusted Harness history"]["with"]
     assert checkout["ref"] == "refs/heads/main" and checkout["fetch-depth"] == 0
     selection = steps["Verify the pinned checkouts, Harness ancestry, and producer materials"]["run"]
@@ -1537,7 +1743,7 @@ def test_gnu_runtime_is_opt_in_and_independently_reads_back_same_attempt_artifac
     artifact_name = "Verify the exact Actions archive and package against this run"
     assert list(steps).index(artifact_name) < list(steps).index("Prepare QEMU and filesystem tools from signed Ubuntu repositories")
     artifact = steps[artifact_name]["run"]
-    for fragment in (".workflow_run.head_sha == $builder", "$ARTIFACT_DIGEST",
+    for fragment in (".workflow_run.head_sha == $caller", "$ARTIFACT_DIGEST", "workflowSha:$caller", "emulebbBuild:$builder",
                      "sha256sum --check --strict", ".cargoLockSha256 == $cargo", 'publicationEligible:false'):
         assert fragment in artifact
     staging = steps["Assemble the signed GNU replay inputs"]["run"]
@@ -1558,9 +1764,12 @@ def test_gnu_runtime_is_opt_in_and_independently_reads_back_same_attempt_artifac
     assert 'chmod a-w "$base"' in replay
     assert '--work-dir "$root/overlay" --output-dir "$root/evidence/runtime"' in replay
     verify = next(step["run"] for step in readback["steps"] if step.get("shell") == "python")
-    assert 'package_name = f"{port}-diagnostic-package-{attempt}"' in verify
-    assert 'download("GUEST", f"{port}-diagnostic-guest-{attempt}")' in verify
+    assert 'package_name = f"{port}-{mode}-package-{attempt}"' in verify
+    assert 'download("GUEST", f"{port}-{mode}-guest-{attempt}")' in verify
     assert 'verify_hosted_gnu_package(' in verify
+    assert '("stable", ("emulebb/emulebb-rust", source["emulebbRust"], "stable"))' in verify
+    assert 'int(workflow["runId"]), workflow["workflowSha"])' in verify
+    assert 'receipt_sha={hashlib.sha256(payload).hexdigest()}' in verify
     assert 'cargo_lock_sha256=hashlib.sha256(cargo).hexdigest()' in verify
     assert 'openapi_sha256=config["openapi_sha256"]' in verify
 

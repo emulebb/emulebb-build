@@ -72,6 +72,7 @@ from .release import (
     create_release_package,
 )
 from .release_campaign_runner import invoke_release_campaign
+from .release_candidate import GNU_PORTS
 from .setup_commands import run_compare, write_dependency_update_report, write_materialization_status
 from .status import write_dependency_status, write_workspace_repo_status, write_workspace_summary
 from .test_runs import (
@@ -4228,7 +4229,7 @@ def stage_rust_windows_x86_distribution_ci(*, base_release_dir: Path, base_manif
 
 @main.command("stage-rust-gnu-port-distribution-ci")
 @click.option("--channel", type=click.Choice(["nightly", "stable"]), default="nightly")
-@click.option("--lane", required=True, type=click.Choice(["gnu-s390x", "gnu-loong64"]))
+@click.option("--lane", required=True, type=click.Choice(tuple(GNU_PORTS)))
 @click.option("--base-release-dir", required=True, type=click.Path(path_type=Path, exists=True, file_okay=False))
 @click.option("--base-manifest-sha256", required=True)
 @click.option("--package-dir", required=True, type=click.Path(path_type=Path, exists=True, file_okay=False))

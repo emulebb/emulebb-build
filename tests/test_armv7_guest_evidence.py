@@ -6,21 +6,34 @@ from zipfile import ZipFile
 import pytest
 
 from emule_workspace import armv7_guest_evidence as guest
-from emule_workspace.release_candidate import CandidateContext
+from emule_workspace.linux_port_preflight import PORTS
+from emule_workspace.release_candidate import CandidateContext, GNU_PORTS
 
 
 def _sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def _exact_guest(tmp_path, name):
+def test_reviewed_guest_targets_match_producer_and_release_lanes():
+    assert set(guest._PORTS) == {"armv7", "riscv64", "ppc64le", "i686"}
+    for cpu, port in guest._PORTS.items():
+        assert PORTS[port.target].asset_arch == cpu
+        assert GNU_PORTS[f"gnu-{cpu}"] == (cpu, port.target, f"emulebb.rust.{cpu}-guest-verification/1")
+
+
+def _exact_guest(tmp_path, name, channel):
     port = guest._PORTS[name]
     source = {
         "emulebbRust": "1" * 40, "emulebbBuild": "2" * 40, "emulebbBuildTests": "3" * 40,
         "emulebbTooling": "4" * 40, "emulebbMiniupnp": "5" * 40, "emulebbLibpcpnatpmp": "6" * 40,
     }
-    workflow = {"repository": "emulebb/emulebb-build", "runId": "15", "runAttempt": "2", "workflowSha": "2" * 40}
-    context = CandidateContext("0.1.1-nightly.20261218.g11111111", "nightly", source, workflow)
+    stable = channel == "stable"
+    mode = "stable" if stable else "diagnostic"
+    workflow = {
+        "repository": "emulebb/emulebb-rust" if stable else "emulebb/emulebb-build",
+        "runId": "15", "runAttempt": "2", "workflowSha": source["emulebbRust" if stable else "emulebbBuild"],
+    }
+    context = CandidateContext("0.1.2" if stable else "0.1.1-nightly.20261218.g11111111", channel, source, workflow)
     asset = f"{context.stem}-{port.platform}.tar.zst"
     package = b"example compressed archive"
     sbom = b'{"spdxVersion":"SPDX-2.3"}\n'
@@ -86,7 +99,7 @@ def _exact_guest(tmp_path, name):
     evidence = {
         "package-artifact.json": {
             "id": 777, "digest": "sha256:" + "c" * 64, "expired": False,
-            "name": f"{name}-diagnostic-package-2", "workflow_run": {"id": 15, "head_sha": workflow["workflowSha"]},
+            "name": f"{name}-{mode}-package-2", "workflow_run": {"id": 15, "head_sha": workflow["workflowSha"]},
         },
         "media.json": {
             **pins, "schema": "emulebb.rust.portable-replay-media/1", "status": "verified",
@@ -107,9 +120,68 @@ def _exact_guest(tmp_path, name):
     return context, console, evidence
 
 
-@pytest.fixture
-def exact_armv7_guest(tmp_path):
-    return _exact_guest(tmp_path, "armv7")
+def _stable_armv7_media(context, evidence, fault):
+    arm, debian = guest.armv7_media, guest.debian_guest_media
+    index, packages, rootfs = arm._load_rootfs_lock()
+    smoke = json.loads(arm._SMOKE_LOCK.read_bytes())
+    smoke_sha = _sha(arm._SMOKE_LOCK.read_bytes())
+    media = evidence["media.json"]
+    media.update(kernelSha256=arm._KERNEL[1], rootfsLockSha256=rootfs, smokeDependencyLockSha256=smoke_sha,
+                 sbomSha256=evidence["runtime/package-smoke.json"]["results"][0]["sbomSha256"],
+                 version=context.version, channel=context.channel, packageSmokeExecuted=False)
+    runtime = evidence["runtime/runtime-inputs.json"]["mediaSha256"]
+    runtime.update(kernel=arm._KERNEL[1], qemu="a" * 64, qemu_img="b" * 64)
+    evidence["base-profile.json"] = {
+        "schema": "emulebb.armv7-diagnostic-base/1", "filesystem": "ext4", "label": "emulebb-armv7",
+        "coldCheckErrors": 0, "pristine": True, "virtualBytes": 8 * 1024**3, "baseSha256": runtime["base"],
+        "qemuSha256": runtime["qemu"], "qemuImgSha256": runtime["qemu_img"], "publicationEligible": False,
+    }
+
+    def bind(path, document, field):
+        evidence[path] = document
+        media[field] = _sha(json.dumps(document).encode())
+
+    bind("package-authority.json", {
+        "schema": "emulebb.armv7-gnu-package-authority/1", "workflow": context.workflow, "origin": "github-actions",
+        "channel": "nightly" if fault == "builder-authority" else "stable", "version": context.version,
+        "publicationEligible": False, **{field: media[field] for field in (
+            "sourceSha", "packageSha256", "manifestSha256", "sbomSha256", "artifactId", "artifactSha256",
+        )},
+    }, "packageAuthoritySha256")
+    common = {
+        "workflow": context.workflow, "origin": "github-actions", "status": "passed", "guestArchitecture": "armhf",
+        "snapshot": debian._SNAPSHOT, "signer": debian._STABLE_SIGNER,
+        "inReleaseSha256": debian._INRELEASE[1], "archiveKeyringSha256": debian._KEYRING_SHA256,
+        "runtimeExecuted": False, "publicationEligible": False,
+    }
+    kernel = {"kernelSha256": arm._KERNEL[1], "kernelBytes": arm._KERNEL[2]}
+    bind("armv7-media-preflight.json", {
+        **common, **kernel, "schema": "emulebb.armv7.media-preflight/1", "installerChecksumsSha256": arm._CHECKSUMS[1],
+        "netbootInitrdSha256": arm._INITRD[1], "netbootInitrdBytes": arm._INITRD[2],
+        "workflow": context.workflow | ({"runAttempt": "1"} if fault == "old-boot" else {}),
+    }, "signedBootReceiptSha256")
+    common["packageIndexSha256"] = index[1]
+    filename, sha, size = arm._KERNEL_PACKAGE
+    bind("armv7-storage-kernel.json", {
+        **common, **kernel, "schema": "emulebb.armv7.storage-kernel/1", "scope": "signed-storage-kernel",
+        "kernelRelease": arm._KERNEL_RELEASE, "kernelPackage": {
+            "filename": filename, "sha256": sha, "bytes": size, "architecture": "armhf",
+            "name": arm._KERNEL_PACKAGE_NAME, "version": arm._KERNEL_PACKAGE_VERSION,
+        },
+    }, "storageKernelReceiptSha256")
+    for kind, field, lock, rows, extra in (
+        ("rootfs-packages", "stagedPackageReceiptSha256", rootfs, packages,
+         {"scope": "signed-deb-inputs", "rootfsAssembled": False, "roleCounts": arm._ROOTFS_ROLES}),
+        ("smoke-dependencies", "smokeDependenciesReceiptSha256", smoke_sha, smoke["packages"],
+         {"scope": "signed-smoke-dependencies", "basePackageLockSha256": rootfs}),
+    ):
+        staged = [{**row, "localFile": "debs/" + row["filename"].rsplit("/", 1)[1]} for row in rows]
+        if fault == "other-dependency" and kind == "smoke-dependencies":
+            staged[0]["sha256"] = "9" * 64
+        bind(f"armv7-{kind}.json", {
+            **common, **extra, "schema": f"emulebb.armv7.{kind}/1", "packageLockSha256": lock,
+            "packageCount": len(staged), "packages": staged,
+        }, field)
 
 
 @pytest.mark.parametrize(("fault", "error"), [
@@ -124,9 +196,15 @@ def exact_armv7_guest(tmp_path):
     ("missing-sparse", "beyond 4 GiB"),
     ("missing-parallel", "sixteen delivered payloads"),
     ("unowned-parallel", "ownership of every delivered fixture"),
+    ("stable", None), ("old-boot", "ARMv7 signed boot"),
+    ("builder-authority", "ARMv7 sealed archive authority"),
+    ("other-dependency", "ARMv7 exact smoke-dependencies package rows"),
 ])
-def test_armv7_verification_requires_the_same_attempt_and_full_native_report(tmp_path, exact_armv7_guest, fault, error):
-    context, console, evidence = exact_armv7_guest
+def test_armv7_verification_requires_the_same_attempt_and_full_native_report(tmp_path, fault, error):
+    stable = fault in {"stable", "old-boot", "builder-authority", "other-dependency"}
+    context, console, evidence = _exact_guest(tmp_path, "armv7", "stable" if stable else "nightly")
+    if stable:
+        _stable_armv7_media(context, evidence, fault)
     smoke = evidence["runtime/package-smoke.json"]
     result = smoke["results"][0]
     if fault == "older-attempt":
@@ -173,6 +251,9 @@ def test_armv7_verification_requires_the_same_attempt_and_full_native_report(tmp
         receipt = verify()
         assert receipt["publicationEligible"] is False
         assert receipt["workflow"] == context.workflow
+        if stable:
+            assert receipt["channel"] == "stable" and receipt["version"] == context.version
+            assert receipt["rootfsLockSha256"] == evidence["media.json"]["rootfsLockSha256"]
         assert receipt["serialSha256"] == _sha(console)
     else:
         with pytest.raises(RuntimeError, match=error):
@@ -191,8 +272,9 @@ def test_armv7_verification_requires_the_same_attempt_and_full_native_report(tmp
     ("storage-marker", "does not prove the signed ext4 remount"),
     ("unowned", "ownership of every delivered fixture"),
 ])
-def test_riscv64_requires_signed_same_attempt_storage_and_the_full_lifecycle(tmp_path, fault, error):
-    context, console, evidence = _exact_guest(tmp_path, "riscv64")
+@pytest.mark.parametrize("channel", ["nightly", "stable"])
+def test_riscv64_requires_signed_same_attempt_storage_and_the_full_lifecycle(tmp_path, channel, fault, error):
+    context, console, evidence = _exact_guest(tmp_path, "riscv64", channel)
     smoke = evidence["runtime/package-smoke.json"]
     smoke["results"][0]["portableAbi"].pop("sparseLargeFile")
     if fault == "unowned":
@@ -204,7 +286,7 @@ def test_riscv64_requires_signed_same_attempt_storage_and_the_full_lifecycle(tmp
     rows, lock_sha = guest.riscv64_media._load_runtime_lock()
     media.update(artifactDigest="sha256:" + "c" * 64, firmwareSha256=firmware, kernelSha256=kernel,
                  profileDiskSha256="e" * 64, rootfsLockSha256=lock_sha, packageSmokeExecuted=False,
-                 version=context.version, channel="nightly", sbomSha256=smoke["results"][0]["sbomSha256"])
+                 version=context.version, channel=context.channel, sbomSha256=smoke["results"][0]["sbomSha256"])
     inputs = evidence["runtime/runtime-inputs.json"]
     runtime_pins = inputs["mediaSha256"]
     runtime_pins.update(kernel=kernel, firmware="9" * 64 if fault == "firmware" else firmware,
@@ -311,8 +393,9 @@ def test_riscv64_requires_signed_same_attempt_storage_and_the_full_lifecycle(tmp
     ("i686", "small-offset", "beyond 4 GiB"),
     ("ppc64le", "unowned", "ownership of every delivered fixture"),
 ])
-def test_direct_gnu_ports_require_hosted_firmware_storage_and_native_smoke(tmp_path, monkeypatch, target, fault, error):
-    context, console, evidence = _exact_guest(tmp_path, target)
+@pytest.mark.parametrize("channel", ["nightly", "stable"])
+def test_direct_gnu_ports_require_hosted_firmware_storage_and_native_smoke(tmp_path, monkeypatch, target, channel, fault, error):
+    context, console, evidence = _exact_guest(tmp_path, target, channel)
     port = guest._PORTS[target]
     smoke = evidence["runtime/package-smoke.json"]
     result = smoke["results"][0]
@@ -372,7 +455,7 @@ def test_direct_gnu_ports_require_hosted_firmware_storage_and_native_smoke(tmp_p
     del media["artifactSha256"]
     media.update(artifactDigest="sha256:" + "c" * 64, firmwareSha256=fw["sha256"], kernelSha256=kernel,
                  profileDiskSha256="e" * 64, rootfsLockSha256=lock_sha, packageSmokeExecuted=False,
-                 version=context.version, channel="nightly", sbomSha256=result["sbomSha256"],
+                 version=context.version, channel=context.channel, sbomSha256=result["sbomSha256"],
                  members={"rust.pack": "1" * 64, "harness.pack": "2" * 64} if fault != "missing-pack" else {})
     inputs = evidence["runtime/runtime-inputs.json"]
     runtime = inputs["mediaSha256"]
