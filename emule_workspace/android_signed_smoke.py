@@ -10,6 +10,7 @@ from runpy import run_path
 import secrets
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 from .android_apk import APPLICATION_ID, TARGET_SDK, audit_badging, certificate_sha256
@@ -17,6 +18,7 @@ from .android_apk_qualification import profile_upgrade_baseline, stable_profile_
 from .android_debug_smoke import AVD, GUESTS, owned_emulator
 from .android_inputs import tool_inputs
 from .release import _sha256
+from .release_support import _safe_path
 
 
 def sign_fdroid_test(layout, *, apk: Path, source_sha: str, version: str, version_code: int,
@@ -37,38 +39,45 @@ def sign_fdroid_test(layout, *, apk: Path, source_sha: str, version: str, versio
         raise ValueError(f"Select an SDK containing the pinned Android build tools in {tools}")
     apk = apk.resolve()
     original = _sha256(apk)
-    root = output / "packages/android-fdroid-test" / uuid4().hex
-    root.mkdir(mode=0o700, parents=True)
-    signed, receipt = root / "arm64-test.apk", root / "test-signature.json"
-    key = root / "one-use-test.p12"
-    # The random password exists only in this invocation. Neither build output
-    # nor an exception includes a password, a key from the operator or an alias from CI.
+    # Only the two signing tools need a password. Never pass it to inspection tools.
     environment = {name: os.environ[name] for name in
                    ("PATH", "SYSTEMROOT", "TEMP", "TMP", "JAVA_HOME", "HOME", "USERPROFILE") if name in os.environ}
-    environment["EMULEBB_APK_TEST_PASSWORD"] = secrets.token_hex(32)
+    scratch = _safe_path(output, output / "tmp")
+    scratch.mkdir(exist_ok=True)
+    with TemporaryDirectory(prefix="fdroid-smoke-", dir=scratch) as directory:
+        work = Path(directory)
+        key, signed = work / "one-use-test.p12", work / "arm64-test.apk"
 
-    def run(*args, check=True):
-        return subprocess.run(args, cwd=root, stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                              env=environment, check=check)
+        def run(*args, check=True, password=None):
+            env = environment if password is None else {**environment, "EMULEBB_APK_TEST_PASSWORD": password}
+            return subprocess.run(args, cwd=work, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                  env=env, check=check)
 
-    badging = run(aapt, "dump", "badging", apk).stdout
-    audit_badging(badging, version=version, version_code=version_code, abis=("arm64-v8a",), min_sdk=28)
-    if "application-debuggable" in badging:
-        raise ValueError("F-Droid smoke requires an unsigned non-debug release APK")
-    signer = ("java", "-jar", jar)
-    verification = run(*signer, "verify", "--verbose", "--print-certs", apk, check=False)
-    if verification.returncode != 1 or "DOES NOT VERIFY" not in verification.stderr + verification.stdout:
-        raise ValueError("The F-Droid input must be unsigned")
-    run("keytool", "-genkeypair", "-alias", "smoke", "-storetype", "PKCS12", "-keystore", key,
-        "-storepass:env", "EMULEBB_APK_TEST_PASSWORD", "-keyalg", "RSA", "-keysize", "2048",
-        "-dname", "CN=eMuleBB disposable emulator test", "-validity", "7", "-noprompt")
-    run(*signer, "sign", "--ks", key, "--ks-key-alias", "smoke", "--ks-pass", "env:EMULEBB_APK_TEST_PASSWORD",
-        "--alignment-preserved", "true", "--v1-signing-enabled", "false",
-        "--v4-signing-enabled", "false", "--out", signed, apk)
-    certificate = certificate_sha256(run(*signer, "verify", "--verbose", "--print-certs", signed).stdout)
-    run(align, "-c", "-P", "16", "4", signed)
-    if _sha256(apk) != original:
-        raise RuntimeError("Unsigned F-Droid input changed while signing its emulator copy")
+        badging = run(aapt, "dump", "badging", apk).stdout
+        audit_badging(badging, version=version, version_code=version_code, abis=("arm64-v8a",), min_sdk=28)
+        if "application-debuggable" in badging:
+            raise ValueError("F-Droid smoke requires an unsigned non-debug release APK")
+        signer = ("java", "-jar", jar)
+        verification = run(*signer, "verify", "--verbose", "--print-certs", apk, check=False)
+        if verification.returncode != 1 or "DOES NOT VERIFY" not in verification.stderr + verification.stdout:
+            raise ValueError("The F-Droid input must be unsigned")
+        password = secrets.token_hex(32)
+        run("keytool", "-genkeypair", "-alias", "smoke", "-storetype", "PKCS12", "-keystore", key,
+            "-storepass:env", "EMULEBB_APK_TEST_PASSWORD", "-keyalg", "RSA", "-keysize", "2048",
+            "-dname", "CN=eMuleBB disposable emulator test", "-validity", "7", "-noprompt", password=password)
+        run(*signer, "sign", "--ks", key, "--ks-key-alias", "smoke", "--ks-pass", "env:EMULEBB_APK_TEST_PASSWORD",
+            "--alignment-preserved", "true", "--v1-signing-enabled", "false",
+            "--v4-signing-enabled", "false", "--out", signed, apk, password=password)
+        certificate = certificate_sha256(run(*signer, "verify", "--verbose", "--print-certs", signed).stdout)
+        run(align, "-c", "-P", "16", "4", signed)
+        if _sha256(apk) != original:
+            raise RuntimeError("Unsigned F-Droid input changed while signing its emulator copy")
+        # Keep only the verified test APK and its receipt. The key and partial
+        # outputs are confined to the temporary directory even when a tool fails.
+        root = _safe_path(output, output / "packages/android-fdroid-test" / uuid4().hex)
+        root.mkdir(mode=0o700, parents=True)
+        signed = signed.replace(root / signed.name)
+    receipt = root / "test-signature.json"
     evidence = {"schema": "emulebb.android.fdroid-test-apk/1", "status": "passed", "publishable": False,
                 "debug": False, "applicationId": APPLICATION_ID, "minSdk": 28, "targetSdk": TARGET_SDK,
                 "abis": ["arm64-v8a"], "versionCode": version_code, "unsignedSha256": original,
@@ -87,7 +96,6 @@ def _guest_home(output: Path, image: str) -> Path:
     from .android_inputs import emulator_inputs, emulator_subset
     from .android_install import emulator_layout
     from .python_runtime import download_verified
-    from .workstreams import _safe_path
 
     if image not in {"apk30", "apk34", "apk37"}:
         raise ValueError("Select a supported translation guest")

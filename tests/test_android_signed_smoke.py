@@ -120,7 +120,8 @@ def test_translation_avd_only_uses_the_reviewed_guest_archive(tmp_path, monkeypa
     assert f"android-{platform}/{tag}/x86_64/" in (avd / "config.ini").read_text()
 
 
-def test_fdroid_signing_preserves_input_and_observes_single_test_certificate(tmp_path, monkeypatch):
+@pytest.mark.parametrize("failure", [None, "keytool", "sign", "verify-signed"])
+def test_fdroid_signing_preserves_input_and_observes_single_test_certificate(tmp_path, monkeypatch, failure):
     sdk = tmp_path / "sdk"
     tools = sdk / "build-tools" / smoke.tool_inputs()["assets"]["build-tools"]["version"]
     (tools / "lib").mkdir(parents=True)
@@ -128,11 +129,17 @@ def test_fdroid_signing_preserves_input_and_observes_single_test_certificate(tmp
         (tools / tool).touch()
     unsigned = tmp_path / "app.apk"
     unsigned.write_bytes(b"unsigned")
-    calls = []
+    calls, keys, unexpected = [], [], []
+    sibling = tmp_path / "tmp" / "unrelated"
+    sibling.parent.mkdir()
+    sibling.write_bytes(b"keep")
 
     def run(args, **kwargs):
         calls.append(args)
-        assert kwargs["env"]["EMULEBB_APK_TEST_PASSWORD"] not in map(str, args)
+        if args[0] == "keytool" or "sign" in args:
+            assert kwargs["env"]["EMULEBB_APK_TEST_PASSWORD"] not in map(str, args)
+        elif "EMULEBB_APK_TEST_PASSWORD" in kwargs["env"]:
+            unexpected.append(args[0])
         if "-P" in args:
             assert args[1:5] == ("-c", "-P", "16", "4")
             return
@@ -143,17 +150,42 @@ def test_fdroid_signing_preserves_input_and_observes_single_test_certificate(tmp
         if "verify" in args:
             if args[-1] == unsigned.resolve():
                 return SimpleNamespace(returncode=1, stdout="", stderr="DOES NOT VERIFY\n")
+            if failure == "verify-signed":
+                raise RuntimeError(failure)
             return SimpleNamespace(stdout="Signer #1 certificate SHA-256 digest: " + "a" * 64)
         if "sign" in args:
             target = args[args.index("--out") + 1]
             target.write_bytes(b"signed")
-            assert args[args.index("--ks") + 1].parent == target.parent
+            key = args[args.index("--ks") + 1]
+            assert [key] == keys and key.read_bytes() == b"synthetic"
+            if failure == "sign":
+                raise RuntimeError(failure)
         else:
             assert args[0] == "keytool" and "-genkeypair" in args
+            key = args[args.index("-keystore") + 1]
+            keys.append(key)
+            key.write_bytes(b"synthetic")
+            if failure == "keytool":
+                raise RuntimeError(failure)
 
     monkeypatch.setattr(smoke.subprocess, "run", run)
-    receipt = smoke.sign_fdroid_test(SimpleNamespace(output_root=tmp_path), apk=unsigned, source_sha="c" * 40,
-                                    version="0.1.2", version_code=1002, sdk_root=sdk)
+    def sign():
+        return smoke.sign_fdroid_test(SimpleNamespace(output_root=tmp_path), apk=unsigned, source_sha="c" * 40,
+                                      version="0.1.2", version_code=1002, sdk_root=sdk)
+
+    if failure:
+        with pytest.raises(RuntimeError, match=failure):
+            sign()
+    else:
+        receipt = sign()
+    assert len(keys) == 1 and keys[0].parent.parent == sibling.parent
+    assert not keys[0].parent.exists() and sibling.read_bytes() == b"keep"
+    assert not unexpected
+    assert unsigned.read_bytes() == b"unsigned"
+    if failure:
+        assert not (tmp_path / "packages").exists()
+        return
+    assert {item.name for item in receipt.parent.iterdir()} == {"arm64-test.apk", "test-signature.json"}
     evidence = json.loads(receipt.read_bytes())
     assert unsigned.read_bytes() == b"unsigned" and evidence["publishable"] is False
     assert evidence["unsignedSha256"] == hashlib.sha256(b"unsigned").hexdigest()
