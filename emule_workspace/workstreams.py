@@ -613,6 +613,22 @@ def remove_repository(layout, workstream_id: str, name: str, owner: str) -> dict
         return _remove_repository(layout, workstream_id, name, owner, retire_runtime=retire)
 
 
+def _check_storage_task(root: Path, checkout: Path) -> None:
+    """Keep the daily job runnable when retiring the workstream that hosts it."""
+    from .storage_plan import INVENTORY
+
+    inventory = root / INVENTORY
+    if not inventory.is_file():
+        return
+    document = json.loads(_safe_path(root, inventory).read_text(encoding="utf-8-sig"))
+    task = document.get("storage", {}).get("dailyTask")
+    if not task:
+        return
+    working = Path(task.get("workingDirectory", ""))
+    if not working.is_absolute() or working.resolve().is_relative_to(checkout.resolve()):
+        raise RuntimeError("Rebind the daily storage task and update its local inventory before retiring this checkout")
+
+
 def _remove_repository(layout, workstream_id: str, name: str, owner: str, *, retire_runtime) -> dict[str, Any]:
     """Retire one integrated companion, resuming only its exact atomic journal.
 
@@ -629,6 +645,7 @@ def _remove_repository(layout, workstream_id: str, name: str, owner: str, *, ret
     if len(registration["repositories"]) <= 1:
         raise RuntimeError("Cannot retire the last repository; use workstream remove")
     entry = registration["repositories"][name]
+    _check_storage_task(root, Path(entry["path"]))
     state = registration.get("state")
     journal = registration.get("retirement")
     if state == "ready":
@@ -693,6 +710,8 @@ def _remove_workstream(layout, workstream_id: str, owner: str, *, abandoned: boo
     registration = resolve_workstream(layout.emule_workspace_root, layout.output_root, workstream_id=workstream_id)
     if owner != registration["owner"]:
         raise RuntimeError("Removal must identify the assigned parent owner")
+    for entry in registration["repositories"].values():
+        _check_storage_task(layout.emule_workspace_root, Path(entry["path"]))
     heads = {name: _removal_preflight(entry, abandoned=abandoned)
              for name, entry in registration["repositories"].items()}
     _check_removal_snapshot(layout, registration, heads)

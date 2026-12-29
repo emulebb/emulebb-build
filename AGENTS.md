@@ -16,5 +16,9 @@ Everything below is this repo's local deltas only:
   preserve unrecognized files for their owner.
 - Keep orchestration topology-driven from the generated workspace manifest and
   repo-local `deps.json`.
+- Check `workstream readiness <id> --json` for selected tool versions. Keep
+  private installations versioned under `EMULEBB_WORKSPACE_OUTPUT_ROOT/tools`.
+  Use the registered cold cache for pinned Android inputs. Follow the storage
+  inventory and lease rules before moving VM disks or caches.
 - Do not add direct app-project build instructions to docs; route operators
   through this repo's supported entrypoints.

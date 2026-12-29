@@ -13,7 +13,7 @@ build/test orchestration. It is responsible for:
 - shared test builds from `repos\emulebb-build-tests`
 - parity, coverage, and live-diff execution against the canonical app variants
 
-`python -m emule_workspace` is the authoritative orchestration surface.
+`python -B -m emule_workspace` is the authoritative orchestration surface.
 
 After configuring the inherited workspace and output roots, run this from the
 builder checkout once:
@@ -27,6 +27,31 @@ development environment below `EMULEBB_WORKSPACE_OUTPUT_ROOT`. Workspace
 commands, Python subprocesses, and Git hooks use that private environment.
 System Python, global PATH, and Windows interpreter registration stay unchanged.
 Use `bootstrap-python --update-lock` only when authoring dependency changes.
+The private environment includes the pinned BSD media library.
+
+## Workspace hygiene and tool selection
+
+Keep the source root limited to `repos`, `workspaces`, `AGENTS.md` and
+`workspace.props`. Use `EMULEBB_WORKSPACE_OUTPUT_ROOT` for generated output.
+Follow the source hygiene and output storage sections of
+`repos/emulebb-tooling/docs/reference/WORKSPACE-OPERATIONS-POLICY.md`.
+
+Run these checks from the selected Builder checkout. Use the registered
+workstream ID for readiness and run storage commands on inventoried hosts.
+
+```powershell
+python -B -m emule_workspace workstream readiness <workstream-id> --json
+python -B -m emule_workspace audit-artifacts
+python -B -m emule_workspace storage audit
+python -B -m emule_workspace storage daily
+```
+
+The daily command previews maintenance unless passed `--apply`. Inspect
+`deliveryTools` for the resolved Go, Node, npm and cargo-deny versions and
+paths. Rust owns the pins in `tools/ci-toolchain.json`. Keep private tools
+under `EMULEBB_WORKSPACE_OUTPUT_ROOT/tools/<tool>/<version>` with executables
+in `bin` on Unix. Gate tool updates on a matching version and a verified
+installer or archive. Preserve global PATH and other checkouts' runtimes.
 
 ## Purpose
 
@@ -381,7 +406,7 @@ Live E2E examples:
 Headless Rust client build example:
 
 - `python -m emule_workspace build clients --client emulebb-rust --config Release --platform x64` builds `repos\emulebb-rust` through Cargo and stages `emulebb-rust.exe` under `EMULEBB_WORKSPACE_OUTPUT_ROOT\tools\emulebb-rust\bin`.
-- `python -m emule_workspace fetch-rust-android-tools` caches checksum-pinned stable Linux x86_64 Android SDK/NDK, JDK, Gradle and Android CLI inputs for local WSL/Docker and hosted builds. It rechecks cached bytes and retains a receipt under `EMULEBB_WORKSPACE_OUTPUT_ROOT/cache/android-tool-inputs`. This prepares build inputs only: it does not install or execute SDK tools, accept licenses, create signing keys, or produce an APK.
+- `python -B -m emule_workspace fetch-rust-android-tools` verifies pinned Linux Android SDK, NDK, JDK, Gradle and CLI archives. Registered hosts use `EMULEBB_COLD_CACHE_ROOT/android-tool-inputs` and `EMULEBB_COLD_CACHE_ROOT/android-emulator-inputs`. Standalone and unmanaged builds use the selected output's `cache` directory. Each fetch verifies bytes before updating its receipt. Fetching does not install the SDK or accept licenses.
 - `python -m emule_workspace prepare-rust-android-toolchain` installs those inputs into a disposable Docker image and probes Java, Gradle, Android CLI, ADB and both API-28 NDK compilers offline as the actual non-root Linux/WSL operator. The native CLI uses an immutable version URL and checksum; the SDK's first-use launcher cannot fetch an unreviewed update. Changes to Android toolchain owners or pins require this check before push. Receipts and failure logs remain below the output root; APK compilation and device qualification are separate gates.
 - `python -m emule_workspace validate-rust-android` runs the toolchain probe, fetches locked Cargo dependencies, then performs canonical Clippy/diagnostics checks, workspace test linking and a release executable link for `arm64-v8a` and `x86_64` with networking disabled. It checks the actual ELF CPU, Bionic loader and 16KB load alignment. Rust implementation changes and Android build/toolchain changes require this gate before push. This is compilation evidence; it does not execute Android tests or produce a qualified APK. Clean source identities, failures and logs are retained below `EMULEBB_WORKSPACE_OUTPUT_ROOT/reports/rust-android`.
 - `python -m emule_workspace validate-rust-android-ci --abi <abi>` runs that same validator and workspace lock on explicit GitHub checkouts without a materialized workspace manifest. It requires inherited workspace/output/Cargo paths and `EMULEBB_RUST_REPO`, `EMULEBB_TOOLING_REPO`, `MINIUPNP_ROOT` and `PCPNATPMP_ROOT`. Local runs use `validate-rust-android`; hosted receipts retain the actual GitHub run identity.

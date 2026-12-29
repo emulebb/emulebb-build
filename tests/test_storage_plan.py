@@ -66,6 +66,27 @@ def test_archive_roundtrip(tmp_path, monkeypatch):
         a._members(source)
 
 
+def test_task_working_directory_requires_rebinding_before_retirement(tmp_path):
+    from emule_workspace.workstreams import _check_storage_task
+    root = tmp_path / "source"
+    target = root / "workspaces/agents/active/emulebb-build"
+    inventory = root / p.INVENTORY
+    inventory.parent.mkdir(parents=True)
+    inventory.write_text(json.dumps({"storage": {"dailyTask": {"workingDirectory": str(target)}}}))
+    with pytest.raises(RuntimeError, match="Rebind"):
+        _check_storage_task(root, target)
+    _check_storage_task(root, target.parent / "emulebb-rust")
+
+
+def test_guest_archives_require_exact_retired_names():
+    for name in ("tmp/distribution-phase-2-windows-x86", "tools/android-x86-phase2"):
+        assert a._relative(name).as_posix() == name
+    for name in ("tools/android-signed-guests", "tools/android-x86-phase2/..",
+                 "tmp/other", "tools/wsl-runners", "tools/android-x86-phase2/"):
+        with pytest.raises(ValueError):
+            a._relative(name)
+
+
 def test_legacy_move_is_pinned_to_one_volume_and_file(tmp_path):
     source = tmp_path / "next-cycle-test"
     with pytest.raises(ValueError):

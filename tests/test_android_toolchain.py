@@ -111,7 +111,8 @@ def test_registered_cache_serves_pins_under_one_lease_and_preserves_external_mod
     cold = disk / "emulebb-cache"
     cold.mkdir(parents=True)
     layout = SimpleNamespace(emule_workspace_root=workspace, output_root=output)
-    plan = {"environment": {"EMULEBB_COLD_CACHE_ROOT": str(cold)}, "cacheVolume": "a"}
+    plan = {"environment": {"EMULEBB_COLD_CACHE_ROOT": str(cold)}, "cacheVolume": "a", "reservePercent": 10}
+    monkeypatch.setattr(pinned_cache.shutil, "disk_usage", lambda _: SimpleNamespace(total=100, free=60))
     events = []
 
     @contextmanager

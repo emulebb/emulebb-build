@@ -30,6 +30,8 @@ LEGACY_SCRATCH = re.compile(r"emulebb-(?:core|ed2k|rest|rust)-[\w-]+-(?P<pid>[1-
 RUN_ID = re.compile(r"\d{8}T\d{6}Z-[\w.-]+")
 REPORT_SUITES = ("deterministic-two-client-transfer", "multi-client-p2p-matrix", "live-e2e-suite")
 SHARED_TOOLS = {
+    "node": "validation toolchain",
+    "cargo-deny": "validation toolchain",
     "npm": "validation toolchain",
     "python": "workspace interpreter",
     "uv": "workspace interpreter manager",

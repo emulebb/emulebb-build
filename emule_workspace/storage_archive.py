@@ -14,16 +14,19 @@ from . import storage as s
 
 DAY = 86400
 HISTORICAL = {"distribution-phase-1", "distribution-phase-1b-delivery", "linux-port-preflight"}
+RETIRED_GUESTS = {"tmp/distribution-phase-2-windows-x86", "tools/android-x86-phase2"}
 FORMAT = "emulebb.report-archive/1"
 
 
 def _relative(item):
+    if item in RETIRED_GUESTS:
+        return Path(item)
     parts = item.split("/")
     if (len(parts) == 2 and parts[0] == "reports" and parts[1] in HISTORICAL
             or len(parts) == 3 and parts[0] == "reports" and parts[1] in s.REPORT_SUITES
             and s.RUN_ID.fullmatch(parts[2]) and not parts[2].endswith(".")):
         return Path(*parts)
-    raise ValueError("Expected reports/<approved historical family> or reports/<suite>/<timestamped run>")
+    raise ValueError("Expected an approved historical family, retired guest or timestamped report run")
 
 
 def _members(source):
@@ -241,6 +244,13 @@ def maintain(root, doc, volumes, guest, apply, record, item, restoring=False, li
     base = Path(plan["environment"]["EMULEBB_ARCHIVE_ROOT"])
     volume = volumes[plan["archiveVolume"]]
     selected = _relative(item) if item else None
+    if item in RETIRED_GUESTS:
+        # Retired lanes require explicit selection, even during daily maintenance.
+        import psutil
+        for process in psutil.process_iter(["name"]):
+            name = (process.info["name"] or "").lower().removesuffix(".exe")
+            if name.startswith("qemu-") or name in {"emulator", "emulator64-x86", "emulator64-arm"}:
+                raise ValueError("Wait for guest processes to exit before handling retired VM data")
     if restoring:
         if apply:
             with guest.mechanical_volume_lease(volume, read_only=True):

@@ -7,6 +7,7 @@ from functools import cache
 import json
 import os
 from pathlib import Path
+import shutil
 
 from .storage_plan import INVENTORY, placement
 
@@ -32,6 +33,9 @@ def input_session(layout):
             if not path.is_dir():
                 raise ValueError("The registered cold cache is unavailable")
             volume = volumes[plan["cacheVolume"]]
+            usage = shutil.disk_usage(volume)
+            if usage.free * 100 <= usage.total * plan["reservePercent"]:
+                raise ValueError("The pinned cache disk is below its free-space reserve")
             # This scope never launches a guest on the cache disk. Release the
             # lease on failed downloads too. Partial files never become pins.
             stack.enter_context(guest.mechanical_volume_lease(volume, read_only=True))
