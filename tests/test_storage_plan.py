@@ -279,7 +279,6 @@ def test_output_loose_files_are_reported_without_touching_guards(tmp_path, stric
     (tmp_path / "logs/builds").mkdir()
     (tmp_path / "tmp/active-command-lock.json").touch()
     lock = tmp_path / "tmp/.tmp04a_b123-finalization.lock"
-    lock.write_bytes(b"\0")
     marker = tmp_path / "logs/.retain"
     marker.touch()
     try:
@@ -292,10 +291,10 @@ def test_output_loose_files_are_reported_without_touching_guards(tmp_path, stric
             assert str(path) in str(failure.value)
             assert rows[-1]["drift"] == [str(path)]
             path.unlink()
-        assert lock.read_bytes() == b"\0"
-        lock.write_bytes(b"unrelated")
+        lock.write_bytes(b"\0")
         with pytest.raises(ValueError, match="finalization"):
             audit()
+        assert lock.read_bytes() == b"\0"
     finally:
         marker.unlink()
 

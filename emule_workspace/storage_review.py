@@ -19,8 +19,7 @@ _SCRATCH = frozenset({
 
 def track(area, path):
     if area == "tmp":
-        owned = path.name.startswith("emulebb-core-") and s.LEGACY_SCRATCH.fullmatch(path.name)
-        return path.name not in _SCRATCH and not owned
+        return path.name not in _SCRATCH
     return area == "cache" or (area == "logs" and path.name != "builds")
 
 
@@ -104,3 +103,4 @@ def compare(root, config, current, record, *, strict):
     if changes:
         record(directoryChanges=changes)
         print(f"Review {len(changes)} new or replaced output directories: {', '.join(changes[:3])}", flush=True)
+    return changes

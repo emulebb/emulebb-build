@@ -245,13 +245,6 @@ def _scratch(root, now, record):
     for path, usage, ok in s._scratch_roots(root, now - s.SCRATCH_AGE, pids):
         if ok:
             yield path, usage
-    for path, info in s._directories(tmp):
-        match = s.LEGACY_SCRATCH.fullmatch(path.name)
-        if (match and path.name.startswith("emulebb-core-") and int(match["pid"]) not in pids
-                and max(info.st_mtime, int(match["stamp"]) / 1e9) < now - 7*DAY):
-            usage = s._scan(path)
-            if not (usage.held or usage.errors or usage.links) and usage.newest < now - 7*DAY:
-                yield path, usage
     parent = tmp / "local-check"
     if not parent.exists() or s._held(s._storage_path(root, parent)):
         return
@@ -458,13 +451,8 @@ def _output_owner(area, path, info, config):
         return None
     if path.name.lower() == s.HOLD:
         return "retention"
-    if area == "tmp":
-        if path.name == "active-command-lock.json":
-            return "Builder workspace lock"
-        # WHY: release finalization deliberately preserves its one-byte lock
-        # inode between contenders. Never open, replace or unlink it here.
-        if info.st_size == 1 and re.fullmatch(r"\.tmp[a-z0-9_]{8}-finalization\.lock", path.name):
-            return "release finalization"
+    if area == "tmp" and path.name == "active-command-lock.json":
+        return "Builder workspace lock"
     return None
 
 
@@ -538,6 +526,8 @@ def _audit(root, doc, volumes, record, *, strict=False):
                 if os.path.lexists(child / name):
                     drift.append(f"Retired shared path: {child / name}")
         if child.name == "cache":
+            if os.path.lexists(child / "tmp"):
+                drift.append(f"Retired shared path: {child / 'tmp'}")
             for name in PIN_FOLDERS:
                 if os.path.lexists(child / name):
                     drift.append(f"SSD copy of registered pinned inputs: {name}")
@@ -560,14 +550,16 @@ def _audit(root, doc, volumes, record, *, strict=False):
         examples = ", ".join(sorted(drift)[:3])
         raise ValueError(f"Unregistered storage paths or missing placements ({len(drift)}): {examples}. "
                          "Run storage audit for the full inventory.")
-    storage_review.compare(root, config, identities, record, strict=strict)
+    return storage_review.compare(root, config, identities, record, strict=strict)
 
 
 def validate_placement(layout):
     """Require local placement consistency when a host has enabled managed storage."""
     if managed_storage(layout.emule_workspace_root):
         doc, volumes, _ = placement(layout)
-        _audit(layout.output_root, doc, volumes, lambda **_: None, strict=True)
+        changes = _audit(layout.output_root, doc, volumes, lambda **_: None, strict=True)
+        if changes:
+            raise ValueError("New or replaced output directories. Run storage audit and review the changes.")
 
 
 def run(layout, action, *, apply, cold, item):

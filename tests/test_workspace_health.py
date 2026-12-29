@@ -125,9 +125,21 @@ def test_review_uses_pinned_identities_and_never_auto_accepts_new_outputs(tmp_pa
     monkeypatch.setattr(h, "reference_status", lambda *args: ({}, []))
     monkeypatch.setattr(h, "_maintenance", lambda *args, **kwargs: ({}, []))
     (tmp_path / "tmp/removed").rmdir()
-    (tmp_path / "tmp/emulebb-core-test-101-1798509474982000000").mkdir()
+    (tmp_path / "tmp/emulebb-rust-tests/emulebb-core-test-101-1798509474982000000").mkdir(parents=True)
     (tmp_path / "tmp/rust-unit").mkdir()
     assert h.health(layout)["ok"]
+    h.plan.validate_placement(layout)
+    former = tmp_path / "tmp/emulebb-core-test-101-1798509474982000000"
+    former.mkdir()
+    with pytest.raises(ValueError, match="New or replaced"):
+        h.plan.validate_placement(layout)
+    assert former.is_dir()
+    former.rmdir()
+    shared = tmp_path / "cache/tmp"
+    shared.mkdir()
+    with pytest.raises(ValueError, match="Retired shared path"):
+        h.plan.validate_placement(layout)
+    shared.rmdir()
     (tmp_path / "tmp/old").rename(tmp_path / "reports/evidence")
     for path in ("tmp/old", "cache/two", "logs/run"):
         (tmp_path / path).mkdir()
