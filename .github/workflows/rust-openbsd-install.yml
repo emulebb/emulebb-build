@@ -322,7 +322,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$BUILDER_SHA"
-          python -m pip install click==8.5.1 pydantic==2.14.4
+          python -m pip install click==8.5.1 pydantic==2.14.4 psutil==7.2.2
           python -B -m emule_workspace.openbsd_native_inputs --platform "$OPENBSD_ARCH" \
             --signify "$(command -v signify-openbsd)" --output-root "$EMULEBB_WORKSPACE_OUTPUT_ROOT" \
             --destination "$EMULEBB_WORKSPACE_OUTPUT_ROOT/toolchain" --with-build-dependencies

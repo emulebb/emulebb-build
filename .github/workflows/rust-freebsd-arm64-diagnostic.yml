@@ -170,7 +170,7 @@ jobs:
       - name: Install pinned host Python dependencies
         run: |
           set -euo pipefail
-          python -m pip install PyYAML==6.0.5 click==8.5.1 pydantic==2.14.4
+          python -m pip install PyYAML==6.0.5 click==8.5.1 pydantic==2.14.4 psutil==7.2.2
           printf '%s\n' 'pycdlib==1.14.0 --hash=sha256:a905827335f0066af3fd416c5cf9b1f29dffaf4d0914b714555213d1809f38d4' > "$RUNNER_TEMP/freebsd-requirements.txt"
           python -m pip install --require-hashes -r "$RUNNER_TEMP/freebsd-requirements.txt"
       - name: Stage the live signed FreeBSD package selection

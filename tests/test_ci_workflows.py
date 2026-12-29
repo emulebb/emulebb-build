@@ -14,6 +14,24 @@ def _repo_root() -> Path:
     return Path(__file__).resolve().parents[1]
 
 
+def test_portable_workflow_installs_include_all_builder_runtime_dependencies():
+    import tomllib
+
+    project = tomllib.loads((_repo_root() / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    required = set(project["dependencies"])
+    assert {"click", "pydantic", "psutil"} <= {pin.partition("==")[0] for pin in required}
+    checked = set()
+    for path in (_repo_root() / ".github/workflows").glob("*.yml"):
+        for line in path.read_text(encoding="utf-8").splitlines():
+            # Some jobs intentionally use the CLI without installing the dev extras.
+            if "pip install" not in line or not ("click==" in line or "pydantic==" in line):
+                continue
+            missing = required.difference(line.split())
+            assert not missing, f"{path.name} lacks Builder runtime pins {sorted(missing)}"
+            checked.add(path.name)
+    assert {"baseline.yml", "ci-linux-images.yml", "rust-gnu-port-diagnostic-package.yml"} <= checked
+
+
 @pytest.mark.parametrize("workflow_name", [
     "android-debug-apk-smoke", "android-guest", "android-unsigned-apk-reproduction",
     "baseline", "ci-linux-images", "release-scoop", "reusable-android-native-unsigned",
@@ -319,7 +337,7 @@ def test_reusable_workspace_command_owns_materialized_ci_setup() -> None:
     assert '"root=$outputRoot" | Add-Content -LiteralPath $env:GITHUB_OUTPUT' in text
     assert "steps.workspace-output.outputs.root, inputs.input_artifact_output_path" in text
     assert (
-        "python -m pip install \"click>=8.1\" \"pydantic>=2.0\" \"jinja2>=3\" "
+        "python -m pip install \"click>=8.1\" \"pydantic>=2.0\" \"psutil==7.2.2\" \"jinja2>=3\" "
         "\"jsonschema>=4\" \"PyYAML>=6\" \"pywin32\" \"pywinauto\""
     ) in text
     assert "Reset-RepoRef" in text

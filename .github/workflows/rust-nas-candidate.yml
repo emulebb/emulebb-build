@@ -106,7 +106,7 @@ jobs:
           path: ${{ runner.temp }}/nas-base
       - name: Verify the OCI identity and prepare the public bundle
         run: |
-          python -m pip install PyYAML==6.0.5 pydantic==2.14.4 click==8.5.1
+          python -m pip install PyYAML==6.0.5 pydantic==2.14.4 psutil==7.2.2 click==8.5.1
           python -B -m emule_workspace.nas_distribution stage \
             --lane "$COMPOSE_LANE" --rust-repo compose-source \
             --inputs "$RUNNER_TEMP/nas-base" --output "$RUNNER_TEMP/nas-inputs"
@@ -173,7 +173,7 @@ jobs:
           path: ${{ runner.temp }}/nas-archive
       - name: Mirror the exact archive and exercise the original Compose configuration
         run: |
-          python -m pip install PyYAML==6.0.5 pydantic==2.14.4 click==8.5.1
+          python -m pip install PyYAML==6.0.5 pydantic==2.14.4 psutil==7.2.2 click==8.5.1
           mkdir "$RUNNER_TEMP/nas-report"
           python -B -m emule_workspace.nas_distribution native \
             --lane "$COMPOSE_LANE" \
@@ -262,7 +262,7 @@ jobs:
           path: ${{ runner.temp }}/nas-proofs
       - name: Verify and stage the optional public NAS distribution
         run: |
-          python -m pip install PyYAML==6.0.5 pydantic==2.14.4 click==8.5.1
+          python -m pip install PyYAML==6.0.5 pydantic==2.14.4 psutil==7.2.2 click==8.5.1
           python -B -m emule_workspace.nas_distribution seal \
             --lane "$COMPOSE_LANE" \
             --inputs "$RUNNER_TEMP/nas-inputs" --reports "$RUNNER_TEMP/nas-proofs" \

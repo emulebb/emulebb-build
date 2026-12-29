@@ -313,7 +313,7 @@ jobs:
       - name: Install the pinned Builder validation dependencies
         env:
           PIP_DISABLE_PIP_VERSION_CHECK: '1'
-        run: python -m pip install PyYAML==6.0.5 click==8.5.1 pydantic==2.14.4
+        run: python -m pip install PyYAML==6.0.5 click==8.5.1 pydantic==2.14.4 psutil==7.2.2
       - name: Verify the package and reconstruct the retained guest console
         id: verify
         working-directory: builder

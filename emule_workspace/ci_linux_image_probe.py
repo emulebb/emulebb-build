@@ -16,6 +16,14 @@ from .ubuntu_ci import PROFILES
 from .ci_linux_tools import tool_inputs, REQUIREMENTS, RUNTIME
 
 
+def check_lock_owner() -> None:
+    """Exercise the lazy dependency used by every package command."""
+    from .locks import owner_alive, process_birth
+
+    if owner_alive(os.getpid(), process_birth()) is not True:
+        raise RuntimeError("Prepared Python cannot verify the workspace lock owner")
+
+
 def metadata_tools_probe(directory: Path) -> dict:
     """Exercise installed metadata validators without network or product execution."""
     desktop = directory / "synthetic-probe.desktop"
@@ -137,6 +145,7 @@ def probe() -> dict:
         raise RuntimeError("Prepared Python CLI dependencies differ from the reviewed pins")
     # Import the real CLI dependency graph without fabricating a hosted context.
     from . import cli
+    check_lock_owner()
     machine = "x86_64" if architecture == "amd64" else "aarch64"
     appimage = Path("/opt/emulebb/tools/appimagetool")
     if hashlib.sha256(appimage.read_bytes()).hexdigest() != inputs["appimagetool"]["sha256"][machine]:
