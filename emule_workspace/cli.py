@@ -173,6 +173,8 @@ def _common_options(function: F, *, allow_x86: bool = False, registration_status
                 layout = apply_workstream_layout(layout, registration)
         except Exception as exc:
             raise click.ClickException(str(exc)) from exc
+        if function.__name__ == "cleanup" and kwargs.get("profile") == "bytecode" and registration is not None:
+            kwargs["selected_workstream"] = registration["id"]
         if function.__name__ == "local_check":
             kwargs["workstream"] = workstream_id
         return function(*args, workspace_options=workspace_options, layout=layout, **kwargs)
@@ -1680,7 +1682,7 @@ def product_family_toolchain(*, strict: bool, workspace_options: WorkspaceOption
 @main.command("cleanup")
 @_common_options
 @click.option("--apply", "apply_cleanup", is_flag=True, help="Delete selected artifacts. Omit for a dry run.")
-@click.option("--profile", type=click.Choice(["routine", "deep", "storage"]), default="routine", show_default=True)
+@click.option("--profile", type=click.Choice(["routine", "deep", "storage", "bytecode"]), default="routine", show_default=True)
 @click.option("--report-payload-retention-hours", default=24.0, show_default=True, type=float)
 @click.option("--report-run-retention-days", default=3.0, show_default=True, type=float)
 @click.option("--arr-acquisition-retention-hours", default=24.0, show_default=True, type=float)
@@ -1707,43 +1709,26 @@ def cleanup(
     *,
     apply_cleanup: bool,
     profile: str,
-    report_payload_retention_hours: float,
-    report_run_retention_days: float,
-    arr_acquisition_retention_hours: float,
-    build_log_retention_days: float,
-    keep_build_log_runs: int,
-    include_build_outputs: bool,
-    include_release_state: bool,
-    include_product_family_outputs: bool,
-    include_root_legacy_state: bool,
-    include_legacy_root_logs: bool,
-    include_profiling_artifacts: bool,
-    include_legacy_test_reports: bool,
     workspace_options: WorkspaceOptions,
     layout,
+    selected_workstream: str | None = None,
+    **controls: Any,
 ) -> None:
-    """Prune generated workspace artifacts, dry-run by default."""
+    """Prune generated workspace artifacts, dry-run by default.
 
+    The bytecode profile only removes reproducible Python caches from selected sources.
+    """
+
+    if profile == "bytecode":
+        context = click.get_current_context()
+        if any(context.get_parameter_source(name) != click.core.ParameterSource.DEFAULT for name in controls):
+            raise click.UsageError("Bytecode cleanup cannot be combined with broader cleanup flags.")
+        controls = {"workstream_id": selected_workstream}
     if profile == "storage":
         configured_output = Path(os.environ[WORKSPACE_OUTPUT_ROOT_ENV].strip()).expanduser().absolute()
         if configured_output.resolve(strict=True) != configured_output:
             raise click.ClickException("Storage cleanup requires a direct EMULEBB_WORKSPACE_OUTPUT_ROOT path.")
-    cleanup_options = CleanupOptions(
-        apply=apply_cleanup,
-        profile=profile,
-        report_payload_retention_hours=report_payload_retention_hours,
-        report_run_retention_days=report_run_retention_days,
-        arr_acquisition_retention_hours=arr_acquisition_retention_hours,
-        build_log_retention_days=build_log_retention_days,
-        keep_build_log_runs=keep_build_log_runs,
-        include_build_outputs=include_build_outputs,
-        include_release_state=include_release_state,
-        include_product_family_outputs=include_product_family_outputs,
-        include_root_legacy_state=include_root_legacy_state,
-        include_legacy_root_logs=include_legacy_root_logs,
-        include_profiling_artifacts=include_profiling_artifacts,
-        include_legacy_test_reports=include_legacy_test_reports,
-    )
+    cleanup_options = CleanupOptions(apply=apply_cleanup, profile=profile, **controls)
     _locked("cleanup", lambda **kwargs: cleanup_workspace(kwargs["layout"], cleanup_options))(
         workspace_options=workspace_options,
         layout=layout,

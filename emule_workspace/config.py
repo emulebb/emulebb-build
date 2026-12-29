@@ -407,7 +407,8 @@ class CleanupOptions(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     apply: bool = False
-    profile: Literal["routine", "deep", "storage"] = "routine"
+    profile: Literal["routine", "deep", "storage", "bytecode"] = "routine"
+    workstream_id: str | None = None
     report_payload_retention_hours: float = 24.0
     report_run_retention_days: float = 3.0
     arr_acquisition_retention_hours: float = 24.0

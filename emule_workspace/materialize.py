@@ -91,6 +91,9 @@ caches, scratch files or empty worktree folders, even in ignored paths.
 Keep active output under `EMULEBB_WORKSPACE_OUTPUT_ROOT`. Use a unique
 directory under its `tmp` for each run. Use Python `-B`, disable in-tree
 tool caches, preserve required evidence and clean your own scratch on exit.
+Cleanup of verified generated files and completed workstreams is authorized
+across releases. Use Builder `cleanup --profile bytecode` for Python caches.
+Pass `-B` to child interpreters too. Preserve active work and retained evidence.
 Use only registered placements for archives, cold inputs and VM disks.
 Before a storage handoff run `python -B -m emule_workspace health --online`
 from the selected Builder. For sign-in or disk recovery follow the Tooling

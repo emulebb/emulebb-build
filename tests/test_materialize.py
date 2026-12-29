@@ -33,6 +33,8 @@ def test_workspace_entrypoints_keep_generated_output_out_of_source():
     readme = (Path(materialize.__file__).parents[1] / "README.md").read_text(encoding="utf-8")
     for text in (materialize.ROOT_AGENTS_CONTENT, readme):
         assert "python -B -m emule_workspace audit-artifacts" in text
+        assert "cleanup --profile bytecode" in text
+        assert "across releases" in text
         assert "python -m emule_workspace" not in text
         assert "WORKSPACE-OPERATIONS-POLICY.md" in text
         assert "EMULEBB_WORKSPACE_OUTPUT_ROOT" in text

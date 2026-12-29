@@ -342,8 +342,17 @@ can start.
 
 ## Cleanup
 
-Use `audit-artifacts` to inspect source hygiene. For a routine cleanup preview
-run the following command and inspect the candidates before adding `--apply`.
+Use `audit-artifacts` to inspect source hygiene. Cleanup of verified generated
+output is authorized across releases. For a registered workstream, clean Python
+bytecode separately and verify the result. Omit `--apply` to preview the selection.
+
+```powershell
+python -B -m emule_workspace cleanup --profile bytecode --workstream $workstream --apply
+python -B -m emule_workspace audit-artifacts --workstream $workstream
+```
+
+Pass `-B` to each child interpreter. For routine cleanup, preview the wider
+selection and inspect the candidates before adding `--apply`.
 
 ```powershell
 python -B -m emule_workspace cleanup

@@ -108,8 +108,13 @@ def cleanup_workspace(layout: WorkspaceLayout, options: CleanupOptions) -> Clean
         print("Dry run only. Re-run with --apply to delete the listed generated artifacts.")
         return _cleanup_summary(options, candidates, status="planned")
     try:
-        for candidate in candidates:
-            _delete_candidate(candidate)
+        if options.profile == "bytecode":
+            from .bytecode_cleanup import remove_bytecode
+
+            candidates = remove_bytecode(layout, options, candidates)
+        else:
+            for candidate in candidates:
+                _delete_candidate(candidate)
     except Exception as exc:
         summary = _cleanup_summary(options, candidates, status="failed", error=str(exc))
         print(f"Cleanup failed: {exc}")
@@ -143,6 +148,11 @@ def cleanup_summary_payload(summary: CleanupRunSummary | None) -> dict[str, obje
 
 def plan_cleanup(layout: WorkspaceLayout, options: CleanupOptions) -> list[CleanupCandidate]:
     """Returns cleanup candidates without modifying the filesystem."""
+
+    if options.profile == "bytecode":
+        from .bytecode_cleanup import plan_bytecode
+
+        return plan_bytecode(layout, options)
 
     now = datetime.now()
     candidates: list[CleanupCandidate] = []
@@ -873,6 +883,10 @@ def _print_cleanup_summary(layout: WorkspaceLayout, candidates: list[CleanupCand
     print(f"Total reclaimable: {estimate_marker}{_format_bytes(sum(candidate.bytes for candidate in candidates))}")
     if estimate_marker:
         print(f"Some directory size scans were capped at {MAX_DIRECTORY_SIZE_SCAN_FILES} files for responsiveness.")
+    if set(totals) == {"bytecode"}:
+        for candidate in candidates:
+            print(f"  {candidate.path.relative_to(layout.emule_workspace_root)}")
+        return
     print("Largest candidates:")
     for candidate in sorted(candidates, key=lambda item: item.bytes, reverse=True)[:20]:
         print(
