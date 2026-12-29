@@ -22,6 +22,13 @@ def test_setup_and_repeat_sync_keep_agent_guidance_current(tmp_path):
     assert instructions.read_bytes() == expected
 
 
+def test_generated_guidance_names_the_daemon_and_protocol_references():
+    guidance = " ".join(materialize.ROOT_AGENTS_CONTENT.split())
+    for phrase in ("universal eMule daemon", "Stock eMule v0.72a", "official aMule",
+                   "Rust `ed2k-server`", "PROTOCOL-POLICY.md"):
+        assert phrase in guidance
+
+
 def test_workspace_entrypoints_keep_generated_output_out_of_source():
     readme = (Path(materialize.__file__).parents[1] / "README.md").read_text(encoding="utf-8")
     for text in (materialize.ROOT_AGENTS_CONTENT, readme):

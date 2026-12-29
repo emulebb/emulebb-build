@@ -71,10 +71,17 @@ default to `repos\\emulebb-rust`. Read the nearest repo-local `AGENTS.md` and on
 the annexes triggered by the task. Do not sweep the workspace or load unrelated
 MFC, live, release, or fork policy.
 
+eMuleBB Rust is the universal eMule daemon. One headless eD2K/Kad client
+serves the embedded WebUI and authenticated REST API. Stock eMule v0.72a
+defines stock wire behavior. Follow official aMule for interoperability
+and shared extensions. Track the upstream Rust `ed2k-server` for controlled
+eD2K tests. Keep all three reference checkouts unmodified. For protocol
+work read `docs/products/emulebb-rust/reference/PROTOCOL-POLICY.md`.
+
 Use the registered checkout for assigned work and its Builder companion
-when present. For storage and hygiene, read the operations annex
-`docs/reference/WORKSPACE-OPERATIONS-POLICY.md` from the registered
-Tooling checkout when present, otherwise from `repos/emulebb-tooling`.
+when present. Read routed annexes from the registered Tooling checkout
+when present, otherwise from `repos/emulebb-tooling`. For storage and
+hygiene read `docs/reference/WORKSPACE-OPERATIONS-POLICY.md`.
 Builder generates this file. Update its template and policy together.
 
 Keep the source root limited to `repos`, `workspaces`, generated `AGENTS.md`
@@ -87,8 +94,8 @@ tool caches, preserve required evidence and clean your own scratch on exit.
 Use only registered placements for archives, cold inputs and VM disks.
 The parent retires worktrees through Builder from outside the retiring
 workstream. Preserve unexplained instruction drift before sync.
-Before handoff check Git
-status separately and run `python -B -m emule_workspace audit-artifacts`
+Check Git status separately. Before handoff run
+`python -B -m emule_workspace audit-artifacts`
 from the selected Builder. Before and after changing registered placement
 run `python -B -m emule_workspace storage audit`.
 Preserve and report unknown files, operator inputs and other agents' work.
