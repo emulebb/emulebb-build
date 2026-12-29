@@ -130,6 +130,8 @@ def test_android_tls_runtime_is_additional_pinned_source_bound_guest_proof():
         assert trusted["shell"] == "bash" and "${{" not in trusted["run"]
         assert "if" not in trusted and not trusted.get("continue-on-error")
     events = workflow.get("on", workflow.get(True))  # PyYAML's YAML 1.1 bool spelling.
+    for event in ("push", "pull_request"):
+        assert "emule_workspace/rust_artifacts.py" in events[event]["paths"]
     inputs = events["workflow_dispatch"]["inputs"]
     assert set(inputs) == {"rust_ref"}
     assert inputs["rust_ref"]["type"] == "string" and inputs["rust_ref"]["required"] is True

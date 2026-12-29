@@ -427,20 +427,47 @@ def test_android_release_build_receives_identity_before_fresh_link(tmp_path, mon
     assert report["version"] == version and report["channel"] == channel and report["status"] == "passed"
 
 
-@pytest.mark.parametrize("bad", [None, "missing", "duplicate", "outside", "wrong-source", "non-test", "wrong-kind"])
-def test_tls_payload_selection_requires_actual_owned_library_artifacts(tmp_path, bad):
+@pytest.mark.parametrize("layout", ["deps", "build"])
+@pytest.mark.parametrize("bad", [
+    None, "missing", "duplicate", "outside", "wrong-source", "non-test", "wrong-kind", "wrong-package",
+    "wrong-target", "wrong-name", "unreported", "wrong-manifest", "bad-hash", "redirected", "absent",
+])
+def test_tls_payload_selection_requires_actual_owned_library_artifacts(tmp_path, layout, bad):
     output = tmp_path / "output"
     target = output / "target"
     messages = []
     for role in ("core", "daemon"):
-        binary = target / "x86_64-linux-android/debug/deps" / (role + "-hash")
-        binary.parent.mkdir(parents=True, exist_ok=True)
-        binary.write_bytes(b"synthetic executable")
+        # Cargo 1.101 on the Android TLS runner emitted these two unit hashes.
+        unit = {"core": "91f9a9755082a73d", "daemon": "42c66ad5d6f8733f"}[role]
+        triple = "aarch64-linux-android" if bad == "wrong-target" and role == "core" else "x86_64-linux-android"
+        debug = target / triple / "debug"
+        package = "emulebb-other" if bad == "wrong-package" and role == "core" else f"emulebb-{role}"
+        folder = debug / "build" / package / unit / "out" if layout == "build" else debug / "deps"
+        if bad == "wrong-package" and role == "core" and layout == "deps":
+            folder /= package
+        name = "unrelated" if bad == "wrong-name" and role == "core" else f"emulebb_{role}"
+        if bad == "bad-hash" and role == "core":
+            unit = "0000000000000000" if layout == "build" else "bad-hash"
+        binary = folder / f"{name}-{unit}"
+        folder.mkdir(parents=True, exist_ok=True)
+        if role == "core" and bad == "redirected":
+            other = tmp_path / "unowned"
+            other.write_bytes(b"synthetic executable")
+            try:
+                binary.symlink_to(other)
+            except OSError:
+                pytest.skip("creating symbolic links requires OS permission")
+        elif role != "core" or bad != "absent":
+            binary.write_bytes(b"synthetic executable")
         item = {"reason": "compiler-artifact", "profile": {"test": True},
                 "target": {"name": "emulebb_" + role, "kind": ["lib"],
                            "src_path": f"/source/crates/emulebb-{role}/src/lib.rs"},
+                "manifest_path": f"/source/crates/emulebb-{role}/Cargo.toml",
                 "executable": "/output/" + binary.relative_to(output).as_posix()}
+        item["filenames"] = [item["executable"]]
         if role == "core":
+            if bad == "unreported": item["filenames"] = []
+            if bad == "wrong-manifest": item["manifest_path"] = "/source/crates/other/Cargo.toml"
             if bad == "outside": item["executable"] = "/output/../operator-file"
             if bad == "wrong-source": item["target"]["src_path"] = "/other/src/lib.rs"
             if bad == "non-test": item["profile"]["test"] = False

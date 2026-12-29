@@ -20,6 +20,8 @@ from .android_inputs import tool_inputs
 from .android_toolchain import prepare_toolchain
 from .config import resolve_required_cargo_target_dir, resolve_required_workspace_roots
 from .linux_containers import LinuxDocker, _builder_user, linux_quality_plan, run_owned_container
+from .release_support import _safe_path
+from .rust_artifacts import matches_test_executable
 
 TARGETS = {"arm64-v8a": ("aarch64-linux-android", 183), "x86_64": ("x86_64-linux-android", 62)}
 ARMV7_ABI = "armeabi-v7a"
@@ -256,6 +258,7 @@ def validation_plan(rust: Path, abi: str) -> list[tuple[str, list[str]]]:
 def _tls_test_executables(messages: str, output: Path, target_dir: Path) -> dict[str, Path]:
     """Select the two exact library test artifacts, never a guessed target glob."""
     selected = {}
+    debug = PurePosixPath("/output", *target_dir.relative_to(output).parts, TARGETS["x86_64"][0], "debug")
     for line in messages.splitlines():
         item = json.loads(line)
         if item.get("reason") != "compiler-artifact" or not item.get("profile", {}).get("test"):
@@ -268,10 +271,14 @@ def _tls_test_executables(messages: str, output: Path, target_dir: Path) -> dict
             executable = item.get("executable")
             if not isinstance(executable, str) or not executable.startswith("/output/") or role in selected:
                 raise RuntimeError("Android TLS proof requires exactly one executable per library")
-            path = output / executable.removeprefix("/output/")
-            if (path.is_symlink() or not path.is_file()
-                    or not path.resolve().is_relative_to((target_dir / TARGETS["x86_64"][0] / "debug/deps").resolve())):
+            package = f"emulebb-{role}"
+            if (item.get("manifest_path") != f"/source/crates/{package}/Cargo.toml"
+                    or item.get("filenames") != [executable]
+                    or not matches_test_executable(executable, debug, package=package, target=target["name"])):
                 raise RuntimeError("Android TLS test artifact escaped its owned x86_64 target")
+            path = _safe_path(output, output / executable.removeprefix("/output/"))
+            if not path.is_file():
+                raise RuntimeError("Android TLS test executable was not produced")
             selected[role] = path
     if set(selected) != {"core", "daemon"}:
         raise RuntimeError("Android TLS proof is missing a required library test executable")
