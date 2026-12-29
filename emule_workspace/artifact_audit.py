@@ -56,8 +56,10 @@ def audit_workspace_artifacts(layout: WorkspaceLayout) -> list[ArtifactAuditFind
     workspace = getattr(layout, "workspace_name", topology.default_workspace_name)
     sources = {root / repo.relative_path.replace("\\", "/") for repo in topology.all_repos()}
     app = root / "workspaces" / workspace / "app"
-    checkouts = sources | {app / Path(tree.relative_path.replace("\\", "/")).name
-                           for tree in topology.app_repo.worktrees}
+    owners = {source: source for source in sources}
+    app_source = root / topology.app_repo.relative_path.replace("\\", "/")
+    for tree in topology.app_repo.worktrees:
+        owners[app / Path(tree.relative_path.replace("\\", "/")).name] = app_source
     files = {root / "AGENTS.md", root / WORKSPACE_PROPS_FILE_NAME, root / INVENTORY,
              app.parent / WORKSPACE_MANIFEST_NAME, app.parent / REPO_ROLE_MANIFEST_NAME}
     agents = root / "workspaces/agents"
@@ -69,16 +71,18 @@ def audit_workspace_artifacts(layout: WorkspaceLayout) -> list[ArtifactAuditFind
                 if entry.suffix != ".json":
                     continue
                 registration = resolve_workstream(root, output, workstream_id=entry.stem)
-                checkouts.update(Path(repo["path"]) for repo in registration["repositories"].values())
+                for repo in registration["repositories"].values():
+                    owners[Path(repo["path"])] = Path(repo["canonical_path"])
 
     # Only ancestors of generated contracts and managed sources are containers.
     # A former workstream ID, even an empty one, needs a live registration.
     containers = {root, agents, app}
-    for path in checkouts | files:
+    for path in owners.keys() | files:
         for parent in path.parents:
             if parent == root:
                 break
             containers.add(parent)
+    present: set[Path] = set()
     pending = [root]
     while pending:
         parent = pending.pop()
@@ -89,11 +93,19 @@ def audit_workspace_artifacts(layout: WorkspaceLayout) -> list[ArtifactAuditFind
                 continue
             elif child.is_dir() and child in containers:
                 pending.append(child)
-            elif child.is_dir() and child in checkouts:
-                for finding in _audit_checkout(child, root, checkouts):
+            elif child.is_dir() and child in owners:
+                if (child / ".git").exists():
+                    present.add(child)
+                    for finding in _untracked(child, _OPERATOR_INPUTS.get(child.name, set())):
+                        findings.setdefault(finding.path, finding)
+                else:
+                    findings[child] = ArtifactAuditFinding(child, "checkout", "missing Git checkout")
+                for finding in _audit_tree(child, root):
                     findings.setdefault(finding.path, finding)
             else:
                 findings[child] = ArtifactAuditFinding(child, "unexpected", "outside the managed layout")
+    for finding in _audit_worktrees(owners, present):
+        findings.setdefault(finding.path, finding)
     return sorted(findings.values(), key=lambda finding: str(finding.path).lower())
 
 
@@ -110,29 +122,35 @@ _OPERATOR_INPUTS = {
 }
 
 
-def _audit_checkout(repo: Path, root: Path, checkouts: set[Path]):
-    """Check ignored and untracked entries, including initialized Git submodules."""
-    if not (repo / ".git").exists():
-        yield ArtifactAuditFinding(repo, "checkout", "missing Git checkout")
-    else:
-        if repo.is_relative_to(root / "repos"):
-            for line in _git(repo, "worktree", "list", "--porcelain", "-z").split("\0"):
-                if line.startswith("worktree "):
-                    tree = Path(line[9:])
-                    if tree.is_relative_to(root) and (tree not in checkouts or not tree.is_dir()):
-                        yield ArtifactAuditFinding(tree, "worktree", "missing or unmanaged Git worktree")
-        yield from _untracked(repo, _OPERATOR_INPUTS.get(repo.name, set()))
-    yield from _audit_tree(repo, root)
+def _audit_worktrees(owners: dict[Path, Path], present: set[Path]):
+    """Compare both directions without following an external Git record or pruning it."""
+    recorded: set[Path] = set()
+    for repo in sorted(set(owners.values()) & present):
+        inventory = _git(repo, "worktree", "list", "--porcelain", "-z", reject_warnings=True)
+        for record in inventory.split("\0\0"):
+            if not record:
+                continue
+            first, *fields = record.split("\0")
+            if not first.startswith("worktree "):
+                raise RuntimeError(f"Unrecognized Git worktree record for {repo}")
+            tree = Path(first.removeprefix("worktree "))
+            if (tree not in present or owners.get(tree) != repo or tree in recorded
+                    or any(field.split(" ", 1)[0] == "prunable" for field in fields)):
+                yield ArtifactAuditFinding(tree, "worktree", f"stale or unmanaged Git worktree of {repo.name}")
+            else:
+                recorded.add(tree)
+    for tree in present - recorded:
+        yield ArtifactAuditFinding(tree, "worktree", f"missing Git worktree record in {owners[tree].name}")
 
 
 def _untracked(repo: Path, inputs: set[str]):
     # Without --exclude-standard Git includes ignored entries. --directory
     # groups whole scratch trees so large caches produce one actionable line.
-    for name in _git(repo, "ls-files", "--others", "--directory", "-z").split("\0"):
+    for name in _git(repo, "ls-files", "--others", "--directory", "-z", reject_warnings=True).split("\0"):
         if name and name not in inputs:
             yield ArtifactAuditFinding(repo / name, "untracked", "review ownership before handoff")
     if (repo / ".gitmodules").is_file():
-        for entry in _git(repo, "ls-files", "--stage", "-z").split("\0"):
+        for entry in _git(repo, "ls-files", "--stage", "-z", reject_warnings=True).split("\0"):
             if entry.startswith("160000 "):
                 submodule = _safe_path(repo, repo / entry.split("\t", 1)[1])
                 if (submodule / ".git").exists():

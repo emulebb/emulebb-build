@@ -30,9 +30,41 @@ ROLE = {"archiveVolume": ("EMULEBB_ARCHIVE_ROOT", "emulebb-archive"),
 
 
 def _direct(path: Path) -> Path:
-    if not path.is_absolute() or path.resolve(strict=True) != path or not path.is_dir() or s._redirected(path.lstat()):
+    if not path.is_absolute() or not path.is_dir() or path.resolve(strict=True) != path or s._redirected(path.lstat()):
         raise ValueError(f"Expected an existing direct directory: {path}")
     return path
+
+
+def _configured_role() -> bool:
+    if any(name in os.environ for name, _ in ROLE.values()):
+        return True
+    if os.name == "nt":
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as key:
+            for name, _ in ROLE.values():
+                try:
+                    winreg.QueryValueEx(key, name)
+                except FileNotFoundError:
+                    continue
+                return True
+    return False
+
+
+def managed_storage(workspace: Path | None) -> bool:
+    """A stale process or missing inventory must never silently select local SSD pins."""
+    if workspace is not None:
+        path = workspace / INVENTORY
+        if os.path.lexists(path):
+            if not s._storage_path(workspace, path).is_file():
+                raise ValueError("Invalid local placement inventory")
+            inventory = json.loads(path.read_text(encoding="utf-8-sig"))
+            if not isinstance(inventory, dict):
+                raise ValueError("Invalid local placement inventory")
+            if "storage" in inventory:
+                return True
+    if _configured_role():
+        raise ValueError("Storage variables require a local placement inventory")
+    return False
 
 
 def placement(layout):
@@ -105,8 +137,7 @@ def placement(layout):
         path = volumes[plan[key]] / leaf
         if path != Path(env[name]):
             raise ValueError(f"Unexpected {name} placement")
-        if os.path.lexists(path):
-            _direct(path)
+        _direct(path)
     for key in doc["legacyProofs"]:
         lab.legacy_proof(doc, key)
     return doc, volumes, guest
@@ -387,6 +418,38 @@ def _consolidate(doc, volumes, guest, apply, record):
                 record(relocated=raw)
 
 
+def _workstream_drift(root: Path, family: Path):
+    """Only lifecycle receipts and registered Rust runtime stages own these namespaces."""
+    from .workstreams import _id
+    directory = family / "workstreams"
+    if not os.path.lexists(directory):
+        return
+    if s._redirected(directory.lstat()) or not directory.is_dir():
+        yield str(directory)
+        return
+    for child in directory.iterdir():
+        if s._redirected(child.lstat()):
+            yield str(child)
+            continue
+        if family.name == "tmp":
+            if child.name == ".lifecycle.lock" and child.is_file():
+                continue
+            try:
+                valid = child.suffix == ".json" and child.is_file() and _id(child.stem)
+            except ValueError:
+                valid = False
+            if not valid:
+                yield str(child)
+            # The artifact audit verifies each registration and its source paths.
+        elif not child.is_dir() or s._runtime_registration(root, child.name) != "registered":
+            yield str(child)
+        else:
+            runtime = child / "emulebb-rust"
+            if (set(child.iterdir()) != {runtime} or s._redirected(runtime.lstat())
+                    or not runtime.is_dir()):
+                yield str(child)
+
+
 def _audit(root, doc, volumes, record, *, strict=False):
     """Inventory storage owners, including exceptions, without entering private profile data."""
     config = doc["storage"]
@@ -415,7 +478,9 @@ def _audit(root, doc, volumes, record, *, strict=False):
             record(path=str(child), owner=entry["disposition"] if entry else "volume")
         for label in allowed - {".emulebb-guest-volume.lease"}:
             parent = volume / label
-            if os.path.lexists(parent):
+            if label != "emulebb-lab" and not os.path.lexists(parent):
+                drift.append(str(parent))
+            elif os.path.lexists(parent):
                 if s._redirected(parent.lstat()) or not parent.is_dir():
                     drift.append(str(parent))
                     continue
@@ -429,21 +494,29 @@ def _audit(root, doc, volumes, record, *, strict=False):
         source = Path(raw)
         if row["disposition"] == "relocate":
             dest = _validate_move(volumes[row["volume"]], source, doc)
-            if (source.exists() or not dest.exists() or str(dest) != row["destination"]
-                    or str(dest.stat().st_ino) != row["fileId"]):
+            if (os.path.lexists(source) or not dest.exists() or str(dest) != row["destination"]
+                    or str(s._storage_path(volumes[row["volume"]], dest).stat().st_ino) != row["fileId"]):
                 drift.append(raw)
         elif not source.exists():
             drift.append(raw)
     for child in root.iterdir():
         owner = config["outputChildren"].get(child.name, "unregistered")
         record(path=str(child), owner=owner)
-        if owner == "unregistered":
+        if owner not in {"managed", "service", "review"} or s._redirected(child.lstat()):
             drift.append(child.name)
+            continue
         if owner != "managed":
             continue
-        if s._redirected(child.lstat()) or not child.is_dir():
+        if not child.is_dir():
             drift.append(str(child))
             continue
+        if child.name in {"tools", "tmp"}:
+            drift.extend(_workstream_drift(root, child))
+            retired = (("playwright-browsers",) if child.name == "tools"
+                       else ("local-check-pytest", "local-check-harness-pytest"))
+            for name in retired:
+                if os.path.lexists(child / name):
+                    drift.append(f"Retired shared path: {child / name}")
         if child.name == "cache":
             for name in PIN_FOLDERS:
                 if os.path.lexists(child / name):
@@ -459,15 +532,9 @@ def _audit(root, doc, volumes, record, *, strict=False):
 
 def validate_placement(layout):
     """Require local placement consistency when a host has enabled managed storage."""
-    path = layout.emule_workspace_root / INVENTORY
-    if path.is_file():
-        inventory = json.loads(path.read_text(encoding="utf-8-sig"))
-        if "storage" in inventory:
-            doc, volumes, _ = placement(layout)
-            _audit(layout.output_root, doc, volumes, lambda **_: None, strict=True)
-            return
-    if any(os.environ.get(name) for name, _ in ROLE.values()):
-        raise ValueError("Storage variables require a local placement inventory")
+    if managed_storage(layout.emule_workspace_root):
+        doc, volumes, _ = placement(layout)
+        _audit(layout.output_root, doc, volumes, lambda **_: None, strict=True)
 
 
 def run(layout, action, *, apply, cold, item):
@@ -497,9 +564,9 @@ def run(layout, action, *, apply, cold, item):
         if action == "daily":
             # Source findings can be another agent's work in progress. Report
             # them after output maintenance and never remove source paths.
-            from .artifact_audit import audit_workspace_artifacts, print_artifact_audit
+            from .artifact_audit import _relative_to_workspace, audit_workspace_artifacts, print_artifact_audit
             findings = audit_workspace_artifacts(layout)
             print_artifact_audit(layout, findings)
             record(workspaceFindings=len(findings))
             for finding in findings:
-                record(path=str(finding.path.relative_to(layout.emule_workspace_root)), reason=finding.reason)
+                record(path=_relative_to_workspace(layout, finding.path), reason=finding.reason)

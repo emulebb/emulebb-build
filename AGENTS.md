@@ -5,7 +5,9 @@
 - For materialization, topology, build orchestration, packaging, or generated
   workspace contracts, also read the routed
   `EMULEBB_WORKSPACE_ROOT\repos\emulebb-tooling\docs\reference\WORKSPACE-OPERATIONS-POLICY.md`
-  annex.
+  annex. For a registered workstream with its own Tooling checkout, use
+  that checkout's operations annex after the required core policy read.
+  Check the selected Builder and Tooling together before regenerating files.
 
 Everything below is this repo's local deltas only:
 

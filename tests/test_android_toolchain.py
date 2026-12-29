@@ -15,7 +15,7 @@ from urllib.error import HTTPError
 
 import pytest
 
-from emule_workspace import android_inputs, config, python_runtime
+from emule_workspace import android_inputs, config, python_runtime, storage_plan
 from emule_workspace import android_toolchain as android
 from emule_workspace.ci_linux_images import PYTHON_IMAGE
 
@@ -99,12 +99,12 @@ def cache(tmp_path, monkeypatch):
     return tmp_path, value, payload, download
 
 
-def test_registered_cache_serves_pins_under_one_lease_and_preserves_external_mode(cache, monkeypatch):
+def test_registered_cache_serves_pins_under_one_lease_and_blocks_external_mode(cache, monkeypatch):
     from contextlib import contextmanager
     from emule_workspace import pinned_cache
     output, _, payload, _ = cache
     workspace = output / "workspace"
-    inventory = workspace / pinned_cache.INVENTORY
+    inventory = workspace / storage_plan.INVENTORY
     inventory.parent.mkdir(parents=True)
     inventory.write_text('{"storage":{}}')
     disk = output / "volume"
@@ -137,7 +137,9 @@ def test_registered_cache_serves_pins_under_one_lease_and_preserves_external_mod
         assert not (output / "cache").exists()
         external = output / "standalone"
         external.mkdir()
-        assert android.fetch_tool_inputs(external_output=external).is_relative_to(external)
+        with pytest.raises(ValueError, match="External Android output"):
+            android.fetch_tool_inputs(external_output=external)
+        assert not list(external.iterdir())
     assert events == ["leased", "released"]
     plan["environment"]["EMULEBB_COLD_CACHE_ROOT"] = str(disk / "missing")
     with pinned_cache.input_session(layout), pytest.raises(ValueError, match="unavailable"):
@@ -163,6 +165,7 @@ def test_fetch_records_actual_bytes_and_rechecks_offline_cache(cache):
 
 
 def test_fetch_stages_verified_cache_with_only_an_explicit_output(cache, monkeypatch):
+    monkeypatch.setattr(storage_plan, "_configured_role", lambda: False)
     root, _inputs, payload, _download = cache
     workspace, output = root / "workspace", root / "buildserver"
     workspace.mkdir()
@@ -178,6 +181,11 @@ def test_fetch_stages_verified_cache_with_only_an_explicit_output(cache, monkeyp
     with pytest.raises(ValueError, match="outside source directories"):
         android.fetch_tool_inputs(external_output=workspace)
     assert not list(workspace.iterdir())
+    inventory = workspace / storage_plan.INVENTORY
+    inventory.parent.mkdir(parents=True)
+    inventory.write_text('{"storage":{}}')
+    with pytest.raises(ValueError, match="External Android output"):
+        android.fetch_tool_inputs(external_output=output)
 
 
 def test_corrupt_cache_does_not_refresh_receipt_or_download_over_it(cache):

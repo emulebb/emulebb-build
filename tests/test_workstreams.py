@@ -226,6 +226,20 @@ def test_artifact_audit_checks_registered_and_ignored_paths_without_cleanup(layo
     assert extra.is_dir()
 
 
+def test_artifact_audit_does_not_follow_or_prune_external_worktree(layout, tmp_path):
+    from emule_workspace.artifact_audit import audit_workspace_artifacts
+
+    external = tmp_path / "external checkout"
+    anchor = layout.build_repo_root
+    ws._git(anchor, "worktree", "add", "--detach", str(external), "HEAD")
+    (external / "private.log").write_text("preserve")
+    before = ws._git(anchor, "worktree", "list", "--porcelain", "-z")
+    findings = audit_workspace_artifacts(layout)
+    assert [(f.path, f.kind) for f in findings] == [(external, "worktree")]
+    assert ws._git(anchor, "worktree", "list", "--porcelain", "-z") == before
+    assert (external / "private.log").read_text() == "preserve"
+
+
 def test_check_sources_reads_only_registered_worktrees_without_rust(layout, monkeypatch):
     registration = create(layout, repositories=("emulebb-build", "emulebb-tooling"))
     paths = {name: Path(entry["path"]) for name, entry in registration["repositories"].items()}
@@ -489,8 +503,8 @@ def test_explicit_abandonment_removes_checkout_but_preserves_published_branch(la
     assert not ws.workstream_status(layout)
 
 
-@pytest.mark.parametrize("retained", ["none", "file", "directory", "current"])
-def test_retirement_only_removes_an_empty_workstream_directory(layout, monkeypatch, retained):
+@pytest.mark.parametrize("retained", ["none", "file", "directory", "current", "inside", "late"])
+def test_retirement_requires_an_exclusively_owned_workstream_directory(layout, monkeypatch, retained):
     registration = create(layout, repositories=("emulebb-rust", "emulebb-tooling"))
     paths = [Path(entry["path"]) for entry in registration["repositories"].values()]
     directory = paths[0].parent
@@ -500,20 +514,32 @@ def test_retirement_only_removes_an_empty_workstream_directory(layout, monkeypat
         (directory / "operator.txt").write_text("keep", encoding="utf-8")
     if retained == "directory":
         (directory / "fixtures").mkdir()
-    if retained == "current":
-        monkeypatch.chdir(directory)
-    ws.remove_workstream(layout, "alpha", "parent")
-    assert all(not path.exists() for path in paths)
-    assert not ws.workstream_status(layout)
+    if retained in {"current", "inside"}:
+        monkeypatch.chdir(directory if retained == "current" else paths[0])
+    if retained == "late":
+        def create_sibling(_):
+            (directory / "operator.txt").write_text("keep", encoding="utf-8")
+            return []
+        monkeypatch.setattr(ws, "_open_pull_requests", create_sibling)
+    if retained == "none":
+        ws.remove_workstream(layout, "alpha", "parent")
+        assert all(not path.exists() for path in paths)
+        assert not ws.workstream_status(layout)
+    else:
+        with pytest.raises(RuntimeError, match="outside|Unexpected workstream entry"):
+            ws.remove_workstream(layout, "alpha", "parent")
+        assert all(path.is_dir() for path in paths)
+        assert ws.workstream_status(layout, "alpha")[0]["verification"] == "valid"
     assert adjacent.is_dir()
     assert directory.exists() == (retained != "none")
-    if retained == "file":
+    if retained in {"file", "late"}:
         assert (directory / "operator.txt").read_text(encoding="utf-8") == "keep"
     if retained == "directory":
         assert (directory / "fixtures").is_dir()
 
 
-def test_retirement_keeps_a_redirect_created_after_checkout_removal(layout, monkeypatch, capsys):
+@pytest.mark.parametrize("redirect", [False, True])
+def test_retirement_reports_a_path_created_after_checkout_removal(layout, monkeypatch, capsys, redirect):
     registration = create(layout)
     directory = Path(registration["repositories"]["emulebb-rust"]["path"]).parent
     other = directory.parent / "untouched"
@@ -523,6 +549,9 @@ def test_retirement_keeps_a_redirect_created_after_checkout_removal(layout, monk
     def redirect_after_removal(repo, *args, **kwargs):
         result = original(repo, *args, **kwargs)
         if args[:2] == ("worktree", "remove"):
+            if not redirect:
+                (directory / "late.txt").write_text("preserve")
+                return result
             directory.rmdir()
             try:
                 directory.symlink_to(other, target_is_directory=True)
@@ -532,8 +561,11 @@ def test_retirement_keeps_a_redirect_created_after_checkout_removal(layout, monk
 
     monkeypatch.setattr(ws, "_git", redirect_after_removal)
     ws.remove_workstream(layout, "alpha", "parent")
-    assert directory.is_symlink() and other.is_dir()
-    assert "kept its directory" in capsys.readouterr().err
+    if redirect:
+        assert directory.is_symlink() and other.is_dir()
+    else:
+        assert (directory / "late.txt").read_text() == "preserve"
+    assert f"kept its directory {directory}" in capsys.readouterr().err
     assert not ws.workstream_status(layout)
 
 

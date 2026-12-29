@@ -72,8 +72,9 @@ the annexes triggered by the task. Do not sweep the workspace or load unrelated
 MFC, live, release, or fork policy.
 
 Use the registered checkout for assigned work and its Builder companion
-when present. For storage and hygiene, follow the routed Tooling annex
-`docs/reference/WORKSPACE-OPERATIONS-POLICY.md`.
+when present. For storage and hygiene, read the operations annex
+`docs/reference/WORKSPACE-OPERATIONS-POLICY.md` from the registered
+Tooling checkout when present, otherwise from `repos/emulebb-tooling`.
 Builder generates this file. Update its template and policy together.
 
 Keep the source root limited to `repos`, `workspaces`, generated `AGENTS.md`
@@ -84,7 +85,9 @@ Keep active output under `EMULEBB_WORKSPACE_OUTPUT_ROOT`. Use a unique
 directory under its `tmp` for each run. Use Python `-B`, disable in-tree
 tool caches, preserve required evidence and clean your own scratch on exit.
 Use only registered placements for archives, cold inputs and VM disks.
-The parent retires worktrees through Builder. Before handoff check Git
+The parent retires worktrees through Builder from outside the retiring
+workstream. Preserve unexplained instruction drift before sync.
+Before handoff check Git
 status separately and run `python -B -m emule_workspace audit-artifacts`
 from the selected Builder. Before and after changing registered placement
 run `python -B -m emule_workspace storage audit`.

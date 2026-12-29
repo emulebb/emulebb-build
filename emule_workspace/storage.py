@@ -36,7 +36,6 @@ SHARED_TOOLS = {
     "python": "workspace interpreter",
     "uv": "workspace interpreter manager",
     "shellcheck": "validation toolchain",
-    "playwright-browsers": "browser toolchain",
     "github-actions-runner": "runner service",
     "signing": "signing material",
 }
@@ -270,7 +269,7 @@ def remove_storage_tree(root: Path, path: Path) -> None:
             if safe.parent != root / "tmp/local-check" or not info.st_ino:
                 raise error
             if links is None:
-                links = _fixture_links(safe)
+                links = _fixture_links(Path(target))
             if links.get((info.st_dev, info.st_ino)) != info.st_nlink:
                 raise error
         os.chmod(name, stat.S_IWRITE)

@@ -147,6 +147,12 @@ def test_audit_refuses_redirected_or_malformed_managed_directories(tmp_path, str
         with pytest.raises(ValueError, match="Unregistered"):
             audit()
         path.unlink()
+    retired = root / "tools/playwright-browsers"
+    retired.mkdir(parents=True)
+    with pytest.raises(ValueError, match="Unregistered"):
+        audit()
+    retired.rmdir()
+    retired.parent.rmdir()
     (vault / "unexpected").mkdir()
     with pytest.raises(ValueError, match="Unregistered"):
         audit()
@@ -160,11 +166,47 @@ def test_audit_refuses_redirected_or_malformed_managed_directories(tmp_path, str
         audit()
 
 
+def test_workstream_output_requires_live_registration_and_owned_names(tmp_path):
+    receipts = tmp_path / "tmp/workstreams"
+    runtime = tmp_path / "tools/workstreams/topic/emulebb-rust"
+    receipts.mkdir(parents=True)
+    runtime.mkdir(parents=True)
+    (receipts / ".lifecycle.lock").touch()
+
+    def drift():
+        return [item for family in ("tmp", "tools") for item in p._workstream_drift(tmp_path, tmp_path / family)]
+
+    assert drift() == [str(runtime.parent)]
+    (receipts / "topic.json").write_text('{"schema":1,"id":"topic","repositories":{"emulebb-rust":{}}}')
+    assert not drift()
+    (runtime.parent / "stray").touch()
+    (receipts / "stale.tmp").touch()
+    assert drift() == [str(receipts / "stale.tmp"), str(runtime.parent)]
+
+
+def test_stale_session_cannot_fall_back_to_ssd(tmp_path, monkeypatch):
+    path = tmp_path / p.INVENTORY
+    path.parent.mkdir(parents=True)
+    monkeypatch.setattr(p, "_configured_role", lambda: True)
+    with pytest.raises(ValueError, match="require a local"):
+        p.managed_storage(tmp_path)
+    path.write_text("{}")
+    with pytest.raises(ValueError, match="require a local"):
+        p.managed_storage(tmp_path)
+    monkeypatch.setattr(p, "_configured_role", lambda: False)
+    assert not p.managed_storage(tmp_path)
+    path.write_text("[]")
+    with pytest.raises(ValueError, match="Invalid local"):
+        p.managed_storage(tmp_path)
+
+
 def test_audit_distinguishes_headroom_from_free_space(tmp_path, monkeypatch, capsys):
     from types import SimpleNamespace
     root, disk, other = (tmp_path / name for name in ("output", "disk", "other"))
     for path in (root, disk, other):
         path.mkdir()
+    (disk / "emulebb-archive").mkdir()
+    (disk / "emulebb-cache").mkdir()
     config = {"outputChildren": {}, "legacy": {}, "archiveVolume": "one", "cacheVolume": "one",
               "reservePercent": 15}
     doc = {"storage": config, "workloads": {"openbsd": "one"}}
@@ -172,6 +214,7 @@ def test_audit_distinguishes_headroom_from_free_space(tmp_path, monkeypatch, cap
     monkeypatch.setattr(p.shutil, "disk_usage", lambda path: SimpleNamespace(
         total=1000, free=175 if path == disk else 100))
     p._audit(root, doc, {"one": disk, "two": other}, lambda **row: rows.append(row))
+    rows = [row for row in rows if "volume" in row]
     assert rows[0]["assigned"] == ["archiveVolume", "cacheVolume", "openbsd"]
     assert rows[0]["aboveReserveBytes"] == 25
     assert rows[1]["assigned"] == [] and rows[1]["aboveReserveBytes"] == 0
@@ -188,6 +231,9 @@ def test_audit_refuses_unknown_placements(tmp_path):
     root.mkdir()
     config = {"outputChildren": {}, "legacy": {}, "archiveVolume": "one", "cacheVolume": "two"}
     doc = {"storage": config}
+    with pytest.raises(ValueError, match="Unregistered"):
+        p._audit(root, doc, {"one": disk}, lambda **_: None)
+    (disk / "emulebb-archive").mkdir()
     p._audit(root, doc, {"one": disk}, lambda **_: None)
     for parent in (disk, root):
         path = parent / "accidental"

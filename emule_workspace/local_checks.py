@@ -17,6 +17,7 @@ from uuid import uuid4
 from time import perf_counter
 from .git_environment import git_environment
 from .locks import WORKSPACE_LOCK_TOKEN_ENV
+from .release_support import _safe_path
 from .toolchain import bind_rust_validation_tools, rust_validation_tools
 
 
@@ -253,6 +254,12 @@ def require_runtime_stage_capabilities(sources: dict[str, Path]) -> dict[str, st
     return evidence
 
 
+def _pytest_command(tests: set[str], scratch: Path) -> list[str]:
+    """Keep pytest's destructive basetemp reset inside the current check's scratch."""
+    return [sys.executable, "-B", "-m", "pytest", *sorted(tests), "-p", "no:cacheprovider",
+            "--basetemp", str(scratch / "pytest")]
+
+
 def _fast_push_plan(repo: Path, paths: set[str], tooling: Path, scratch: Path) -> list[tuple[Path, list[str]]]:
     """Run host-only static checks and direct Python owners; GitHub owns broad proof."""
     commands = []
@@ -263,8 +270,7 @@ def _fast_push_plan(repo: Path, paths: set[str], tooling: Path, scratch: Path) -
     elif repo.name in {"emulebb-build", "emulebb-build-tests"}:
         tests = _direct_python_tests(repo, paths)
         if tests:
-            commands.append((repo, [py, "-m", "pytest", *sorted(tests), "-o",
-                                    f"cache_dir={scratch / 'pytest-cache'}", "--basetemp", str(scratch / "pytest")]))
+            commands.append((repo, _pytest_command(tests, scratch)))
     elif repo.name == "emulebb-tooling":
         for path in sorted(paths):
             if not path.endswith(".py"):
@@ -291,6 +297,7 @@ def check_plan(repo: Path, paths: set[str], stage: str, root: Path, output: Path
     if not policy.is_file():
         policy = tooling / "manifests" / "privacy-guard" / "policy.v1.json"
     selected_paths = paths_file or output / "tmp" / "local-check" / f"{repo.name}-{stage}-paths.json"
+    scratch = paths_file.parent if paths_file is not None else output / "tmp" / "local-check" / "plan"
     commands.append((repo, [py, str(tooling / "ci" / "guard-tracked-files.py"),
                             "--repo-root", str(repo), "--policy-path", str(policy),
                             "--paths-file", str(selected_paths)]))
@@ -312,7 +319,6 @@ def check_plan(repo: Path, paths: set[str], stage: str, root: Path, output: Path
     if stage in {"push", "dev"}:
         # WHY: ordinary upload must not acquire the heavy owner, compile product
         # code or overwrite a runtime. Full proof is an explicit locked stage.
-        scratch = paths_file.parent if paths_file is not None else output / "tmp" / "local-check" / "plan"
         commands.extend(_fast_push_plan(repo, paths, tooling, scratch))
         if stage == "push":
             return commands
@@ -367,7 +373,7 @@ def check_plan(repo: Path, paths: set[str], stage: str, root: Path, output: Path
             elif path in {"pyproject.toml", "deps.json"}:
                 tests = {"tests"}
                 break
-        commands.append((repo, [py, "-m", "pytest", *sorted(tests), "-o", f"cache_dir={output / 'cache' / 'pytest' / repo.name}", "--basetemp", str(output / "tmp" / "local-check-pytest")]))
+        commands.append((repo, _pytest_command(tests, scratch)))
     if stage == "full" and repo.name == "emulebb-build-tests" and implementation:
         tests: set[str] = set()
         for path in paths:
@@ -386,9 +392,7 @@ def check_plan(repo: Path, paths: set[str], stage: str, root: Path, output: Path
                 tests = {"tests/python"}
                 break
         if tests:
-            commands.append((repo, [py, "-m", "pytest", *sorted(tests), "-o",
-                                    f"cache_dir={output / 'cache' / 'pytest' / repo.name}",
-                                    "--basetemp", str(output / "tmp" / "local-check-harness-pytest")]))
+            commands.append((repo, _pytest_command(tests, scratch)))
     linux_owners = {
         "emulebb-build": ("emule_workspace/linux_containers.py", "emule_workspace/linux_validation.py",
                           "emule_workspace/release_assets/rust_linux/"),
@@ -551,7 +555,8 @@ def run_checks(*, repo: Path, stage: str, remote: str, updates: str | None, root
     if repo.name == "emulebb-rust" and target != output / "builds" / "rust" / "target":
         raise RuntimeError("CARGO_TARGET_DIR must equal EMULEBB_WORKSPACE_OUTPUT_ROOT/builds/rust/target")
     run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid4().hex[:8]
-    scratch = output / "tmp" / "local-check" / run_id
+    scratch = _safe_path(output, output / "tmp" / "local-check" / run_id)
+    reports = _safe_path(output, output / "reports" / "local-check" / repo.name / run_id)
     paths_file = scratch / f"{repo.name}-{stage}-paths.json"
     plan = check_plan(repo, paths, stage, root, output, source_paths,
                       registration["id"] if registration else None, paths_file)
@@ -571,13 +576,10 @@ def run_checks(*, repo: Path, stage: str, remote: str, updates: str | None, root
     child_env = identity_environment.copy()
     if cargo_jobs is not None:
         child_env["CARGO_BUILD_JOBS"] = str(cargo_jobs)
-    scratch.mkdir(parents=True)
-    paths_file.write_text(json.dumps(sorted(paths)), encoding="utf-8")
     child_env.update(TEMP=str(scratch), TMP=str(scratch), TMPDIR=str(scratch),
+                     PYTHONDONTWRITEBYTECODE="1",
                      PYTHONPYCACHEPREFIX=str(output / "cache" / "pycache"),
                      GOPATH=str(output / "cache" / "go"), GOCACHE=str(output / "cache" / "go-build"))
-    reports = output / "reports" / "local-check" / repo.name / run_id
-    reports.mkdir(parents=True)
     results = []
     identity_environment.pop(WORKSPACE_LOCK_TOKEN_ENV, None)
     identity = {
@@ -600,6 +602,7 @@ def run_checks(*, repo: Path, stage: str, remote: str, updates: str | None, root
             if row["returncode"] != 0:
                 break
             reused.append(row)
+    reports.mkdir(parents=True)
     (reports / "identity.json").write_text(json.dumps(identity, indent=2) + "\n", encoding="utf-8")
     (reports / "sources.json").write_text(json.dumps({"stage": stage, "head": checked_head,
                                                       "workstream": registration["id"] if registration else None,
@@ -614,6 +617,8 @@ def run_checks(*, repo: Path, stage: str, remote: str, updates: str | None, root
     from .linux_containers import WslValidationSession
     lifetime = WslValidationSession(source_paths["emulebb-build-tests"], reports) if owns_wsl else nullcontext()
     with lifetime as wsl:
+        _safe_path(output, scratch).mkdir(parents=True)
+        paths_file.write_text(json.dumps(sorted(paths)), encoding="utf-8")
         if repo.name == "emulebb-rust" and stage == "full" and any(
                 not (path.endswith(".md") or path.startswith("docs/")) for path in paths):
             # WHY: the delegated Rust gate invokes Cargo directly. Fence its selected
@@ -669,6 +674,8 @@ def run_checks(*, repo: Path, stage: str, remote: str, updates: str | None, root
     from .storage import discard_check_scratch
     try:
         discard_check_scratch(output, scratch)
+        if scratch.exists():
+            print(f"Preserved validation scratch for review: {scratch}")
     except (OSError, RuntimeError, ValueError) as exc:
         print(f"Preserved validation scratch: {exc}")
     print(f"Local checks passed; evidence: {reports}")

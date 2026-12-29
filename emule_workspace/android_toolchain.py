@@ -379,6 +379,8 @@ def author_apk_guest_inputs(layout, *, images: tuple[str, ...] = ()) -> Path:
 def fetch_tool_inputs(*, external_output: Path | None = None) -> Path:
     """Cache exact archives and record verified bytes without running SDK tools."""
     if external_output is not None:
+        from .pinned_cache import require_standalone
+        require_standalone()
         # WHY: Catalog buildservers have a scratch volume without a managed
         # workspace. Keep the same verified cache without editing host state.
         external_output = external_output.expanduser().resolve(strict=True)

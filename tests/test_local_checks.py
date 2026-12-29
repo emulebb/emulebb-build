@@ -520,6 +520,23 @@ def test_full_linux_gate_covers_mixed_image_and_package_changes_once(tmp_path, n
     assert len(gates) == 1 and gates[0][-1] == "full"
 
 
+@pytest.mark.parametrize("stage", ["dev", "push", "full"])
+@pytest.mark.parametrize("name,test", [("emulebb-build", "tests/test_example.py"),
+                                       ("emulebb-build-tests", "tests/python/test_example.py")])
+def test_pytest_uses_only_the_current_checks_scratch(tmp_path, stage, name, test):
+    repo = tmp_path / "repos" / name
+    (repo / test).parent.mkdir(parents=True)
+    (repo / test).touch()
+    output = tmp_path / "out"
+    for run in ("first", "second"):
+        scratch = output / "tmp" / "local-check" / run
+        plan = check_plan(repo, {test}, stage, tmp_path, output, paths_file=scratch / "paths.json")
+        command = next(command for _, command in plan if "pytest" in command)
+        assert command[command.index("--basetemp") + 1] == str(scratch / "pytest")
+        assert command[command.index("-p") + 1] == "no:cacheprovider"
+        assert "-B" in command
+
+
 def test_harness_push_selects_the_changed_scripts_test_owner(tmp_path):
     repo = tmp_path / "repos/emulebb-build-tests"
     tests = repo / "tests/python"
@@ -834,6 +851,30 @@ def _synthetic_check_runner(tmp_path, monkeypatch, paths, *, windows=True):
         return {name: {"revision": "a" * 40, "dirty": ""} for name in sources}
     monkeypatch.setattr(local_checks, "_source_snapshot", snapshot)
     return root, output, repo, snapshots
+
+
+def test_invalid_resume_leaves_no_run_directories(tmp_path, monkeypatch):
+    root, output, repo, _ = _synthetic_check_runner(tmp_path, monkeypatch, {"README.md"})
+    with pytest.raises(RuntimeError, match="Resume receipt must belong"):
+        local_checks.run_checks(repo=repo, stage="full", remote="origin", updates=None, root=root,
+                                output=output, resume=tmp_path / "other")
+    assert not (output / "tmp/local-check").exists()
+    assert not (output / "reports/local-check").exists()
+
+
+@pytest.mark.parametrize("parent", ["tmp", "reports"])
+def test_checks_reject_redirected_output_before_creation(tmp_path, monkeypatch, parent):
+    root, output, repo, _ = _synthetic_check_runner(tmp_path, monkeypatch, {"README.md"})
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    output.mkdir(exist_ok=True)
+    try:
+        (output / parent).symlink_to(outside, target_is_directory=True)
+    except OSError:
+        pytest.skip("Directory symlinks unavailable")
+    with pytest.raises(RuntimeError, match="Redirected"):
+        local_checks.run_checks(repo=repo, stage="full", remote="origin", updates=None, root=root, output=output)
+    assert not list(outside.iterdir())
 
 
 def test_local_resume_runs_only_the_unfinished_suffix(tmp_path, monkeypatch):

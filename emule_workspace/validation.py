@@ -96,7 +96,8 @@ def assert_root_agents_file(layout: WorkspaceLayout) -> None:
     actual = agents_path.read_text(encoding="ascii").strip()
     expected = ROOT_AGENTS_CONTENT.strip()
     if actual != expected:
-        raise RuntimeError(f"Workspace root AGENTS.md drifted from Python-owned content: {agents_path}. Run sync.")
+        raise RuntimeError(f"Workspace root AGENTS.md drifted from Python-owned content: {agents_path}. "
+                           "Compare the selected Builder template and preserve unexplained edits before sync.")
 
 
 def assert_app_layout(layout: WorkspaceLayout) -> None:

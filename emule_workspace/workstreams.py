@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import errno
 import json
 import os
 from pathlib import Path
@@ -43,7 +42,10 @@ def _git(repo: Path, *args: str, check: bool = True, input_text: str | None = No
     stderr = result.stderr if isinstance(result.stderr, str) else result.stderr.decode("utf-8", errors="replace")
     if check and (result.returncode or (reject_warnings and stderr.strip())):
         raise RuntimeError(stderr.strip() or f"Git {' '.join(args)} failed")
-    return stdout.strip() if result.returncode == 0 else ""
+    if result.returncode:
+        return ""
+    # NUL-terminated Git records can start with whitespace in a filename.
+    return stdout if stdout.endswith("\0") else stdout.strip()
 
 
 def _id(value: str) -> str:
@@ -705,11 +707,25 @@ def remove_workstream(layout, workstream_id: str, owner: str, *, abandoned: bool
         _remove_workstream(layout, workstream_id, owner, abandoned=abandoned, retire_runtime=retire)
 
 
+def _check_retirement_directory(root: Path, registration: dict[str, Any]) -> Path:
+    """Keep ownership intact if the parent cannot be retired with its checkouts."""
+    directory = _safe_path(root, root / "workspaces" / "agents" / _id(registration["id"]))
+    if Path.cwd().resolve().is_relative_to(directory):
+        raise RuntimeError(f"Run workstream remove from outside {directory}")
+    expected = {Path(entry["path"]) for entry in registration["repositories"].values()}
+    for child in directory.iterdir():
+        if child not in expected:
+            raise RuntimeError(f"Unexpected workstream entry, preserve and review before retirement: {child}")
+    return directory
+
+
 def _remove_workstream(layout, workstream_id: str, owner: str, *, abandoned: bool, retire_runtime) -> None:
     """Parent cleanup archives explicit abandonment; ordinary removal remains strict."""
     registration = resolve_workstream(layout.emule_workspace_root, layout.output_root, workstream_id=workstream_id)
     if owner != registration["owner"]:
         raise RuntimeError("Removal must identify the assigned parent owner")
+    root = layout.emule_workspace_root.resolve()
+    _check_retirement_directory(root, registration)
     for entry in registration["repositories"].values():
         _check_storage_task(layout.emule_workspace_root, Path(entry["path"]))
     heads = {name: _removal_preflight(entry, abandoned=abandoned)
@@ -719,6 +735,7 @@ def _remove_workstream(layout, workstream_id: str, owner: str, *, abandoned: boo
         for name, entry in registration["repositories"].items():
             _archive_abandoned_head(workstream_id, name, entry, heads[name])
         _check_removal_snapshot(layout, registration, heads)
+    directory = _check_retirement_directory(root, registration)
     retire_runtime()
     registration["state"] = "removing"
     _write(layout.emule_workspace_root, layout.output_root, registration)
@@ -731,11 +748,9 @@ def _remove_workstream(layout, workstream_id: str, owner: str, *, abandoned: boo
     (_registry(layout.emule_workspace_root, layout.output_root) / f"{_id(workstream_id)}.json").unlink()
     # WHY: Git removes each checkout but keeps its parent. A nonrecursive rmdir
     # preserves any operator files or sibling directories left in that parent.
-    root = layout.emule_workspace_root.resolve()
-    directory = root / "workspaces" / "agents" / _id(workstream_id)
     try:
-        if not Path.cwd().resolve().is_relative_to(directory):
-            _safe_path(root, directory).rmdir()
+        _safe_path(root, directory).rmdir()
+    except FileNotFoundError:
+        pass
     except (OSError, RuntimeError) as error:
-        if getattr(error, "errno", None) not in {errno.ENOENT, errno.ENOTEMPTY, errno.EEXIST}:
-            print(f"Retired {workstream_id} but kept its directory ({error})", file=sys.stderr)
+        print(f"Retired {workstream_id} but kept its directory {directory} ({error})", file=sys.stderr)

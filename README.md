@@ -34,7 +34,10 @@ The private environment includes the pinned BSD media library.
 Keep the source root limited to `repos`, `workspaces`, `AGENTS.md` and
 `workspace.props`. Use `EMULEBB_WORKSPACE_OUTPUT_ROOT` for generated output.
 Follow the source hygiene and output storage sections of
-`repos/emulebb-tooling/docs/reference/WORKSPACE-OPERATIONS-POLICY.md`.
+`docs/reference/WORKSPACE-OPERATIONS-POLICY.md` in the registered Tooling
+checkout when present, otherwise in `repos/emulebb-tooling`. Always read
+the canonical core policy first. Retire workstreams from outside their
+directories. Check for unexpected siblings before asking Builder to remove one.
 
 Run checks from the registered Builder companion when present. Otherwise
 use canonical Builder with the registered workstream selector where supported.
