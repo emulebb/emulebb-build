@@ -707,6 +707,33 @@ def _kvm_group(docker) -> str:
     return group
 
 
+def _emulator_exit_diagnostic(directory: Path) -> str | None:
+    """Classify common pre-boot failures without retaining any private bytes."""
+    path = directory / "guest/emulator.log"
+    try:
+        if (path.is_symlink() or path.parent.is_symlink() or not path.is_file()
+                or not path.resolve().is_relative_to(directory.resolve()) or path.stat().st_nlink != 1):
+            return None
+        with path.open("rb") as stream:
+            # The emulator is stopped. Limit inspection to the tail of its final segment.
+            stream.seek(max(stream.seek(0, 2) - 65536, 0))
+            tail = stream.read(65536).lower()
+    except (OSError, ValueError):
+        return None
+    signatures = {
+        "insufficient-storage": (b"not enough disk space", b"no space left on device",
+                                 b"insufficient disk space", b"not enough space"),
+        "insufficient-memory": (b"cannot allocate memory", b"out of memory"),
+        "kvm-unavailable": (b"could not access kvm", b"failed to initialize kvm",
+                            b"kvm is not installed", b"kvm permission denied"),
+        "system-image": (b"broken avd system path", b"cannot find system image",
+                         b"missing emulator engine program"),
+        "missing-library": (b"error while loading shared libraries",),
+    }
+    return next((name for name, patterns in signatures.items() if any(token in tail for token in patterns)),
+                "unclassified")
+
+
 def _guest_failure_details(directory: Path, *, apk_case_names: frozenset[str] = frozenset(),
                            apk_failure_stages: frozenset[str] = frozenset(),
                            apk_failure_codes: frozenset[str] = frozenset(),
@@ -869,6 +896,10 @@ def _guest_failure_details(directory: Path, *, apk_case_names: frozenset[str] = 
     code = guest.get("emulatorExitCode")
     if type(code) is int and -255 <= code <= 255:
         value["emulatorExitCode"] = code
+        if value["phase"] == "guest-boot" and value.get("reason") == "emulator-exited-before-boot":
+            diagnostic = _emulator_exit_diagnostic(directory)
+            if diagnostic is not None:
+                value["emulatorDiagnostic"] = diagnostic
     if apk_case_names and (value["phase"] == "apk-lifecycle" or value["phase"].startswith("apk-upgrade-")):
         # WHY: exercise() retains its receipt even when it raises, before the
         # outer guest can assign its successful result. Publish only contract

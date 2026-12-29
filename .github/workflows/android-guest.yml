@@ -110,7 +110,7 @@ jobs:
         with:
           persist-credentials: false
           repository: emulebb/emulebb-build-tests
-          ref: 14dc63021d70b7044c09716808c15917e3b59201
+          ref: fb602b51b03b5a9bbf520e42085846b9a6788418
           path: repos/emulebb-build-tests
       - name: Set up pinned Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -215,14 +215,14 @@ jobs:
         with:
           persist-credentials: false
           repository: emulebb/emulebb-tooling
-          ref: 26abd1eab97b28977f2d55adba17e6ba28821498
+          ref: aebbc3742ecf2739f0b1f9b51effeb4a9a632201
           path: repos/emulebb-tooling
       - name: Checkout pinned TLS runtime harness
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           repository: emulebb/emulebb-build-tests
-          ref: 14dc63021d70b7044c09716808c15917e3b59201
+          ref: fb602b51b03b5a9bbf520e42085846b9a6788418
           path: repos/emulebb-build-tests
       - name: Checkout pinned MiniUPnP source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -236,7 +236,7 @@ jobs:
         with:
           persist-credentials: false
           repository: emulebb/emulebb-libpcpnatpmp
-          ref: a6e787f837e507336a8774522c33b54264ef4a4b
+          ref: 2fdee725946eb4e1fba1ef2a2a13b3f7d811d0e8
           path: repos/emulebb-libpcpnatpmp
       - name: Set up pinned Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0

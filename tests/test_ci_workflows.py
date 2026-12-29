@@ -100,10 +100,10 @@ def test_android_tls_runtime_is_additional_pinned_source_bound_guest_proof():
                  if step.get("uses", "").startswith("actions/checkout@") and "repository" in step["with"]}
     assert {name: value["ref"] for name, value in checkouts.items()} == {
         "emulebb/emulebb-rust": "${{ steps.rust-source.outputs.rust_sha }}",
-        "emulebb/emulebb-tooling": "26abd1eab97b28977f2d55adba17e6ba28821498",
-        "emulebb/emulebb-build-tests": "14dc63021d70b7044c09716808c15917e3b59201",
+        "emulebb/emulebb-tooling": "aebbc3742ecf2739f0b1f9b51effeb4a9a632201",
+        "emulebb/emulebb-build-tests": "fb602b51b03b5a9bbf520e42085846b9a6788418",
         "emulebb/emulebb-miniupnp": "4e7a10948004ca2085ac8103e14fc77edb898b4c",
-        "emulebb/emulebb-libpcpnatpmp": "a6e787f837e507336a8774522c33b54264ef4a4b",
+        "emulebb/emulebb-libpcpnatpmp": "2fdee725946eb4e1fba1ef2a2a13b3f7d811d0e8",
     }
     for step in job["steps"]:
         if "uses" in step:

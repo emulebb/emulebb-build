@@ -470,6 +470,39 @@ def test_failure_evidence_publishes_only_bounded_os_facts(tmp_path):
         "observedGuest": {"sdk": "28", "codename": "REL", "pageSize": "4096", "qemu": "1"}}
 
 
+@pytest.mark.parametrize(("diagnostic", "expected"), [
+    (b"ERROR | Not enough disk space to create userdata partition", "insufficient-storage"),
+    (b"qemu-system-x86_64: Cannot allocate memory", "insufficient-memory"),
+    (b"Could not access KVM kernel module: Permission denied", "kvm-unavailable"),
+    (b"PANIC: Broken AVD system path. Check ANDROID_SDK_ROOT", "system-image"),
+    (b"error while loading shared libraries: libexample.so", "missing-library"),
+    (b"FATAL: Cannot start emulator. Private path and credentials", "unclassified"),
+])
+def test_boot_exit_classifies_a_bounded_private_log_without_copying_it(tmp_path, diagnostic, expected):
+    guest = tmp_path / "guest"
+    guest.mkdir()
+    report = {"schema": "emulebb.android.emulator-boot/1", "phase": "guest-boot",
+              "error": "Owned Android emulator exited before boot; inspect the private emulator log",
+              "emulatorExitCode": 1}
+    (guest / "report.json").write_text(json.dumps(report))
+    private = guest / "emulator.log"
+    private.write_bytes(b"private-marker " * 18000 + diagnostic + b" private-marker")
+    details = subject._guest_failure_details(tmp_path)
+    assert details == {"phase": "guest-boot", "reason": "emulator-exited-before-boot",
+                       "emulatorExitCode": 1, "emulatorDiagnostic": expected}
+    report["phase"] = "apk-lifecycle"
+    (guest / "report.json").write_text(json.dumps(report))
+    assert "emulatorDiagnostic" not in subject._guest_failure_details(tmp_path)
+    private.unlink()
+    try:
+        private.symlink_to(guest / "report.json")
+    except OSError:
+        return
+    report["phase"] = "guest-boot"
+    (guest / "report.json").write_text(json.dumps(report))
+    assert "emulatorDiagnostic" not in subject._guest_failure_details(tmp_path)
+
+
 @pytest.mark.parametrize("message,reason", [
     ("Owned Android emulator did not complete boot within its bound", "guest-boot-timeout"),
     ("Owned Android emulator exited before boot; inspect the private emulator log", "emulator-exited-before-boot"),
