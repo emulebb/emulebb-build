@@ -808,6 +808,67 @@ def test_stable_native_smoke_requires_exact_runtime_identity(evidence, monkeypat
 
 
 @pytest.mark.parametrize("arch", ["x64", "arm64"])
+@pytest.mark.parametrize("fault", [
+    None, "missing-guest", "wrong-guest", "extra-guest", "image", "package", "cpu", "package-arch",
+    "dependencies", "files", "webui", "shutdown", "preservation", "entry", "loader", "elf", "libraries",
+])
+def test_stable_gnu_linux_requires_installed_debs_and_native_apprun(evidence, monkeypatch, arch, fault):
+    platform = f"linux-{arch}"
+    stable = replace(evidence["context"], version="1.0.0", channel="stable")
+    report = evidence["read"](f"{STEM}-package-smoke-{platform}.json")
+    packages = {}
+    for item in report["results"]:
+        item.update(appVersion=stable.version, appChannel="stable", appSourceRevision=stable.source["emulebbRust"])
+        packages[item["asset"]] = evidence["read"](item["asset"] + ".manifest.json")
+    deb, = [item for item in report["results"] if item["asset"].endswith(".deb")]
+    app, = [item for item in report["results"] if item["asset"].endswith(".AppImage")]
+    dependencies = "libc6 (>= 2.35), libgcc-s1"
+    packages[deb["asset"]]["runtimeDependencies"] = dependencies
+    pins = {
+        "debian": "debian@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0",
+        "ubuntu": "ubuntu@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b",
+    }
+    guests = {}
+    for distribution, image in pins.items():
+        audit = {"distribution": distribution, "distributionVersion": "24", "kernel": "6.8",
+                 "cpu": "x86_64" if arch == "x64" else "aarch64",
+                 "packageArchitecture": "amd64" if arch == "x64" else "arm64",
+                 "runtimeDependencies": dependencies, "installedFileCount": 4}
+        child = {**deb, "packageManager": "apt-get", "unauthenticatedStatus": 401,
+                 "uninstallPreservedProfiles": 1, "installedPackageAudit": audit}
+        guests[distribution] = {"image": image, "result": child}
+    deb["installedDeb"] = guests
+    elf = {"elfBits": 64, "elfMachine": 62 if arch == "x64" else 183,
+           "interpreter": "/lib64/ld-linux-x86-64.so.2" if arch == "x64" else "/lib/ld-linux-aarch64.so.1",
+           "dynamicLibraries": ["libgcc_s.so.1", "libc.so.6"]}
+    app.update(appImageEntryPoint="AppRun", daemonElf=elf)
+    child = guests["ubuntu"]["result"]
+    audit = child["installedPackageAudit"]
+    faults = {
+        "wrong-guest": (audit, "distribution", "debian"), "extra-guest": (guests, "extra", {}),
+        "image": (guests["ubuntu"], "image", "ubuntu:latest"), "package": (child, "assetSha256", "0" * 64),
+        "cpu": (audit, "cpu", "i686"), "package-arch": (audit, "packageArchitecture", "i386"),
+        "dependencies": (audit, "runtimeDependencies", "libc6"), "files": (audit, "installedFileCount", True),
+        "webui": (child, "webuiAssets", 0), "shutdown": (child, "gracefulShutdown", 1),
+        "preservation": (child, "uninstallPreservedProfiles", 0), "entry": (app, "appImageEntryPoint", "daemon"),
+        "loader": (elf, "interpreter", "/tmp/ld.so"), "elf": (elf, "elfMachine", 3),
+        "libraries": (elf, "dynamicLibraries", ["libc.so.6", "/tmp/libgcc_s.so.1"]),
+    }
+    if fault == "missing-guest":
+        del guests["debian"]
+    elif fault:
+        target, field, wrong = faults[fault]
+        target[field] = wrong
+    evidence["save"](f"{stable.stem}-package-smoke-{platform}.json", report)
+    monkeypatch.setattr(candidate, "package_layout", lambda _context: {platform: tuple(packages)})
+    if fault is None:
+        assert candidate._package_smoke(evidence["release_dir"], stable, packages)[0]["assets"] == sorted(packages)
+    else:
+        with pytest.raises(RuntimeError, match="DEB|AppImage"):
+            candidate._package_smoke(evidence["release_dir"], stable, packages)
+
+
+@pytest.mark.parametrize("arch", ["x64", "arm64"])
 @pytest.mark.parametrize("universal", [False, True])
 def test_stable_macos_requires_installed_native_app_and_system_imports_per_slice(arch, universal):
     cpu = "arm64" if arch == "arm64" else "x86_64"

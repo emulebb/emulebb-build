@@ -1275,6 +1275,59 @@ def _stable_desktop_runtime(report: dict, result: dict, platform: str, name: str
                 raise RuntimeError(f"{name} requires macOS system libraries for {arch}")
 
 
+_DEB_IMAGES = {
+    "debian": "debian@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0",
+    "ubuntu": "ubuntu@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b",
+}
+
+
+def _stable_linux_runtime(result: dict, metadata: dict, platform: str, name: str) -> None:
+    """Check the shipped launcher and both native package installations independently of the producer."""
+    x64 = platform == "linux-x64"
+    if result["asset"].endswith(".AppImage"):
+        label = f"{name} AppImage"
+        _fields(result, {"appImageEntryPoint": "AppRun"}, label)
+        elf = _object(result.get("daemonElf"), label)
+        _fields(elf, {
+            "elfBits": 64, "elfMachine": 62 if x64 else 183,
+            "interpreter": "/lib64/ld-linux-x86-64.so.2" if x64 else "/lib/ld-linux-aarch64.so.1",
+        }, label)
+        libraries = elf.get("dynamicLibraries")
+        if (not isinstance(libraries, list) or "libc.so.6" not in libraries
+                or any(not isinstance(lib, str) or not re.fullmatch(r"[A-Za-z0-9_.+-]+", lib) for lib in libraries)):
+            raise RuntimeError(f"{label} requires GNU libc and library names without paths")
+        return
+    if not result["asset"].endswith(".deb"):
+        raise RuntimeError(f"{name} has an unknown GNU Linux package")
+    guests = _object(result.get("installedDeb"), f"{name} DEB installations")
+    if guests.keys() != _DEB_IMAGES.keys():
+        raise RuntimeError(f"{name} requires both Debian and Ubuntu DEB installations")
+    dependencies = metadata.get("runtimeDependencies")
+    if not isinstance(dependencies, str) or not dependencies.strip() or dependencies.splitlines() != [dependencies]:
+        raise RuntimeError(f"{name} requires the DEB Depends field")
+    identity = {key: result[key] for key in (
+        "asset", "assetSha256", "packageManifestSha256", "sbomSha256", "sourceSha", "status", "appVersion",
+        "appBuild", "appPlatform", "appChannel", "appSourceRevision", "profile", "restStatus", "gracefulShutdown",
+    )}
+    for distro, image in _DEB_IMAGES.items():
+        label = f"{name} {distro} installed DEB"
+        guest = _object(guests[distro], label)
+        _fields(guest, {"image": image}, label)
+        child = _object(guest.get("result"), label)
+        _fields(child, {**identity, "packageManager": "apt-get", "unauthenticatedStatus": 401,
+                        "uninstallPreservedProfiles": 1}, label)
+        _positive(child.get("webuiAssets"), f"{label} WebUI assets")
+        audit = _object(child.get("installedPackageAudit"), label)
+        _fields(audit, {
+            "distribution": distro, "cpu": "x86_64" if x64 else "aarch64",
+            "packageArchitecture": "amd64" if x64 else "arm64", "runtimeDependencies": dependencies,
+        }, label)
+        _positive(audit.get("installedFileCount"), f"{label} installed file count")
+        for key in ("distributionVersion", "kernel"):
+            if not isinstance(audit.get(key), str) or not audit[key].strip():
+                raise RuntimeError(f"{label} requires {key}")
+
+
 def _package_smoke(root: Path, context: CandidateContext, packages: dict[str, dict]) -> list[dict]:
     evidence = []
     for platform, assets in package_layout(context).items():
@@ -1292,6 +1345,8 @@ def _package_smoke(root: Path, context: CandidateContext, packages: dict[str, di
                 _fields(result, {"appChannel": context.channel, "appSourceRevision": context.source["emulebbRust"]},
                         f"{name} runtime channel and source revision")
                 _stable_desktop_runtime(report, result, platform, name)
+                if platform in {"linux-x64", "linux-arm64"}:
+                    _stable_linux_runtime(result, metadata, platform, name)
         evidence.append({"platform": platform, "report": name, "sha256": _sha256(root / name),
                          "assets": sorted(assets), "workflow": report["workflow"]})
     return evidence
