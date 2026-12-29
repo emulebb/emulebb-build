@@ -1781,7 +1781,7 @@ def invoke_rust_webui_tests(layout: WorkspaceLayout, *, unit_only: bool = False)
         args.append("--unit-only")
     workspace_env = _workspace_env(layout)
     environment = {**os.environ, **{name: str(path) for name, path in workspace_env.items()}}
-    tools = rust_validation_tools(rust_root, workspace_env[WORKSPACE_OUTPUT_ROOT_ENV], environment, names=("npm",))
+    tools = rust_validation_tools(rust_root, workspace_env[WORKSPACE_OUTPUT_ROOT_ENV], environment, names=("node", "npm"))
     bind_rust_validation_tools(tools, environment)
     run_native(get_python_invocation().command(args), label="Rust WebUI tests",
                cwd=rust_root, env=environment)
