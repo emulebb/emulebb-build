@@ -60,7 +60,7 @@ def _redirected(info: os.stat_result) -> bool:
     )
 
 
-def _scan(path: Path) -> Usage:
+def _scan(path: Path, *, redirects: list[Path] | None = None) -> Usage:
     """Measure logical bytes without following links or resolving every file."""
 
     usage = Usage()
@@ -76,6 +76,8 @@ def _scan(path: Path) -> Usage:
                         usage.held |= entry.name == HOLD
                         if _redirected(info):
                             usage.links += 1
+                            if redirects is not None:
+                                redirects.append(Path(entry.path))
                         elif stat.S_ISDIR(info.st_mode):
                             pending.append(entry.path)
                         elif stat.S_ISREG(info.st_mode):
@@ -352,27 +354,41 @@ def _scratch_roots(root: Path, cutoff: float, pids: set[int]):
 
 
 def _check_usage(path: Path, *, direct_pytest=False) -> Usage | None:
-    usage = _scan(path)
+    redirects = []
+    usage = _scan(path, redirects=redirects)
     if usage.errors or usage.held:
         return None
     if usage.links:
-        # WHY: pytest creates a sibling "current" symlink per fixture. Only those
-        # exact links are disposable. Never follow a test-supplied redirection.
+        # Some tests deliberately create symlinks to other synthetic inputs.
+        # Only admit those inside a receipt-owned pytest run. Never resolve
+        # through a link or treat a junction as a disposable fixture.
         parent = path if direct_pytest else path / "pytest"
         if not parent.exists() or _redirected(parent.lstat()):
             return None
         links = 0
-        for link in parent.iterdir():
-            if not link.name.endswith("current") or not link.is_symlink():
-                continue
+        for link in redirects:
+            if not link.is_relative_to(parent) or not link.is_symlink():
+                return None
             target = link.readlink()
             if os.name == "nt" and target.is_absolute():
                 # WHY: readlink returns the Win32 substitution path even when pytest
                 # created the sibling using a normal drive-qualified path.
                 target = Path(str(target).removeprefix("\\\\?\\"))
             if not target.is_absolute():
-                target = parent / target
-            if (target.parent == parent and target.name.startswith(link.name.removesuffix("current"))
+                target = link.parent / target
+            if not target.is_relative_to(parent) or ".." in target.parts or target == parent:
+                return None
+            if link.parent != parent:
+                if direct_pytest or not link.relative_to(parent).parts[0].startswith("test_"):
+                    return None
+                current = parent
+                for part in target.relative_to(parent).parts:
+                    current /= part
+                    if os.path.lexists(current) and _redirected(current.lstat()):
+                        return None
+                links += 1
+            elif (link.name.endswith("current") and target.parent == parent
+                    and target.name.startswith(link.name.removesuffix("current"))
                     and target.name[len(link.name.removesuffix("current")):].isdigit()
                     and (not os.path.lexists(target) or (not _redirected(target.lstat()) and target.is_dir()))):
                 links += 1

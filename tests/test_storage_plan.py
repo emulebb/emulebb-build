@@ -170,6 +170,34 @@ def test_archive_selects_only_completed_expired_unheld_runs(tmp_path):
     assert eligible == ["20261001T122343Z-run", "20261001T122342Z-run"]
 
 
+def test_discard_check_limits_fixture_links_to_the_owned_run(tmp_path):
+    from emule_workspace import storage
+    run = tmp_path / "tmp/local-check/20261001T120000Z-1234abcd"
+    fixture = run / "pytest/test_symlink0"
+    fixture.mkdir(parents=True)
+    outside = tmp_path / "other-input"
+    outside.write_text("keep")
+    link = fixture / "entry"
+    try:
+        link.symlink_to(outside)
+    except OSError:
+        pytest.skip("File symlinks unavailable")
+    storage.discard_check_scratch(tmp_path, run)
+    assert link.is_symlink()
+    link.unlink()
+    target = fixture / "fixture"
+    target.write_text("synthetic")
+    link.symlink_to(target)
+    assert storage._check_usage(run / "pytest", direct_pytest=True) is None
+    assert storage._check_usage(run)
+    (fixture / ".retain").touch()
+    assert storage._check_usage(run) is None
+    (fixture / ".retain").unlink()
+    storage.discard_check_scratch(tmp_path, run)
+    assert not run.exists()
+    assert outside.read_text() == "keep"
+
+
 def test_check_cleanup_accepts_only_owned_pytest_siblings(tmp_path):
     base = tmp_path / "fp-12345678-1234-1234-1234-0123456789ab"
     fixture = base / "test_example0"
