@@ -319,14 +319,14 @@ def _scratch_roots(root: Path, cutoff: float, pids: set[int]):
             yield path, usage, usage.newest < cutoff and not (usage.errors or usage.links or usage.held)
 
 
-def _check_usage(path: Path) -> Usage | None:
+def _check_usage(path: Path, *, direct_pytest=False) -> Usage | None:
     usage = _scan(path)
     if usage.errors or usage.held:
         return None
     if usage.links:
         # WHY: pytest creates a sibling "current" symlink per fixture. Only those
         # exact links are disposable. Never follow a test-supplied redirection.
-        parent = path / "pytest"
+        parent = path if direct_pytest else path / "pytest"
         if not parent.exists() or _redirected(parent.lstat()):
             return None
         links = 0
@@ -334,9 +334,14 @@ def _check_usage(path: Path) -> Usage | None:
             if not link.name.endswith("current") or not link.is_symlink():
                 continue
             target = link.readlink()
+            if os.name == "nt" and target.is_absolute():
+                # WHY: readlink returns the Win32 substitution path even when pytest
+                # created the sibling using a normal drive-qualified path.
+                target = Path(str(target).removeprefix("\\\\?\\"))
             if not target.is_absolute():
                 target = parent / target
-            if (target.parent == parent and target.name not in (".", "..")
+            if (target.parent == parent and target.name.startswith(link.name.removesuffix("current"))
+                    and target.name[len(link.name.removesuffix("current")):].isdigit()
                     and not _redirected(target.lstat()) and target.is_dir()):
                 links += 1
         if links != usage.links:

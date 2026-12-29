@@ -157,6 +157,24 @@ def _completed_check(root, path, now):
     return None
 
 
+def _legacy_pytest(root, now, registered):
+    """Admit only old, explicitly inventoried former pytest base directories."""
+    for name, owner in registered.items():
+        if owner != "review" or not re.fullmatch(r"fp-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", name):
+            continue
+        path = root / name
+        if not path.exists():
+            continue
+        s._storage_path(root, path)
+        if not path.is_dir() or path.stat().st_mtime > now - 7*DAY:
+            continue
+        if not all(child.name.startswith("test_") for child in path.iterdir()):
+            continue
+        usage = s._check_usage(path, direct_pytest=True)
+        if usage and usage.links and usage.newest < now - 7*DAY:
+            yield path, usage
+
+
 def _scratch(root, now, record):
     tmp = s._storage_path(root, root / "tmp")
     if s._held(tmp):
@@ -192,7 +210,7 @@ def _scratch(root, now, record):
 
 
 def _retire(root, candidates, apply, record, *, builds=False):
-    count = total = 0
+    count = total = failed = 0
     for path, usage in candidates:
         rel = path.relative_to(root).as_posix()
         if builds:
@@ -204,13 +222,20 @@ def _retire(root, candidates, apply, record, *, builds=False):
             if usage != s._scan(s._storage_path(root, path)):
                 record(skipped=rel, reason="changed")
                 continue
-            s.remove_storage_tree(root, path)
+            try:
+                s.remove_storage_tree(root, path)
+            except OSError as error:
+                record(failed=rel, reason=str(error))
+                failed += 1
+                continue
             record(removed=rel)
         total += usage.bytes
         count += 1
         if count % 1000 == 0:
             print(f"{count} trees, {total/s.GIB:.2f} GiB", flush=True)
     print(f"Eligible {count} trees, {total/s.GIB:.2f} GiB logical", flush=True)
+    if failed:
+        raise RuntimeError(f"{failed} removals incomplete. See journal.")
 
 
 @contextmanager
@@ -364,6 +389,8 @@ def run(layout, action, *, apply, cold, item):
                 _idle()
                 _retire(root, _caches(root, cold, time.time()), apply, record, builds=True)
         if action in {"scratch", "daily"}:
+            if action == "scratch":
+                _retire(root, _legacy_pytest(root, time.time(), doc["storage"]["outputChildren"]), apply, record)
             _retire(root, _scratch(root, time.time(), record), apply, record)
         if action in {"archive", "restore", "daily"}:
             from .storage_archive import maintain

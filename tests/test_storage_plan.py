@@ -126,3 +126,24 @@ def test_archive_selects_only_completed_expired_unheld_runs(tmp_path):
             (path / ".retain").touch()
     eligible = list(pth.name for pth, _ in a._runs(tmp_path, time.time()+10*p.DAY))
     assert eligible == ["20261001T122343Z-run", "20261001T122342Z-run"]
+
+
+def test_check_cleanup_accepts_only_owned_pytest_siblings(tmp_path):
+    base = tmp_path / "fp-12345678-1234-1234-1234-0123456789ab"
+    fixture = base / "test_example0"
+    fixture.mkdir(parents=True)
+    link = base / "test_examplecurrent"
+    try:
+        link.symlink_to(fixture, target_is_directory=True)
+    except OSError:
+        pytest.skip("Directory symlinks unavailable")
+    future = time.time() + 10*p.DAY
+    registered = {base.name: "review"}
+    assert not list(p._legacy_pytest(tmp_path, future, {}))
+    assert [path for path, usage in p._legacy_pytest(tmp_path, future, registered)] == [base]
+    link.unlink()
+    outside = tmp_path / "test_example0"
+    outside.mkdir()
+    link.symlink_to(outside, target_is_directory=True)
+    assert not list(p._legacy_pytest(tmp_path, future, registered))
+    assert outside.exists()
