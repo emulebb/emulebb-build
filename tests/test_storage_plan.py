@@ -232,6 +232,18 @@ def test_discard_check_limits_fixture_links_to_the_owned_run(tmp_path):
     link.symlink_to(target)
     assert storage._check_usage(run / "pytest", direct_pytest=True) is None
     assert storage._check_usage(run)
+    nested = fixture / "native"
+    nested.mkdir()
+    sibling = nested / "entry"
+    sibling.symlink_to("../fixture")
+    assert storage._check_usage(run)
+    sibling.unlink()
+    sibling.symlink_to("../../../pytest/test_symlink0/fixture")
+    assert storage._check_usage(run) is None
+    sibling.unlink()
+    sibling.symlink_to("../entry/../fixture")
+    assert storage._check_usage(run) is None
+    sibling.unlink()
     (fixture / ".retain").touch()
     assert storage._check_usage(run) is None
     (fixture / ".retain").unlink()

@@ -376,16 +376,25 @@ def _check_usage(path: Path, *, direct_pytest=False) -> Usage | None:
                 target = Path(str(target).removeprefix("\\\\?\\"))
             if not target.is_absolute():
                 target = link.parent / target
-            if not target.is_relative_to(parent) or ".." in target.parts or target == parent:
+            if not target.is_relative_to(parent) or target == parent:
                 return None
             if link.parent != parent:
                 if direct_pytest or not link.relative_to(parent).parts[0].startswith("test_"):
                     return None
                 current = parent
                 for part in target.relative_to(parent).parts:
+                    # Native source fixtures use sibling-relative file links.
+                    # Check every hop before folding a parent component.
+                    if part == "..":
+                        if current == parent:
+                            return None
+                        current = current.parent
+                        continue
                     current /= part
                     if os.path.lexists(current) and _redirected(current.lstat()):
                         return None
+                if current == parent:
+                    return None
                 links += 1
             elif (link.name.endswith("current") and target.parent == parent
                     and target.name.startswith(link.name.removesuffix("current"))
