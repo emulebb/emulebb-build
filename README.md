@@ -38,6 +38,11 @@ Follow the source hygiene and output storage sections of
 checkout when present, otherwise in `repos/emulebb-tooling`. Always read
 the canonical core policy first. Retire workstreams from outside their
 directories. Check for unexpected siblings before asking Builder to remove one.
+Keep scratch in a unique run directory under `EMULEBB_WORKSPACE_OUTPUT_ROOT/tmp`
+and logs under `logs/<producer>/<run>`. Clean your scratch before handoff.
+Run `health` to detect loose files and changes against the locally pinned
+directory inventory. Review new paths with `storage audit` before updating
+the private `storage.directoryReview` entry as described in the operations policy.
 
 Run checks from the registered Builder companion when present. Otherwise
 use canonical Builder with the registered workstream selector where supported.

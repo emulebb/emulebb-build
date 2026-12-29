@@ -104,6 +104,44 @@ def test_reports_failures_independently_and_preserves_unknown_snapshots(tmp_path
     assert path.read_text() == "{}"
 
 
+def test_review_uses_pinned_identities_and_never_auto_accepts_new_outputs(tmp_path, monkeypatch):
+    import hashlib
+
+    layout = SimpleNamespace(output_root=tmp_path, emule_workspace_root=tmp_path)
+    config = {"outputChildren": dict.fromkeys(("reports", "cache", "logs", "tmp"), "managed"),
+              "legacy": {}, "limitsGiB": {"maintenance": 0}}
+    doc = {"storage": config}
+    for path in ("reports", "tmp/old", "tmp/removed", "cache/one", "logs/builds"):
+        (tmp_path / path).mkdir(parents=True)
+    with h.plan._journal(tmp_path, "audit", False) as record:
+        h.plan._audit(tmp_path, doc, {}, record)
+    journal, = (tmp_path / "reports/storage-maintenance").iterdir()
+    config["directoryReview"] = {"journal": journal.name, "sha256": hashlib.sha256(journal.read_bytes()).hexdigest()}
+    monkeypatch.setattr(h.plan, "managed_storage", lambda _: True)
+    monkeypatch.setattr(h.plan, "placement", lambda _: (doc, {}, None))
+    monkeypatch.setattr(h, "_profile_ok", lambda _: True)
+    monkeypatch.setattr(h, "_source_status", lambda _: ({}, []))
+    monkeypatch.setattr(h, "inspect_tools", lambda _: {"items": [], "blockers": []})
+    monkeypatch.setattr(h, "reference_status", lambda *args: ({}, []))
+    monkeypatch.setattr(h, "_maintenance", lambda *args, **kwargs: ({}, []))
+    (tmp_path / "tmp/removed").rmdir()
+    (tmp_path / "tmp/emulebb-core-test-101-1798509474982000000").mkdir()
+    (tmp_path / "tmp/rust-unit").mkdir()
+    assert h.health(layout)["ok"]
+    (tmp_path / "tmp/old").rename(tmp_path / "reports/evidence")
+    for path in ("tmp/old", "cache/two", "logs/run"):
+        (tmp_path / path).mkdir()
+    for _ in range(2):
+        result = h.health(layout)
+        assert not result["ok"]
+        assert result["storage"]["directoryChanges"] == ["cache/two", "logs/run", "tmp/old"]
+        h.save_health(tmp_path, result)
+    journal.write_text("{}")
+    assert "digest mismatch" in h.health(layout)["errors"][0]
+    config["directoryReview"]["journal"] = "../" + journal.name
+    assert "Invalid storage.directoryReview" in h.health(layout)["errors"][0]
+
+
 def test_installed_transport_stages_must_be_checked(tmp_path):
     (tmp_path / "tools/amule-linux/quic-only").mkdir(parents=True)
     rows = list(refs.variants(tmp_path))

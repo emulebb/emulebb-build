@@ -93,7 +93,7 @@ def _scan(path: Path, *, redirects: list[Path] | None = None) -> Usage:
                     try:
                         info = entry.stat(follow_symlinks=False)
                         usage.newest = max(usage.newest, info.st_mtime)
-                        usage.held |= entry.name == HOLD
+                        usage.held |= entry.name.lower() == HOLD
                         if _redirected(info):
                             usage.links += 1
                             if redirects is not None:
@@ -119,7 +119,7 @@ def _directory_usage(children: dict[str, Usage]) -> Usage:
         links=sum(item.links for item in children.values()),
         errors=sum(item.errors for item in children.values()),
         newest=max((item.newest for item in children.values()), default=0),
-        held=any(name == HOLD or item.held for name, item in children.items()),
+        held=any(name.lower() == HOLD or item.held for name, item in children.items()),
     )
 
 

@@ -31,7 +31,8 @@ def test_reject_unowned(item):
         a._relative(item)
 
 
-@pytest.mark.parametrize("name", ["reports/distribution-phase-1", "archives/retired-20261110"])
+@pytest.mark.parametrize("name", ["reports/distribution-phase-1", "archives/retired-20261110",
+                                  "archives/retired-20261110-12cdef90"])
 def test_archive_roundtrip(tmp_path, monkeypatch, name):
     monkeypatch.setattr(a.s, "FREE_FLOOR", 0)
     root, base = tmp_path / "output", tmp_path / "vault"
@@ -69,6 +70,66 @@ def test_archive_roundtrip(tmp_path, monkeypatch, name):
     (source / ".retain").unlink()
 
 
+def test_case_variant_hold_survives_inventory(tmp_path):
+    marker = tmp_path / ".RETAIN"
+    marker.touch()
+    try:
+        assert a.s._scan(tmp_path).held
+        assert a.s._directory_usage({marker.name: a.s.Usage()}).held
+        with pytest.raises(ValueError, match="retained"):
+            a._members(tmp_path)
+    finally:
+        marker.unlink()
+
+
+def test_archive_preserves_replacement_with_same_length_and_timestamp(tmp_path, monkeypatch):
+    root, base = tmp_path / "output", tmp_path / "vault"
+    base.mkdir()
+    rel = a._relative("archives/retired-20261110")
+    source = root / rel
+    source.mkdir(parents=True)
+    sample = source / "evidence"
+    sample.write_bytes(b"before")
+    original = a._receipt
+
+    def replace_after_verification(*args):
+        result = original(*args)
+        stamp = sample.stat().st_mtime_ns
+        replacement = tmp_path / "new"
+        replacement.write_bytes(b"after!")
+        os.utime(replacement, ns=(stamp, stamp))
+        replacement.replace(sample)
+        return result
+
+    monkeypatch.setattr(a, "_receipt", replace_after_verification)
+    with pytest.raises(RuntimeError, match="preserving both"):
+        a.archive(root, base, rel, a._members(source), 0)
+    assert sample.read_bytes() == b"after!"
+    assert (base / rel / "data.tar.zst").is_file()
+
+
+def test_archive_preserves_shared_files(tmp_path):
+    source = tmp_path / "batch"
+    source.mkdir()
+    sample = source / "shared"
+    sample.write_text("owned")
+    (tmp_path / "outside").hardlink_to(sample)
+    with pytest.raises(ValueError, match="hard link"):
+        a._members(source)
+    assert sample.read_text() == "owned"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="NTFS streams")
+@pytest.mark.parametrize("member", ["", "nested", "nested/file"])
+def test_archive_rejects_unrepresentable_streams(tmp_path, member):
+    (tmp_path / "nested").mkdir()
+    (tmp_path / "nested/file").touch()
+    with open(f"{tmp_path / member}:review", "wb") as stream:
+        stream.write(b"evidence")
+    with pytest.raises(ValueError, match="named data stream"):
+        a._members(tmp_path)
+
+
 def test_task_working_directory_requires_rebinding_before_retirement(tmp_path):
     from emule_workspace.workstreams import _check_storage_task
     root = tmp_path / "source"
@@ -87,7 +148,8 @@ def test_retirement_batch_requires_explicit_selection(tmp_path):
     (batch / "log").touch()
     assert not list(a._runs(tmp_path, time.time() + 100*a.DAY))
     for name in ("archives/retired-20261110/..", "archives/retired-20261110/log",
-                 "archives/retired-2026111", "archives/retired-repos", "tmp/retired-20261110"):
+                 "archives/retired-2026111", "archives/retired-repos", "tmp/retired-20261110",
+                 "archives/retired-20261110-abcd", "archives/retired-20261110-12cdef90/sub"):
         with pytest.raises(ValueError):
             a._relative(name)
 
@@ -184,6 +246,40 @@ def test_workstream_output_requires_live_registration_and_owned_names(tmp_path):
     (runtime.parent / "stray").touch()
     (receipts / "stale.tmp").touch()
     assert drift() == [str(receipts / "stale.tmp"), str(receipts / "topic.json"), str(runtime.parent)]
+
+
+@pytest.mark.parametrize("strict", [True, False])
+def test_output_loose_files_are_reported_without_touching_guards(tmp_path, strict):
+    config = {"outputChildren": dict.fromkeys(("tmp", "logs", "cache", "tools"), "managed"), "legacy": {}}
+    rows = []
+
+    def audit():
+        p._audit(tmp_path, {"storage": config}, {}, lambda **row: rows.append(row), strict=strict)
+
+    for area in config["outputChildren"]:
+        (tmp_path / area).mkdir()
+    (tmp_path / "logs/builds").mkdir()
+    (tmp_path / "tmp/active-command-lock.json").touch()
+    lock = tmp_path / "tmp/.tmp04a_b123-finalization.lock"
+    lock.write_bytes(b"\0")
+    marker = tmp_path / "logs/.retain"
+    marker.touch()
+    try:
+        audit()
+        for path in (tmp_path / "tmp/stray.py", tmp_path / "logs/job.log",
+                     tmp_path / "logs/active-command-lock.json", tmp_path / "tmp/.tmp-finalization.lock"):
+            path.touch()
+            with pytest.raises(ValueError, match="Unregistered") as failure:
+                audit()
+            assert str(path) in str(failure.value)
+            assert rows[-1]["drift"] == [str(path)]
+            path.unlink()
+        assert lock.read_bytes() == b"\0"
+        lock.write_bytes(b"unrelated")
+        with pytest.raises(ValueError, match="finalization"):
+            audit()
+    finally:
+        marker.unlink()
 
 
 @pytest.mark.parametrize("strict", [True, False])

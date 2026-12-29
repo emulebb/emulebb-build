@@ -8,11 +8,13 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import sys
 import time
 from uuid import uuid4
 
 from . import storage as s
+from . import storage_review
 from .config import canonical_cargo_target
 from .workstream_storage import workstream_drift as _workstream_drift
 from .rust_source_cache import RECEIPT, SCHEMA
@@ -444,6 +446,28 @@ def _tool_owner(name: str, config: dict) -> str | None:
     return owner.strip() if isinstance(owner, str) and owner.strip() else None
 
 
+def _output_owner(area, path, info, config):
+    """Classify direct children without following redirects or opening live locks."""
+    if s._redirected(info):
+        return None
+    if stat.S_ISDIR(info.st_mode):
+        if path.name.lower() == s.HOLD or (area == "tmp" and path.name == "active-command-lock.json"):
+            return None
+        return _tool_owner(path.name, config) if area == "tools" else area
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        return None
+    if path.name.lower() == s.HOLD:
+        return "retention"
+    if area == "tmp":
+        if path.name == "active-command-lock.json":
+            return "Builder workspace lock"
+        # WHY: release finalization deliberately preserves its one-byte lock
+        # inode between contenders. Never open, replace or unlink it here.
+        if info.st_size == 1 and re.fullmatch(r"\.tmp[a-z0-9_]{8}-finalization\.lock", path.name):
+            return "release finalization"
+    return None
+
+
 def _audit(root, doc, volumes, record, *, strict=False):
     """Inventory storage owners, including exceptions, without entering private profile data."""
     config = doc["storage"]
@@ -493,6 +517,7 @@ def _audit(root, doc, volumes, record, *, strict=False):
                 drift.append(raw)
         elif not source.exists():
             drift.append(raw)
+    identities = {}
     for child in root.iterdir():
         owner = config["outputChildren"].get(child.name, "unregistered")
         record(path=str(child), owner=owner)
@@ -516,21 +541,26 @@ def _audit(root, doc, volumes, record, *, strict=False):
             for name in PIN_FOLDERS:
                 if os.path.lexists(child / name):
                     drift.append(f"SSD copy of registered pinned inputs: {name}")
-        if child.name in {"tools", "cache"}:
+        if child.name in {"tools", "cache", "tmp", "logs"}:
             for path in child.iterdir():
-                owner = _tool_owner(path.name, config) if child.name == "tools" else "cache"
-                redirected = s._redirected(path.lstat())
-                if not owner or redirected or not path.is_dir():
+                info = path.lstat()
+                owner = _output_owner(child.name, path, info, config)
+                if not owner:
                     drift.append(str(path))
+                elif stat.S_ISDIR(info.st_mode) and storage_review.track(child.name, path):
+                    identities[path.relative_to(root).as_posix()] = [info.st_dev, info.st_ino]
                 if not strict:
-                    record(path=str(path), owner=owner or "unregistered", redirected=redirected)
+                    record(path=str(path), owner=owner or "unregistered", redirected=s._redirected(info))
         elif not strict:
             for path in child.iterdir():
                 record(path=str(path), owner=child.name, redirected=s._redirected(path.lstat()))
     print(f"Audited SSD and {len(volumes)} mechanical volumes, {len(drift)} placement exceptions", flush=True)
     if drift:
         record(drift=drift)
-        raise ValueError("Unregistered storage paths or missing placements. See the local journal.")
+        examples = ", ".join(sorted(drift)[:3])
+        raise ValueError(f"Unregistered storage paths or missing placements ({len(drift)}): {examples}. "
+                         "Run storage audit for the full inventory.")
+    storage_review.compare(root, config, identities, record, strict=strict)
 
 
 def validate_placement(layout):

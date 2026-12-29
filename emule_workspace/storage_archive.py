@@ -10,6 +10,7 @@ import shutil
 import stat
 import tarfile
 import time
+from typing import NamedTuple
 
 from . import storage as s
 
@@ -20,7 +21,7 @@ FORMAT = "emulebb.report-archive/1"
 
 
 def _relative(item):
-    if item in RETIRED_GUESTS or re.fullmatch(r"archives/retired-[0-9]{8}", item):
+    if item in RETIRED_GUESTS or re.fullmatch(r"archives/retired-[0-9]{8}(?:-[0-9a-f]{8})?", item):
         return Path(item)
     parts = item.split("/")
     if (len(parts) == 2 and parts[0] == "reports" and parts[1] in HISTORICAL
@@ -30,9 +31,62 @@ def _relative(item):
     raise ValueError("Expected an approved historical family, retirement batch, guest or timestamped report run")
 
 
+if os.name == "nt":
+    import ctypes
+    from ctypes import wintypes
+
+    class _StreamData(ctypes.Structure):
+        _fields_ = [("size", ctypes.c_longlong), ("name", wintypes.WCHAR * (260 + 36))]
+
+    _kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    _first = _kernel.FindFirstStreamW
+    _first.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(_StreamData), wintypes.DWORD)
+    _first.restype = wintypes.HANDLE
+    _next = _kernel.FindNextStreamW
+    _next.argtypes = (wintypes.HANDLE, ctypes.POINTER(_StreamData))
+    _next.restype = wintypes.BOOL
+    _close = _kernel.FindClose
+    _close.argtypes = (wintypes.HANDLE,)
+    _close.restype = wintypes.BOOL
+
+
+def _check_streams(path):
+    """Tar stores only the unnamed data stream, even on the source directory."""
+    if os.name != "nt":
+        return
+    data = _StreamData()
+    handle = _first(str(path), 0, ctypes.byref(data), 0)
+    if handle == wintypes.HANDLE(-1).value:
+        error = ctypes.get_last_error()
+        if error == 38:  # ERROR_HANDLE_EOF on directories without streams
+            return
+        raise ctypes.WinError(error)
+    try:
+        if data.name != "::$DATA" or _next(handle, ctypes.byref(data)):
+            raise ValueError(f"Archive would discard a named data stream: {path}")
+        error = ctypes.get_last_error()
+        if error != 38:
+            raise ctypes.WinError(error)
+    finally:
+        _close(handle)
+
+
+class _Member(NamedTuple):
+    size: int
+    modified_ns: int
+    directory: bool
+    device: int
+    inode: int
+
+
 def _members(source):
     """Snapshot names and change metadata, excluding special files, holds and ambiguous Windows names."""
     result = {}
+    info = source.lstat()
+    if (s._redirected(info) or not stat.S_ISDIR(info.st_mode)
+            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_ENCRYPTED):
+        raise ValueError("Archive source must be a direct, unencrypted directory")
+    _check_streams(source)
     stack = [source]
     while stack:
         parent = stack.pop()
@@ -44,7 +98,14 @@ def _members(source):
                         or ":" in e.name or "\\" in e.name or not (stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode))):
                     raise ValueError("Archive tree includes retained or ambiguous content")
                 p = Path(e.path)
-                result[p.relative_to(source).as_posix()] = (st.st_size, st.st_mtime_ns, stat.S_ISDIR(st.st_mode))
+                if stat.S_ISREG(st.st_mode) and st.st_nlink != 1:
+                    raise ValueError(f"Archive would break a hard link: {p}")
+                if getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_ENCRYPTED:
+                    raise ValueError(f"Archive would remove file encryption: {p}")
+                _check_streams(p)
+                # A replacement can have the same length and preserved timestamp.
+                result[p.relative_to(source).as_posix()] = _Member(
+                    st.st_size, st.st_mtime_ns, stat.S_ISDIR(st.st_mode), st.st_dev, st.st_ino)
                 if stat.S_ISDIR(st.st_mode):
                     stack.append(p)
     return result
@@ -72,16 +133,16 @@ def _pack(source, dest, snapshot):
     with tarfile.open(dest, "x:zst", options={CompressionParameter.compression_level: 1,
                                               CompressionParameter.nb_workers: 2},
                       copybufsize=1024*1024) as tar:
-        for name, (size, stamp, directory) in sorted(snapshot.items()):
+        for name, member in sorted(snapshot.items()):
             info = tarfile.TarInfo(name)
-            info.mtime = stamp / 1e9
-            if directory:
+            info.mtime = member.modified_ns / 1e9
+            if member.directory:
                 info.type = tarfile.DIRTYPE
                 info.mode = 0o755
                 tar.addfile(info)
                 _feed(digest, name, None)
             else:
-                info.size = size
+                info.size = member.size
                 with (source / name).open("rb") as stream:
                     reader = _Reader(stream)
                     tar.addfile(info, reader)
@@ -112,8 +173,8 @@ def _verify(path, remaining=None):
 
 def _tree_hash(source, snapshot):
     digest = hashlib.sha256()
-    for name, (_, _, directory) in sorted(snapshot.items()):
-        if directory:
+    for name, member in sorted(snapshot.items()):
+        if member.directory:
             _feed(digest, name, None)
         else:
             with (source / name).open("rb") as stream:
@@ -146,13 +207,13 @@ def archive(root, base, rel, snapshot, reserve):
     source = s._storage_path(root, root / rel)
     parent = _bundle(base, rel.parent, True)
     bundle = base / rel
-    size = sum(row[0] for row in snapshot.values())
+    size = sum(row.size for row in snapshot.values())
     if os.path.lexists(bundle):
         # WHY: a power interruption can leave an incomplete source after publication.
         # Recheck every remaining byte and the entire independent archive before retrying.
         remaining = {}
-        for name, (_, _, directory) in snapshot.items():
-            if directory:
+        for name, member in snapshot.items():
+            if member.directory:
                 remaining[name] = None
             else:
                 with (source / name).open("rb") as stream:
@@ -180,13 +241,14 @@ def archive(root, base, rel, snapshot, reserve):
         finally:
             if staging.exists():
                 s.remove_storage_tree(base, staging)
-    if _members(source) != snapshot or any(s._held(p) for p in (source, source.parent, root / "reports", root)):
+    if (_members(s._storage_path(root, source)) != snapshot or s._held(source)
+            or s._retained(root, source) or s._held(root / "reports")):
         raise RuntimeError("Report changed while archiving, preserving both copies")
     # WHY: Windows SDK inputs include read-only binaries. Do not modify
     # attributes shared with any other hard-linked path.
     if os.name == "nt":
-        for name, (_, _, directory) in snapshot.items():
-            if directory:
+        for name, member in snapshot.items():
+            if member.directory:
                 continue
             path = source / name
             st = path.lstat()
@@ -271,19 +333,19 @@ def maintain(root, doc, volumes, guest, apply, record, item, restoring=False, li
             break
         source = s._storage_path(root, root / rel)
         if (any(p.is_relative_to(source) or source.is_relative_to(p) for p in pinned)
-                or any(s._held(p) for p in (source, source.parent, root / "reports"))):
+                or s._retained(root, source) or s._held(source) or s._held(root / "reports")):
             record(skipped=rel.as_posix(), reason="retained")
             continue
         try:
             snapshot = _members(source)
-        except (OSError, ValueError):
-            record(skipped=rel.as_posix(), reason="unreadable, redirected or held")
+        except (OSError, ValueError) as exc:
+            record(skipped=rel.as_posix(), reason=str(exc))
             continue
         retry = selected == rel and os.path.lexists(base / rel / "manifest.json")
-        if not snapshot or (not retry and any(stamp >= cutoff * 1e9 for _, stamp, _ in snapshot.values())):
+        if not snapshot or (not retry and any(row.modified_ns >= cutoff * 1e9 for row in snapshot.values())):
             record(skipped=rel.as_posix(), reason="empty or recent")
             continue
-        size = sum(row[0] for row in snapshot.values())
+        size = sum(row.size for row in snapshot.values())
         total += size
         count += 1
         record(candidate=rel.as_posix(), bytes=size)

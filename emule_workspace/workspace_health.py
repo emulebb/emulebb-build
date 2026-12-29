@@ -327,12 +327,16 @@ def health(layout, *, online=False, after_login=False):
         with redirect_stdout(io.StringIO()):
             plan._audit(output, doc, volumes, lambda **row: rows.append(row), strict=True)
         for row in rows:
+            if changes := row.get("directoryChanges"):
+                errors.append(f"Review {len(changes)} new or replaced output directories: "
+                              f"{', '.join(changes[:3])}. Run storage audit before updating directoryReview.")
             if "volume" in row and not row["aboveReserveBytes"] and row["assigned"]:
                 errors.append(f"Disk below reserve: {row['volume']}")
         free = shutil.disk_usage(output).free
         if free < config["limitsGiB"]["maintenance"] * s.GIB:
             warnings.append("SSD below maintenance threshold")
-        return {"managed": True, "ssdFree": free, "volumes": [row for row in rows if "volume" in row]}, []
+        return {"managed": True, "ssdFree": free, "volumes": [row for row in rows if "volume" in row],
+                "directoryChanges": [name for row in rows for name in row.get("directoryChanges", [])]}, []
 
     def tools():
         result = inspect_tools(layout)
