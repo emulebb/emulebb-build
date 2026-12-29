@@ -448,7 +448,7 @@ jobs:
         with:
           name: openbsd-${{ inputs.architecture }}-installed-guest${{ inputs.schema147_baseline && '-baseline' || '' }}-${{ github.run_attempt }}
           path: |
-            ${{ env.EMULEBB_MECHANICAL_VOLUME_ROOT }}/bsd-installed/openbsd-80-${{ inputs.architecture }}.qcow2
+            ${{ env.EMULEBB_MECHANICAL_VOLUME_ROOT }}/emulebb-lab/bases/bsd/openbsd-80-${{ inputs.architecture }}.qcow2
             ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/media-admission.json
             ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/toolchain/toolchain-inputs.json
             ${{ env.EMULEBB_WORKSPACE_OUTPUT_ROOT }}/toolchain-media.json

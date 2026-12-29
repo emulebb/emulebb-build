@@ -99,6 +99,51 @@ def cache(tmp_path, monkeypatch):
     return tmp_path, value, payload, download
 
 
+def test_registered_cache_serves_pins_under_one_lease_and_preserves_external_mode(cache, monkeypatch):
+    from contextlib import contextmanager
+    from emule_workspace import pinned_cache
+    output, _, payload, _ = cache
+    workspace = output / "workspace"
+    inventory = workspace / pinned_cache.INVENTORY
+    inventory.parent.mkdir(parents=True)
+    inventory.write_text('{"storage":{}}')
+    disk = output / "volume"
+    cold = disk / "emulebb-cache"
+    cold.mkdir(parents=True)
+    layout = SimpleNamespace(emule_workspace_root=workspace, output_root=output)
+    plan = {"environment": {"EMULEBB_COLD_CACHE_ROOT": str(cold)}, "cacheVolume": "a"}
+    events = []
+
+    @contextmanager
+    def lease(path, *, read_only):
+        assert path == disk
+        events.append("leased")
+        try:
+            yield
+        finally:
+            events.append("released")
+
+    guest = SimpleNamespace(mechanical_volume_lease=lease)
+    monkeypatch.setattr(pinned_cache, "placement", lambda _: ({"storage": plan}, {"a": disk}, guest))
+    with pinned_cache.input_session(layout):
+        receipt = android.fetch_tool_inputs()
+        assert receipt.parent == cold / "android-tool-inputs"
+        value = json.loads(receipt.read_text())
+        assert value["root"] == "EMULEBB_COLD_CACHE_ROOT"
+        assert all((cold / item["path"]).read_bytes() == payload for item in value["assets"].values())
+        assert android.fetch_tool_inputs() == receipt
+        assert events == ["leased"]
+        assert not (output / "cache").exists()
+        external = output / "standalone"
+        external.mkdir()
+        assert android.fetch_tool_inputs(external_output=external).is_relative_to(external)
+    assert events == ["leased", "released"]
+    plan["environment"]["EMULEBB_COLD_CACHE_ROOT"] = str(disk / "missing")
+    with pinned_cache.input_session(layout), pytest.raises(ValueError, match="unavailable"):
+        android.fetch_tool_inputs()
+    assert not (output / "cache").exists()
+
+
 def test_fetch_records_actual_bytes_and_rechecks_offline_cache(cache):
     output, inputs, payload, download = cache
     receipt = android.fetch_tool_inputs()

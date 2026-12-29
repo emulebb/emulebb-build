@@ -76,6 +76,27 @@ def test_legacy_move_is_pinned_to_one_volume_and_file(tmp_path):
     assert dest.is_relative_to(tmp_path / "emulebb-lab/runs") and dest.name == source.name
 
 
+@pytest.mark.parametrize("source, destination", [
+    ("bsd-installed", "bases/bsd"), ("bsd-release-media", "media/bsd"),
+    ("bsd-provisioning", "runs/bsd-provisioning"),
+])
+def test_bsd_lanes_preserve_the_owning_volume(tmp_path, source, destination):
+    assert p._validate_move(tmp_path, tmp_path / source, {"legacyProofs": {}}) == tmp_path / "emulebb-lab" / destination
+
+
+def test_audit_rejects_duplicate_ssd_pins_and_unknown_cold_cache(tmp_path):
+    disk, output = tmp_path / "disk", tmp_path / "output"
+    cache = disk / "emulebb-cache"
+    cache.mkdir(parents=True)
+    (output / "cache").mkdir(parents=True)
+    config = {"outputChildren": {"cache": "managed"}, "legacy": {}, "archiveVolume": "other", "cacheVolume": "one"}
+    for path in (output / "cache/android-tool-inputs", cache / "unknown"):
+        path.mkdir()
+        with pytest.raises(ValueError, match="Unregistered"):
+            p._audit(output, {"storage": config}, {"one": disk}, lambda **_: None)
+        path.rmdir()
+
+
 def test_audit_refuses_unknown_placements(tmp_path):
     disk = tmp_path / "disk"
     root = tmp_path / "output"

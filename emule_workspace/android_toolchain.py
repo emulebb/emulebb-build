@@ -295,6 +295,8 @@ def author_apk_guest_inputs(layout, *, images: tuple[str, ...] = ()) -> Path:
     _workspace, output = resolve_required_workspace_roots()
     if layout.output_root.resolve() != output:
         raise RuntimeError("Android guest authoring requires the inherited output root")
+    from .pinned_cache import input_directory
+    inputs = input_directory(output)
     declaration = json.loads(APK_GUEST_AUTHORING.read_text(encoding="utf-8"))
     if len(set(images)) != len(images) or any("system-image-" + image not in declaration["assets"] for image in images):
         raise ValueError("Select unique authorable APK guest images")
@@ -304,9 +306,9 @@ def author_apk_guest_inputs(layout, *, images: tuple[str, ...] = ()) -> Path:
     for role, item in declaration["assets"].items():
         if images and role not in {"system-image-" + image for image in images}:
             continue
-        folder = output / "cache/android-emulator-authoring" / item["sha1"]
-        if not folder.resolve().is_relative_to(output):
-            raise RuntimeError("Android guest authoring cache must remain under output")
+        folder = inputs / "android-emulator-authoring" / item["sha1"]
+        if not folder.resolve().is_relative_to(inputs):
+            raise RuntimeError("Android guest authoring cache must remain under its cache root")
         folder.mkdir(parents=True, exist_ok=True)
         index = folder / "pin.json"
         temporary = None
@@ -317,8 +319,8 @@ def author_apk_guest_inputs(layout, *, images: tuple[str, ...] = ()) -> Path:
                 prior = json.loads(index.read_text(encoding="utf-8"))
                 if not isinstance(prior.get("sha256"), str) or re.fullmatch(r"[0-9a-f]{64}", prior["sha256"]) is None:
                     raise RuntimeError("Android authoring index requires a SHA-256 cache identity")
-                source = output / "cache/android-emulator-inputs" / prior["sha256"] / urlsplit(item["url"]).path.rsplit("/", 1)[-1]
-                if source.is_symlink() or not source.resolve().is_relative_to(output):
+                source = inputs / "android-emulator-inputs" / prior["sha256"] / urlsplit(item["url"]).path.rsplit("/", 1)[-1]
+                if source.is_symlink() or not source.resolve().is_relative_to(inputs):
                     raise RuntimeError("Android authoring requires an owned regular cached archive")
                 stream = source.open("rb")
             else:
@@ -350,8 +352,8 @@ def author_apk_guest_inputs(layout, *, images: tuple[str, ...] = ()) -> Path:
             package_revision = _guest_package_revision(archive, api=api)
             record = {"version": item["version"], "url": item["url"], "sha256": archive_digest.hexdigest(),
                       "kind": "zip", "packageRevision": package_revision}
-            cache = output / "cache/android-emulator-inputs" / record["sha256"] / urlsplit(item["url"]).path.rsplit("/", 1)[-1]
-            if cache.is_symlink() or not cache.resolve().is_relative_to(output):
+            cache = inputs / "android-emulator-inputs" / record["sha256"] / urlsplit(item["url"]).path.rsplit("/", 1)[-1]
+            if cache.is_symlink() or not cache.resolve().is_relative_to(inputs):
                 raise RuntimeError("Android authored archive requires an owned cache path")
             if temporary is not None:
                 cache.parent.mkdir(parents=True, exist_ok=True)
@@ -400,9 +402,15 @@ def _fetch_inputs(inputs: dict, cache_name: str, schema: str, output: Path | Non
     from .config import resolve_required_workspace_roots
 
     if output is None:
+        from .pinned_cache import input_directory
         _workspace, output = resolve_required_workspace_roots()
-    cache = output / "cache" / cache_name
-    if not cache.resolve().is_relative_to(output):
+        parent = input_directory(output)
+    else:
+        parent = output / "cache"
+    cache = parent / cache_name
+    cold = parent != output / "cache"
+    boundary = parent if cold else output
+    if not cache.resolve().is_relative_to(boundary):
         raise RuntimeError("Android tool cache must remain within the selected output root")
     records = {}
     for role, item in sorted(inputs["assets"].items()):
@@ -420,11 +428,13 @@ def _fetch_inputs(inputs: dict, cache_name: str, schema: str, output: Path | Non
         # it is never an SDK installation or release-provenance claim.
         if not target.is_file() or sha256(target) != item["sha256"]:
             raise RuntimeError(f"Android input checksum mismatch: {role}")
-        records[role] = {**item, "path": target.relative_to(output).as_posix(), "size": target.stat().st_size}
+        records[role] = {**item, "path": target.relative_to(boundary).as_posix(), "size": target.stat().st_size}
     receipt = cache / "verified-inputs.json"
     if receipt.is_symlink():
         raise RuntimeError("Android input receipt cannot replace a symlink")
     value = {"schema": schema, "host": inputs["host"], "assets": records}
+    if cold:
+        value.update(schema=schema.removesuffix("/1") + "/2", root="EMULEBB_COLD_CACHE_ROOT")
     temporary = None
     try:
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=cache, delete=False) as stream:
@@ -447,7 +457,8 @@ def prepare_apk_toolchain(layout, *, wsl_distro: str = "Ubuntu", x86_diagnostic:
     from .linux_containers import LinuxDocker, _builder_user, run_owned_container
     prepare_toolchain(layout, wsl_distro=wsl_distro, hosted=hosted)
     root = Path(__file__).resolve().parents[1]
-    cache = layout.output_root.resolve() / "cache/android-tool-inputs"
+    from .pinned_cache import input_directory
+    cache = input_directory(layout.output_root.resolve()) / "android-tool-inputs"
     report = layout.output_root.resolve() / "reports/android-apk-toolchain" / uuid4().hex / "toolchain-probe.json"
     report.parent.mkdir(parents=True)
     log = report.with_suffix(".log")

@@ -16,6 +16,7 @@ from . import storage as s
 from .rust_source_cache import RECEIPT, SCHEMA
 
 INVENTORY = Path("workspaces/.local/vm-lab/vm-io-volumes.local.json")
+PIN_FOLDERS = {"android-tool-inputs", "android-emulator-inputs", "android-emulator-authoring"}
 
 DAY = 86400
 CROSS = re.compile(r"target-(?:android(?:-apk)?|linux-(?:gnu|musl)-(?:amd64|arm64))-uid-\d+-gid-\d+")
@@ -61,9 +62,22 @@ def placement(layout):
         # WHY: already-running terminals may predate user variable registration.
         # Verify the persistent values too, without shadowing inherited settings.
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as key:
-            for name, _ in ROLE.values():
-                if Path(winreg.QueryValueEx(key, name)[0]) != Path(env[name]):
+            for name, expected in env.items():
+                if Path(winreg.QueryValueEx(key, name)[0]) != Path(expected):
                     raise ValueError(f"Persisted storage variable conflicts with {name}")
+        if plan.get("registeredWSL"):
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Lxss") as key:
+                installed = {}
+                for index in range(winreg.QueryInfoKey(key)[0]):
+                    with winreg.OpenKey(key, winreg.EnumKey(key, index)) as distro:
+                        try:
+                            name = winreg.QueryValueEx(distro, "DistributionName")[0]
+                        except FileNotFoundError:
+                            continue
+                        installed[name] = Path(winreg.QueryValueEx(distro, "BasePath")[0])
+            for name, expected in plan["registeredWSL"].items():
+                if installed.get(name) != Path(expected) or not (Path(expected) / "ext4.vhdx").is_file():
+                    raise ValueError(f"Registered WSL location changed or is missing: {name}")
     if (Path(env["EMULEBB_WORKSPACE_ROOT"]) != workspace or Path(env["EMULEBB_WORKSPACE_OUTPUT_ROOT"]) != root
             or Path(os.environ["CARGO_TARGET_DIR"]) != root / "builds/rust/target"
             or root.is_relative_to(workspace) or workspace.is_relative_to(root)):
@@ -309,8 +323,14 @@ def _journal(root, action, apply):
             print(f"Free {after/s.GIB:.2f} GiB ({(after-before)/s.GIB:+.2f} GiB)", flush=True)
 
 
+BSD_STORAGE = {"bsd-installed": "bases/bsd", "bsd-release-media": "media/bsd",
+               "bsd-provisioning": "runs/bsd-provisioning"}
+
+
 def _destination(volume, source):
     """Derive a collision-resistant, short, stable legacy lab location."""
+    if source.name in BSD_STORAGE:
+        return volume / "emulebb-lab" / BSD_STORAGE[source.name]
     suffix = hashlib.sha256(source.name.encode()).hexdigest()[:16]
     if source.suffix.lower() in {".iso", ".cpio"}:
         return volume / "emulebb-lab/media" / source.name
@@ -318,9 +338,10 @@ def _destination(volume, source):
 
 
 def _validate_move(volume, source, doc):
-    if (source.parent != volume or not re.fullmatch(
-            r"(?:loong64|loongarch|s390x|next-cycle|goal3|kad-arm64|openbsd-arm64|emulebb-(?:gluetun|phase3|arm64))-[\w.-]+",
-            source.name) or source.name.endswith(".") or s._held(volume)):
+    if (source.parent != volume or source.name.endswith(".") or s._held(volume)
+            or (source.name not in BSD_STORAGE and not re.fullmatch(
+                r"(?:loong64|loongarch|s390x|next-cycle|goal3|kad-arm64|openbsd-arm64|windows-x86-failed-lease|"
+                r"emulebb-(?:gluetun|phase3|arm64))-[\w.-]+", source.name))):
         raise ValueError("Unapproved legacy path")
     if any(Path(proof["path"]).is_relative_to(source) for proof in doc["legacyProofs"].values()):
         raise ValueError("Pinned legacy proof")
@@ -383,6 +404,9 @@ def _audit(root, doc, volumes, record, *, strict=False):
                     record(path=str(folder), owner=label)
                     if label == "emulebb-lab" and folder.name not in {"media", "bases", "runs"}:
                         drift.append(str(folder))
+                    if label == "emulebb-cache" and (folder.name not in PIN_FOLDERS
+                            or s._redirected(folder.lstat()) or not folder.is_dir()):
+                        drift.append(str(folder))
     for raw, row in config["legacy"].items():
         source = Path(raw)
         if row["disposition"] == "relocate":
@@ -392,6 +416,9 @@ def _audit(root, doc, volumes, record, *, strict=False):
                 drift.append(raw)
         elif not source.exists():
             drift.append(raw)
+    for name in PIN_FOLDERS:
+        if os.path.lexists(root / "cache" / name):
+            drift.append(f"SSD copy of registered pinned inputs: {name}")
     for child in root.iterdir():
         owner = config["outputChildren"].get(child.name, "unregistered")
         record(path=str(child), owner=owner)

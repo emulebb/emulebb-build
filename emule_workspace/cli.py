@@ -192,7 +192,9 @@ def _locked(command_name: str, function: F) -> F:
             os.environ[WORKSPACE_LOCK_TOKEN_ENV] = lock.delegation_token
         try:
             try:
-                return function(*args, workspace_options=workspace_options, layout=layout, **kwargs)
+                from .pinned_cache import input_session
+                with input_session(layout):
+                    return function(*args, workspace_options=workspace_options, layout=layout, **kwargs)
             except click.ClickException:
                 raise
             except Exception as exc:

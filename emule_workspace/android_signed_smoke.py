@@ -101,7 +101,9 @@ def _guest_home(output: Path, image: str) -> Path:
     if api != int(image.removeprefix("apk")):
         raise RuntimeError("Inconsistent API in pinned emulator image")
     digest = asset["sha256"]
-    cache = _safe_path(output, output / "cache/android-emulator-inputs" / digest / asset["url"].rsplit("/", 1)[1])
+    from .pinned_cache import input_directory
+    inputs_root = input_directory(output)
+    cache = _safe_path(inputs_root, inputs_root / "android-emulator-inputs" / digest / asset["url"].rsplit("/", 1)[1])
     download_verified(asset["url"], cache, digest)
     root = _safe_path(output, output / "tools/android-signed-guests" / digest[:24])
     home = root / "user"
