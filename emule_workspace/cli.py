@@ -84,6 +84,7 @@ from .test_runs import (
     invoke_rust_network_proof,
     invoke_rust_nat_lease,
     invoke_rust_rest_openapi,
+    invoke_rust_profile_imports,
     invoke_rust_windows_vpn,
     invoke_rust_shared_library_io,
     invoke_rust_release_package,
@@ -2618,6 +2619,14 @@ def test_rust_linux_quality_diagnostics(*, libc: str, architecture: str,
     ))(workspace_options=workspace_options, layout=layout)
 
 
+@test.command("rust-profile-imports")
+@_common_options
+def test_rust_profile_imports(*, workspace_options: WorkspaceOptions, layout) -> None:
+    """Check every Windows profile import against the registered staged client."""
+    _locked("test rust-profile-imports", lambda **kwargs: invoke_rust_profile_imports(
+        kwargs["layout"]))(workspace_options=workspace_options, layout=layout)
+
+
 @test.command("rust-rest-openapi")
 @_common_options
 def test_rust_rest_openapi(*, workspace_options: WorkspaceOptions, layout) -> None:
@@ -2951,15 +2960,34 @@ def package_release(
     )(workspace_options=workspace_options, layout=layout)
 
 
+def _rust_package_version(function: F) -> F:
+    return click.option(
+        "--release-version", default=None, show_default="selected Cargo workspace version",
+        help="Rust release version. Supply the full derived version for a Nightly package.",
+    )(function)
+
+
+def _package_selected_rust(*, layout: WorkspaceLayout, workspace_options: WorkspaceOptions,
+                           release_version: str | None, **options: Any) -> None:
+    """Resolve an omitted version only after selecting and locking the source."""
+    from .release_support import _emulebb_rust_workspace_version
+
+    if release_version is None:
+        rust = layout.emulebb_rust_repo_root
+        if rust is None:
+            raise RuntimeError("package emulebb-rust requires repos/emulebb-rust in the workspace manifest.")
+        release_version = _emulebb_rust_workspace_version(rust)
+    create_emulebb_rust_package(layout, workspace_options, EmulebbRustPackageOptions(
+        release_version=release_version, **options,
+    ))
+
+
 @main.command("package-emulebb-rust")
 @partial(_common_options, allow_x86=True)
 @click.option("--clean", is_flag=True, help="Clean selected Rust build/staging outputs before building.")
-@click.option(
-    "--release-version",
-    default="0.1.0-beta.1",
-    show_default=True,
-    help="Rust release version in MAJOR.MINOR.PATCH[-rc.N|-beta.N|-nightly.YYYYMMDD.SHA] form.",
-)
+@_rust_package_version
+@click.option("--stable-rehearsal", is_flag=True,
+              help="Build a local Windows ZIP with Stable profile upgrades and the selected source identity.")
 @click.option("--skip-build", is_flag=True, help="Reuse the staged regular Rust runtime instead of rebuilding it.")
 @click.option(
     "--target-os",
@@ -2980,7 +3008,8 @@ def package_release(
 def package_emulebb_rust(
     *,
     clean: bool,
-    release_version: str,
+    release_version: str | None,
+    stable_rehearsal: bool,
     skip_build: bool,
     target_os: str,
     linux_formats: tuple[str, ...],
@@ -2989,17 +3018,11 @@ def package_emulebb_rust(
 ) -> None:
     """Build or reuse the regular emulebb-rust daemon and create release artifacts."""
 
-    package_options = EmulebbRustPackageOptions(
-        release_version=release_version,
-        clean=clean,
-        skip_build=skip_build,
-        target_os=target_os,
-        linux_formats=linux_formats,
+    _locked("package emulebb-rust", _package_selected_rust)(
+        workspace_options=workspace_options, layout=layout, release_version=release_version,
+        clean=clean, skip_build=skip_build, target_os=target_os, linux_formats=linux_formats,
+        stable_rehearsal=stable_rehearsal,
     )
-    _locked(
-        "package emulebb-rust",
-        lambda **kwargs: create_emulebb_rust_package(kwargs["layout"], kwargs["workspace_options"], package_options),
-    )(workspace_options=workspace_options, layout=layout)
 
 
 @main.command("prepare-rust-windows-catalogs")
@@ -3852,16 +3875,11 @@ def package_emulebb_rust_image_local(
 
 @main.command("package-emulebb-rust-ci")
 @click.option("--prepared-image-receipt", type=click.Path(path_type=Path, exists=True, dir_okay=False), default=None, hidden=True)
-@click.option(
-    "--release-version",
-    default="0.1.0-beta.1",
-    show_default=True,
-    help="Rust release version in MAJOR.MINOR.PATCH[-rc.N|-beta.N|-nightly.YYYYMMDD.SHA] form.",
-)
+@_rust_package_version
 @click.option("--clean", is_flag=True, help="Clean selected Rust build/staging outputs before building.")
 @click.option("--target-os", type=click.Choice(["windows", "linux", "macos"]), required=True)
 @click.option("--platform", type=click.Choice(["x64", "ARM64", "x86"]), required=True)
-def package_emulebb_rust_ci(*, release_version: str, clean: bool, target_os: str, platform: str,
+def package_emulebb_rust_ci(*, release_version: str | None, clean: bool, target_os: str, platform: str,
                            prepared_image_receipt: Path | None = None) -> None:
     """Build Rust assets from fork checkouts on a clean native CI runner."""
 
@@ -3894,12 +3912,6 @@ def package_emulebb_rust_ci(*, release_version: str, clean: bool, target_os: str
         configuration="Release",
         platform=platform,
     )
-    package_options = EmulebbRustPackageOptions(
-        release_version=release_version,
-        clean=clean,
-        target_os=target_os,
-        prepared_image_receipt=prepared_image_receipt,
-    )
     if prepared_image_receipt:
         from .prepared_native_ci import load_environment, seed_runtime
         if target_os != "linux" or os.environ.get("GITHUB_ACTIONS") != "true":
@@ -3909,12 +3921,10 @@ def package_emulebb_rust_ci(*, release_version: str, clean: bool, target_os: str
         if environment.get("runtimeProbe", {}).get("architecture") != architecture:
             raise click.ClickException("Prepared package evidence has the wrong native CPU")
         seed_runtime(layout.output_root, "x86_64" if platform == "x64" else "aarch64")
-    try:
-        _locked("package emulebb-rust native ci", lambda **kwargs: create_emulebb_rust_package(
-            kwargs["layout"], kwargs["workspace_options"], package_options))(
-                workspace_options=options, layout=layout)
-    except Exception as exc:
-        raise click.ClickException(str(exc)) from exc
+    _locked("package emulebb-rust native ci", _package_selected_rust)(
+        workspace_options=options, layout=layout, release_version=release_version,
+        clean=clean, target_os=target_os, prepared_image_receipt=prepared_image_receipt,
+    )
 
 
 @main.command("package-emulebb-rust-prepared-ci")

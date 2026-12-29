@@ -373,6 +373,9 @@ def test_failed_image_build_invalidates_old_sidecars_and_removes_only_its_worker
                                 use_ci_image_mirrors=mirrors)
     assert (previous_context / "old").read_bytes() == b"other staging"
     assert list(previous_context.parent.iterdir()) == [previous_context]
+    context = Path(next(command for command in calls if "build" in command)[-1])
+    assert context.parent.parent == output / "tmp"
+    assert not context.parent.exists()
     name = calls[0][calls[0].index("--name") + 1]
     assert name.startswith("emulebb-image-")
     assert f"image={rust_images.BUILDKIT_IMAGE}" in calls[0]

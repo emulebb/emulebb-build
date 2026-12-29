@@ -235,19 +235,25 @@ def create_emulebb_rust_package(
     if rust_root is None or not rust_root.is_dir():
         raise RuntimeError("package emulebb-rust requires repos/emulebb-rust in the workspace manifest.")
     _assert_emulebb_rust_version_matches(rust_root, package_options.release_version)
+    if package_options.stable_rehearsal and (
+        package_options.skip_build or package_options.target_os != "windows"
+        or os.environ.get("GITHUB_ACTIONS") == "true"
+        or not STABLE_VERSION_PATTERN.fullmatch(package_options.release_version)
+    ):
+        raise RuntimeError("Stable rehearsal requires a fresh local Windows build at a numbered Cargo version")
     provenance = _emulebb_rust_package_provenance(layout, rust_root,
         **({"prepared_image_receipt": package_options.prepared_image_receipt} if package_options.prepared_image_receipt else {}))
 
     if not package_options.skip_build:
         release_environment = None
         nightly = RUST_NIGHTLY_VERSION_PATTERN.fullmatch(package_options.release_version)
-        if package_options.target_os == "windows" and nightly is not None:
+        if package_options.target_os == "windows" and (nightly is not None or package_options.stable_rehearsal):
             source = provenance["source"]["emulebbRust"]["commit"]
-            if not source.startswith(nightly["source"]):
+            if nightly is not None and not source.startswith(nightly["source"]):
                 raise RuntimeError("Windows Nightly version does not identify the current Rust source")
             release_environment = {
                 "EMULEBB_RELEASE_VERSION": package_options.release_version,
-                "EMULEBB_RELEASE_CHANNEL": "nightly",
+                "EMULEBB_RELEASE_CHANNEL": "nightly" if nightly else "stable",
                 "EMULEBB_SOURCE_REVISION": source,
             }
         session = BuildSession(
@@ -1325,7 +1331,7 @@ def _write_emulebb_rust_readme(package_root: Path, version: str, arch: str) -> N
         "- `emulebb-rust.exe` - regular headless daemon executable.\n"
         "- `webui/` - packaged embedded SPA WebUI static assets.\n"
         "- `emulebb-rust-settings.toml` - ready local bootstrap settings.\n"
-        "- `RELEASE-SCOPE.md` - beta scope, omissions, and platform support.\n"
+        "- `RELEASE-SCOPE.md` - release scope and platform support.\n"
         "- `SBOM.spdx.json` - package file inventory and provenance.\n"
     )
     readme_path.write_text(readme, encoding="utf-8", newline="\n")

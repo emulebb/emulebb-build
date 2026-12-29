@@ -1310,9 +1310,9 @@ def invoke_builder_unit_tests(layout: WorkspaceLayout, *, paths: tuple[str, ...]
     import hashlib
     import re
     import xml.etree.ElementTree as ET
-    from uuid import uuid4
+    from .artifact_receipts import builder_check_run
     from .git_environment import git_environment
-    from .workstreams import _safe_path, _git
+    from .workstreams import _safe_path, _git, resolve_workstream
 
     def source_git(*arguments):
         return _git(source, "--no-optional-locks", *arguments)
@@ -1333,49 +1333,47 @@ def invoke_builder_unit_tests(layout: WorkspaceLayout, *, paths: tuple[str, ...]
         raise RuntimeError("Builder unit qualification requires committed clean source")
     environment = git_environment()
     environment.update({key: str(value) for key, value in layout.subprocess_environment().items()})
-    run_id = uuid4().hex[:12]
-    report = _safe_path(output, output / "reports/builder-unit" / run_id)
-    scratch = _safe_path(output, output / "tmp/builder-unit" / run_id)
-    report.mkdir(parents=True)
-    scratch.mkdir(parents=True)
-    environment.update(TEMP=str(scratch), TMP=str(scratch), TMPDIR=str(scratch),
-                       PYTHONPYCACHEPREFIX=str(output / "cache/pycache"))
-    junit, log = report / "junit.xml", report / "stdout.log"
-    command = get_python_invocation().command([
-        "-B", "-m", "pytest", *dict.fromkeys(paths), "-q", "-p", "no:cacheprovider",
-        "--basetemp", str(scratch / "t"), "--junitxml", str(junit)])
-    value = {"schema": "emulebb.builder-unit/1", "source": {"path": str(source), "head": head},
-             "command": command, "status": "failed", "exitCode": None}
-    started = time.monotonic()
-    print(f"Builder unit evidence: {report}", flush=True)
-    try:
-        with log.open("w", encoding="utf-8", newline="\n") as stream:
-            result = subprocess.run(command, cwd=source, env=environment, stdout=stream, stderr=subprocess.STDOUT)
-        value["exitCode"] = result.returncode
-        if result.returncode:
-            raise RuntimeError(f"Builder unit tests failed ({result.returncode}); inspect {log}")
-        root = ET.parse(junit).getroot()
-        suites = [root] if root.tag == "testsuite" else list(root.iter("testsuite"))
-        counts = {name: sum(int(suite.get(name, "0")) for suite in suites)
-                  for name in ("tests", "failures", "errors", "skipped")}
-        value["junit"] = counts
-        if not counts["tests"] or any(counts[name] for name in ("skipped", "failures", "errors")):
-            raise RuntimeError("Builder unit JUnit does not prove a passing nonempty suite without skips")
-        if source_git("rev-parse", "HEAD") != head or source_git("status", "--porcelain"):
-            raise RuntimeError("Selected Builder source changed during unit qualification")
-        value["status"] = "passed"
-        return report
-    except BaseException as error:
-        value["error"] = str(error)
-        raise
-    finally:
-        value["elapsedSeconds"] = round(time.monotonic() - started, 3)
-        for name, path in (("stdoutSha256", log), ("junitSha256", junit)):
-            if path.is_file():
-                with path.open("rb") as stream:
-                    value[name] = hashlib.file_digest(stream, "sha256").hexdigest()
-        (report / "results.json").write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
-        print(f"Builder unit {value['status']}; evidence: {report}", flush=True)
+    registration = resolve_workstream(workspace, output, repo=source)
+    with builder_check_run(output, stage="builder-unit",
+                           workstream=registration["id"] if registration else None) as (scratch, report):
+        environment.update(TEMP=str(scratch), TMP=str(scratch), TMPDIR=str(scratch),
+                           PYTHONDONTWRITEBYTECODE="1", PYTHONPYCACHEPREFIX=str(output / "cache/pycache"))
+        junit, log = report / "junit.xml", report / "stdout.log"
+        command = get_python_invocation().command([
+            "-B", "-m", "pytest", *dict.fromkeys(paths), "-q", "-p", "no:cacheprovider",
+            "--basetemp", str(scratch / "pytest"), "--junitxml", str(junit)])
+        value = {"schema": "emulebb.builder-unit/1", "source": {"path": str(source), "head": head},
+                 "command": command, "status": "failed", "exitCode": None}
+        started = time.monotonic()
+        print(f"Builder unit evidence: {report}", flush=True)
+        try:
+            with log.open("w", encoding="utf-8", newline="\n") as stream:
+                result = subprocess.run(command, cwd=source, env=environment, stdout=stream, stderr=subprocess.STDOUT)
+            value["exitCode"] = result.returncode
+            if result.returncode:
+                raise RuntimeError(f"Builder unit tests failed ({result.returncode}); inspect {log}")
+            root = ET.parse(junit).getroot()
+            suites = [root] if root.tag == "testsuite" else list(root.iter("testsuite"))
+            counts = {name: sum(int(suite.get(name, "0")) for suite in suites)
+                      for name in ("tests", "failures", "errors", "skipped")}
+            value["junit"] = counts
+            if not counts["tests"] or any(counts[name] for name in ("skipped", "failures", "errors")):
+                raise RuntimeError("Builder unit JUnit does not prove a passing nonempty suite without skips")
+            if source_git("rev-parse", "HEAD") != head or source_git("status", "--porcelain"):
+                raise RuntimeError("Selected Builder source changed during unit qualification")
+            value["status"] = "passed"
+            return report
+        except BaseException as error:
+            value["error"] = str(error)
+            raise
+        finally:
+            value["elapsedSeconds"] = round(time.monotonic() - started, 3)
+            for name, path in (("stdoutSha256", log), ("junitSha256", junit)):
+                if path.is_file():
+                    with path.open("rb") as stream:
+                        value[name] = hashlib.file_digest(stream, "sha256").hexdigest()
+            (report / "results.json").write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
+            print(f"Builder unit {value['status']}; evidence: {report}", flush=True)
 
 
 def invoke_rust_shared_library_io(layout: WorkspaceLayout, options: WorkspaceOptions, *, action: str,
@@ -1454,6 +1452,66 @@ def invoke_rust_shared_library_io(layout: WorkspaceLayout, options: WorkspaceOpt
             report.mkdir(parents=True)
             (report / "sources.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
             print(f"Shared-library source evidence: {report}", flush=True)
+
+
+def invoke_rust_profile_imports(layout: WorkspaceLayout) -> None:
+    """Use the same published fixture, native Harness entry and verifier as Stable."""
+    from tempfile import TemporaryDirectory
+
+    from .artifact_receipts import builder_check_run
+    from .release_support import _emulebb_rust_workspace_version
+    from .rust_runtime_stage import verify_stage
+    from .workstreams import _safe_path
+
+    if os.name != "nt":
+        raise RuntimeError("test rust-profile-imports requires native Windows")
+    workspace = layout.emule_workspace_root.resolve()
+    if layout.emulebb_rust_repo_root is None:
+        raise RuntimeError("test rust-profile-imports requires the selected Rust repository")
+    rust = _safe_path(workspace, layout.emulebb_rust_repo_root)
+    harness = _safe_path(workspace, layout.tests_repo_root)
+    verifier = _safe_path(workspace, rust / "tools/nightly_release.py")
+    suite = _safe_path(workspace, harness / "tests/python/test_profile_import_job.py")
+    if not verifier.is_file() or not suite.is_file():
+        raise RuntimeError("Missing selected Windows profile import verifier or Harness suite")
+    stage = verify_stage(layout)
+    version = _emulebb_rust_workspace_version(rust)
+    if stage["target"] != "x86_64-pc-windows-msvc":
+        raise RuntimeError("The published Windows upgrade fixture requires the x64 stage")
+    identity = subprocess.run([stage["executable"], "--version"], cwd=rust, capture_output=True,
+                              text=True, timeout=20, check=True).stdout.strip()
+    expected = f"emulebb-rust {version} (stable; x64; {stage['source']['revision']})"
+    if identity != expected:
+        raise RuntimeError("Windows imports require the exact Stable client. Run package-emulebb-rust "
+                           f"--stable-rehearsal --workstream {stage['workstream']} first")
+    output = layout.output_root.resolve()
+    python = get_python_invocation()
+    with (
+        builder_check_run(output, stage="rust-profile-imports",
+                          workstream=stage["workstream"]) as (scratch, report_dir),
+        TemporaryDirectory(prefix="fixture-", dir=scratch) as fixture,
+    ):
+        env = {**_workspace_env(layout), "PYTHONDONTWRITEBYTECODE": "1",
+               "TEMP": scratch, "TMP": scratch, "TMPDIR": scratch}
+        previous = Path(fixture) / "published-nightly-windows-x64.zip"
+        run_native(python.command(["-B", verifier, "profile-upgrade-fixture", "--output", previous]),
+                   label="Verify the published Windows upgrade fixture", cwd=rust, env=env)
+        report = report_dir / "profile-upgrade.xml"
+        (report_dir / "stage.json").write_text(json.dumps(stage, indent=2) + "\n", encoding="utf-8")
+        # The native Harness prefers a ZIP over a binary. Do not let a prior
+        # package selection replace the verified workstream executable.
+        native = {**env, "EMULEBB_IMPORT_TEST_WINDOWS_ZIP": "",
+                  "EMULEBB_IMPORT_TEST_BINARY": stage["executable"],
+                  "EMULEBB_IMPORT_TEST_PREVIOUS_WINDOWS_ZIP": previous}
+        test = "test_operator_import_reuses_shareddir_hashes_with_existing_profile"
+        run_native(python.command(["-B", "-m", "pytest", "-q", "-p", "no:cacheprovider", "-m", "native",
+                                   "--basetemp", scratch / "pytest", "--junitxml", report,
+                                   f"{suite}::{test}"]),
+                   label="Windows stock and MFC profile imports", cwd=harness, env=native)
+        run_native(python.command(["-B", verifier, "verify-windows-profile-imports",
+                                   "--report", report, "--source-root", rust]),
+                   label="Verify the Windows profile import matrix", cwd=rust, env=env)
+        print(f"Windows import evidence for {stage['source']['revision']}: {report}")
 
 
 def invoke_rust_rest_openapi(layout: WorkspaceLayout) -> None:

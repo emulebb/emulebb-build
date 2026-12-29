@@ -97,6 +97,50 @@ def test_check_sources_exit_and_output(tmp_path, monkeypatch, dirty):
         assert source["revision"] in text.output
 
 
+@pytest.mark.parametrize("ci", [False, True], ids=["local", "ci"])
+@pytest.mark.parametrize("override", [None, "", "0.1.0-beta.1", "2.4.6-nightly.20261228.gabcdef12"])
+def test_native_rust_package_uses_locked_checkout_version(tmp_path, monkeypatch, ci, override):
+    from dataclasses import replace
+
+    rust = tmp_path / "selected"
+    rust.mkdir()
+    output = tmp_path / "output"
+    layout = replace(cli.build_ci_layout(output_root=output), emulebb_rust_repo_root=rust)
+    command = ["package-emulebb-rust"]
+    if ci:
+        monkeypatch.setattr(cli, "os", SimpleNamespace(environ={
+            cli.WORKSPACE_OUTPUT_ROOT_ENV: str(output),
+            "EMULEBB_RUST_REPO": str(rust),
+            "EMULEBB_TOOLING_REPO": str(tmp_path / "tools"),
+        }))
+        command = ["package-emulebb-rust-ci", "--target-os", "windows", "--platform", "x64"]
+    else:
+        options = cli.WorkspaceOptions(workspace_root=tmp_path, output_root=output)
+        monkeypatch.setattr(cli, "resolve_workspace_options", lambda **_: options)
+        monkeypatch.setattr(cli, "load_layout", lambda *_args, **_kwargs: layout)
+        command += ["--skip-build"]
+    if override is not None:
+        command += ["--release-version", override]
+
+    def lock(name, operation):
+        def run(**kwargs):
+            # Only the checkout selected under the lock is authoritative.
+            (rust / "Cargo.toml").write_text('[workspace.package]\nversion = "2.4.6"\n', encoding="utf-8")
+            operation(**kwargs)
+
+        return run
+
+    calls = []
+    monkeypatch.setattr(cli, "_locked", lock)
+    monkeypatch.setattr(cli, "create_emulebb_rust_package", lambda *args: calls.append(args))
+    result = CliRunner().invoke(cli.main, command)
+    assert result.exit_code == 0, result.output
+    [(selected, _, package)] = calls
+    assert selected.emulebb_rust_repo_root == rust.resolve()
+    assert package.release_version == ("2.4.6" if override is None else override)
+    assert package.skip_build == (not ci)
+
+
 @pytest.mark.parametrize("packages", [(), ("emulebb-core",), ("emulebb-rest", "emulebb-core")])
 def test_rust_unit_package_flags_select_one_locked_run(tmp_path, monkeypatch, packages):
     layout = object()
@@ -1623,7 +1667,8 @@ def test_package_campaign_uses_selected_sources_and_existing_lock(tmp_path, monk
             assert events == ["acquire"]
 
 
-@pytest.mark.parametrize("command, gluetun", [("rust-rest-openapi", False), ("rust-windows-vpn", False),
+@pytest.mark.parametrize("command, gluetun", [("rust-rest-openapi", False), ("rust-profile-imports", False),
+                                               ("rust-windows-vpn", False),
                                                ("rust-nat-lease", False), ("rust-nat-lease", True)])
 def test_rust_campaign_uses_selected_sources_and_existing_lock(tmp_path, monkeypatch, command, gluetun):
     import os

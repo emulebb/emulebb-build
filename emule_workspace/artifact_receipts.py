@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -136,10 +137,40 @@ def owned_run(root: Path, *, producer: str, repo: str, stage: str, run_id: str, 
         finish("passed")
 
 
+@contextmanager
+def local_check_run(root: Path, *, repo: str, stage: str, run_id: str, workstream: str | None = None):
+    """Keep failures for review and discard only this producer's successful scratch."""
+    scratch = root / "tmp/local-check" / run_id
+    with owned_run(root, producer="local-check", repo=repo, stage=stage, run_id=run_id,
+                   workstream=workstream) as owner:
+        yield
+    try:
+        storage.discard_check_scratch(root, scratch, owner=owner)
+        if scratch.exists():
+            print(f"Preserved validation scratch for review: {scratch}")
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(f"Preserved validation scratch: {exc}")
+
+
+BUILDER_STAGES = frozenset({"builder-unit", "rust-profile-imports"})
+
+
+@contextmanager
+def builder_check_run(root: Path, *, stage: str, workstream: str | None):
+    """Pair a selected Builder test with the normal local-check storage lifecycle."""
+    if stage not in BUILDER_STAGES:
+        raise ValueError("Unexpected Builder test stage")
+    run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid4().hex[:8]
+    with local_check_run(root, repo="emulebb-build", stage=stage, workstream=workstream, run_id=run_id):
+        yield root / "tmp/local-check" / run_id, root / "reports/local-check/emulebb-build" / run_id
+
+
 def local_check_receipt(root: Path, path: Path) -> dict:
     """Require matching scratch and evidence before any local-check retirement."""
     row = read_receipt(root, path)
-    if (not row or row["producer"] != "local-check" or row["stage"] not in {"commit", "push", "dev", "full"}
+    if (not row or row["producer"] != "local-check"
+            or (row["stage"] not in {"commit", "push", "dev", "full"}
+                and not (row["repo"] == "emulebb-build" and row["stage"] in BUILDER_STAGES))
             or not re.fullmatch(r"\d{8}T\d{6}Z-[0-9a-f]{8}", row["runId"])
             or root / row["scratch"] != path or read_receipt(root, root / row["reports"]) != row):
         raise ValueError(f"Missing or mismatched local-check receipts for {path}")

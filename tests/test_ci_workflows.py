@@ -357,6 +357,10 @@ def test_build_baseline_uses_supported_reusable_inputs() -> None:
     assert "extra_commands:" in text
     assert "python -m pip install -e .[dev]" in text
     assert "python -m pytest tests/test_ci_workflows.py" in text
+    for suite in ("test_release.py", "test_rust_images.py", "test_builder_unit.py", "test_artifact_receipts.py"):
+        assert suite in baseline["with"]["extra_commands"].split()
+        assert any(suite in step.get("run", "").split()
+                   for step in yaml.safe_load(text)["jobs"]["lifecycle-linux"]["steps"])
     assert {"tests/test_layout.py", "tests/test_materialize.py", "tests/test_public_presence_checks.py"} <= set(text.split())
 
 

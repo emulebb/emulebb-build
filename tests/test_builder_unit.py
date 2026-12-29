@@ -46,6 +46,13 @@ def test_selected_builder_runner_retains_hashed_source_and_junit_evidence(builde
     assert value["source"] == {"path": str(layout.build_repo_root), "head": "a" * 40}
     assert value["status"] == "passed" and value["exitCode"] == 0
     assert value["junit"]["tests"] == 1
+    assert options["env"]["PYTHONDONTWRITEBYTECODE"] == "1"
+    scratch = Path(command[command.index("--basetemp") + 1]).parent
+    assert scratch == layout.output_root / "tmp/local-check" / report.name
+    assert not scratch.exists()
+    from emule_workspace.artifact_receipts import read_receipt
+    receipt = read_receipt(layout.output_root, report)
+    assert receipt["state"] == "passed" and receipt["stage"] == "builder-unit"
     assert len(value["stdoutSha256"]) == len(value["junitSha256"]) == 64
 
 
@@ -68,10 +75,25 @@ def test_builder_failure_is_retained_without_running_another_suite(builder, monk
     monkeypatch.setattr(test_runs.subprocess, "run", failed)
     with pytest.raises(RuntimeError, match="failed \\(7\\)"):
         test_runs.invoke_builder_unit_tests(layout, paths=("tests/test_sample.py",))
-    results = list((layout.output_root / "reports/builder-unit").glob("*/results.json"))
+    results = list((layout.output_root / "reports/local-check/emulebb-build").glob("*/results.json"))
     assert len(results) == 1 and len(calls) == 1
     value = json.loads(results[0].read_text())
     assert value["status"] == "failed" and value["exitCode"] == 7
+    from emule_workspace.artifact_receipts import local_check_receipt
+    scratch = layout.output_root / "tmp/local-check" / results[0].parent.name
+    assert local_check_receipt(layout.output_root, scratch)["state"] == "failed"
+
+
+def test_builder_runner_honors_a_new_retention_marker(builder, monkeypatch):
+    layout, _ = builder
+    execute = test_runs.subprocess.run
+    def retain(command, **kwargs):
+        (Path(kwargs["env"]["TEMP"]) / ".retain").touch()
+        return execute(command, **kwargs)
+    monkeypatch.setattr(test_runs.subprocess, "run", retain)
+    report = test_runs.invoke_builder_unit_tests(layout, paths=("tests/test_sample.py",))
+    assert (layout.output_root / "tmp/local-check" / report.name / ".retain").is_file()
+    assert (report / "results.json").is_file()
 
 
 def test_builder_source_change_invalidates_successful_test_exit(builder, monkeypatch):
@@ -88,7 +110,7 @@ def test_builder_source_change_invalidates_successful_test_exit(builder, monkeyp
     monkeypatch.setattr("emule_workspace.workstreams._git", git)
     with pytest.raises(RuntimeError, match="source changed"):
         test_runs.invoke_builder_unit_tests(layout, paths=("tests/test_sample.py",))
-    value = json.loads(next((layout.output_root / "reports/builder-unit").glob("*/results.json")).read_text())
+    value = json.loads(next((layout.output_root / "reports/local-check/emulebb-build").glob("*/results.json")).read_text())
     assert value["status"] == "failed" and value["exitCode"] == 0
 
 
@@ -103,7 +125,7 @@ def test_empty_or_all_skipped_junit_cannot_qualify_success(builder, monkeypatch,
     monkeypatch.setattr(test_runs.subprocess, "run", execute)
     with pytest.raises(RuntimeError, match="nonempty suite"):
         test_runs.invoke_builder_unit_tests(layout, paths=("tests/test_sample.py",))
-    value = json.loads(next((layout.output_root / "reports/builder-unit").glob("*/results.json")).read_text())
+    value = json.loads(next((layout.output_root / "reports/local-check/emulebb-build").glob("*/results.json")).read_text())
     assert value["status"] == "failed" and value["exitCode"] == 0
 
 

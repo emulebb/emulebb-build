@@ -123,9 +123,8 @@ def build_image(*, rust_root: Path, output_root: Path, assets_dir: Path, version
     recipe = image_recipe(variant)
     inputs = verified_packages(rust_root, assets_dir, version, architectures, variant,
                                package_builder_sha=package_builder_sha)
-    staging = output_root / "packages/build"
-    if not staging.resolve().is_relative_to(output_root):
-        raise RuntimeError("Image context must remain below the operator output root")
+    from .workstreams import _safe_path
+    staging = _safe_path(output_root, output_root / "tmp")
     source = rust_root / "packaging/docker"
     if not (source / recipe).is_file():
         raise RuntimeError(f"Image Dockerfile is missing: {source}")
@@ -142,7 +141,7 @@ def build_image(*, rust_root: Path, output_root: Path, assets_dir: Path, version
     for previous in (archive, archive.with_name(archive.name + ".manifest.json"), archive.with_suffix(".digest")):
         previous.unlink(missing_ok=True)
     run_id = uuid4().hex
-    reports = output_root / "reports/rust-image-build" / run_id
+    reports = _safe_path(output_root, output_root / "reports/rust-image-build" / run_id)
     reports.mkdir(parents=True)
     report = {"status": "running", **origin, "sourceDirty": False,
               "image": image, "version": version, "variant": variant, "architectures": architectures, "buildkitImage": BUILDKIT_IMAGE, "inputs": inputs,

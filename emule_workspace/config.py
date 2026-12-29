@@ -352,9 +352,10 @@ class EmulebbRustPackageOptions(BaseModel):
 
     model_config = ConfigDict(frozen=True)
 
-    release_version: str = "0.1.0-beta.1"
+    release_version: str
     clean: bool = False
     skip_build: bool = False
+    stable_rehearsal: bool = False
     target_os: RustTargetOs = "windows"
     linux_formats: tuple[RustLinuxPackageFormat, ...] = ("deb", "appimage")
     prepared_image_receipt: Path | None = None

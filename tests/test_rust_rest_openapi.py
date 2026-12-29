@@ -77,6 +77,90 @@ def test_rest_adapter_propagates_campaign_failure(tmp_path, monkeypatch):
         test_runs.invoke_rust_rest_openapi(layout)
 
 
+@pytest.mark.parametrize("failure", [None, "stage", "channel", "revision", "fixture", "pytest", "verify"])
+def test_profile_imports_require_verified_stage_and_complete_windows_matrix(tmp_path, monkeypatch, failure):
+    import json
+    from emule_workspace import rust_runtime_stage
+
+    layout, _, _ = selected_layout(tmp_path)
+    rust, harness = layout.emulebb_rust_repo_root, layout.tests_repo_root
+    verifier, suite = rust / "tools/nightly_release.py", harness / "tests/python/test_profile_import_job.py"
+    for path in (verifier, suite):
+        path.parent.mkdir(parents=True)
+        path.touch()
+    (rust / "Cargo.toml").write_text('[workspace.package]\nversion = "1.2.3"\n', encoding="utf-8")
+    stage = {"workstream": "sample", "target": "x86_64-pc-windows-msvc",
+             "source": {"revision": "a" * 40}, "executable": "selected-client.exe"}
+    def version(command, **kwargs):
+        assert command == [stage["executable"], "--version"]
+        channel = "development" if failure == "channel" else "stable"
+        revision = ("b" if failure == "revision" else "a") * 40
+        return SimpleNamespace(stdout=f"emulebb-rust 1.2.3 ({channel}; x64; {revision})\n")
+    monkeypatch.setattr(test_runs, "subprocess", SimpleNamespace(run=version))
+    events = []
+    def check(step):
+        events.append(step)
+        if failure == step:
+            raise RuntimeError(f"{step} failed")
+
+    def verify(selected):
+        assert selected is layout
+        check("stage")
+        return stage
+    monkeypatch.setattr(rust_runtime_stage, "verify_stage", verify)
+    monkeypatch.setattr(test_runs, "os", SimpleNamespace(name="nt"))
+    monkeypatch.setattr(test_runs, "_workspace_env", lambda selected: {"lock-fixture": "delegated"})
+    monkeypatch.setattr(test_runs, "get_python_invocation", lambda: PythonInvocation(Path("python")))
+    monkeypatch.setenv("EMULEBB_IMPORT_TEST_WINDOWS_ZIP", "unrelated.zip")
+    files = {}
+    def run(command, *, cwd, env, **kwargs):
+        assert env["lock-fixture"] == "delegated" and env["PYTHONDONTWRITEBYTECODE"] == "1"
+        assert command[:2] == ["python", "-B"]
+        if "profile-upgrade-fixture" in command:
+            assert command[2:5] == [str(verifier), "profile-upgrade-fixture", "--output"] and cwd == rust
+            files["zip"] = Path(command[-1])
+            assert files["zip"].is_relative_to(layout.output_root / "tmp")
+            files["zip"].touch()
+            check("fixture")
+        elif "pytest" in command:
+            assert command[2:9] == ["-m", "pytest", "-q", "-p", "no:cacheprovider", "-m", "native"]
+            assert command[-1] == f"{suite}::test_operator_import_reuses_shareddir_hashes_with_existing_profile"
+            assert cwd == harness and env["EMULEBB_IMPORT_TEST_BINARY"] == stage["executable"]
+            assert env["EMULEBB_IMPORT_TEST_WINDOWS_ZIP"] == ""
+            assert env["EMULEBB_IMPORT_TEST_PREVIOUS_WINDOWS_ZIP"] == files["zip"]
+            files["report"] = Path(command[command.index("--junitxml") + 1])
+            assert files["report"].is_relative_to(layout.output_root / "reports/local-check/emulebb-build")
+            files["report"].touch()
+            check("pytest")
+        else:
+            assert cwd == rust
+            assert command[2:] == [str(verifier), "verify-windows-profile-imports",
+                                   "--report", str(files["report"]), "--source-root", str(rust)]
+            check("verify")
+
+    monkeypatch.setattr(test_runs, "run_native", run)
+    steps = ["stage", "fixture", "pytest", "verify"]
+    if failure in {"channel", "revision"}:
+        with pytest.raises(RuntimeError, match="--stable-rehearsal"):
+            test_runs.invoke_rust_profile_imports(layout)
+        assert not layout.output_root.exists()
+        steps = ["stage"]
+    elif failure:
+        with pytest.raises(RuntimeError, match=f"{failure} failed"):
+            test_runs.invoke_rust_profile_imports(layout)
+        steps = steps[:steps.index(failure) + 1]
+    else:
+        test_runs.invoke_rust_profile_imports(layout)
+    assert events == steps
+    assert os.environ["EMULEBB_IMPORT_TEST_WINDOWS_ZIP"] == "unrelated.zip"
+    if "zip" in files:
+        assert not files["zip"].parent.exists()
+        assert files["zip"].parent.parent.exists() is bool(failure)
+    if "report" in files:
+        assert files["report"].is_file()
+        assert json.loads(files["report"].with_name("stage.json").read_text(encoding="utf-8")) == stage
+
+
 def test_registered_network_adapters_use_selected_harness_and_private_vpn_inputs(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
