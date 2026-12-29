@@ -4,7 +4,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shutil
 from tempfile import NamedTemporaryFile, TemporaryDirectory
@@ -891,6 +891,8 @@ def _verify_new_distribution(root: Path, core: Path, context: CandidateContext,
             "unauthenticatedStatus": 401, "gracefulShutdown": True,
             "installedApp": True, "executedSlice": "x86_64" if arch == "x64" else "arm64",
         }, proof_name)
+        if context.channel == "stable":
+            _stable_desktop_runtime(proof, results[0], f"macos-{arch}", proof_name, universal=True)
     else:
         release, firmware_digest = _OPENWRT_FIRMWARE[arch]
         _fields(manifest, {"schema": "emulebb.rust.openwrt-package/1", "architecture": arch,
@@ -1244,6 +1246,35 @@ def _validate_smoke_result(root: Path, result: dict, name: str, platform: str,
     _transfer(result.get("localDownload"), f"{name} {asset}")
 
 
+def _stable_desktop_runtime(report: dict, result: dict, platform: str, name: str, *, universal: bool = False) -> None:
+    """Bind final desktop evidence to the native OS and every shipped executable slice."""
+    imports = result.get("runtimeImports")
+    if platform.startswith("windows-"):
+        machine = {"windows-x86": 0x014C, "windows-x64": 0x8664, "windows-arm64": 0xAA64}[platform]
+        host = _object(report.get("windowsHost"), f"{name} Windows host")
+        _fields(host, {"nativeMachine": machine}, f"{name} Windows host")
+        _positive(host.get("build"), f"{name} Windows build")
+        if (not isinstance(imports, list) or not imports
+                or any(not isinstance(dll, str) or not re.fullmatch(r"[a-z0-9_.-]+\.dll", dll) for dll in imports)
+                or sorted(set(imports)) != imports):
+            raise RuntimeError(f"{name} requires the Windows runtime imports")
+    elif platform.startswith("macos-"):
+        cpu = {"macos-x64": "x86_64", "macos-arm64": "arm64"}[platform]
+        slices = ["arm64", "x86_64"] if universal else [cpu]
+        _fields(result, {"installedApp": True, "executedSlice": cpu, "machOSlices": slices}, f"{name} installed app")
+        version = result.get("macOSVersion")
+        if not isinstance(version, str) or not re.fullmatch(r"[0-9]+(?:\.[0-9]+){1,2}", version):
+            raise RuntimeError(f"{name} requires the macOS version")
+        if not isinstance(imports, dict) or set(imports) != set(slices):
+            raise RuntimeError(f"{name} requires the runtime imports of every Mach-O slice")
+        for arch, libraries in imports.items():
+            if (not isinstance(libraries, list) or not libraries
+                    or any(not isinstance(path, str) or ".." in PurePosixPath(path).parts
+                           or not path.startswith(("/usr/lib/", "/System/Library/")) for path in libraries)
+                    or sorted(set(libraries)) != libraries):
+                raise RuntimeError(f"{name} requires macOS system libraries for {arch}")
+
+
 def _package_smoke(root: Path, context: CandidateContext, packages: dict[str, dict]) -> list[dict]:
     evidence = []
     for platform, assets in package_layout(context).items():
@@ -1260,6 +1291,7 @@ def _package_smoke(root: Path, context: CandidateContext, packages: dict[str, di
             if context.channel == "stable":
                 _fields(result, {"appChannel": context.channel, "appSourceRevision": context.source["emulebbRust"]},
                         f"{name} runtime channel and source revision")
+                _stable_desktop_runtime(report, result, platform, name)
         evidence.append({"platform": platform, "report": name, "sha256": _sha256(root / name),
                          "assets": sorted(assets), "workflow": report["workflow"]})
     return evidence
@@ -1361,6 +1393,8 @@ def verify_windows_x86_package(root: Path, smoke: Path, *, version: str, source:
         raise RuntimeError("Windows x86 proof requires a native Windows 10 client build")
     _fields(host, expected_host, "Native Windows 10 x86 client")
     _validate_smoke_result(root, result, smoke.name, platform, version, source["emulebbRust"], metadata)
+    if channel == "stable":
+        _stable_desktop_runtime(report, result, platform, smoke.name)
     _verify_parallel_package_lifecycle(result, "Windows x86 parallel lifecycle")
     return {
         "asset": asset, "sha256": package_sha256, "packageManifestSha256": manifest_sha256,

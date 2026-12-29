@@ -96,6 +96,7 @@ def evidence(tmp_path, image_runtime_fields, request):
                 "restStatus": True, "gracefulShutdown": True, "profile": "fresh-local-only",
                 "webuiAssets": 2, "webuiPanelBackends": {"transfers": "/api/v1/transfers"},
                 "renderedWebui": platform == "windows-x64",
+                **({"runtimeImports": ["kernel32.dll"]} if platform.startswith("windows-") else {}),
                 "localDownload": {
                     "payload": {"name": "synthetic.bin", "sizeBytes": 16, "sha256": "a" * 64},
                     "sharedFile": {"displayName": "synthetic.bin", "sizeBytes": 16, "hash": "b" * 32},
@@ -114,6 +115,8 @@ def evidence(tmp_path, image_runtime_fields, request):
             "sourceSha": source["emulebbRust"], "harnessSha": source["emulebbBuildTests"],
             "origin": "github-actions", "workflow": workflow,
             "runtimeExecution": "native", "platform": platform, "results": results,
+            **({"windowsHost": {"nativeMachine": 0x8664 if platform == "windows-x64" else 0xAA64, "build": 26100}}
+               if platform.startswith("windows-") else {}),
         })
 
     identities_by_archive = {}
@@ -473,6 +476,8 @@ def test_qualified_package_is_bound_to_native_receipts_and_base_bytes(evidence, 
                     "appChannel": context.channel, "appBuild": "release", "appPlatform": arch, "restStatus": True,
                     "unauthenticatedStatus": 401, "gracefulShutdown": True, "installedApp": True,
                     "executedSlice": "x86_64" if arch == "x64" else "arm64",
+                    "machOSlices": ["arm64", "x86_64"], "macOSVersion": "15.4.1",
+                    "runtimeImports": {cpu: ["/usr/lib/libSystem.B.dylib"] for cpu in ("arm64", "x86_64")},
                 }],
             }
         else:
@@ -800,6 +805,38 @@ def test_stable_native_smoke_requires_exact_runtime_identity(evidence, monkeypat
     else:
         with pytest.raises(RuntimeError, match="runtime channel and source revision"):
             candidate._package_smoke(root, stable, packages)
+
+
+@pytest.mark.parametrize("arch", ["x64", "arm64"])
+@pytest.mark.parametrize("universal", [False, True])
+def test_stable_macos_requires_installed_native_app_and_system_imports_per_slice(arch, universal):
+    cpu = "arm64" if arch == "arm64" else "x86_64"
+    slices = ["arm64", "x86_64"] if universal else [cpu]
+    imports = {item: ["/usr/lib/libSystem.B.dylib"] for item in slices}
+    result = {"installedApp": True, "executedSlice": cpu, "machOSlices": slices,
+              "macOSVersion": "15.6", "runtimeImports": imports}
+
+    def check(**changes):
+        candidate._stable_desktop_runtime({}, {**result, **changes}, f"macos-{arch}", "test", universal=universal)
+
+    check()
+    for change in ({"installedApp": False}, {"executedSlice": "translated"}, {"macOSVersion": ""},
+                   {"machOSlices": []}, {"runtimeImports": {}}, {"runtimeImports": {**imports, cpu: []}},
+                   {"runtimeImports": {**imports, cpu: ["/usr/lib/../../private/libfoo.dylib"]}},
+                   {"runtimeImports": {**imports, cpu: ["@rpath/libfoo.dylib"]}}):
+        with pytest.raises(RuntimeError):
+            check(**change)
+
+
+def test_stable_windows_requires_matching_host_and_import_list():
+    host = {"nativeMachine": 0xAA64, "build": 26100}
+    result = {"runtimeImports": ["kernel32.dll"]}
+    candidate._stable_desktop_runtime({"windowsHost": host}, result, "windows-arm64", "test")
+    with pytest.raises(RuntimeError, match="Windows host"):
+        candidate._stable_desktop_runtime({"windowsHost": host}, result, "windows-x64", "test")
+    for invalid in (None, [], ["../kernel32.dll"], [[]], ["kernel32.dll", "kernel32.dll"]):
+        with pytest.raises(RuntimeError, match="runtime imports"):
+            candidate._stable_desktop_runtime({"windowsHost": host}, {"runtimeImports": invalid}, "windows-arm64", "test")
 
 
 def test_local_windows_proof_checks_package_sbom_smoke_and_independent_pins(evidence):
