@@ -53,6 +53,7 @@ from .evidence import build_heavy_evidence_index, print_heavy_evidence_index, wr
 from .config import WORKSPACE_OUTPUT_ROOT_ENV
 from .freebsd_portable import FREEBSD_PORTS
 from .layout import WorkspaceLayout, build_ci_layout, load_layout
+from .linux_port_preflight import PORT_CARGO_JOBS
 from .linux_port_preflight import PORTS as GNU_LINUX_PORTS
 from .linux_port_preflight import PORTS as GNU_LINUX_PACKAGE_PORTS
 from .local_hammer_campaign import invoke_local_hammer_campaign
@@ -71,10 +72,12 @@ from .release import (
     create_release_package,
 )
 from .release_campaign_runner import invoke_release_campaign
+from .release_candidate import GNU_PORTS
 from .setup_commands import run_compare, write_dependency_update_report, write_materialization_status
 from .status import write_dependency_status, write_workspace_repo_status, write_workspace_summary
 from .test_runs import (
     RUST_PACKAGE_SMOKE_CHANNELS,
+    RUST_REASK_SCENARIOS,
     invoke_builder_unit_tests,
     invoke_community_core_coverage,
     invoke_fake_kad_trust_soak,
@@ -82,6 +85,7 @@ from .test_runs import (
     invoke_rust_network_proof,
     invoke_rust_nat_lease,
     invoke_rust_rest_openapi,
+    invoke_rust_profile_imports,
     invoke_rust_windows_vpn,
     invoke_rust_shared_library_io,
     invoke_rust_release_package,
@@ -117,7 +121,7 @@ TEST_RUN_VARIANT_HELP = f"{APP_VARIANT_HELP} Defaults to the workspace test-run 
 BASELINE_VARIANT_HELP = f"{APP_VARIANT_HELP} Defaults to the workspace baseline variant."
 
 
-def _common_options(function: F, *, allow_x86: bool = False) -> F:
+def _common_options(function: F, *, allow_x86: bool = False, registration_status: bool = False) -> F:
     platforms = ("x64", "ARM64", "x86") if allow_x86 else ("x64", "ARM64")
 
     @click.option("--workstream", default=None, help="Registered parent-coordinated source workstream.")
@@ -133,6 +137,14 @@ def _common_options(function: F, *, allow_x86: bool = False) -> F:
     @wraps(function)
     def wrapper(*args: Any, **kwargs: Any) -> Any:
         workstream_id = kwargs.pop("workstream", None)
+        inspect_sources = registration_status and kwargs.get("check_sources")
+        preview = registration_status and kwargs.get("retirement_plan")
+        if preview and inspect_sources:
+            raise click.UsageError("--check-sources and --retirement-plan are mutually exclusive")
+        if preview and (workstream_id is not None or kwargs.get("workstream_id") == ""):
+            raise click.UsageError("--retirement-plan accepts an optional positional ID and no --workstream option")
+        if inspect_sources and (not kwargs.get("workstream_id") or workstream_id is not None):
+            raise click.UsageError("--check-sources requires one positional workstream ID and no --workstream option")
         try:
             workspace_options = resolve_workspace_options(
                 workspace_name=kwargs.pop("workspace_name"),
@@ -148,9 +160,11 @@ def _common_options(function: F, *, allow_x86: bool = False) -> F:
             from .workstreams import apply_workstream_layout, resolve_workstream
 
             registration = None
-            if workstream_id or Path.cwd().resolve().is_relative_to(
+            # WHY: Source inspection verifies its positional registration itself.
+            # Resolving the caller first would hide an invalid registration's JSON.
+            if not (inspect_sources or preview) and (workstream_id or Path.cwd().resolve().is_relative_to(
                 workspace_options.workspace_root / "workspaces" / "agents"
-            ):
+            )):
                 registration = resolve_workstream(
                     workspace_options.workspace_root, workspace_options.output_root,
                     repo=None if workstream_id else Path.cwd(), workstream_id=workstream_id,
@@ -180,7 +194,9 @@ def _locked(command_name: str, function: F) -> F:
             os.environ[WORKSPACE_LOCK_TOKEN_ENV] = lock.delegation_token
         try:
             try:
-                return function(*args, workspace_options=workspace_options, layout=layout, **kwargs)
+                from .pinned_cache import input_session
+                with input_session(layout):
+                    return function(*args, workspace_options=workspace_options, layout=layout, **kwargs)
             except click.ClickException:
                 raise
             except Exception as exc:
@@ -255,7 +271,8 @@ def _live_e2e_options(function: F) -> F:
     @click.option("--keep-admin-fixtures", is_flag=True, help="Leave admin VHD fixture files after a live suite for inspection.")
     @click.option("--dependency-mode", type=click.Choice(["cache-only", "auto-download", "off"]), default="cache-only", show_default=True)
     @click.option("--dependency-channel", type=click.Choice(["pinned", "latest"]), default="pinned", show_default=True)
-    @click.option("--dependency-cache-root", default=None, help="Workspace-owned cache root for portable live-test dependencies.")
+    @click.option("--dependency-cache-root", default=None,
+                  help="Optional absolute path check for EMULEBB_WORKSPACE_OUTPUT_ROOT/cache/test-tools-cache.")
     @click.option("--refresh-dependencies", is_flag=True, help="Refresh cached portable live-test dependencies before running selected suites.")
     @click.option("--prowlarr-exe", default=None, help="Explicit Prowlarr executable for package-helper live tests.")
     @click.option("--radarr-exe", default=None, help="Explicit Radarr executable for package-helper live tests.")
@@ -474,18 +491,46 @@ def workstream_add_repo(*, workstream_id, repo, workspace_options, layout) -> No
 
 @workstream.command("status")
 @click.argument("workstream_id", required=False)
+@click.option("--check-sources", is_flag=True,
+              help="Check local HEAD and changes in one registration. Fail on dirty or unreadable sources.")
+@click.option("--retirement-plan", is_flag=True,
+              help="Preview local changes and origin/main integration for one or all registrations. No removal.")
 @click.option("--json", "as_json", is_flag=True, help="Emit machine-readable registration status.")
-@_common_options
-def workstream_status_command(*, workstream_id, as_json, workspace_options, layout) -> None:
+@partial(_common_options, registration_status=True)
+def workstream_status_command(*, workstream_id, check_sources, retirement_plan, as_json, workspace_options, layout) -> None:
     """Inspect registrations without changing checkouts or acquiring the build lock."""
-    from .workstreams import workstream_status
-    statuses = workstream_status(layout, workstream_id)
+    from .workstreams import RETIREMENT_NOTICE, workstream_status
+    if retirement_plan:
+        statuses = workstream_status(layout, workstream_id, retirement_plan=True)
+    else:
+        statuses = workstream_status(layout, workstream_id, check_sources=check_sources)
     if as_json:
         _print_workstream(statuses)
     else:
+        if retirement_plan:
+            click.echo(RETIREMENT_NOTICE)
         for status in statuses:
             click.echo(f"{status['id']}: {status['verification']}" +
+                       (" requires-review" if retirement_plan and status["requires_review"] else "") +
                        (f" ({status['error']})" if "error" in status else ""))
+            if retirement_plan:
+                for name, item in status.get("retirement_plan", {}).items():
+                    click.echo(f"  {name}: {item['revision'] or 'unknown'} dirty={item['dirty']} "
+                               f"ignored={item['ignored']} origin/main={item['origin_main'] or 'unknown'} "
+                               f"{item['integration']}" + (f" ({item['error']})" if "error" in item else ""))
+            if check_sources:
+                for name, source in status.get("sources", {}).items():
+                    if "error" in source:
+                        click.echo(f"  {name}: unreadable ({source['error']})")
+                    else:
+                        click.echo(f"  {name}: {source['revision']} {'dirty' if source['dirty'] else 'clean'}")
+    if retirement_plan and any(status["verification"] != "valid" or
+                               any("error" in item for item in status["retirement_plan"].values())
+                               for status in statuses):
+        raise click.exceptions.Exit(1)
+    if check_sources and (statuses[0]["verification"] != "valid" or
+                          any(source["dirty"] is not False for source in statuses[0]["sources"].values())):
+        raise click.exceptions.Exit(1)
 
 
 @workstream.command("readiness")
@@ -908,6 +953,26 @@ def qualify_rust_android_apk_local(*, workspace_options: WorkspaceOptions, layou
     )
 
 
+@main.command("read-rust-android-replay-pins-ci")
+@click.option("--producer-run-id", required=True)
+@click.option("--producer-source-sha", required=True)
+@click.option("--github-output", required=True, type=click.Path(path_type=Path, dir_okay=False))
+def read_rust_android_replay_pins_ci(producer_run_id: str, producer_source_sha: str, github_output: Path) -> None:
+    """Select original support revisions before setting up the diagnostic guest."""
+    from .android_apk_qualification import replay_support_pins
+
+    pins = replay_support_pins(producer_run_id=producer_run_id, producer_source_sha=producer_source_sha)
+    # WHY: Only data checkouts may follow the producer. The executor and
+    # Harness remain independently pinned in the diagnostic workflow.
+    outputs = {"emulebbTooling": "tooling", "emulebbMiniupnp": "miniupnp", "emulebbLibpcpnatpmp": "pcpnatpmp"}
+    if (not isinstance(pins, dict) or pins.keys() != outputs.keys()
+            or not all(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{40}", value) for value in pins.values())):
+        raise click.ClickException("Android replay requires exactly three immutable support revisions")
+    with github_output.open("a", encoding="utf-8", newline="\n") as stream:
+        for key, name in outputs.items():
+            stream.write(f"{name}={pins[key]}\n")
+
+
 @main.command("diagnose-rust-android-apk-ci")
 @click.option("--producer-run-id", required=True)
 @click.option("--producer-source-sha", required=True)
@@ -1177,7 +1242,7 @@ def provision_rust_android_signing(*, workspace_options, layout) -> None:
 @click.option("--debug-abi", type=click.Choice(["arm64-v8a", "x86_64", "armeabi-v7a", "x86"]),
               help="Build one ABI for a debug APK. x86 selects the API 28 diagnostic lane.")
 @click.option("--tv-development", is_flag=True, help="Debug only: use API 28 and enable the ARMv7 JNI slice.")
-@click.option("--universal-api28", is_flag=True, help="Production only: use API 28 and all three JNI slices.")
+@click.option("--universal-api28", is_flag=True, help="Production API 28 universal APK and three standalone APKs.")
 @click.option("--cargo-jobs", type=click.IntRange(min=1), help="Limit Cargo jobs for this APK build.")
 @click.option("--retained-signing", is_flag=True, help="Explicitly use the verified operator-owned retained release identity.")
 @click.option("--author-gradle-verification", is_flag=True, help="Debug only: retain resolved dependency checksums for source review.")
@@ -1191,7 +1256,7 @@ def package_rust_android_apk(*, release_version: str, expected_source_sha: str, 
                             debug_abi: str | None, tv_development: bool, universal_api28: bool,
                             cargo_jobs: int | None, reproducibility_input: bool,
                             workspace_options, layout) -> None:
-    """Build the universal APK through the selected registered source set."""
+    """Build Android APKs through the selected registered source set."""
     from .android_apk import package_apk
     def package(**kwargs):
         print(package_apk(kwargs["layout"], release_version=release_version, channel=channel,
@@ -1227,6 +1292,80 @@ def smoke_rust_android_debug_apk(*, workspace_options, layout, min_sdk: int, uni
         run_smoke(kwargs["layout"].tests_repo_root, **inputs, **sdk_selection)
 
     _locked("smoke-rust-android-debug-apk", smoke)(workspace_options=workspace_options, layout=layout)
+
+
+@main.command("rehearse-rust-android-fdroid")
+@click.option("--rust-sha", required=True)
+@click.option("--builder-sha", required=True)
+@click.option("--version", required=True)
+@click.option("--version-code", type=click.IntRange(1, 2_100_000_000), required=True)
+@click.option("--wsl-distro", default="Ubuntu")
+@_common_options
+def rehearse_rust_android_fdroid(*, workspace_options, layout, **inputs) -> None:
+    """Run F-Droid lint, source build and scans with public inputs in a fresh Debian container."""
+    from .android_fdroid_local import rehearse
+
+    def run(**kwargs):
+        print(rehearse(kwargs["layout"], **inputs))
+
+    _locked("rehearse-rust-android-fdroid", run)(workspace_options=workspace_options, layout=layout)
+
+
+@main.command("sign-rust-android-fdroid-test")
+@click.option("--apk", required=True, type=click.Path(path_type=Path, exists=True, dir_okay=False))
+@click.option("--source-sha", required=True)
+@click.option("--version", required=True)
+@click.option("--version-code", type=click.IntRange(1, 2_100_000_000), required=True)
+@click.option("--sdk-root", type=click.Path(path_type=Path, exists=True, file_okay=False))
+@_common_options
+def sign_rust_android_fdroid_test(*, workspace_options, layout, **inputs) -> None:
+    """Sign an isolated copy of the unsigned F-Droid APK with a fresh test key."""
+    from .android_signed_smoke import sign_fdroid_test
+
+    def sign(**kwargs):
+        print(sign_fdroid_test(kwargs["layout"], **inputs))
+
+    _locked("sign-rust-android-fdroid-test", sign)(workspace_options=workspace_options, layout=layout)
+
+
+@main.command("test-rust-android-signed-apk")
+@click.option("--manifest", required=True, type=click.Path(path_type=Path, exists=True, dir_okay=False))
+@click.option("--manifest-sha256", required=True)
+@click.option("--source-sha", required=True)
+@click.option("--expected-cert-sha256", required=True)
+@click.option("--abi", required=True, type=click.Choice(["arm64-v8a", "armeabi-v7a", "x86_64"]))
+@click.option("--sdk-root", type=click.Path(path_type=Path, exists=True, file_okay=False))
+@click.option("--user-home", type=click.Path(path_type=Path, exists=True, file_okay=False))
+@click.option("--avd", help="Select a provisioned AVD from the isolated emulator home.")
+@click.option("--image", type=click.Choice(["min", "apk30", "apk34", "apk37"]), default="apk37")
+@click.option("--stable-baseline", type=click.Path(path_type=Path, exists=True, dir_okay=False))
+@click.option("--baseline-payload", type=click.Path(path_type=Path, exists=True, file_okay=False))
+@click.option("--baseline-abi", type=click.Choice(["matching", "guest-default", "reselect"]), default="matching",
+              help="Use the target ABI, the guest default, or both in sequence for the old universal APK.")
+@click.option("--universal-api28", is_flag=True, help="Upgrade to the signed universal APK on the requested ABI.")
+@click.option("--fdroid", is_flag=True, help="Use the separately signed, local F-Droid test APK.")
+@click.option("--capture-webui", is_flag=True)
+@click.option("--route-recovery", is_flag=True, help="Exercise isolated emulator Wi-Fi loss and restoration.")
+@click.option("--partial-peer-manifest-sha256",
+              help="Use the matching local native x86_64 package to verify a signed partial transfer on API 34.")
+@_common_options
+def test_rust_android_signed_apk(*, workspace_options, layout, **inputs) -> None:
+    """Verify a signed GitHub upgrade or an isolated F-Droid installation."""
+    from .android_signed_smoke import boot_and_smoke
+
+    if inputs["fdroid"]:
+        if (inputs["stable_baseline"] or inputs["baseline_payload"] or inputs["baseline_abi"] != "matching"
+                or inputs["abi"] != "arm64-v8a" or inputs["universal_api28"]):
+            raise click.UsageError("F-Droid smoke requires ARM64 and a fresh installation")
+    elif not inputs["stable_baseline"]:
+        raise click.UsageError("GitHub upgrade smoke requires --stable-baseline")
+    elif inputs["baseline_abi"] == "reselect" and inputs["abi"] == "x86_64":
+        raise click.UsageError("Reselecting the old APK requires a translated ARM target")
+
+    def smoke(**kwargs):
+        print(boot_and_smoke(kwargs["layout"], **inputs))
+
+    _locked("test-rust-android-signed-apk", smoke)(workspace_options=workspace_options, layout=layout)
 
 
 @main.command("test-rust-android-debug-apk")
@@ -1419,7 +1558,7 @@ def rust_runtime_stage(*, action, rust_repo, target, flavor, workspace_options, 
 
 @main.command()
 @click.option("--workspace-name", default=None, help="Workspace name. Defaults to canonical topology.")
-@click.option("--artifacts-seed-root", default=None, help="Optional third-party artifact seed root.")
+@click.option("--artifacts-seed-root", default=None, help="Stage third-party inputs under output artifacts/materialize.")
 @click.option(
     "--profile",
     "profiles",
@@ -1444,7 +1583,7 @@ def materialize(*, workspace_name: str | None, artifacts_seed_root: str | None, 
 
 @main.command()
 @click.option("--workspace-name", default=None, help="Workspace name. Defaults to canonical topology.")
-@click.option("--artifacts-seed-root", default=None, help="Optional third-party artifact seed root.")
+@click.option("--artifacts-seed-root", default=None, help="Stage third-party inputs under output artifacts/materialize.")
 @click.option(
     "--profile",
     "profiles",
@@ -1611,17 +1750,87 @@ def cleanup(
     )
 
 
+@main.command("health")
+@_common_options
+@click.option("--online", is_flag=True, help="Compare references with official upstream heads.")
+@click.option("--after-login", is_flag=True, help="Also verify inherited operator settings.")
+@click.option("--save", is_flag=True, help="Replace the private health snapshot for this mode.")
+@click.option("--json", "as_json", is_flag=True)
+def workspace_health_command(*, workspace_options, layout, online, after_login, save, as_json):
+    """Check sources, managed paths, tools, reference binaries and scheduled maintenance."""
+    from .workspace_health import health, save_health
+
+    def run(**_):
+        report = health(layout, online=online, after_login=after_login)
+        if save:
+            save_health(layout.output_root, report, after_login=after_login)
+        return report
+
+    data = _locked("health", run)(workspace_options=workspace_options, layout=layout)
+    if as_json:
+        click.echo(json.dumps(data, indent=2))
+    else:
+        click.echo(f"Checked {len(data.get('sources', {}))} checkouts, "
+                   f"{len(data.get('references', {}))} references and "
+                   f"{len(data.get('tools', {}).get('items', []))} tools")
+        if "ssdFree" in data.get("storage", {}):
+            click.echo(f"Output free {data['storage']['ssdFree']/1024**3:.2f} GiB")
+        if capacity := data.get("capacity"):
+            click.echo(f"Host CPUs {capacity['cpus']}, RAM available {capacity['availableBytes']/1024**3:.1f} "
+                       f"of {capacity['totalBytes']/1024**3:.1f} GiB, "
+                       f"automatic native Cargo budget {capacity['nativeJobLimit']} jobs")
+        state = data.get("maintenance", {})
+        if state:
+            click.echo(f"Daily maintenance {state['daily']['state']}, "
+                       f"upstream observations pending {state.get('upstream', {}).get('pending', 'unknown')}")
+        for key in ("warnings", "errors"):
+            for message in data[key]:
+                click.echo(f"{key.upper()}  {message}")
+        click.echo("PASS" if data["ok"] else "FAIL")
+    if not data["ok"]:
+        raise click.exceptions.Exit(1)
+
+
+@main.command("refresh-references")
+@_common_options
+def refresh_references(*, workspace_options, layout):
+    """Rebuild stale managed aMule and Rust server stages against the official heads."""
+    from .reference_health import refresh
+    if workspace_options.configuration != "Release" or workspace_options.platform != "x64":
+        raise click.UsageError("Reference stages require Release x64.")
+    _locked("refresh-references", lambda **_: refresh(layout, workspace_options))(
+        workspace_options=workspace_options, layout=layout)
+
+
+@main.command("storage")
+@_common_options
+@click.argument("action", type=click.Choice(["audit", "build-cache", "scratch", "snapshots", "archive", "daily", "restore", "consolidate"]))
+@click.option("--apply", is_flag=True, help="Execute the verified plan. Default is preview.")
+@click.option("--cold", is_flag=True, help="Explicitly retire recent, idle cross-target caches too.")
+@click.option("--item", help="Select one relative archive item, or a failed scratch journal filename.")
+def storage_command(*, workspace_options, layout, action, apply, cold, item):
+    """Maintain registered local storage under the shared workspace lock."""
+    from .storage_plan import run
+
+    if cold and action != "build-cache":
+        raise click.UsageError("--cold requires build-cache")
+    if (action == "restore" and not item) or (item and action not in {"archive", "restore", "scratch"}):
+        raise click.UsageError("Use --item for restore, archive or scratch recovery")
+    _locked("storage", lambda **kw: run(kw["layout"], action, apply=apply, cold=cold, item=item))(
+        workspace_options=workspace_options, layout=layout)
+
+
 @main.command("audit-artifacts")
 @_common_options
 def audit_artifacts(*, workspace_options: WorkspaceOptions, layout) -> None:
-    """Fail when generated build artifacts are present below repos or workspaces."""
+    """Check workspace boundaries, worktrees, ignored files and generated output."""
 
     def run(**kwargs):
         target_layout = kwargs["layout"]
         findings = audit_workspace_artifacts(target_layout)
         print_artifact_audit(target_layout, findings)
         if findings:
-            raise click.ClickException("Generated build artifacts remain below repos or workspaces.")
+            raise click.ClickException("Review workspace findings. Preserve unknown files and active work.")
 
     _locked("audit-artifacts", run)(workspace_options=workspace_options, layout=layout)
 
@@ -1825,7 +2034,7 @@ def build_tests(
     type=click.Choice(["windows", "linux", "macos"]),
     default="windows",
     show_default=True,
-    help="Target OS for emulebb-rust; other clients remain Windows-only.",
+    help="Target OS for emulebb-rust. aMule also supports a static Linux x64 build alongside Windows.",
 )
 @click.option(
     "--client",
@@ -1863,7 +2072,7 @@ def build_clients(
 @build.command("ed2k-server")
 @_common_options
 @click.option("--clean", is_flag=True, help="Clean the staged server and executable before building.")
-@click.option("--upstream-revision", help="Replay an exact stock commit from fetched upstream/master in a separate stage.")
+@click.option("--upstream-revision", help="Replay an exact stock commit from official default branch history in a separate stage.")
 def build_ed2k_server(
     *,
     clean: bool,
@@ -1871,7 +2080,7 @@ def build_ed2k_server(
     workspace_options: WorkspaceOptions,
     layout,
 ) -> None:
-    """Stage the managed Linux ed2k-server fork after checking current upstream ancestry."""
+    """Stage the Linux ed2k-server from the official default branch."""
 
     _locked(
         "build ed2k-server",
@@ -1885,7 +2094,7 @@ def build_ed2k_server(
 @_common_options
 @click.option("--server-exe", required=True, type=click.Path(path_type=Path, exists=True, dir_okay=False))
 def check_ed2k_server(*, server_exe: Path, workspace_options: WorkspaceOptions, layout) -> None:
-    """Verify a staged server against the current published fork and official source."""
+    """Verify a staged server against the current official upstream revision."""
     from .build import resolve_current_ed2k_server, verify_managed_ed2k_server
 
     server = server_exe.resolve()
@@ -1893,8 +2102,8 @@ def check_ed2k_server(*, server_exe: Path, workspace_options: WorkspaceOptions, 
         raise click.ClickException("The staged eD2K server must be under the workspace output root.")
     try:
         # This check is also called by the Harness inside a locked Builder command.
-        fork_revision, upstream_tip = resolve_current_ed2k_server(layout)
-        verify_managed_ed2k_server(server, fork_revision=fork_revision, upstream_tip=upstream_tip)
+        upstream_tip = resolve_current_ed2k_server(layout)
+        verify_managed_ed2k_server(server, upstream_tip=upstream_tip)
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
         raise click.ClickException(str(error)) from error
 
@@ -2380,19 +2589,20 @@ def test_public_presence(*, repository: str, workspace_options: WorkspaceOptions
 
 
 @test.command("rust-shared-library-io")
-@click.argument("action", type=click.Choice(["describe", "prepare", "run", "mixed-transfer"]))
+@click.argument("action", type=click.Choice(["describe", "prepare", "run", "mixed-transfer", "offerfiles-scale"]))
 @click.option("--allow-non-ssd", is_flag=True, help="Explicitly admit a non-SSD synthetic fixture target.")
 @click.option("--timeout-seconds", type=click.FloatRange(min=0, min_open=True), default=7200.0)
 @click.option("--poll-seconds", type=click.FloatRange(min=0, min_open=True), default=2.0)
 @click.option("--watcher-replay-from", help="Owned verified baseline run ID; excludes initial hashing qualification.")
+@click.option("--resume-run-id", help="Reuse the accepted offline scan for an owned OFFERFILES scale run.")
 @_common_options
 def test_rust_shared_library_io(*, action, allow_non_ssd, timeout_seconds, poll_seconds, watcher_replay_from,
-                                workspace_options, layout) -> None:
-    """Qualify the owned synthetic library or run a focused mixed-transfer campaign."""
+                                resume_run_id, workspace_options, layout) -> None:
+    """Qualify the owned synthetic library, transfers or negotiated server publication."""
     _locked("test rust-shared-library-io", lambda **kwargs: invoke_rust_shared_library_io(
-        kwargs["layout"], action=action, allow_non_ssd=allow_non_ssd,
+        kwargs["layout"], kwargs["workspace_options"], action=action, allow_non_ssd=allow_non_ssd,
         timeout_seconds=timeout_seconds, poll_seconds=poll_seconds,
-        watcher_replay_from=watcher_replay_from,
+        watcher_replay_from=watcher_replay_from, resume_run_id=resume_run_id,
     ))(workspace_options=workspace_options, layout=layout)
 
 
@@ -2410,6 +2620,14 @@ def test_rust_linux_quality_diagnostics(*, libc: str, architecture: str,
     ))(workspace_options=workspace_options, layout=layout)
 
 
+@test.command("rust-profile-imports")
+@_common_options
+def test_rust_profile_imports(*, workspace_options: WorkspaceOptions, layout) -> None:
+    """Check every Windows profile import against the registered staged client."""
+    _locked("test rust-profile-imports", lambda **kwargs: invoke_rust_profile_imports(
+        kwargs["layout"]))(workspace_options=workspace_options, layout=layout)
+
+
 @test.command("rust-rest-openapi")
 @_common_options
 def test_rust_rest_openapi(*, workspace_options: WorkspaceOptions, layout) -> None:
@@ -2420,10 +2638,12 @@ def test_rust_rest_openapi(*, workspace_options: WorkspaceOptions, layout) -> No
 
 @test.command("rust-nat-lease")
 @_common_options
-def test_rust_nat_lease(*, workspace_options: WorkspaceOptions, layout) -> None:
-    """Check translated NAT-PMP leases against the selected staged daemon."""
+@click.option("--gluetun-control", is_flag=True,
+              help="Only exercise authenticated forwarded ports on a dedicated loopback port 8000.")
+def test_rust_nat_lease(*, gluetun_control: bool, workspace_options: WorkspaceOptions, layout) -> None:
+    """Check NAT-PMP leases and externally owned assignments on the selected daemon."""
     _locked("test rust-nat-lease", lambda **kwargs: invoke_rust_nat_lease(
-        kwargs["layout"]))(workspace_options=workspace_options, layout=layout)
+        kwargs["layout"], gluetun_control=gluetun_control))(workspace_options=workspace_options, layout=layout)
 
 
 @test.command("rust-windows-vpn")
@@ -2467,17 +2687,19 @@ def test_rust_release_package(*, release_dir, release_version, target_os, linux_
 @click.option("--package", "packages", multiple=True,
               help="Limit to selected Rust workspace packages. Repeat to test them together.")
 @click.option("--lib", "library_only", is_flag=True, help="Run only library unit tests for fast developer feedback.")
-@click.option("--test-target", metavar="NAME", help="Run one Cargo integration test target. Requires one --package.")
+@click.option("--test-target", multiple=True, metavar="NAME",
+              help="Repeat to build and run several exact integration targets together for one --package.")
 @click.option("--affected-since", metavar="REF",
               help="Partial developer feedback for Rust packages affected since this Git ref.")
 @click.option("--features", multiple=True, help="Enable Cargo features in this test run. Repeat as needed.")
 @click.option("--filter", "test_filter", default=None,
               help="Substring filter for diagnostic runs. Fails if no test matches.")
-@click.option("--ignored", "ignored_only", is_flag=True, help="Run one ignored test by its exact --filter name and --test-target.")
+@click.option("--ignored", "ignored_only", is_flag=True,
+              help="Run one ignored test with --package, an exact --filter and either --lib or --test-target.")
 @click.option("--nocapture", is_flag=True, help="Show Rust test output during diagnostics.")
 @click.option("--refresh-workspace-lock", is_flag=True,
               help="Authoring only: resolve workspace lock changes, including new dependencies, before locked tests.")
-def test_rust_unit(*, packages: tuple[str, ...], library_only: bool, test_target: str | None,
+def test_rust_unit(*, packages: tuple[str, ...], library_only: bool, test_target: tuple[str, ...],
                    affected_since: str | None, refresh_workspace_lock: bool,
                    features: tuple[str, ...], test_filter: str | None, nocapture: bool, ignored_only: bool,
                    workspace_options: WorkspaceOptions, layout) -> None:
@@ -2493,7 +2715,7 @@ def test_rust_unit(*, packages: tuple[str, ...], library_only: bool, test_target
     _locked(
         "test rust-unit",
         lambda **kwargs: invoke_rust_unit_tests(
-            kwargs["layout"], packages=packages, library_only=library_only, test_target=test_target,
+            kwargs["layout"], packages=packages, library_only=library_only, test_target=test_target or None,
             refresh_workspace_lock=refresh_workspace_lock, features=features, test_filter=test_filter, nocapture=nocapture,
             affected_since=affected_since, ignored_only=ignored_only,
         ),
@@ -2549,6 +2771,8 @@ def test_rust_wire_identity(*, ed2k_server_exe: Path, artifacts_dir: Path, works
 @test.command("rust-network-proof")
 @_common_options
 @click.option("--lane", type=click.Choice(["local-cross", "local-kad", "local-protocol", "local-reask", "windows-direct", "windows-consumer", "prepare-corpus"]), required=True)
+@click.option("--reask-scenario", type=click.Choice(RUST_REASK_SCENARIOS),
+              help="Bilateral client UDP case for local-reask. Defaults to v4.")
 @click.option("--inputs", default=None, help="Operator-local safe transfer allowlist for Windows direct mode.")
 @click.option("--release-zip", default=None, help="Exact hosted Windows release ZIP for consumer mode.")
 @click.option("--search-term", default=None, help="Explicit runtime query for consumer mode; not retained in reports.")
@@ -2567,6 +2791,9 @@ def test_rust_wire_identity(*, ed2k_server_exe: Path, artifacts_dir: Path, works
 @click.option("--max-transfer-bytes", default=5 * 1024 * 1024 - 1, type=int, show_default=True)
 @click.option("--max-completion-bytes", default=5 * 1024 * 1024 - 1, type=int, show_default=True)
 @click.option("--complete-transfers", is_flag=True, help="Download and SHA-256 verify the allowlisted transfers.")
+@click.option("--disposable-iso-entry", type=click.IntRange(min=1),
+              help="Windows direct only. Select a single allowlisted ISO by one-based row and remove its test data.")
+@click.option("--enable-upnp", is_flag=True, help="Require automatic TCP and UDP mappings for Windows direct.")
 @click.option("--probe-count", default=0, type=int, show_default=True, help="Queue up to 50 allowlisted transfers for bounded source observation.")
 @click.option("--network-timeout-seconds", default=240.0, type=float, show_default=True)
 @click.option("--observe-seconds", default=60.0, type=float, show_default=True)
@@ -2574,6 +2801,7 @@ def test_rust_wire_identity(*, ed2k_server_exe: Path, artifacts_dir: Path, works
 def test_rust_network_proof(
     *,
     lane: str,
+    reask_scenario: str | None,
     inputs: str | None,
     release_zip: str | None,
     search_term: str | None,
@@ -2584,6 +2812,8 @@ def test_rust_network_proof(
     max_transfer_bytes: int,
     max_completion_bytes: int,
     complete_transfers: bool,
+    disposable_iso_entry: int | None,
+    enable_upnp: bool,
     probe_count: int,
     network_timeout_seconds: float,
     observe_seconds: float,
@@ -2596,13 +2826,15 @@ def test_rust_network_proof(
     _locked(
         "test rust-network-proof",
         lambda **kwargs: invoke_rust_network_proof(
-            kwargs["layout"], kwargs["workspace_options"], lane=lane, inputs=inputs,
+            kwargs["layout"], kwargs["workspace_options"], lane=lane, reask_scenario=reask_scenario,
+            inputs=inputs,
             release_zip=release_zip, search_term=search_term,
             replace_running_profile_settings=replace_running_profile_settings,
             restore_operator_executable=restore_operator_executable,
             source_root=source_root,
             max_candidates=max_candidates, max_transfer_bytes=max_transfer_bytes,
             max_completion_bytes=max_completion_bytes, complete_transfers=complete_transfers,
+            disposable_iso_entry=disposable_iso_entry, enable_upnp=enable_upnp,
             probe_count=probe_count, network_timeout_seconds=network_timeout_seconds,
             observe_seconds=observe_seconds,
             transfer_timeout_seconds=transfer_timeout_seconds,
@@ -2729,15 +2961,34 @@ def package_release(
     )(workspace_options=workspace_options, layout=layout)
 
 
+def _rust_package_version(function: F) -> F:
+    return click.option(
+        "--release-version", default=None, show_default="selected Cargo workspace version",
+        help="Rust release version. Supply the full derived version for a Nightly package.",
+    )(function)
+
+
+def _package_selected_rust(*, layout: WorkspaceLayout, workspace_options: WorkspaceOptions,
+                           release_version: str | None, **options: Any) -> None:
+    """Resolve an omitted version only after selecting and locking the source."""
+    from .release_support import _emulebb_rust_workspace_version
+
+    if release_version is None:
+        rust = layout.emulebb_rust_repo_root
+        if rust is None:
+            raise RuntimeError("package emulebb-rust requires repos/emulebb-rust in the workspace manifest.")
+        release_version = _emulebb_rust_workspace_version(rust)
+    create_emulebb_rust_package(layout, workspace_options, EmulebbRustPackageOptions(
+        release_version=release_version, **options,
+    ))
+
+
 @main.command("package-emulebb-rust")
 @partial(_common_options, allow_x86=True)
 @click.option("--clean", is_flag=True, help="Clean selected Rust build/staging outputs before building.")
-@click.option(
-    "--release-version",
-    default="0.1.0-beta.1",
-    show_default=True,
-    help="Rust release version in MAJOR.MINOR.PATCH[-rc.N|-beta.N|-nightly.YYYYMMDD.SHA] form.",
-)
+@_rust_package_version
+@click.option("--stable-rehearsal", is_flag=True,
+              help="Build a local Windows ZIP with Stable profile upgrades and the selected source identity.")
 @click.option("--skip-build", is_flag=True, help="Reuse the staged regular Rust runtime instead of rebuilding it.")
 @click.option(
     "--target-os",
@@ -2758,7 +3009,8 @@ def package_release(
 def package_emulebb_rust(
     *,
     clean: bool,
-    release_version: str,
+    release_version: str | None,
+    stable_rehearsal: bool,
     skip_build: bool,
     target_os: str,
     linux_formats: tuple[str, ...],
@@ -2767,17 +3019,11 @@ def package_emulebb_rust(
 ) -> None:
     """Build or reuse the regular emulebb-rust daemon and create release artifacts."""
 
-    package_options = EmulebbRustPackageOptions(
-        release_version=release_version,
-        clean=clean,
-        skip_build=skip_build,
-        target_os=target_os,
-        linux_formats=linux_formats,
+    _locked("package emulebb-rust", _package_selected_rust)(
+        workspace_options=workspace_options, layout=layout, release_version=release_version,
+        clean=clean, skip_build=skip_build, target_os=target_os, linux_formats=linux_formats,
+        stable_rehearsal=stable_rehearsal,
     )
-    _locked(
-        "package emulebb-rust",
-        lambda **kwargs: create_emulebb_rust_package(kwargs["layout"], kwargs["workspace_options"], package_options),
-    )(workspace_options=workspace_options, layout=layout)
 
 
 @main.command("prepare-rust-windows-catalogs")
@@ -2991,15 +3237,17 @@ def smoke_emulebb_rust_linux(*, archive: Path, libc: str, architecture: str, exp
 @click.option("--target", type=click.Choice(tuple(GNU_LINUX_PORTS)), required=True)
 @click.option("--check-dependencies", is_flag=True, help="Verify the locked host and target Cargo inputs offline.")
 @click.option("--build-dependencies", is_flag=True, help="Also compile and link SQLite, TLS and NAT dependencies.")
+@click.option("--cargo-jobs", type=click.IntRange(min=1), default=PORT_CARGO_JOBS, show_default=True,
+              help="Limit Cargo jobs for this invocation.")
 def preflight_rust_linux_port(*, target: str, check_dependencies: bool, build_dependencies: bool,
-                             workspace_options: WorkspaceOptions, layout) -> None:
+                             cargo_jobs: int, workspace_options: WorkspaceOptions, layout) -> None:
     """Probe the exact Rust target and Debian cross-linker without producing a release package."""
     from .linux_port_preflight import preflight_linux_port
 
     try:
         path = _locked("preflight Rust Linux port", lambda **kwargs: preflight_linux_port(
             kwargs["layout"], target=target, check_dependencies=check_dependencies,
-            build_dependencies=build_dependencies,
+            build_dependencies=build_dependencies, cargo_jobs=cargo_jobs,
         ))(workspace_options=workspace_options, layout=layout)
         click.echo(path)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
@@ -3012,15 +3260,17 @@ def preflight_rust_linux_port(*, target: str, check_dependencies: bool, build_de
 @click.option("--release-version", required=True)
 @click.option("--expected-source-sha", required=True, help="Independently selected full Rust source commit.")
 @click.option("--reuse-cargo-target", is_flag=True, help="Reuse the guarded local target for this port and toolchain.")
+@click.option("--cargo-jobs", type=click.IntRange(min=1), default=PORT_CARGO_JOBS, show_default=True,
+              help="Limit Cargo jobs for this invocation.")
 def package_rust_linux_port(*, target: str, release_version: str, expected_source_sha: str, reuse_cargo_target: bool,
-                           workspace_options: WorkspaceOptions, layout) -> None:
+                           cargo_jobs: int, workspace_options: WorkspaceOptions, layout) -> None:
     """Build an exact GNU portable archive for the selected Linux port."""
     from .linux_port_preflight import package_linux_port
 
     try:
         path = _locked("package Rust Linux port", lambda **kwargs: package_linux_port(
             kwargs["layout"], target=target, version=release_version, expected_source_sha=expected_source_sha,
-            reuse_cargo_target=reuse_cargo_target,
+            reuse_cargo_target=reuse_cargo_target, cargo_jobs=cargo_jobs,
         ))(workspace_options=workspace_options, layout=layout)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         raise click.ClickException(str(error)) from error
@@ -3309,7 +3559,7 @@ def package_emulebb_rust_linux_ci(*, libc: str, architecture: str, webui_dist: P
                                  test_scope: str, use_ci_image_mirrors: bool = False,
                                  persistence_qualification: bool = False) -> None:
     """Use the local Linux container recipe on a minimal native CI checkout."""
-    from .linux_containers import build_linux_artifacts, smoke_linux_archive
+    from .linux_containers import build_linux_artifacts, prepare_ci_smoke_runtime, smoke_linux_archive
     from .release import _emulebb_rust_artifact_origin
     if _emulebb_rust_artifact_origin()["origin"] != "github-actions":
         raise click.ClickException("CI Linux packaging requires GitHub Actions; use package-emulebb-rust-linux locally")
@@ -3342,15 +3592,22 @@ def package_emulebb_rust_linux_ci(*, libc: str, architecture: str, webui_dist: P
     try:
         options = WorkspaceOptions(workspace_root=layout.emule_workspace_root, output_root=layout.output_root,
                                    workspace_name="ci")
-        archive = _locked("package emulebb-rust linux ci", lambda **kwargs: build_linux_artifacts(
-            kwargs["layout"], libc=libc, architecture=architecture, webui_dist=webui_dist,
-            release_version=release_version, smoke=False, test_scope=test_scope,
-            **({"persistence_qualification": True} if persistence_qualification else {}),
-            **({"use_ci_image_mirrors": True} if use_ci_image_mirrors else {})))(
-                workspace_options=options, layout=layout)
+
+        def package(*, layout, workspace_options):
+            runtime = (prepare_ci_smoke_runtime(libc=libc, architecture=architecture)
+                       if smoke and use_ci_image_mirrors else None)
+            archive = build_linux_artifacts(
+                layout, libc=libc, architecture=architecture, webui_dist=webui_dist,
+                release_version=release_version, smoke=False, test_scope=test_scope,
+                **({"persistence_qualification": True} if persistence_qualification else {}),
+                **({"use_ci_image_mirrors": True} if use_ci_image_mirrors else {}))
+            return archive, runtime
+
+        archive, runtime = _locked("package emulebb-rust linux ci", package)(workspace_options=options, layout=layout)
         if smoke:
             receipt = smoke_linux_archive(layout, archive=archive, libc=libc, architecture=architecture,
-                                          **({"use_ci_image_mirrors": True} if use_ci_image_mirrors else {}))
+                                          **({"use_ci_image_mirrors": True, "prepared_runtime": runtime}
+                                             if use_ci_image_mirrors else {}))
             if report_target is not None:
                 if receipt.is_symlink() or not receipt.is_file() or not receipt.resolve().is_relative_to(layout.output_root):
                     raise click.ClickException("Lifecycle receipt must be a regular file below the output root")
@@ -3381,6 +3638,21 @@ def linux_containers(*, wsl_distro: str, setup_arm64: bool, resource_budget: boo
 
     _locked("linux containers", verify)(workspace_options=workspace_options, layout=layout)
 
+
+@test.command("rust-armv7-resource")
+@click.option("--archive", type=click.Path(exists=True, dir_okay=False, path_type=Path), required=True)
+@click.option("--archive-sha256", required=True)
+@click.option("--manifest-sha256", required=True)
+@click.option("--inputs", type=click.Path(exists=True, dir_okay=False, path_type=Path), required=True)
+@click.option("--inputs-sha256", required=True)
+@click.option("--preflight", is_flag=True, help="Seal and verify the guest inputs without booting.")
+@_common_options
+def test_rust_armv7_resource(*, workspace_options, layout, **selection) -> None:
+    """Exercise a local ARMv7 development package under one CPU and 256 MiB."""
+    from .test_runs import invoke_rust_armv7_resource
+
+    _locked("test rust-armv7-resource", lambda **kwargs: invoke_rust_armv7_resource(
+        kwargs["layout"], **selection))(workspace_options=workspace_options, layout=layout)
 
 @test.command("rust-library-container")
 @_common_options
@@ -3532,8 +3804,13 @@ def scan_emulebb_rust_image_child(*, archive: Path, image: str, architecture: st
               help="Require daemon SIGTERM, completed teardown and exit zero in the image smoke receipt.")
 @click.option("--expected-channel", type=click.Choice(["development", "candidate", "beta", "nightly", "stable"]),
               help="Verify the channel and exact source revision reported by the running daemon.")
+@click.option("--controlled-gluetun-lease", is_flag=True,
+              help="Exercise a local single-platform Debian development image through isolated OpenVPN port changes.")
+@click.option("--controlled-gluetun-nat-pmp", is_flag=True,
+              help="Verify private shared-port NAT-PMP grants and renewals across isolated OpenVPN reconnects.")
 def smoke_emulebb_rust_image(*, archive: Path, image: str, architectures: tuple[str, ...], wsl_distro: str,
                              require_daemon_shutdown_completion: bool, expected_channel: str | None,
+                             controlled_gluetun_lease: bool, controlled_gluetun_nat_pmp: bool,
                              workspace_options: WorkspaceOptions, layout) -> None:
     """Validate a source-verified OCI archive through Linux/WSL Docker."""
     from .rust_images import smoke_image
@@ -3542,7 +3819,9 @@ def smoke_emulebb_rust_image(*, archive: Path, image: str, architectures: tuple[
         report = smoke_image(kwargs["layout"], archive=archive, image=image,
                              architectures=architectures, wsl_distro=wsl_distro,
                              expected_channel=expected_channel,
-                             require_daemon_shutdown_completion=require_daemon_shutdown_completion)
+                             require_daemon_shutdown_completion=require_daemon_shutdown_completion,
+                             controlled_gluetun_lease=controlled_gluetun_lease,
+                             controlled_gluetun_nat_pmp=controlled_gluetun_nat_pmp)
         print(f"Image smoke passed: {report}")
 
     _locked("smoke emulebb-rust image", smoke)(workspace_options=workspace_options, layout=layout)
@@ -3597,16 +3876,11 @@ def package_emulebb_rust_image_local(
 
 @main.command("package-emulebb-rust-ci")
 @click.option("--prepared-image-receipt", type=click.Path(path_type=Path, exists=True, dir_okay=False), default=None, hidden=True)
-@click.option(
-    "--release-version",
-    default="0.1.0-beta.1",
-    show_default=True,
-    help="Rust release version in MAJOR.MINOR.PATCH[-rc.N|-beta.N|-nightly.YYYYMMDD.SHA] form.",
-)
+@_rust_package_version
 @click.option("--clean", is_flag=True, help="Clean selected Rust build/staging outputs before building.")
 @click.option("--target-os", type=click.Choice(["windows", "linux", "macos"]), required=True)
 @click.option("--platform", type=click.Choice(["x64", "ARM64", "x86"]), required=True)
-def package_emulebb_rust_ci(*, release_version: str, clean: bool, target_os: str, platform: str,
+def package_emulebb_rust_ci(*, release_version: str | None, clean: bool, target_os: str, platform: str,
                            prepared_image_receipt: Path | None = None) -> None:
     """Build Rust assets from fork checkouts on a clean native CI runner."""
 
@@ -3639,12 +3913,6 @@ def package_emulebb_rust_ci(*, release_version: str, clean: bool, target_os: str
         configuration="Release",
         platform=platform,
     )
-    package_options = EmulebbRustPackageOptions(
-        release_version=release_version,
-        clean=clean,
-        target_os=target_os,
-        prepared_image_receipt=prepared_image_receipt,
-    )
     if prepared_image_receipt:
         from .prepared_native_ci import load_environment, seed_runtime
         if target_os != "linux" or os.environ.get("GITHUB_ACTIONS") != "true":
@@ -3654,12 +3922,10 @@ def package_emulebb_rust_ci(*, release_version: str, clean: bool, target_os: str
         if environment.get("runtimeProbe", {}).get("architecture") != architecture:
             raise click.ClickException("Prepared package evidence has the wrong native CPU")
         seed_runtime(layout.output_root, "x86_64" if platform == "x64" else "aarch64")
-    try:
-        _locked("package emulebb-rust native ci", lambda **kwargs: create_emulebb_rust_package(
-            kwargs["layout"], kwargs["workspace_options"], package_options))(
-                workspace_options=options, layout=layout)
-    except Exception as exc:
-        raise click.ClickException(str(exc)) from exc
+    _locked("package emulebb-rust native ci", _package_selected_rust)(
+        workspace_options=options, layout=layout, release_version=release_version,
+        clean=clean, target_os=target_os, prepared_image_receipt=prepared_image_receipt,
+    )
 
 
 @main.command("package-emulebb-rust-prepared-ci")
@@ -3725,6 +3991,20 @@ def assemble_emulebb_rust_release_ci(*, release_version: str, assets_dir: Path,
     except Exception as exc:
         raise click.ClickException(str(exc)) from exc
     print(f"Rust release checksums: {sums}")
+
+
+@main.command("check-rust-rest-inputs")
+@_common_options
+@click.option("--rust-sha", required=True, help="Full outgoing Rust revision in the local Git object store.")
+def check_rust_rest_inputs(*, rust_sha: str, workspace_options: WorkspaceOptions, layout) -> None:
+    """Check the exact pinned REST inventory offline, without compiling the application."""
+    from .local_release_inputs import check_rest_inputs
+
+    try:
+        evidence = check_rest_inputs(layout.emule_workspace_root, layout.output_root, rust_sha)
+    except (KeyError, ValueError, RuntimeError, OSError, subprocess.SubprocessError) as error:
+        raise click.ClickException(f"Pinned REST preflight failed: {error}") from error
+    click.echo(json.dumps(evidence, sort_keys=True))
 
 
 @main.command("check-rust-release-inputs")
@@ -3949,7 +4229,7 @@ def stage_rust_windows_x86_distribution_ci(*, base_release_dir: Path, base_manif
 
 @main.command("stage-rust-gnu-port-distribution-ci")
 @click.option("--channel", type=click.Choice(["nightly", "stable"]), default="nightly")
-@click.option("--lane", required=True, type=click.Choice(["gnu-s390x", "gnu-loong64"]))
+@click.option("--lane", required=True, type=click.Choice(tuple(GNU_PORTS)))
 @click.option("--base-release-dir", required=True, type=click.Path(path_type=Path, exists=True, file_okay=False))
 @click.option("--base-manifest-sha256", required=True)
 @click.option("--package-dir", required=True, type=click.Path(path_type=Path, exists=True, file_okay=False))
@@ -4001,6 +4281,28 @@ def create_release_pr(*, workspace_options: WorkspaceOptions, layout, **options)
         return create_release_pull_request(kwargs["layout"], **options)
 
     click.echo(_locked("create-release-pr", create)(workspace_options=workspace_options, layout=layout))
+
+
+@main.command("retain-rust-actions-evidence")
+@click.option("--workflow", required=True, help="Rust workflow filename or Builder's rust-distribution-candidates.yml "
+              "or rust-loongarch-media-intake.yml.")
+@click.option("--run-id", type=click.IntRange(min=1), required=True)
+@click.option("--attempt", type=click.IntRange(min=1), required=True, help="Current attempt being observed.")
+@click.option("--source-sha", required=True, help="Full workflow head SHA. For Builder runs use the Builder commit.")
+@click.option("--artifact-id", "artifact_ids", type=click.IntRange(min=1), multiple=True,
+              help="Archive to retain by ID. Repeat for more. Omit to index only.")
+def retain_rust_actions_evidence(workflow: str, run_id: int, attempt: int, source_sha: str,
+                                 artifact_ids: tuple[int, ...]) -> None:
+    """Index Actions evidence and verify selected ZIPs. Never publish or extract."""
+    from .rust_actions_evidence import retain
+
+    _, output = resolve_required_workspace_roots()
+    try:
+        path = retain(output=output, workflow=workflow, run_id=run_id, attempt=attempt, source_sha=source_sha,
+                      artifact_ids=artifact_ids)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        raise click.ClickException(str(error)) from error
+    click.echo(path)
 
 
 @main.command("replay-rust-nightly")

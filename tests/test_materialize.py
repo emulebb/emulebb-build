@@ -10,6 +10,36 @@ from emule_workspace.setup_commands import ComparePreset
 from emule_workspace.topology import AppRepo, ManagedRepo, WorkspaceTopology, canonical_topology
 
 
+def test_setup_and_repeat_sync_keep_agent_guidance_current(tmp_path):
+    root = tmp_path / "source"
+    topology = canonical_topology()
+    instructions = root / "AGENTS.md"
+    materialize.ensure_root_layout(root, topology, "workspace")
+    expected = materialize.ROOT_AGENTS_CONTENT.encode("ascii")
+    assert instructions.read_bytes() == expected
+    instructions.write_text("stale generated guidance\n", encoding="ascii")
+    materialize.ensure_root_layout(root, topology, "workspace")
+    assert instructions.read_bytes() == expected
+
+
+def test_generated_guidance_names_the_daemon_and_protocol_references():
+    guidance = " ".join(materialize.ROOT_AGENTS_CONTENT.split())
+    for phrase in ("universal eMule daemon", "Stock eMule v0.72a", "official aMule",
+                   "Rust `ed2k-server`", "PROTOCOL-POLICY.md"):
+        assert phrase in guidance
+
+
+def test_workspace_entrypoints_keep_generated_output_out_of_source():
+    readme = (Path(materialize.__file__).parents[1] / "README.md").read_text(encoding="utf-8")
+    for text in (materialize.ROOT_AGENTS_CONTENT, readme):
+        assert "python -B -m emule_workspace audit-artifacts" in text
+        assert "python -m emule_workspace" not in text
+        assert "WORKSPACE-OPERATIONS-POLICY.md" in text
+        assert "EMULEBB_WORKSPACE_OUTPUT_ROOT" in text
+        assert "workspaces/workspace/state/" not in text.replace("\\", "/")
+        assert "workspaces/<workspace>/state/" not in text.replace("\\", "/")
+
+
 def test_rust_only_setup_does_not_clone_mfc_or_prepare_its_worktrees(tmp_path, monkeypatch):
     cloned = []
     for name in ("ensure_required_tools", "ensure_root_layout", "overlay_seed_artifacts", "write_workspace_props",
@@ -335,7 +365,10 @@ def test_print_repo_provenance_reports_head_and_branch(tmp_path: Path, monkeypat
 def test_compare_launcher_sync_removes_stale_generated_entries(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    compare_root = tmp_path / "analysis" / "compare"
+    root = tmp_path / "workspace"
+    output = tmp_path / "output"
+    monkeypatch.setattr(materialize, "resolve_required_workspace_roots", lambda: (root, output))
+    compare_root = output / "tools/compare/workspace"
     stale_directory = compare_root / "retired-source"
     stale_directory.mkdir(parents=True)
     (compare_root / "retired-source-vs-main.cmd").write_text("stale\n", encoding="utf-8")
@@ -366,7 +399,13 @@ def test_compare_launcher_sync_removes_stale_generated_entries(
     )
     monkeypatch.setattr("emule_workspace.setup_commands.compare_presets", lambda _root, _topology: presets)
 
-    materialize.write_compare_launchers(tmp_path, topology)
+    materialize.ensure_root_layout(root, canonical_topology(), "workspace")
+    materialize.write_compare_launchers(root, topology, "workspace")
+    materialize.log_line(root, "workspace", "Setup complete")
+    assert {p.name for p in root.iterdir()} == {"repos", "workspaces", "AGENTS.md"}
+    assert {p.name for p in (root / "workspaces/workspace").iterdir()} == {"app"}
+    assert (output / "logs/setup/workspace" / materialize.SETUP_LOG_FILE_NAME).is_file()
+    assert "python -B" in (compare_root / "open-compare-menu.cmd").read_text()
 
     assert not (compare_root / "retired-source-vs-main.cmd").exists()
     assert not stale_directory.exists()
@@ -398,18 +437,21 @@ def test_seed_overlay_tracks_and_removes_stale_seed_files(tmp_path: Path, monkey
     monkeypatch.setenv("EMULEBB_WORKSPACE_OUTPUT_ROOT", str(output_root))
     seed_root = tmp_path / "seed"
     source = seed_root / "eMule-demo-lib"
-    destination = root / "repos" / "third_party" / "eMule-demo-lib"
+    checkout = root / "repos" / "third_party" / "eMule-demo-lib"
+    staging = output_root / "artifacts/materialize/workspace"
+    destination = staging / "seeds/eMule-demo-lib"
     source_file = source / "bin" / "seed.dll"
     source_file.parent.mkdir(parents=True)
     source_file.write_text("one\n", encoding="utf-8")
-    preserved_file = destination / "src" / "preserved.cpp"
+    preserved_file = checkout / "src" / "preserved.cpp"
     preserved_file.parent.mkdir(parents=True)
     preserved_file.write_text("keep\n", encoding="utf-8")
 
     materialize.overlay_seed_artifacts(root, topology, str(seed_root), "workspace")
 
     assert (destination / "bin" / "seed.dll").read_text(encoding="utf-8") == "one\n"
-    assert (output_root / "artifacts" / "materialize" / "workspace" / "artifact-seed-overlays.json").is_file()
+    assert (staging / "staged-seeds.json").is_file()
+    assert not (checkout / "bin").exists()
     assert not (root / "workspaces" / "workspace" / "state" / "artifact-seed-overlays.json").exists()
     source_file.unlink()
     replacement_file = source / "include" / "seed.h"
@@ -420,4 +462,21 @@ def test_seed_overlay_tracks_and_removes_stale_seed_files(tmp_path: Path, monkey
 
     assert not (destination / "bin" / "seed.dll").exists()
     assert (destination / "include" / "seed.h").read_text(encoding="utf-8") == "#pragma once\n"
+    assert not (checkout / "include").exists()
+    foreign = destination / "keep.txt"
+    foreign.write_text("operator input")
+    (source / "keep.txt").write_text("seed")
+    with pytest.raises(RuntimeError, match="unowned seed file"):
+        materialize.overlay_seed_artifacts(root, topology, str(seed_root), "workspace")
+    assert foreign.read_text() == "operator input"
     assert preserved_file.read_text(encoding="utf-8") == "keep\n"
+
+
+@pytest.mark.parametrize("name", ["amule", "ed2k-server"])
+def test_sync_refuses_old_reference_origin_before_fetch(tmp_path, monkeypatch, name):
+    repo = ManagedRepo(name=name, url="https://example.invalid/official.git", relative_path=name, branch="master")
+    (tmp_path / name).mkdir()
+    monkeypatch.setattr(materialize, "_capture_git", lambda *_args, **_kwargs: "https://example.invalid/fork.git")
+    monkeypatch.setattr(materialize, "_run_git", lambda *_args, **_kwargs: pytest.fail("unexpected fetch"))
+    with pytest.raises(RuntimeError, match="before synchronization"):
+        materialize.ensure_repo_clone(tmp_path, repo)

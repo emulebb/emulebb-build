@@ -1,6 +1,7 @@
 """Source-bound Cargo reuse, including a real older-checkout regression."""
 from __future__ import annotations
 
+from contextlib import nullcontext
 import json
 import os
 import re
@@ -91,6 +92,86 @@ def fake_runner(layout, calls, *, fail_clean=False, target=None):
             raise RuntimeError("synthetic Cargo clean failure")
         return ""
     return run
+
+
+def test_shared_target_inventory_admits_multiple_profiles_without_materializing_files(tmp_path, monkeypatch):
+    root = tmp_path / "target"
+    root.mkdir()
+    visited = 0
+
+    def inspect(output, directory):
+        nonlocal visited
+        assert output == tmp_path and directory.is_relative_to(root)
+        visited += 1
+        return directory
+
+    def entries(directory):
+        if directory == root:
+            for name in ("debug", "release", "i686-pc-windows-msvc", "x86_64-pc-windows-msvc"):
+                yield SimpleNamespace(path=directory / name, is_dir=lambda: True)
+        elif directory.parent == root:
+            for i in range(5500):
+                yield SimpleNamespace(path=directory / str(i), is_dir=lambda: True)
+                yield SimpleNamespace(is_dir=lambda: False)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cache, "_safe_path", inspect)
+        patch.setattr(cache.os, "scandir", lambda path: nullcontext(entries(path)))
+        cache._validate_artifact_directories(tmp_path, root)
+    assert visited == 22_005
+
+
+def test_artifact_inventory_counts_the_root_and_stops_before_cargo(guarded, monkeypatch):
+    layout = guarded
+    layout.emulebb_rust_repo_root = source(layout)
+    target = layout.output_rust_target_root
+    (target / "debug/build").mkdir(parents=True)
+    (target / "debug/build/file").write_bytes(b"data")
+    calls = []
+    monkeypatch.setattr(cache, "MAX_ARTIFACT_DIRECTORIES", 2)
+    with pytest.raises(RuntimeError, match="directory inventory exceeds its bound"):
+        cache.ensure_rust_source_cache(layout, runner=fake_runner(layout, calls),
+                                       native_roots=(layout.emulebb_rust_repo_root,))
+    assert [call[0] for call in calls] == ["metadata"]
+    assert not (target / cache.RECEIPT).exists()
+    monkeypatch.setattr(cache, "MAX_ARTIFACT_DIRECTORIES", 3)
+    cache._validate_artifact_directories(layout.output_root, target)
+
+
+def test_artifact_inventory_fails_on_unreadable_subtree(guarded, monkeypatch):
+    layout = guarded
+    layout.emulebb_rust_repo_root = source(layout)
+    target = layout.output_rust_target_root
+    blocked = target / "release/build"
+    blocked.mkdir(parents=True)
+    real = os.scandir
+    calls = []
+
+    def scan(path):
+        if path == blocked:
+            raise PermissionError("fixture")
+        return real(path)
+
+    monkeypatch.setattr(cache.os, "scandir", scan)
+    with pytest.raises(RuntimeError, match="Cannot inspect Cargo artifact"):
+        cache.ensure_rust_source_cache(layout, runner=fake_runner(layout, calls),
+                                       native_roots=(layout.emulebb_rust_repo_root,))
+    assert [call[0] for call in calls] == ["metadata"]
+    assert not (target / cache.RECEIPT).exists()
+
+
+def test_artifact_inventory_rejects_redirected_directory_before_descent(tmp_path):
+    root, outside = tmp_path / "target", tmp_path / "outside"
+    (root / "debug").mkdir(parents=True)
+    outside.mkdir()
+    try:
+        (root / "debug/build").symlink_to(outside, target_is_directory=True)
+    except OSError as error:
+        if os.name != "nt" or getattr(error, "winerror", None) != 1314:
+            raise
+        pytest.skip("Windows account lacks symlink creation privileges")
+    with pytest.raises(RuntimeError, match="Redirected"):
+        cache._validate_artifact_directories(tmp_path, root)
 
 
 def test_unqualified_cache_cleans_workspace_host_and_target_then_reuses_binding(guarded):
@@ -345,7 +426,7 @@ def test_real_cargo_rebuilds_older_other_checkout_and_keeps_nonworkspace_depende
     for name in ("first", "second"):
         roots.append(repository(layout.emule_workspace_root / name, {
             "Cargo.toml": '[workspace]\nmembers=["sample"]\nresolver="3"\n[profile.cache-proof]\ninherits="release"\nopt-level=0\n',
-            "rust-toolchain.toml": '[toolchain]\nchannel="1.98.1"\nprofile="minimal"\n',
+            "rust-toolchain.toml": '[toolchain]\nchannel="1.101.0"\nprofile="minimal"\n',
             "Cargo.lock": 'version=4\n[[package]]\nname="source-cache-sample"\nversion="0.1.0"\ndependencies=["synthetic-dependency"]\n[[package]]\nname="synthetic-dependency"\nversion="0.1.0"\n',
             "sample/Cargo.toml": '[package]\nname="source-cache-sample"\nversion="0.1.0"\nedition="2024"\n[dependencies]\nsynthetic-dependency={path="../../dependency"}\n',
             "sample/src/lib.rs": f'#[test] fn from_{name}_checkout() {{ assert_eq!(synthetic_dependency::value(),7); }}\n',

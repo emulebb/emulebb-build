@@ -26,11 +26,17 @@ SCHEMA = "emulebb.rust-source-cache/1"
 RECEIPT = ".emulebb-source-identity.json"
 MAX_FILES = 20000
 MAX_BYTES = 256 * 1024 * 1024
-MAX_ARTIFACT_DIRECTORIES = 20000
+# Host debug and release plus the three Windows targets share one cache.
+# Budget 20,000 directories per tree, with one fixed limit across the target.
+MAX_ARTIFACT_DIRECTORIES = 5 * 20_000
 
 
-def container_cargo_jobs(override: int | None = None) -> int:
-    """Use an explicit invocation budget, or the current validated default."""
+def container_cargo_jobs(override: int | None = None, *, docker=None) -> int:
+    """Prefer explicit overrides. Only auto-size local WSL container builds."""
+    if (override is None and "CARGO_BUILD_JOBS" not in os.environ
+            and os.environ.get("GITHUB_ACTIONS") != "true" and getattr(docker, "prefix", None)):
+        from .build_capacity import wsl_cargo_jobs
+        return wsl_cargo_jobs(docker)
     value = str(override) if override is not None else os.environ.get("CARGO_BUILD_JOBS", "4")
     if not re.fullmatch(r"[1-9][0-9]*", value):
         raise ValueError("CARGO_BUILD_JOBS must be a positive integer")
@@ -126,11 +132,49 @@ def _host_runner(source: Path, environment: dict[str, str]):
     return run
 
 
+def _validate_artifact_directories(output: Path, target: Path) -> None:
+    """Inspect every directory before invalidating workspace artifacts, including old triples."""
+    try:
+        target.stat()
+    except FileNotFoundError:
+        return
+    pending = [target]
+    count = 1
+    while pending:
+        directory = _safe_path(output, pending.pop())
+        try:
+            # The shared Windows target can have well over 100,000 regular
+            # files. Stream entries and charge directories before enqueueing.
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    if not entry.is_dir():
+                        continue
+                    count += 1
+                    if count > MAX_ARTIFACT_DIRECTORIES:
+                        raise RuntimeError(
+                            f"Cargo artifact directory inventory exceeds its bound ({MAX_ARTIFACT_DIRECTORIES})"
+                        )
+                    pending.append(Path(entry.path))
+        except OSError as error:
+            raise RuntimeError(f"Cannot inspect Cargo artifact directory: {directory}") from error
+
+
 def _normalized(value: str) -> str:
     windows = PureWindowsPath(value)
     if windows.is_absolute():
         return windows.as_posix().casefold().rstrip("/")
     return value.replace("\\", "/").rstrip("/")
+
+
+def inherited_native_roots(layout) -> tuple[Path, Path]:
+    """Select the same host inputs for the receipt and translated Cargo commands."""
+    from .release import _emulebb_rust_native_source_roots
+
+    for name in ("MINIUPNP_ROOT", "PCPNATPMP_ROOT"):
+        if name in os.environ and not Path(os.environ[name]).is_absolute():
+            raise RuntimeError("Native Cargo input roots must be inherited absolute paths")
+    return _emulebb_rust_native_source_roots(layout)
+
 
 
 def ensure_rust_source_cache(layout, *, target: Path | None = None, runner=None,
@@ -190,11 +234,7 @@ def ensure_rust_source_cache(layout, *, target: Path | None = None, runner=None,
             or not lock._can_reenter(token)):
         raise RuntimeError("Cargo source-cache fence requires the active workspace lock")
     if not native_roots:
-        from .release import _emulebb_rust_native_source_roots
-        for name in ("MINIUPNP_ROOT", "PCPNATPMP_ROOT"):
-            if name in os.environ and not Path(os.environ[name]).is_absolute():
-                raise RuntimeError("Native Cargo input roots must be inherited absolute paths")
-        native_roots = _emulebb_rust_native_source_roots(layout)
+        native_roots = inherited_native_roots(layout)
     if any(not path.is_absolute() for path in native_roots):
         raise RuntimeError("Native Cargo input roots must be inherited absolute paths")
     # Native overrides are read-only effective inputs, including operator-owned
@@ -244,14 +284,9 @@ def ensure_rust_source_cache(layout, *, target: Path | None = None, runner=None,
         if _source_identity(roots) != identity:
             raise RuntimeError("Cargo material source inputs changed during cache validation")
         return previous
-    # Cargo must never clean redirected artifact directories. Only a source
-    # change pays this bounded inventory. Shared Windows targets accumulate
-    # fingerprints and build directories across several triples and profiles.
-    for count, (directory, children, _files) in enumerate(os.walk(target, followlinks=False)):
-        if count >= MAX_ARTIFACT_DIRECTORIES:
-            raise RuntimeError("Cargo artifact directory inventory exceeds its bound")
-        for name in children:
-            _safe_path(output, Path(directory) / name)
+    # Warm reuse skips the inventory. A changed source requires a complete,
+    # redirect-free target inspection before the first package invalidation.
+    _validate_artifact_directories(output, target)
     if previous and set(previous["packages"]).difference(names):
         raise RuntimeError("Cargo workspace removed packages require explicit scoped cache recovery")
     # WHY: a missing receipt cannot qualify already-populated shared output.

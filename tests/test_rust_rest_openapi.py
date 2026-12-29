@@ -77,6 +77,90 @@ def test_rest_adapter_propagates_campaign_failure(tmp_path, monkeypatch):
         test_runs.invoke_rust_rest_openapi(layout)
 
 
+@pytest.mark.parametrize("failure", [None, "stage", "channel", "revision", "fixture", "pytest", "verify"])
+def test_profile_imports_require_verified_stage_and_complete_windows_matrix(tmp_path, monkeypatch, failure):
+    import json
+    from emule_workspace import rust_runtime_stage
+
+    layout, _, _ = selected_layout(tmp_path)
+    rust, harness = layout.emulebb_rust_repo_root, layout.tests_repo_root
+    verifier, suite = rust / "tools/nightly_release.py", harness / "tests/python/test_profile_import_job.py"
+    for path in (verifier, suite):
+        path.parent.mkdir(parents=True)
+        path.touch()
+    (rust / "Cargo.toml").write_text('[workspace.package]\nversion = "1.2.3"\n', encoding="utf-8")
+    stage = {"workstream": "sample", "target": "x86_64-pc-windows-msvc",
+             "source": {"revision": "a" * 40}, "executable": "selected-client.exe"}
+    def version(command, **kwargs):
+        assert command == [stage["executable"], "--version"]
+        channel = "development" if failure == "channel" else "stable"
+        revision = ("b" if failure == "revision" else "a") * 40
+        return SimpleNamespace(stdout=f"emulebb-rust 1.2.3 ({channel}; x64; {revision})\n")
+    monkeypatch.setattr(test_runs, "subprocess", SimpleNamespace(run=version))
+    events = []
+    def check(step):
+        events.append(step)
+        if failure == step:
+            raise RuntimeError(f"{step} failed")
+
+    def verify(selected):
+        assert selected is layout
+        check("stage")
+        return stage
+    monkeypatch.setattr(rust_runtime_stage, "verify_stage", verify)
+    monkeypatch.setattr(test_runs, "os", SimpleNamespace(name="nt"))
+    monkeypatch.setattr(test_runs, "_workspace_env", lambda selected: {"lock-fixture": "delegated"})
+    monkeypatch.setattr(test_runs, "get_python_invocation", lambda: PythonInvocation(Path("python")))
+    monkeypatch.setenv("EMULEBB_IMPORT_TEST_WINDOWS_ZIP", "unrelated.zip")
+    files = {}
+    def run(command, *, cwd, env, **kwargs):
+        assert env["lock-fixture"] == "delegated" and env["PYTHONDONTWRITEBYTECODE"] == "1"
+        assert command[:2] == ["python", "-B"]
+        if "profile-upgrade-fixture" in command:
+            assert command[2:5] == [str(verifier), "profile-upgrade-fixture", "--output"] and cwd == rust
+            files["zip"] = Path(command[-1])
+            assert files["zip"].is_relative_to(layout.output_root / "tmp")
+            files["zip"].touch()
+            check("fixture")
+        elif "pytest" in command:
+            assert command[2:9] == ["-m", "pytest", "-q", "-p", "no:cacheprovider", "-m", "native"]
+            assert command[-1] == f"{suite}::test_operator_import_reuses_shareddir_hashes_with_existing_profile"
+            assert cwd == harness and env["EMULEBB_IMPORT_TEST_BINARY"] == stage["executable"]
+            assert env["EMULEBB_IMPORT_TEST_WINDOWS_ZIP"] == ""
+            assert env["EMULEBB_IMPORT_TEST_PREVIOUS_WINDOWS_ZIP"] == files["zip"]
+            files["report"] = Path(command[command.index("--junitxml") + 1])
+            assert files["report"].is_relative_to(layout.output_root / "reports/local-check/emulebb-build")
+            files["report"].touch()
+            check("pytest")
+        else:
+            assert cwd == rust
+            assert command[2:] == [str(verifier), "verify-windows-profile-imports",
+                                   "--report", str(files["report"]), "--source-root", str(rust)]
+            check("verify")
+
+    monkeypatch.setattr(test_runs, "run_native", run)
+    steps = ["stage", "fixture", "pytest", "verify"]
+    if failure in {"channel", "revision"}:
+        with pytest.raises(RuntimeError, match="--stable-rehearsal"):
+            test_runs.invoke_rust_profile_imports(layout)
+        assert not layout.output_root.exists()
+        steps = ["stage"]
+    elif failure:
+        with pytest.raises(RuntimeError, match=f"{failure} failed"):
+            test_runs.invoke_rust_profile_imports(layout)
+        steps = steps[:steps.index(failure) + 1]
+    else:
+        test_runs.invoke_rust_profile_imports(layout)
+    assert events == steps
+    assert os.environ["EMULEBB_IMPORT_TEST_WINDOWS_ZIP"] == "unrelated.zip"
+    if "zip" in files:
+        assert not files["zip"].parent.exists()
+        assert files["zip"].parent.parent.exists() is bool(failure)
+    if "report" in files:
+        assert files["report"].is_file()
+        assert json.loads(files["report"].with_name("stage.json").read_text(encoding="utf-8")) == stage
+
+
 def test_registered_network_adapters_use_selected_harness_and_private_vpn_inputs(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
@@ -114,9 +198,82 @@ def test_registered_network_adapters_use_selected_harness_and_private_vpn_inputs
         "label": "Rust NAT-PMP lease qualification", "cwd": layout.tests_repo_root,
         "env": {"X_LOCAL_IP": "192.0.2.10"},
     })]
+    calls.clear()
+    test_runs.invoke_rust_nat_lease(layout, gluetun_control=True)
+    assert calls == [([
+        "selected-python", "-B", str(nat_script), "--rust-repo", str(layout.emulebb_rust_repo_root),
+        "--gluetun-control",
+    ], {
+        "label": "Rust Gluetun control qualification", "cwd": layout.tests_repo_root,
+        "env": {"X_LOCAL_IP": "192.0.2.10"},
+    })]
 
 
-@pytest.mark.parametrize("action,replay", [("describe", None), ("prepare", None), ("run", None), ("run", "verified-run")])
+@pytest.mark.parametrize("case", ["preflight", "workload", "preflight-only", "changed", "unregistered", "wrong"])
+def test_armv7_resource_distinguishes_media_from_workload(tmp_path, monkeypatch, case):
+    import json
+
+    from emule_workspace import local_checks
+
+    layout, _, _ = selected_layout(tmp_path)
+    layout.build_repo_root = layout.tests_repo_root.parent / "emulebb-build"
+    layout.build_repo_root.mkdir()
+    layout.output_root.mkdir(exist_ok=True)
+    archive = layout.output_root / "armv7.tar.zst"
+    inputs = layout.output_root / "armv7-inputs.json"
+    archive.touch()
+    inputs.touch()
+    call_count = 0
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    monkeypatch.setattr(workstreams, "resolve_workstream", lambda *a, **k: None if case == "unregistered" else {})
+    monkeypatch.setattr(test_runs, "_workspace_env", lambda selected: {"held": "1"})
+    monkeypatch.setattr(test_runs, "get_python_invocation", lambda: PythonInvocation(Path("selected-python")))
+
+    def snapshot(sources, *, clean):
+        assert clean and len(sources) == 4
+        revision = "9" if case == "changed" and call_count else "3"
+        return {name: {"revision": revision * 40} for name in sources}
+
+    def run(command, *, cwd, env, **_):
+        nonlocal call_count
+        call_count += 1
+        assert cwd == layout.tests_repo_root and env == {"held": "1"}
+        assert "emule_test_harness.armv7_local_resource" in command
+        assert command[command.index("--source-sha") + 1] == "3" * 40
+        assert ("--preflight" in command) == (case == "preflight")
+        report = layout.output_root / "reports/armv7-local" / command[command.index("--run-id") + 1]
+        (report / "preflight.json").write_text(json.dumps({
+            "status": "verified", "inputsSha256": "6" * 64, "mediaSha256": "4" * 64,
+        }))
+        if case not in ("preflight", "preflight-only"):
+            (report / "runtime").mkdir()
+            (report / "runtime/resource-regression.json").write_text(json.dumps({
+                "status": "passed", "hostLifecycleVerified": True,
+                "mediaReceiptSha256": ("0" if case == "wrong" else "4") * 64,
+                "packageSha256": "7" * 64, "manifestSha256": "8" * 64,
+            }))
+
+    monkeypatch.setattr(local_checks, "_source_snapshot", snapshot)
+    monkeypatch.setattr(test_runs, "run_native", run)
+
+    def prove():
+        return test_runs.invoke_rust_armv7_resource(
+            layout, archive=archive, archive_sha256="7" * 64, manifest_sha256="8" * 64,
+            inputs=inputs, inputs_sha256="6" * 64, preflight=case == "preflight",
+        )
+
+    if case in ("preflight", "workload"):
+        result = json.loads((prove() / "sources.json").read_bytes())
+        assert result["status"] == "passed" and result["preflightOnly"] == (case == "preflight")
+        assert result["publicationEligible"] is False
+    else:
+        with pytest.raises((RuntimeError, FileNotFoundError)):
+            prove()
+    assert call_count == int(case != "unregistered")
+
+@pytest.mark.parametrize("action,replay", [
+    ("describe", None), ("prepare", None), ("run", None), ("run", "verified-run"), ("offerfiles-scale", None),
+])
 def test_shared_library_adapter_uses_selected_script_and_bounded_source_payload(tmp_path, monkeypatch, action, replay):
     from emule_workspace import local_checks
 
@@ -134,19 +291,35 @@ def test_shared_library_adapter_uses_selected_script_and_bounded_source_payload(
 
     monkeypatch.setattr(local_checks, "_source_snapshot", source_snapshot)
     monkeypatch.setattr(workstreams, "resolve_workstream", lambda *args, **kwargs: {"id": "sample"})
-    monkeypatch.setattr(test_runs, "_workspace_env", lambda *args: {"fixture-lock": "held"})
+    environment = {"fixture-lock": "held", "X_LOCAL_IP": "192.0.2.10"}
+    monkeypatch.setattr(test_runs, "_workspace_env", lambda *args: environment)
     monkeypatch.setattr(test_runs, "get_python_invocation", lambda: PythonInvocation(Path("selected-python")))
     calls = []
     monkeypatch.setattr(test_runs, "run_native", lambda command, **kwargs: calls.append((command, kwargs)))
-    test_runs.invoke_rust_shared_library_io(layout, action=action, watcher_replay_from=replay)
+    options = SimpleNamespace(configuration="Release", platform="x64")
+    server = layout.output_root / "tools/ed2k-server/bin/ed2k-server"
+    verified = []
+    monkeypatch.setattr(test_runs, "staged_ed2k_server_root", lambda _: server.parent.parent)
+    monkeypatch.setattr(test_runs, "resolve_current_ed2k_server", lambda _: "e" * 40)
+    monkeypatch.setattr(test_runs, "verify_managed_ed2k_server",
+                        lambda path, *, upstream_tip: verified.append((path, upstream_tip)))
+    resume = "20261224T004412Z-13248" if action == "offerfiles-scale" else None
+    test_runs.invoke_rust_shared_library_io(layout, options, action=action, watcher_replay_from=replay,
+                                            resume_run_id=resume)
     expected = ["selected-python", "-B", str(script), "--rust-repo", str(layout.emulebb_rust_repo_root),
                 "--registered-stage", action]
-    if action == "run":
+    if action == "offerfiles-scale":
+        assert verified == [(server, "e" * 40)]
+        expected += ["--lan-bind-addr", "192.0.2.10", "--ed2k-server-exe", str(server)]
+        expected += ["--resume-run-id", resume]
+    else:
+        assert not verified
+    if action in {"run", "offerfiles-scale"}:
         expected += ["--timeout-seconds", "7200.0", "--poll-seconds", "2.0"]
         if replay is not None:
             expected += ["--watcher-replay-from", replay]
     assert calls == [(expected, {"label": "Rust shared-library I/O", "cwd": layout.tests_repo_root,
-                                "env": {"fixture-lock": "held"}})]
+                                "env": environment})]
     assert len(sources) == 2
     assert all(source["emulebb-build"] == layout.build_repo_root for source in sources)
     reports = list(layout.output_root.rglob("sources.json"))
@@ -155,6 +328,17 @@ def test_shared_library_adapter_uses_selected_script_and_bounded_source_payload(
         import json
         receipt = json.loads(reports[0].read_text())
         assert receipt["sources"] == snapshot and receipt["status"] == "passed"
+        assert receipt.get("resumeRunId") == resume
+
+
+@pytest.mark.parametrize("action,run_id", [
+    ("run", "20261224T004412Z-13248"), ("offerfiles-scale", "../profile"),
+    ("prepare", "20261224T004412Z-13248"), ("offerfiles-scale", "offline"),
+])
+def test_only_an_owned_scale_identifier_can_select_a_checkpoint(action, run_id):
+    with pytest.raises(ValueError, match="retained scale run ID"):
+        test_runs.invoke_rust_shared_library_io(SimpleNamespace(), SimpleNamespace(),
+                                               action=action, resume_run_id=run_id)
 
 
 def test_shared_library_adapter_rejects_source_changes(tmp_path, monkeypatch):
@@ -170,4 +354,4 @@ def test_shared_library_adapter_rejects_source_changes(tmp_path, monkeypatch):
     monkeypatch.setattr(test_runs, "get_python_invocation", lambda: PythonInvocation(Path("selected-python")))
     monkeypatch.setattr(test_runs, "run_native", lambda *args, **kwargs: None)
     with pytest.raises(RuntimeError, match="sources changed"):
-        test_runs.invoke_rust_shared_library_io(layout, action="run")
+        test_runs.invoke_rust_shared_library_io(layout, SimpleNamespace(), action="run")

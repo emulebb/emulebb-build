@@ -16,6 +16,7 @@ dev = [
     "PyYAML==6.0.5",
     "jsonschema==4.26.0",
     "psutil>=6",
+    "pycdlib==1.14.0",
     "playwright==1.66.0",
     "pywin32==312; sys_platform == 'win32'",
     "pywinauto==0.6.9; sys_platform == 'win32'",

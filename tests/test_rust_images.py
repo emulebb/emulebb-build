@@ -13,6 +13,167 @@ from emule_workspace import rust_images
 PACKAGE_BUILDER_SHA = "9" * 40
 
 
+@pytest.mark.parametrize("nat_pmp", [False, True])
+def test_local_lease_exercises_tested_archive_and_rejects_mismatched_evidence(tmp_path, monkeypatch, nat_pmp):
+    from zipfile import ZipFile
+    from emule_workspace.ci_linux_images import PYTHON_IMAGE
+
+    templates = tmp_path / "packaging/docker"
+    templates.mkdir(parents=True)
+    for name in ("compose.gluetun.example.yaml", "SETUP.md"):
+        (templates / name).write_bytes(b"clean contents")
+    manifest = {"image": "local/emulebb-rust:0.1.2-debian", "sourceSha": "c" * 40, "version": "0.1.2",
+                "archiveSha256": "d" * 64}
+    proof = {"platform": "linux/amd64", "imageManifestDigest": "sha256:" + "a" * 64, "imageConfigDigest": "sha256:" + "b" * 64}
+    layout = SimpleNamespace(emulebb_rust_repo_root=tmp_path, tests_repo_root=tmp_path)
+    docker = SimpleNamespace(prefix=[], path=str)
+
+    def campaign(command, **kwargs):
+        def arg(name):
+            return command[command.index(name) + 1]
+
+        assert kwargs["check"] and "timeout" not in kwargs
+        assert arg("--expected-channel") == "development" and arg("--expected-source-sha") == manifest["sourceSha"]
+        assert arg("--vpn-guard-mode") == "block" and arg("--image") == arg("--test-image") == manifest["image"]
+        mode = "--local-nat-pmp" if nat_pmp else "--local-lease"
+        assert command[-3:] == [mode, str(tmp_path) + "/image.oci.tar", PYTHON_IMAGE]
+        with ZipFile(arg("--bundle")) as bundle:
+            assert bundle.read(".env") == b"EMULEBB_IMAGE=local/emulebb-rust:0.1.2-debian\n"
+            assert bundle.read("compose.gluetun.example.yaml") == b"clean contents"
+        Path(arg("--report-path")).write_text(json.dumps({"status": "passed", "schema": "emulebb.rust.gluetun-controlled-smoke/2"}))
+
+    monkeypatch.setattr(rust_images.subprocess, "run", campaign)
+    with pytest.raises(RuntimeError, match="Controlled lease evidence"):
+        rust_images._smoke_controlled_lease(layout, docker, "python3", tmp_path / "image.oci.tar", tmp_path, manifest, proof, None,
+                                            nat_pmp=nat_pmp)
+
+
+@pytest.mark.parametrize("fault", [
+    None, "old", "internal", "tcp", "udp", "wrong_role", "withdrawal", "udp_only", "empty", "issuer", "port",
+])
+def test_controlled_nat_pmp_requires_independent_translated_and_renewed_ports(fault):
+    addresses = ["10.77.0.240", "10.77.0.241", "10.77.0.242"]
+    evidence = [
+        dict(ed2kHighId=True, kadConnected=True, address=host, port=port, listener=45678, matchingListeners=True,
+             public=f"198.51.100.{i + 7}", tcpRenewals=2, udpRenewals=1, kadContacts=10,
+             matchedPort=["ed2kLogin", "helloAnswer", "inboundPong", "kadExchange"])
+        for i, (host, port) in enumerate(zip(addresses, (45679, 45680, 45680), strict=True))
+    ]
+    resets = [
+        dict(beforeIpv4=addresses[i], afterIpv4=addresses[i + 1], beforeIfindex=i + 4, afterIfindex=i + 5,
+             ipv4Changed=True, kadExchange=True, ed2kHighId=True, sameDaemon=True, authenticatedRestContinuous=True,
+             offTunnelPeerDnsPackets=0, tcpNatPmp=True, udpNatPmp=True)
+        for i in (0, 1)
+    ]
+    withdrawals = [{"index": i + 4, "address": address} for i, address in enumerate(addresses)]
+
+    def verify():
+        rust_images._verify_gateway_assignments(evidence, resets, withdrawals)
+
+    if fault is None:
+        verify()
+        return
+    if fault == "withdrawal":
+        withdrawals.pop()
+    elif fault == "empty":
+        evidence.clear()
+    elif fault == "wrong_role":
+        resets[0].update(udpNatPmp=False)
+    elif fault == "udp_only":
+        evidence[1]["matchedPort"].remove("helloAnswer")
+    else:
+        key, value = {"old": ("address", addresses[0]), "internal": ("listener", 45680),
+                      "tcp": ("tcpRenewals", 0), "udp": ("udpRenewals", True),
+                      "issuer": ("public", "198.51.100.7"), "port": ("port", 45679)}[fault]
+        evidence[1][key] = value
+    with pytest.raises(RuntimeError):
+        verify()
+
+
+@pytest.mark.parametrize("fault", [None, "prefix", "early", "overlap", "cold", "status", "stale", "identity", "missing"])
+def test_vpn_transfer_requires_original_prefix_and_distinct_legs(fault):
+    grants = [{}, {"address": "10.77.0.240", "port": 45679}, {"address": "10.77.0.241", "port": 45680}]
+    legs = [dict(kind="heldTail", sentBytes=9_728_000, source="10.77.0.240", port=45679),
+            dict(kind="transferTail", sentBytes=184_320, source="10.77.0.241", port=45680)]
+    digest = "7dc3b40b760e472c7c318322356cb81c19ce0f7e263ad22bb4a3b3569fbfbc9e"
+    proof = dict(jobId="7", fileHash="0dc7dd1252a06aaeb375715468c17bf4", fileBytes=9_912_320, lastState="completed",
+                 initialVerifiedBytes=9_728_000, offlineVerifiedBytes=9_728_000,
+                 deliveredSha256=digest, coldSha256=digest, legs=legs)
+    if fault is None:
+        rust_images._verify_local_transfer(proof, grants)
+        return
+    if fault == "prefix":
+        proof["offlineVerifiedBytes"] -= 1
+    elif fault == "early":
+        legs.reverse()
+    elif fault == "overlap":
+        legs[1]["sentBytes"] += 1
+    elif fault == "cold":
+        proof["coldSha256"] = "0" * 64
+    elif fault == "status":
+        proof["lastState"] = "stopped"
+    elif fault == "stale":
+        legs[1]["port"] = 45679
+    elif fault == "identity":
+        proof["jobId"] = 7
+    else:
+        proof = None
+    with pytest.raises(RuntimeError, match="Incomplete download"):
+        rust_images._verify_local_transfer(proof, grants)
+
+
+@pytest.mark.parametrize("fault", [
+    None, "missing", "stale", "old_port", "repeated", "listener", "udp", "mixed", "rest", "restart", "competing",
+    "ifindex", "different_host", "isolation", "dns_flags", "malformed", "high_id",
+])
+def test_local_gluetun_reader_requires_a_continuous_chain_of_witnesses(fault):
+    addresses = ["10.77.0.240", "10.77.0.240", "10.77.0.241", "10.77.0.242"]
+    ports = [45678, 45679, 45680, 45680]
+    assignments = [
+        dict(ed2kHighId=True, kadConnected=True, address=host, port=port,
+             matchedPort=["ed2kLogin", "helloAnswer", "inboundPong", "kadExchange"])
+        for host, port in zip(addresses, ports, strict=True)
+    ]
+    resets = [
+        dict(beforeIpv4=addresses[i], afterIpv4=addresses[i + 1], beforeIfindex=i + 4, afterIfindex=i + 5,
+             ipv4Changed=True, kadExchange=True, ed2kHighId=True, sameDaemon=True, authenticatedRestContinuous=True,
+             offTunnelPeerDnsPackets=0, tcpNatPmp=False, udpNatPmp=False)
+        for i in (1, 2)
+    ]
+    if fault is None:
+        rust_images._verify_local_assignments(assignments, resets)
+        return
+    if fault == "missing":
+        assignments.pop()
+    elif fault == "mixed":
+        resets[1]["beforeIfindex"] = 22
+    elif fault == "ifindex":
+        resets[0].pop("beforeIfindex")
+    elif fault == "stale":
+        assignments[2]["address"] = assignments[0]["address"]
+    elif fault == "old_port":
+        assignments[1]["port"] = assignments[0]["port"]
+    elif fault == "repeated":
+        assignments[3]["port"] += 1
+    elif fault == "listener":
+        assignments[2]["port"] = True
+    elif fault == "udp":
+        assignments[1]["matchedPort"].remove("inboundPong")
+    elif fault == "malformed":
+        assignments[1]["matchedPort"].append({})
+    elif fault == "high_id":
+        assignments[3]["ed2kHighId"] = 1
+    else:
+        key, value = {
+            "restart": ("sameDaemon", False), "rest": ("authenticatedRestContinuous", False),
+            "competing": ("udpNatPmp", True), "different_host": ("afterIpv4", "10.77.0.250"),
+            "isolation": ("offTunnelPeerDnsPackets", 1), "dns_flags": ("offTunnelPeerDnsPackets", False),
+        }[fault]
+        resets[0][key] = value
+    with pytest.raises(RuntimeError):
+        rust_images._verify_local_assignments(assignments, resets)
+
+
 @pytest.fixture
 def image_inputs(tmp_path, monkeypatch):
     monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
@@ -166,6 +327,9 @@ def test_failed_image_build_invalidates_old_sidecars_and_removes_only_its_worker
     output = tmp_path / "output"
     assets = output / "assets"
     assets.mkdir(parents=True)
+    previous_context = output / "packages/build" / f"emulebb-rust-image-{variant}"
+    previous_context.mkdir(parents=True)
+    (previous_context / "old").write_bytes(b"other staging")
     archive = output / f"artifacts/emulebb-rust-v0.1.0-beta.2-{variant}-multiarch.oci.tar"
     archive.parent.mkdir()
     previous = (archive, archive.with_name(archive.name + ".manifest.json"), archive.with_suffix(".digest"))
@@ -207,6 +371,11 @@ def test_failed_image_build_invalidates_old_sidecars_and_removes_only_its_worker
         rust_images.build_image(rust_root=rust, output_root=output, assets_dir=assets,
                                 version="0.1.0-beta.2", image="local/test:beta", variant=variant,
                                 use_ci_image_mirrors=mirrors)
+    assert (previous_context / "old").read_bytes() == b"other staging"
+    assert list(previous_context.parent.iterdir()) == [previous_context]
+    context = Path(next(command for command in calls if "build" in command)[-1])
+    assert context.parent.parent == output / "tmp"
+    assert not context.parent.exists()
     name = calls[0][calls[0].index("--name") + 1]
     assert name.startswith("emulebb-image-")
     assert f"image={rust_images.BUILDKIT_IMAGE}" in calls[0]

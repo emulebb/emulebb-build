@@ -79,6 +79,82 @@ def test_preview_keeps_files_and_apply_removes_only_stale_generated_scratch(outp
     assert applied.categories["rust-test-scratch"]["removed"] == 2
     assert not eligible.exists() and not failed.exists()
     assert all(path.exists() for path in (active, held, running, fresh, protected, ambiguous))
+    # A synthetic hold must not retain the entire successful validation run.
+    held.unlink()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires Win32 name normalization")
+def test_inventory_measures_exact_windows_fixtures_without_admitting_cleanup(tmp_path):
+    tree = tmp_path / "tree"
+    normal = tree / "fixture"
+    normal.mkdir(parents=True)
+    (normal / "data").write_bytes(b"normal")
+    # Create via the native namespace independently of the helper under test.
+    exact = Path("\\\\?\\" + str(tree)) / "fixture. "
+    exact.mkdir()
+    try:
+        payload = exact / "data. "
+        payload.write_bytes(b"exact")
+        try:
+            inventory = storage._inventory(tmp_path)["tree"]
+            assert (inventory.files, inventory.bytes, inventory.errors) == (2, 11, 0)
+            assert storage._scan(tree).errors == 1
+            assert storage._check_usage(tree) is None
+            assert (normal / "data").read_bytes() == b"normal"
+            assert payload.read_bytes() == b"exact"
+        finally:
+            payload.unlink(missing_ok=True)
+    finally:
+        exact.rmdir()
+
+
+def test_uuid_alone_never_authorizes_rust_cleanup(output):
+    unknown = old_file(managed(output, "a") / "operator-data")
+    assert not list(storage._scratch_roots(output, NOW - storage.SCRATCH_AGE, {41}))
+    assert storage.maintain_storage(output, apply=True).candidates == 0
+    assert unknown.is_file()
+
+
+def test_parent_hold_added_after_planning_blocks_both_cleanup_paths(output):
+    from emule_workspace import storage_plan
+    tree = managed(output, "c")
+    marker = old_file(tree / ".run.json", b'{"status":"failed","pid":42}')
+    usage = storage._scan(tree)
+    hold = output / "tmp/.retain"
+    hold.touch()
+    try:
+        events = []
+        assert not storage._remove_unchanged(output, tree, usage, tree=True)
+        storage_plan._retire(output, [(tree, usage)], True, lambda **row: events.append(row))
+        assert "skipped" in events[-1]
+        assert marker.exists()
+    finally:
+        hold.unlink()
+
+
+def test_replaced_tree_with_matching_sizes_and_dates_survives(output):
+    from emule_workspace import storage_plan
+    tree = managed(output, "b")
+    old_file(tree / "data")
+    usage = storage._scan(tree)
+    tree.rename(tree.with_name("original"))
+    replacement = old_file(tree / "data")
+    assert usage.bytes == storage._scan(tree).bytes
+    assert not storage._remove_unchanged(output, tree, usage, tree=True)
+    storage_plan._retire(output, [(tree, usage)], True, lambda **_: None)
+    assert replacement.is_file()
+
+
+def test_replaced_fixture_survives_even_with_matching_timestamp(output):
+    family = output / "reports/deterministic-two-client-transfer"
+    for day in (1, 2, 3):
+        completed(family / f"2026010{day}T120000Z-test")
+    (target, usage, eligible), = storage._report_payloads(output, NOW - storage.REPORT_AGE)
+    assert eligible
+    target.rename(target.with_name("original"))
+    old_file(target, b"changed")
+    assert not storage._remove_unchanged(output, target, usage, tree=False)
+    assert target.read_bytes() == b"changed"
 
 
 def test_completed_harness_keeps_two_newest_latest_and_held_runs(output):
@@ -86,7 +162,7 @@ def test_completed_harness_keeps_two_newest_latest_and_held_runs(output):
     newest = [completed(family / f"2026010{day}T120000Z-test") for day in (4, 5)]
     held_run = family / "20260103T120000Z-test"
     held = completed(held_run)
-    old_file(held_run / "diagnostics" / ".retain")
+    marker = old_file(held_run / "diagnostics" / ".retain")
     eligible = completed(family / "20260102T120000Z-test")
     replaced = completed(family / "20260101T120000Z-test")
     old_file(replaced, b"replace")
@@ -105,6 +181,7 @@ def test_completed_harness_keeps_two_newest_latest_and_held_runs(output):
     assert inventory["verifiedRepeatablePayloadBytes"] == 7
     assert inventory["families"][family.name]["classification"] == "verified-fixtures-only"
     assert inventory["families"]["stable-release"]["classification"] == "evidence-or-unclassified"
+    marker.unlink()
 
 
 def test_under_budget_does_not_plan_removal(output, monkeypatch):
@@ -138,6 +215,10 @@ def test_reparse_point_and_out_of_root_paths_are_safe(output, tmp_path):
         with pytest.raises((RuntimeError, OSError)):
             storage.remove_storage_tree(output, path)
     assert payload.read_bytes() == b"outside"
+    if os.name == "nt":
+        junction.rmdir()
+    else:
+        junction.unlink()
 
 
 def test_partial_failure_is_reported_and_leaves_other_candidates_reclaimable(output, monkeypatch):
@@ -229,3 +310,7 @@ def test_storage_does_not_inventory_through_tools_redirect(output, tmp_path):
     assert result["before"]["tools"]["links"] == 1
     assert result["retainedTools"] == {"state": "unavailable", "families": {}, "managedRuntimeStages": []}
     assert file.read_bytes() == b"private"
+    if os.name == "nt":
+        tools.rmdir()
+    else:
+        tools.unlink()

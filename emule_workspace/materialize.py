@@ -71,6 +71,38 @@ default to `repos\\emulebb-rust`. Read the nearest repo-local `AGENTS.md` and on
 the annexes triggered by the task. Do not sweep the workspace or load unrelated
 MFC, live, release, or fork policy.
 
+eMuleBB Rust is the universal eMule daemon. One headless eD2K/Kad client
+serves the embedded WebUI and authenticated REST API. Stock eMule v0.72a
+defines stock wire behavior. Follow official aMule for interoperability
+and shared extensions. Track the upstream Rust `ed2k-server` for controlled
+eD2K tests. Keep all three reference checkouts unmodified. For protocol
+work read `docs/products/emulebb-rust/reference/PROTOCOL-POLICY.md`.
+
+Use the registered checkout for assigned work and its Builder companion
+when present. Read routed annexes from the registered Tooling checkout
+when present, otherwise from `repos/emulebb-tooling`. For storage and
+hygiene read `docs/reference/WORKSPACE-OPERATIONS-POLICY.md`.
+Builder generates this file. Update its template and policy together.
+
+Keep the source root limited to `repos`, `workspaces`, generated `AGENTS.md`
+and `workspace.props`. Use only managed checkouts, generated contracts and
+approved local inputs inside those boundaries. Never leave downloads, logs,
+caches, scratch files or empty worktree folders, even in ignored paths.
+Keep active output under `EMULEBB_WORKSPACE_OUTPUT_ROOT`. Use a unique
+directory under its `tmp` for each run. Use Python `-B`, disable in-tree
+tool caches, preserve required evidence and clean your own scratch on exit.
+Use only registered placements for archives, cold inputs and VM disks.
+Before a storage handoff run `python -B -m emule_workspace health --online`
+from the selected Builder. For sign-in or disk recovery follow the Tooling
+guide `docs/reference/GUIDE-WORKSPACE-RECOVERY.md`.
+The parent retires worktrees through Builder from outside the retiring
+workstream. Preserve unexplained instruction drift before sync.
+Check Git status separately. Before handoff run
+`python -B -m emule_workspace audit-artifacts`
+from the selected Builder. Before and after changing registered placement
+run `python -B -m emule_workspace storage audit`.
+Preserve and report unknown files, operator inputs and other agents' work.
+
 Pull support repos into scope only when their current files or state are needed.
 For Rust work, this normally means `repos\\emulebb-rust` plus
 `repos\\emulebb-build-tests` for harness/live/profile work,
@@ -140,7 +172,7 @@ def materialize_workspace(
                                  persist_environment=True)
         legacy_status_path = root / "workspaces" / resolved_workspace_name / "state" / "EMULE-STATUS.md"
         legacy_status_path.unlink(missing_ok=True)
-        log_line(root, "Materialize complete.")
+        log_line(root, resolved_workspace_name, "Materialize complete.")
 
 
 def sync_workspace(
@@ -215,7 +247,7 @@ def _sync_workspace_unlocked(*, root: Path, topology: WorkspaceTopology, workspa
     ensure_root_layout(root, topology, resolved_workspace_name)
     for repo in topology.all_repos():
         repo_path = ensure_repo_clone(root, repo)
-        log_line(root, f"Repo ready: {repo.name} [{repo_path}]")
+        log_line(root, resolved_workspace_name, f"Repo ready: {repo.name} [{repo_path}]")
     overlay_seed_artifacts(root, topology, artifacts_seed_root, resolved_workspace_name)
     write_workspace_props(root)
     write_workspace_manifest(root, topology, resolved_workspace_name)
@@ -223,11 +255,11 @@ def _sync_workspace_unlocked(*, root: Path, topology: WorkspaceTopology, workspa
     if include_worktrees and topology.includes_mfc:
         ensure_app_worktrees(root, topology)
         remove_legacy_app_dependency_links(root, topology)
-    write_compare_launchers(root, topology)
+    write_compare_launchers(root, topology, resolved_workspace_name)
     install_workspace_hooks(root, topology)
     if persist_environment:
         set_workspace_root_environment(root)
-    log_line(root, "Sync complete.")
+    log_line(root, resolved_workspace_name, "Sync complete.")
 
 
 def _sync_optional_only(root: Path, workspace_name: str, profiles: tuple[str, ...]) -> None:
@@ -421,11 +453,12 @@ def ensure_root_layout(root: Path, topology: WorkspaceTopology, workspace_name: 
 
     root.mkdir(parents=True, exist_ok=True)
     for relative_path in topology.root_directories:
-        (root / relative_path).mkdir(parents=True, exist_ok=True)
+        (root / relative_path.replace("\\", "/")).mkdir(parents=True, exist_ok=True)
     (root / "AGENTS.md").write_text(ROOT_AGENTS_CONTENT, encoding="ascii", newline="\n")
     workspace_root = root / "workspaces" / workspace_name
-    for relative_path in ("app", "artifacts", "logs", "scripts", "state"):
-        (workspace_root / relative_path).mkdir(parents=True, exist_ok=True)
+    workspace_root.mkdir(parents=True, exist_ok=True)
+    if topology.includes_mfc:
+        (workspace_root / "app").mkdir(exist_ok=True)
 
 
 def ensure_repo_clone(root: Path, repo: ManagedRepo) -> Path:
@@ -447,6 +480,12 @@ def ensure_repo_clone(root: Path, repo: ManagedRepo) -> Path:
         print_repo_provenance(root, repo_path, repo.name)
         return repo_path
 
+    if repo.name in {"amule", "ed2k-server"}:
+        # WHY: older workspaces may still track a fork. Refuse to fetch or merge it.
+        origin = _capture_git(["git", "-C", repo_path, "remote", "get-url", "origin"],
+                              label=f"verify {repo.name} origin", cwd=root).strip()
+        if origin != repo.url:
+            raise RuntimeError(f"Configure {repo.name} origin as {repo.url} before synchronization.")
     fetch_args = ["git", "-C", repo_path, "fetch", "origin", "--prune"]
     if repo.checkout_mode == "tag":
         fetch_args.append("--tags")
@@ -578,22 +617,27 @@ def remove_legacy_app_dependency_links(root: Path, topology: WorkspaceTopology) 
 
 
 def overlay_seed_artifacts(root: Path, topology: WorkspaceTopology, seed_root: str | None, workspace_name: str) -> None:
-    """Copies optional third-party artifact seeds into managed dependency repos."""
+    """Stage optional third-party inputs separately from the dependency clones."""
+    from .release_support import _safe_path
 
     if not seed_root:
         return
     resolved_seed_root = Path(seed_root).expanduser().resolve()
     if not resolved_seed_root.is_dir():
         raise RuntimeError(f"Artifacts seed root '{resolved_seed_root}' does not exist.")
-    _workspace_root, output_root = resolve_required_workspace_roots()
-    overlay_state_path = output_root / "artifacts" / "materialize" / workspace_name / "artifact-seed-overlays.json"
+    staging = _setup_output(root, "artifacts/materialize", workspace_name)
+    # Old overlay receipts describe files in source checkouts. Never replay
+    # that ownership against the external staging area.
+    overlay_state_path = _safe_path(staging, staging / "staged-seeds.json")
     previous = load_seed_overlay_state(overlay_state_path)
-    current: dict[str, list[str]] = {}
+    current = {name: list(files) for name, files in previous.items()}
     for repo in topology.third_party_repos:
-        source = resolved_seed_root / repo.name
+        source = _safe_path(resolved_seed_root, resolved_seed_root / repo.name)
         if not source.is_dir():
             continue
-        destination = root / repo.relative_path
+        destination = _safe_path(staging, staging / "seeds" / repo.name)
+        if destination.is_relative_to(source) or source.is_relative_to(destination):
+            raise ValueError("Artifact seed input and staging directories overlap")
         copied = overlay_seed_directory(source, destination, previous.get(repo.name, ()))
         current[repo.name] = sorted(copied)
     write_seed_overlay_state(overlay_state_path, current)
@@ -623,26 +667,28 @@ def write_seed_overlay_state(path: Path, payload: dict[str, list[str]]) -> None:
 
 def overlay_seed_directory(source: Path, destination: Path, previous_files: tuple[str, ...]) -> tuple[str, ...]:
     """Copies one seed directory and removes files from the previous seed overlay."""
+    from .release_support import _safe_path
 
     destination.mkdir(parents=True, exist_ok=True)
-    current_files = tuple(
-        sorted(
-            str(path.relative_to(source)).replace("/", "\\")
-            for path in source.rglob("*")
-            if path.is_file()
-        )
-    )
+    current_files = tuple(sorted(path.relative_to(source).as_posix() for path in source.rglob("*") if path.is_file()))
     current_set = set(current_files)
+    copies = []
+    for relative_file in current_files:
+        original = _safe_path(source, source / relative_file)
+        target = _safe_path(destination, destination / relative_file)
+        if target.exists() and (relative_file not in previous_files or not target.is_file() or target.stat().st_nlink > 1):
+            raise RuntimeError(f"Refusing to overwrite an unowned seed file: {target}")
+        copies.append((original, target))
     for relative_file in previous_files:
         if relative_file in current_set:
             continue
-        stale_path = (destination / relative_file).resolve()
-        if destination.resolve() not in stale_path.parents:
-            raise RuntimeError(f"Refusing to remove artifact seed outside destination: {stale_path}")
-        if stale_path.is_file() or stale_path.is_symlink():
+        stale_path = _safe_path(destination, destination / relative_file)
+        if stale_path.is_file():
             stale_path.unlink()
             prune_empty_seed_dirs(stale_path.parent, destination)
-    shutil.copytree(source, destination, dirs_exist_ok=True)
+    for original, target in copies:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(original, target)
     return current_files
 
 
@@ -708,12 +754,26 @@ def write_repo_role_manifest(root: Path, topology: WorkspaceTopology, workspace_
     write_json(path, build_repo_role_manifest(topology, workspace_name))
 
 
-def write_compare_launchers(root: Path, topology: WorkspaceTopology) -> None:
+def _setup_output(root: Path, category: str, workspace_name: str) -> Path:
+    """Keep setup products outside sources, including when rerunning full sync."""
+    from .release_support import _safe_path
+
+    inherited, output = resolve_required_workspace_roots()
+    if inherited != root or output.is_relative_to(root):
+        raise RuntimeError("Setup requires the inherited workspace and external output")
+    if not workspace_name or Path(workspace_name).name != workspace_name or workspace_name == "..":
+        raise ValueError("Expected one workspace directory name")
+    return _safe_path(output, output / category / workspace_name)
+
+
+def write_compare_launchers(root: Path, topology: WorkspaceTopology, workspace_name: str) -> None:
     """Writes simple compare launchers that route back through the Python CLI."""
 
     from .setup_commands import compare_presets
 
-    compare_root = root / "analysis" / "compare"
+    from .release_support import _safe_path
+
+    compare_root = _setup_output(root, "tools/compare", workspace_name)
     compare_root.mkdir(parents=True, exist_ok=True)
     presets = compare_presets(root, topology)
     expected_launchers = {
@@ -722,21 +782,23 @@ def write_compare_launchers(root: Path, topology: WorkspaceTopology) -> None:
     }
     for launcher in compare_root.rglob("*.cmd"):
         if launcher not in expected_launchers:
-            launcher.unlink()
+            _safe_path(compare_root, launcher).unlink()
     for directory in sorted(
         (path for path in compare_root.rglob("*") if path.is_dir()),
         key=lambda path: len(path.parts),
         reverse=True,
     ):
         try:
-            directory.rmdir()
+            _safe_path(compare_root, directory).rmdir()
         except OSError:
             pass
-    _write_cmd(compare_root / "open-compare-menu.cmd", "python -m emule_workspace compare\n")
+    command = 'python -B -m emule_workspace compare'
+    prefix = 'cd /d "%EMULEBB_WORKSPACE_ROOT%\\repos\\emulebb-build" || exit /b 1\n'
+    _write_cmd(_safe_path(compare_root, compare_root / "open-compare-menu.cmd"), prefix + command + "\n")
     for preset in presets:
         _write_cmd(
-            compare_root / f"{preset.key}.cmd",
-            f'python -m emule_workspace compare "{preset.key}"\n',
+            _safe_path(compare_root, compare_root / f"{preset.key}.cmd"),
+            prefix + f'{command} "{preset.key}"\n',
         )
 
 
@@ -794,10 +856,13 @@ def set_workspace_root_environment(root: Path) -> None:
     print("Restart existing shells to pick up the persisted user environment value.")
 
 
-def log_line(root: Path, message: str) -> None:
-    """Appends one setup log line under the workspace root."""
+def log_line(root: Path, workspace_name: str, message: str) -> None:
+    """Append full setup logs beside the optional setup log."""
+    from .release_support import _safe_path
 
-    log_path = root / SETUP_LOG_FILE_NAME
+    folder = _setup_output(root, "logs/setup", workspace_name)
+    folder.mkdir(parents=True, exist_ok=True)
+    log_path = _safe_path(folder, folder / SETUP_LOG_FILE_NAME)
     with log_path.open("a", encoding="utf-8", newline="\n") as stream:
         stream.write(message + "\n")
 

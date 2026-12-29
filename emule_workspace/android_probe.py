@@ -35,6 +35,8 @@ def probe(*, apk: bool = False) -> dict:
     if properties.get("Pkg.Revision") != inputs["assets"]["command-line-tools"]["version"]:
         raise RuntimeError("Installed Android command-line package revision differs from the pin")
     commands = {
+        "rustc": (["rustc", "--version"], "rustc 1.101.0 "),
+        "cargo": (["cargo", "--version"], "cargo 1.101.0 "),
         "java": (["java", "-version"], inputs["assets"]["jdk"]["version"].split("+")[0]),
         "gradle": (["gradle", "--version", "--no-daemon"], "Gradle " + inputs["assets"]["gradle"]["version"]),
         # Invoke the separately pinned native CLI, never the SDK's downloader.

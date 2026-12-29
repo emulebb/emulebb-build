@@ -209,6 +209,194 @@ def create(layout, selected="alpha", repositories=("emulebb-rust",)):
     return ws.create_workstream(layout, selected, f"chore/{selected}", "parent", repositories)
 
 
+def test_artifact_audit_checks_registered_and_ignored_paths_without_cleanup(layout):
+    from emule_workspace.artifact_audit import audit_workspace_artifacts
+
+    registration = create(layout, repositories=("emulebb-build",))
+    repo = Path(registration["repositories"]["emulebb-build"]["path"])
+    (layout.build_repo_root / ".git/info/exclude").write_text("private.log\nvm-lab.local.json\n")
+    (layout.build_repo_root / "vm-lab.local.json").write_text("operator input")
+    assert not audit_workspace_artifacts(layout)
+    (repo / "private.log").write_text("ignored")
+    (repo / "new.py").write_text("work in progress")
+    extra = repo.parent / "stray"
+    extra.mkdir()
+    assert {f.path for f in audit_workspace_artifacts(layout)} == {repo / "private.log", repo / "new.py", extra}
+    assert (repo / "new.py").read_text() == "work in progress"
+    assert extra.is_dir()
+
+
+def test_artifact_audit_does_not_follow_or_prune_external_worktree(layout, tmp_path):
+    from emule_workspace.artifact_audit import audit_workspace_artifacts
+
+    external = tmp_path / "external checkout"
+    anchor = layout.build_repo_root
+    ws._git(anchor, "worktree", "add", "--detach", str(external), "HEAD")
+    (external / "private.log").write_text("preserve")
+    before = ws._git(anchor, "worktree", "list", "--porcelain", "-z")
+    findings = audit_workspace_artifacts(layout)
+    assert [(f.path, f.kind) for f in findings] == [(external, "worktree")]
+    assert ws._git(anchor, "worktree", "list", "--porcelain", "-z") == before
+    assert (external / "private.log").read_text() == "preserve"
+
+
+def test_check_sources_reads_only_registered_worktrees_without_rust(layout, monkeypatch):
+    registration = create(layout, repositories=("emulebb-build", "emulebb-tooling"))
+    paths = {name: Path(entry["path"]) for name, entry in registration["repositories"].items()}
+    repo = paths["emulebb-build"]
+    ws._git(repo, "config", "status.showUntrackedFiles", "no")
+    (layout.build_repo_root / ".git/info/exclude").write_text("ignored.txt\n")
+    (repo / "ignored.txt").write_text("ignored")
+    (layout.emulebb_rust_repo_root / "sample.txt").write_text("outside registration")
+    monkeypatch.setattr(ws, "_lifecycle_guard", lambda *_: pytest.fail("unexpected lifecycle lock"))
+    assert "sources" not in ws.workstream_status(layout, "alpha")[0]
+    expected = {name: {"revision": ws._git(path, "rev-parse", "HEAD"), "dirty": False}
+                for name, path in paths.items()}
+
+    def inspect():
+        status, = ws.workstream_status(layout, "alpha", check_sources=True)
+        assert status["verification"] == "valid"
+        assert status["sources"] == expected
+
+    inspect()
+    expected["emulebb-build"]["dirty"] = True
+    (repo / "new.txt").write_text("untracked")
+    inspect()
+    (repo / "new.txt").unlink()
+    (repo / "sample.txt").write_text("modified")
+    inspect()
+    ws._git(repo, "add", "sample.txt")
+    inspect()
+    ws._git(repo, "commit", "-m", "new head")
+    expected["emulebb-build"] = {"revision": ws._git(repo, "rev-parse", "HEAD"), "dirty": False}
+    inspect()
+    assert ws._read(layout.emule_workspace_root, layout.output_root, "alpha") == registration
+    ws._git(repo, "switch", "--detach")
+    assert ws.workstream_status(layout, "alpha", check_sources=True)[0]["verification"] == "invalid"
+
+
+@pytest.mark.parametrize(("code", "stdout", "stderr"), [
+    (0, "", ""), (0, "# branch.oid (initial)\n# branch.head topic", ""),
+    (1, "", "cannot read index"), (0, "# branch.oid " + "a" * 40 + "\n# branch.head topic", "permission denied"),
+])
+def test_check_sources_never_infers_clean_from_incomplete_status(tmp_path, monkeypatch, code, stdout, stderr):
+    def run(args, **kwargs):
+        assert "--no-optional-locks" in args and "--no-lazy-fetch" in args
+        assert "--untracked-files=all" in args
+        return subprocess.CompletedProcess(args, code, stdout, stderr)
+
+    monkeypatch.setattr(ws.subprocess, "run", run)
+    source = ws._source_status({"path": str(tmp_path), "branch": "topic"})
+    assert source["dirty"] is None and source["revision"] is None and source["error"]
+
+
+def test_local_retirement_plan_inventory_and_cli(layout, monkeypatch):
+    from click.testing import CliRunner
+    from emule_workspace import cli
+
+    registration = create(layout)
+    create(layout, "beta")
+    repo = Path(registration["repositories"]["emulebb-rust"]["path"])
+    anchor = layout.emulebb_rust_repo_root
+    head = ws._git(repo, "rev-parse", "HEAD")
+    (anchor / ".git/info/exclude").write_text("cache/\n")
+    (repo / "cache").mkdir()
+    (repo / "cache/state").write_text("retain")
+    ws._git(repo, "config", "status.showUntrackedFiles", "no")
+    options = cli.WorkspaceOptions(workspace_root=layout.emule_workspace_root, output_root=layout.output_root)
+    monkeypatch.setattr(cli, "resolve_workspace_options", lambda **_: options)
+    monkeypatch.setattr(cli, "load_layout", lambda *args, **kwargs: layout)
+    monkeypatch.setattr(ws, "_open_pull_requests", lambda *_: pytest.fail("unexpected PR query"))
+    monkeypatch.chdir(repo)
+    runner = CliRunner()
+    command = ["workstream", "status", "--retirement-plan"]
+    for args in (["alpha", "--check-sources"], ["--workstream", "alpha"]):
+        assert runner.invoke(cli.main, command + args).exit_code == 2
+    index = Path(ws._git(repo, "rev-parse", "--git-path", "index"))
+    before = index.read_bytes()
+    result = runner.invoke(cli.main, command + ["--json"])
+    assert result.exit_code == 0, result.output
+    alpha, beta = json.loads(result.output)
+    assert alpha["id"] == "alpha" and alpha["requires_review"]
+    assert beta["id"] == "beta" and not beta["requires_review"]
+    assert alpha["retirement_plan"]["emulebb-rust"] == {
+        "revision": head, "origin_main": head, "dirty": False, "ignored": True, "integration": "ancestor"}
+    (repo / "local").write_text("untracked")
+    text = runner.invoke(cli.main, command + ["alpha"])
+    assert text.exit_code == 0 and "beta" not in text.output
+    assert ws.RETIREMENT_NOTICE in text.output and "dirty=True ignored=True" in text.output
+    assert index.read_bytes() == before and (repo / "cache/state").read_text() == "retain"
+    assert ws._read(layout.emule_workspace_root, layout.output_root, "alpha") == registration
+    ws._git(anchor, "update-ref", "-d", "refs/remotes/origin/main")
+    result = runner.invoke(cli.main, command + ["alpha", "--json"])
+    assert result.exit_code == 1
+    missing = json.loads(result.output)[0]["retirement_plan"]["emulebb-rust"]
+    assert missing["revision"] == head and missing["origin_main"] is None and missing["error"]
+    assert missing["integration"] == "requires-review"
+    ws._git(repo, "switch", "--detach")
+    result = runner.invoke(cli.main, command + ["alpha", "--json"])
+    assert result.exit_code == 1
+    invalid, = json.loads(result.output)
+    assert invalid["verification"] == "invalid" and invalid["requires_review"] and "retirement_plan" not in invalid
+
+
+def test_retirement_plan_requires_complete_patch_match(layout):
+    registration = create(layout)
+    repo = Path(registration["repositories"]["emulebb-rust"]["path"])
+    anchor = layout.emulebb_rust_repo_root
+
+    def integration():
+        report, = ws.workstream_status(layout, "alpha", retirement_plan=True)
+        return report["retirement_plan"]["emulebb-rust"]["integration"]
+
+    (repo / "sample.txt").write_text("topic\n")
+    ws._git(repo, "commit", "-am", "topic")
+    assert integration() == "requires-review"
+    ws._git(anchor, "switch", "-c", "side")
+    (anchor / "other.txt").write_text("also delivered\n")
+    ws._git(anchor, "add", "other.txt")
+    ws._git(anchor, "commit", "-m", "side")
+    ws._git(anchor, "switch", "main")
+    ws._git(anchor, "commit", "--allow-empty", "-m", "main")
+    ws._git(anchor, "cherry-pick", "chore/alpha", "side")
+    ws._git(anchor, "update-ref", "refs/remotes/origin/main", "HEAD")
+    assert integration() == "patch-equivalent"
+    ws._git(anchor, "push", "origin", "main")
+    ws._git(repo, "merge", "--no-ff", "--no-commit", "side")
+    (repo / "sample.txt").write_text("unique merge resolution\n")
+    ws._git(repo, "commit", "-am", "merge")
+    assert integration() == "requires-review"
+    with pytest.raises(RuntimeError, match="Unpublished|Unmerged"):
+        ws.remove_workstream(layout, "alpha", "parent")
+    assert (repo / "sample.txt").read_text() == "unique merge resolution\n"
+
+
+def test_retirement_plan_unreadable_inventory(tmp_path, monkeypatch):
+    def run(args, **kwargs):
+        assert "--no-optional-locks" in args and "--no-lazy-fetch" in args
+        assert "--untracked-files=normal" in args and "--ignored=matching" in args
+        stdout = "# branch.oid " + "a" * 40 + "\n# branch.head topic"
+        return subprocess.CompletedProcess(args, 0, stdout, "directory inaccessible")
+
+    monkeypatch.setattr(ws.subprocess, "run", run)
+    report = ws._retirement_preview({"path": str(tmp_path), "branch": "topic"})
+    assert report["integration"] == "requires-review" and report["error"]
+    assert report["dirty"] is None and report["ignored"] is None
+
+
+def test_retirement_plan_unreadable_registry(tmp_path, monkeypatch):
+    layout = SimpleNamespace(emule_workspace_root=tmp_path / "source", output_root=tmp_path / "output")
+    assert ws.workstream_status(layout, retirement_plan=True) == []
+
+    def denied(path):
+        raise PermissionError("cannot list registrations")
+
+    monkeypatch.setattr(Path, "iterdir", denied)
+    failure, = ws.workstream_status(layout, retirement_plan=True)
+    assert failure["verification"] == "invalid" and failure["requires_review"]
+    assert "cannot list registrations" in failure["error"]
+
+
 def test_parallel_checkouts_keep_independent_indexes_branches_and_canonical_state(layout):
     first = create(layout)
     second = create(layout, "beta")
@@ -307,9 +495,77 @@ def test_explicit_abandonment_removes_checkout_but_preserves_published_branch(la
     head = ws._git(path, "rev-parse", "HEAD")
     ws.remove_workstream(layout, "alpha", "parent", abandoned=True)
     assert not path.exists()
+    assert not path.parent.exists()
+    assert path.parent.parent.is_dir()
     assert ws._git(layout.emulebb_rust_repo_root, "rev-parse", "chore/alpha") == head
     assert ws._git(layout.emulebb_rust_repo_root, "rev-parse",
                    "refs/recovery/abandoned/alpha/emulebb-rust") == head
+    assert not ws.workstream_status(layout)
+
+
+@pytest.mark.parametrize("retained", ["none", "file", "directory", "current", "inside", "late"])
+def test_retirement_requires_an_exclusively_owned_workstream_directory(layout, monkeypatch, retained):
+    registration = create(layout, repositories=("emulebb-rust", "emulebb-tooling"))
+    paths = [Path(entry["path"]) for entry in registration["repositories"].values()]
+    directory = paths[0].parent
+    adjacent = directory.parent / "unrelated"
+    adjacent.mkdir()
+    if retained == "file":
+        (directory / "operator.txt").write_text("keep", encoding="utf-8")
+    if retained == "directory":
+        (directory / "fixtures").mkdir()
+    if retained in {"current", "inside"}:
+        monkeypatch.chdir(directory if retained == "current" else paths[0])
+    if retained == "late":
+        def create_sibling(_):
+            (directory / "operator.txt").write_text("keep", encoding="utf-8")
+            return []
+        monkeypatch.setattr(ws, "_open_pull_requests", create_sibling)
+    if retained == "none":
+        ws.remove_workstream(layout, "alpha", "parent")
+        assert all(not path.exists() for path in paths)
+        assert not ws.workstream_status(layout)
+    else:
+        with pytest.raises(RuntimeError, match="outside|Unexpected workstream entry"):
+            ws.remove_workstream(layout, "alpha", "parent")
+        assert all(path.is_dir() for path in paths)
+        assert ws.workstream_status(layout, "alpha")[0]["verification"] == "valid"
+    assert adjacent.is_dir()
+    assert directory.exists() == (retained != "none")
+    if retained in {"file", "late"}:
+        assert (directory / "operator.txt").read_text(encoding="utf-8") == "keep"
+    if retained == "directory":
+        assert (directory / "fixtures").is_dir()
+
+
+@pytest.mark.parametrize("redirect", [False, True])
+def test_retirement_reports_a_path_created_after_checkout_removal(layout, monkeypatch, capsys, redirect):
+    registration = create(layout)
+    directory = Path(registration["repositories"]["emulebb-rust"]["path"]).parent
+    other = directory.parent / "untouched"
+    other.mkdir()
+    original = ws._git
+
+    def redirect_after_removal(repo, *args, **kwargs):
+        result = original(repo, *args, **kwargs)
+        if args[:2] == ("worktree", "remove"):
+            if not redirect:
+                (directory / "late.txt").write_text("preserve")
+                return result
+            directory.rmdir()
+            try:
+                directory.symlink_to(other, target_is_directory=True)
+            except OSError:
+                pytest.skip("Directory symlink creation unavailable")
+        return result
+
+    monkeypatch.setattr(ws, "_git", redirect_after_removal)
+    ws.remove_workstream(layout, "alpha", "parent")
+    if redirect:
+        assert directory.is_symlink() and other.is_dir()
+    else:
+        assert (directory / "late.txt").read_text() == "preserve"
+    assert f"kept its directory {directory}" in capsys.readouterr().err
     assert not ws.workstream_status(layout)
 
 
@@ -481,6 +737,8 @@ def test_corrupt_registration_and_path_escape_are_reported(layout):
     value["repositories"]["emulebb-rust"]["path"] = str(layout.emulebb_rust_repo_root)
     manifest.write_text(json.dumps(value), encoding="utf-8")
     assert ws.workstream_status(layout, "alpha")[0]["verification"] == "invalid"
+    status, = ws.workstream_status(layout, "alpha", check_sources=True)
+    assert status["verification"] == "invalid" and "sources" not in status
     with pytest.raises(ValueError, match="IDs"):
         create(layout, "../outside")
 
@@ -525,9 +783,27 @@ def test_cleanup_preserves_ignored_operator_files(layout):
     ws._git(path, "commit", "-m", "fixture ignore rule")
     state = path / "operator-state.txt"
     state.write_text("operator state\n", encoding="utf-8")
+    ws._git(path, "config", "status.showUntrackedFiles", "no")
     with pytest.raises(RuntimeError, match="Dirty"):
         ws.remove_workstream(layout, "alpha", "parent")
     assert state.read_text(encoding="utf-8") == "operator state\n"
+
+
+def test_cleanup_rechecks_hidden_files_after_network_probe(layout, monkeypatch):
+    registration = create(layout)
+    path = Path(registration["repositories"]["emulebb-rust"]["path"])
+    ws._git(path, "config", "status.showUntrackedFiles", "no")
+    state = path / "late-local-file.txt"
+
+    def changed(_):
+        state.write_text("retain", encoding="utf-8")
+        return []
+
+    monkeypatch.setattr(ws, "_open_pull_requests", changed)
+    with pytest.raises(RuntimeError, match="Dirty"):
+        ws.remove_workstream(layout, "alpha", "parent", abandoned=True)
+    assert state.read_text(encoding="utf-8") == "retain"
+    assert ws.workstream_status(layout, "alpha")[0]["verification"] == "valid"
 
 
 def companion(layout):

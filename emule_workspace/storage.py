@@ -30,11 +30,12 @@ LEGACY_SCRATCH = re.compile(r"emulebb-(?:core|ed2k|rest|rust)-[\w-]+-(?P<pid>[1-
 RUN_ID = re.compile(r"\d{8}T\d{6}Z-[\w.-]+")
 REPORT_SUITES = ("deterministic-two-client-transfer", "multi-client-p2p-matrix", "live-e2e-suite")
 SHARED_TOOLS = {
+    "node": "validation toolchain",
+    "cargo-deny": "validation toolchain",
     "npm": "validation toolchain",
     "python": "workspace interpreter",
     "uv": "workspace interpreter manager",
     "shellcheck": "validation toolchain",
-    "playwright-browsers": "browser toolchain",
     "github-actions-runner": "runner service",
     "signing": "signing material",
 }
@@ -50,6 +51,21 @@ class Usage:
     errors: int = 0
     newest: float = 0
     held: bool = False
+    identity: tuple[int, int, int] | None = None
+
+
+def _identity(info: os.stat_result) -> tuple[int, int, int]:
+    return info.st_dev, info.st_ino, info.st_mtime_ns
+
+
+def _retained(root: Path, path: Path) -> bool:
+    """Honor holds on every managed parent, including the output root."""
+    for parent in path.parents:
+        if _held(parent):
+            return True
+        if parent == root:
+            return False
+    return True
 
 
 def _redirected(info: os.stat_result) -> bool:
@@ -58,10 +74,24 @@ def _redirected(info: os.stat_result) -> bool:
     )
 
 
-def _scan(path: Path) -> Usage:
+def _native_tree(path: Path) -> str:
+    """Preserve exact Windows names under a checked absolute root without resolving links."""
+    target = str(path.absolute())
+    if os.name == "nt" and not target.startswith("\\\\?\\"):
+        target = "\\\\?\\UNC\\" + target[2:] if target.startswith("\\\\") else "\\\\?\\" + target
+    return target
+
+
+def _scan(path: Path, *, redirects: list[Path] | None = None, inventory: bool = False) -> Usage:
     """Measure logical bytes without following links or resolving every file."""
 
-    usage = Usage()
+    try:
+        info = path.lstat()
+    except OSError:
+        return Usage(errors=1)
+    if _redirected(info) or not stat.S_ISDIR(info.st_mode):
+        return Usage(errors=1)
+    usage = Usage(identity=_identity(info))
     pending = [path]
     while pending:
         current = pending.pop()
@@ -69,11 +99,18 @@ def _scan(path: Path) -> Usage:
             with os.scandir(current) as entries:
                 for entry in entries:
                     try:
+                        # Ordinary Win32 paths could select a different sibling. Keep
+                        # ambiguous names out of every cleanup admission and recheck.
+                        if os.name == "nt" and not inventory and entry.name.endswith((" ", ".")):
+                            usage.errors += 1
+                            continue
                         info = entry.stat(follow_symlinks=False)
                         usage.newest = max(usage.newest, info.st_mtime)
-                        usage.held |= entry.name == HOLD
+                        usage.held |= entry.name.lower() == HOLD
                         if _redirected(info):
                             usage.links += 1
+                            if redirects is not None:
+                                redirects.append(Path(entry.path))
                         elif stat.S_ISDIR(info.st_mode):
                             pending.append(entry.path)
                         elif stat.S_ISREG(info.st_mode):
@@ -95,20 +132,21 @@ def _directory_usage(children: dict[str, Usage]) -> Usage:
         links=sum(item.links for item in children.values()),
         errors=sum(item.errors for item in children.values()),
         newest=max((item.newest for item in children.values()), default=0),
-        held=any(name == HOLD or item.held for name, item in children.items()),
+        held=any(name.lower() == HOLD or item.held for name, item in children.items()),
     )
 
 
 def _inventory(root: Path, *, measured: dict[str, dict[str, Usage] | None] | None = None) -> dict[str, Usage]:
     result = {}
-    for child in root.iterdir():
+    # Only the read-only inventory can account for an exact trailing dot or space.
+    for child in Path(_native_tree(root)).iterdir():
         try:
             info = child.lstat()
             if _redirected(info):
                 result[child.name] = Usage(links=1)
             elif stat.S_ISDIR(info.st_mode):
                 children = measured.get(child.name) if measured else None
-                result[child.name] = _directory_usage(children) if children is not None else _scan(child)
+                result[child.name] = _directory_usage(children) if children is not None else _scan(child, inventory=True)
             elif stat.S_ISREG(info.st_mode):
                 result[child.name] = Usage(bytes=info.st_size, files=1)
             else:
@@ -219,6 +257,26 @@ def _storage_path(root: Path, path: Path) -> Path:
     raise RuntimeError("Storage path escapes its managed boundary")
 
 
+def _fixture_links(path: Path) -> dict[tuple[int, int], int]:
+    """Count identities inside one owned check tree without following reparse points."""
+    found = {}
+    pending = [Path(_native_tree(path))]
+    while pending:
+        with os.scandir(pending.pop()) as entries:
+            for entry in entries:
+                info = entry.stat(follow_symlinks=False)
+                if _redirected(info):
+                    continue
+                if stat.S_ISDIR(info.st_mode):
+                    pending.append(entry.path)
+                elif stat.S_ISREG(info.st_mode):
+                    native = os.lstat(entry.path)
+                    if native.st_nlink > 1:
+                        key = (native.st_dev, native.st_ino)
+                        found[key] = found.get(key, 0) + 1
+    return found
+
+
 def remove_storage_tree(root: Path, path: Path) -> None:
     """Remove an owned tree with verified boundaries and no link traversal."""
 
@@ -226,10 +284,31 @@ def remove_storage_tree(root: Path, path: Path) -> None:
     if not safe.is_dir():
         raise RuntimeError(f"Storage tree is not a directory: {safe}")
     # WHY: modern shutil.rmtree unlinks a nested Windows junction without traversing its target.
-    target = str(safe)
-    if os.name == "nt" and not target.startswith("\\\\?\\"):
-        target = "\\\\?\\UNC\\" + target[2:] if target.startswith("\\\\") else "\\\\?\\" + target
-    shutil.rmtree(target)
+    target = _native_tree(safe)
+    links = None
+
+    def retry_fixture_unlink(function, name, error):
+        nonlocal links
+        # WHY: git clones used by one check share read-only objects. Never alter
+        # attributes unless every link belongs to that exact disposable run.
+        if (os.name != "nt" or function is not os.unlink or not isinstance(error, PermissionError)
+                or not safe.is_relative_to(root / "tmp")):
+            raise error
+        info = os.lstat(name)
+        if (_redirected(info) or not stat.S_ISREG(info.st_mode) or info.st_nlink < 1
+                or not info.st_file_attributes & stat.FILE_ATTRIBUTE_READONLY):
+            raise error
+        if info.st_nlink > 1:
+            if safe.parent != root / "tmp/local-check" or not info.st_ino:
+                raise error
+            if links is None:
+                links = _fixture_links(Path(target))
+            if links.get((info.st_dev, info.st_ino)) != info.st_nlink:
+                raise error
+        os.chmod(name, stat.S_IWRITE)
+        os.unlink(name)
+
+    shutil.rmtree(target, onexc=retry_fixture_unlink)
 
 
 def _directories(path: Path):
@@ -282,7 +361,7 @@ def _scratch_roots(root: Path, cutoff: float, pids: set[int]):
             _storage_path(root, parent)
         except (OSError, RuntimeError):
             continue
-        if _held(parent):
+        if _held(parent) or _retained(root, parent):
             continue
         for path, info in _directories(parent):
             if info.st_mtime >= cutoff:
@@ -295,15 +374,137 @@ def _scratch_roots(root: Path, cutoff: float, pids: set[int]):
                 if re.fullmatch(r"[0-9a-f]{32}", path.name) is None:
                     continue
                 marker = path / ".run.json"
-                if marker.exists() or marker.is_symlink():
-                    record = _json_object(marker)
-                    if record is None or record.get("status") not in {"running", "failed"}:
-                        continue
-                    pid = record.get("pid")
-                    if type(pid) is not int or pid < 1 or (record["status"] == "running" and pid in pids):
-                        continue
+                # WHY: an interrupted setup can leave a UUID directory before
+                # the producer records ownership. A name alone proves nothing.
+                record = _json_object(marker)
+                if record is None or record.get("status") not in {"running", "failed"}:
+                    continue
+                pid = record.get("pid")
+                if type(pid) is not int or pid < 1 or (record["status"] == "running" and pid in pids):
+                    continue
             usage = _scan(path)
             yield path, usage, usage.newest < cutoff and not (usage.errors or usage.links or usage.held)
+
+
+def _fixture_junction(parent: Path, link: Path) -> bool:
+    """Recognize only test-owned sibling aliases. Read the substitution path without following it."""
+    if os.name != "nt" or not link.is_junction() or not link.is_relative_to(parent):
+        return False
+    target = Path(str(link.readlink()).removeprefix("\\\\?\\"))
+    parts = link.relative_to(parent).parts
+    if not parts or not parts[0].startswith("test_"):
+        return False
+    if (parts[0].startswith("test_ancestor_redirected_after") and len(parts) == 8
+            and parts[1:6] == ("output", "tools", "workstreams", "sample", "emulebb-rust")
+            and parts[-1] == "bin"):
+        # Workstream retirement deliberately replaces bin with a link to
+        # output/foreign under the very same synthetic output directory.
+        if target != parent / parts[0] / "output/foreign":
+            return False
+    elif len(parts) != 2 or target.parent != link.parent or (link.name, target.name) not in {
+        ("alias", "actual media"), ("alias", "replacement"), ("canonical", "vanished-target")
+    }:
+        return False
+    if not os.path.lexists(target):
+        return True
+    info = target.lstat()
+    return stat.S_ISDIR(info.st_mode) and not _redirected(info)
+
+
+def _check_usage(path: Path, *, direct_pytest=False) -> Usage | None:
+    redirects = []
+    usage = _scan(path, redirects=redirects)
+    if usage.errors or usage.held:
+        return None
+    if usage.links:
+        # Some tests deliberately create symlinks to other synthetic inputs.
+        # Only admit those inside a receipt-owned pytest run. Never resolve
+        # through a link. Restrict junctions to documented sibling fixtures.
+        parent = path if direct_pytest else path / "pytest"
+        if not parent.exists() or _redirected(parent.lstat()):
+            return None
+        links = 0
+        for link in redirects:
+            if not direct_pytest and _fixture_junction(parent, link):
+                links += 1
+                continue
+            if not link.is_relative_to(parent) or not link.is_symlink():
+                return None
+            target = link.readlink()
+            if os.name == "nt" and target.is_absolute():
+                # WHY: readlink returns the Win32 substitution path even when pytest
+                # created the sibling using a normal drive-qualified path.
+                target = Path(str(target).removeprefix("\\\\?\\"))
+            if not target.is_absolute():
+                target = link.parent / target
+            if not target.is_relative_to(parent) or target == parent:
+                return None
+            if link.parent != parent:
+                if direct_pytest or not link.relative_to(parent).parts[0].startswith("test_"):
+                    return None
+                current = parent
+                parts = target.relative_to(parent).parts
+                for index, part in enumerate(parts):
+                    # Native source fixtures use sibling-relative file links.
+                    # Check every hop before folding a parent component.
+                    if part == "..":
+                        if current == parent:
+                            return None
+                        current = current.parent
+                        continue
+                    current /= part
+                    if not os.path.lexists(current) or not _redirected(current.lstat()):
+                        continue
+                    if current not in redirects or not current.is_symlink():
+                        return None
+                    # Terminal links (including deliberate cycles) have their own
+                    # check. An intermediate link must name a direct physical
+                    # directory inside the same fixture. Never fold .. over it.
+                    if index + 1 == len(parts):
+                        continue
+                    physical = Path(str(current.readlink()).removeprefix("\\\\?\\"))
+                    if not physical.is_absolute():
+                        physical = current.parent / physical
+                    fixture = parent / link.relative_to(parent).parts[0]
+                    if not physical.is_relative_to(fixture) or ".." in physical.parts:
+                        return None
+                    current = fixture
+                    for name in physical.relative_to(fixture).parts:
+                        current /= name
+                        if not os.path.lexists(current):
+                            return None
+                        info = current.lstat()
+                        if not stat.S_ISDIR(info.st_mode) or _redirected(info):
+                            return None
+                if current == parent:
+                    return None
+                links += 1
+            elif (link.name.endswith("current") and target.parent == parent
+                    and target.name.startswith(link.name.removesuffix("current"))
+                    and target.name[len(link.name.removesuffix("current")):].isdigit()
+                    and (not os.path.lexists(target) or (not _redirected(target.lstat()) and target.is_dir()))):
+                links += 1
+        if links != usage.links:
+            return None
+    return usage
+
+
+def discard_check_scratch(root: Path, path: Path, *, owner: str | None = None) -> None:
+    """Discard only this process's successful local check after its receipts are durable."""
+    from .artifact_receipts import RECEIPT, local_check_receipt
+
+    if path.parent != root / "tmp/local-check" or not re.fullmatch(r"\d{8}T\d{6}Z-[a-f0-9]{8}", path.name):
+        raise ValueError("Unexpected check scratch identity")
+    _storage_path(root, path)
+    if any(_held(p) for p in (root, path.parent.parent, path.parent)) or not _check_usage(path):
+        return
+    if owner is not None or os.path.lexists(path / RECEIPT):
+        row = local_check_receipt(root, path)
+        if row["owner"] != owner or row["pid"] != os.getpid() or row["state"] != "passed":
+            raise ValueError(f"Local check scratch has no matching successful owner: {path}")
+        if _held(root / row["reports"]):
+            return
+    remove_storage_tree(root, path)
 
 
 def _passed_result(path: Path, suite: str) -> dict | None:
@@ -333,7 +534,7 @@ def _report_payloads(root: Path, cutoff: float):
             _storage_path(root, family)
         except (OSError, RuntimeError):
             continue
-        if _held(family):
+        if _held(family) or _retained(root, family):
             continue
         runs = sorted(((path, info) for path, info in _directories(family)
                        if RUN_ID.fullmatch(path.name)), key=lambda item: item[0].name, reverse=True)
@@ -381,7 +582,25 @@ def _report_payloads(root: Path, cutoff: float):
                                 continue
                     except OSError:
                         continue
-                    yield target, Usage(bytes=payload.st_size, files=1), True
+                    yield target, Usage(bytes=payload.st_size, files=1, identity=_identity(payload)), True
+
+
+def _remove_unchanged(root: Path, path: Path, usage: Usage, *, tree: bool) -> bool:
+    """Recheck identity and retention at the destructive boundary."""
+    checked = _storage_path(root, path)
+    info = checked.lstat()
+    if (not info.st_ino or usage.identity != _identity(info) or _retained(root, checked)
+            or usage.errors or usage.held or usage.links):
+        return False
+    if tree:
+        if usage != _scan(checked):
+            return False
+        remove_storage_tree(root, checked)
+    else:
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or usage.bytes != info.st_size:
+            return False
+        checked.unlink()
+    return True
 
 
 def _over_budget(usage: dict[str, Usage], free: int) -> bool:
@@ -441,11 +660,11 @@ def maintain_storage(root: Path, *, apply: bool) -> CleanupRunSummary:
                         status = "planned"
                         if apply:
                             try:
-                                if name == "rust-test-scratch":
-                                    remove_storage_tree(root, path)
+                                if _remove_unchanged(root, path, usage, tree=name == "rust-test-scratch"):
+                                    status = "removed"
                                 else:
-                                    _storage_path(root, path).unlink()
-                                status = "removed"
+                                    status = "skipped"
+                                    row["reason"] = "changed or retained since inspection"
                             except (OSError, RuntimeError) as exc:
                                 status = "failed"
                                 row["error"] = str(exc)

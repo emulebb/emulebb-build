@@ -9,7 +9,6 @@ import pytest
 from emule_workspace import workstream_readiness as plan
 from emule_workspace.build import (
     ED2K_SERVER_BINARY,
-    ED2K_SERVER_FORK_URL,
     ED2K_SERVER_LINUX_TARGET,
     ED2K_SERVER_MANAGED_BUILD,
     ED2K_SERVER_UPSTREAM_URL,
@@ -85,16 +84,15 @@ def test_managed_server_preview_checks_recorded_revisions_and_digest(tmp_path, m
     server = layout.output_root / "ed2k-server" / ED2K_SERVER_BINARY
     server.parent.mkdir(parents=True)
     server.write_bytes(b"staged-server")
-    fork, upstream = "a" * 40, "b" * 40
+    upstream = "b" * 40
     queries = {
-        ("rev-parse", "--verify", "refs/remotes/origin/HEAD^{commit}"): fork,
-        ("rev-parse", "--verify", "refs/remotes/upstream/HEAD^{commit}"): upstream,
-        ("merge-base", "--is-ancestor", upstream, fork): "",
+        ("remote", "get-url", "origin"): ED2K_SERVER_UPSTREAM_URL,
+        ("rev-parse", "--verify", "refs/remotes/origin/HEAD^{commit}"): upstream,
     }
     monkeypatch.setattr(plan, "git", lambda path, *args: queries[args])
     receipt = {
         "schema": ED2K_SERVER_MANAGED_BUILD,
-        "sourceUrl": ED2K_SERVER_FORK_URL,
+        "sourceUrl": ED2K_SERVER_UPSTREAM_URL,
         "sourceRevision": "c" * 40,
         "upstreamUrl": ED2K_SERVER_UPSTREAM_URL,
         "upstreamTip": upstream,
@@ -106,7 +104,7 @@ def test_managed_server_preview_checks_recorded_revisions_and_digest(tmp_path, m
     receipt_path = server.parent.parent / "build-receipt.json"
     receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
     assert "does not match current sources" in plan._server_problem(layout, server)
-    receipt["sourceRevision"] = fork
+    receipt["sourceRevision"] = upstream
     receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
     assert plan._server_problem(layout, server) is None
     server.write_bytes(b"different")

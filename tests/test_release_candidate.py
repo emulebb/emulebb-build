@@ -96,6 +96,7 @@ def evidence(tmp_path, image_runtime_fields, request):
                 "restStatus": True, "gracefulShutdown": True, "profile": "fresh-local-only",
                 "webuiAssets": 2, "webuiPanelBackends": {"transfers": "/api/v1/transfers"},
                 "renderedWebui": platform == "windows-x64",
+                **({"runtimeImports": ["kernel32.dll"]} if platform.startswith("windows-") else {}),
                 "localDownload": {
                     "payload": {"name": "synthetic.bin", "sizeBytes": 16, "sha256": "a" * 64},
                     "sharedFile": {"displayName": "synthetic.bin", "sizeBytes": 16, "hash": "b" * 32},
@@ -114,6 +115,8 @@ def evidence(tmp_path, image_runtime_fields, request):
             "sourceSha": source["emulebbRust"], "harnessSha": source["emulebbBuildTests"],
             "origin": "github-actions", "workflow": workflow,
             "runtimeExecution": "native", "platform": platform, "results": results,
+            **({"windowsHost": {"nativeMachine": 0x8664 if platform == "windows-x64" else 0xAA64, "build": 26100}}
+               if platform.startswith("windows-") else {}),
         })
 
     identities_by_archive = {}
@@ -473,6 +476,8 @@ def test_qualified_package_is_bound_to_native_receipts_and_base_bytes(evidence, 
                     "appChannel": context.channel, "appBuild": "release", "appPlatform": arch, "restStatus": True,
                     "unauthenticatedStatus": 401, "gracefulShutdown": True, "installedApp": True,
                     "executedSlice": "x86_64" if arch == "x64" else "arm64",
+                    "machOSlices": ["arm64", "x86_64"], "macOSVersion": "15.4.1",
+                    "runtimeImports": {cpu: ["/usr/lib/libSystem.B.dylib"] for cpu in ("arm64", "x86_64")},
                 }],
             }
         else:
@@ -771,9 +776,11 @@ def test_stable_assembly_requires_numbered_full_scope_and_universal_apk_authorit
     with pytest.raises(RuntimeError, match="stable requires the universal APK"):
         apk.checked()
     names = candidate.public_names(replace(apk, apk_universal_api28=True).checked(require_stable_apk=True))
-    assert sum("android-arm64-v8a" in name for name in names) == 4
-    assert sum("android-x86_64" in name for name in names) == 4
-    assert f"{stable.stem}-android-universal.apk" in names
+    assert sum("android-arm64-v8a" in name for name in names) == 5
+    assert sum("android-x86_64" in name for name in names) == 5
+    assert {name for name in names if name.startswith(f"{stable.stem}-android-") and name.endswith(".apk")} == {
+        f"{stable.stem}-android-{abi}.apk" for abi in ("universal", "arm64-v8a", "armeabi-v7a", "x86_64")
+    }
 
 
 @pytest.mark.parametrize("fault", [None, "missing-channel", "wrong-channel", "wrong-source"])
@@ -798,6 +805,38 @@ def test_stable_native_smoke_requires_exact_runtime_identity(evidence, monkeypat
     else:
         with pytest.raises(RuntimeError, match="runtime channel and source revision"):
             candidate._package_smoke(root, stable, packages)
+
+
+@pytest.mark.parametrize("arch", ["x64", "arm64"])
+@pytest.mark.parametrize("universal", [False, True])
+def test_stable_macos_requires_installed_native_app_and_system_imports_per_slice(arch, universal):
+    cpu = "arm64" if arch == "arm64" else "x86_64"
+    slices = ["arm64", "x86_64"] if universal else [cpu]
+    imports = {item: ["/usr/lib/libSystem.B.dylib"] for item in slices}
+    result = {"installedApp": True, "executedSlice": cpu, "machOSlices": slices,
+              "macOSVersion": "15.6", "runtimeImports": imports}
+
+    def check(**changes):
+        candidate._stable_desktop_runtime({}, {**result, **changes}, f"macos-{arch}", "test", universal=universal)
+
+    check()
+    for change in ({"installedApp": False}, {"executedSlice": "translated"}, {"macOSVersion": ""},
+                   {"machOSlices": []}, {"runtimeImports": {}}, {"runtimeImports": {**imports, cpu: []}},
+                   {"runtimeImports": {**imports, cpu: ["/usr/lib/../../private/libfoo.dylib"]}},
+                   {"runtimeImports": {**imports, cpu: ["@rpath/libfoo.dylib"]}}):
+        with pytest.raises(RuntimeError):
+            check(**change)
+
+
+def test_stable_windows_requires_matching_host_and_import_list():
+    host = {"nativeMachine": 0xAA64, "build": 26100}
+    result = {"runtimeImports": ["kernel32.dll"]}
+    candidate._stable_desktop_runtime({"windowsHost": host}, result, "windows-arm64", "test")
+    with pytest.raises(RuntimeError, match="Windows host"):
+        candidate._stable_desktop_runtime({"windowsHost": host}, result, "windows-x64", "test")
+    for invalid in (None, [], ["../kernel32.dll"], [[]], ["kernel32.dll", "kernel32.dll"]):
+        with pytest.raises(RuntimeError, match="runtime imports"):
+            candidate._stable_desktop_runtime({"windowsHost": host}, {"runtimeImports": invalid}, "windows-arm64", "test")
 
 
 def test_local_windows_proof_checks_package_sbom_smoke_and_independent_pins(evidence):
@@ -1011,15 +1050,28 @@ def test_windows_x86_seal_admits_exact_native_proof_and_publishes_checksum_inven
     candidate._sums(core, "SHA256SUMS", (candidate.public_names(context) | new_names) - {"SHA256SUMS"})
 
 
-@pytest.mark.parametrize("lane", ["gnu-s390x", "gnu-loong64"])
-@pytest.mark.parametrize(("evidence", "windows_x86_seal_inputs"), [(VERSION, "nightly"), ("0.1.0", "stable")], indirect=True)
-@pytest.mark.parametrize("producer_attempt,fault", [
-    ("2", None), ("1", None), ("2", "mismatched-attempt"), ("1", "other-run"), ("3", "future-attempt"),
-    ("2", "wrong-archive"), ("2", "wrong-receipt-digest"),
-])
+@pytest.mark.parametrize(("lane", "evidence", "windows_x86_seal_inputs", "producer_attempt", "fault"), [
+    *((lane, version, channel, attempt, fault)
+      for lane in ("gnu-s390x", "gnu-loong64")
+      for version, channel in ((VERSION, "nightly"), ("0.1.0", "stable"))
+      for attempt, fault in (("2", None), ("1", None), ("2", "mismatched-attempt"), ("1", "other-run"),
+                             ("3", "future-attempt"), ("2", "wrong-archive"), ("2", "wrong-receipt-digest"))),
+    *((lane, "0.1.2", "stable", attempt, fault)
+      for lane in ("gnu-armv7", "gnu-riscv64", "gnu-ppc64le", "gnu-i686")
+      for attempt, fault in (("2", None), ("1", None), ("2", "mismatched-attempt"), ("2", "other-caller"),
+                             ("2", "wrong-channel"), ("2", "wrong-archive"), ("2", "wrong-receipt-digest"))),
+    ("gnu-armv7", VERSION, "nightly", "2", "diagnostic"),
+], indirect=["evidence", "windows_x86_seal_inputs"])
 def test_gnu_port_seals_only_same_run_verified_bytes(windows_x86_seal_inputs, tmp_path, lane, producer_attempt, fault):
     core, base_manifest, _, _, _, options, context = windows_x86_seal_inputs
-    cpu, target, schema = candidate._GNU_NIGHTLY_PORTS[lane]
+    cpu, target, schema = candidate.GNU_PORTS[lane]
+    if lane not in {"gnu-s390x", "gnu-loong64"}:
+        caller = "emulebb/emulebb-build" if fault == "other-caller" else "emulebb/emulebb-rust"
+        workflow = {**context.workflow, "repository": caller, "workflowSha": context.source["emulebbRust"]}
+        context = replace(context, workflow=workflow)
+        base = {**json.loads(base_manifest.read_bytes()), "workflow": workflow}
+        base_manifest.write_text(json.dumps(base), encoding="utf-8")
+        options.update(workflow=workflow, digest=_sha256(base_manifest))
     package = tmp_path / "gnu-package"
     package.mkdir()
     platform = f"linux-{cpu}-gnu"
@@ -1037,6 +1089,7 @@ def test_gnu_port_seals_only_same_run_verified_bytes(windows_x86_seal_inputs, tm
         "schema": "emulebb.rust.package/2", "package": "emulebb-rust", "version": context.version, "origin": "github-actions",
         "workflow": producer_workflow, "sourceDirty": False, "platform": platform, "libc": "gnu", "target": target,
         "asset": asset, "sha256": package_sha, "sbom": sbom, "sbomSha256": sbom_sha, "channel": context.channel,
+        "buildExecution": "cross", "baseVersion": context.version, "cargoLockSha256": "7" * 64,
         "source": {name: {"commit": revision} for name, revision in materials.items()},
     }), encoding="utf-8")
     proof = tmp_path / "verified-guest.json"
@@ -1048,11 +1101,19 @@ def test_gnu_port_seals_only_same_run_verified_bytes(windows_x86_seal_inputs, tm
         "manifestSha256": _sha256(manifest), "sbomSha256": sbom_sha,
         "serialSha256": "a" * 64, "guestArchiveSha256": "c" * 64, "baseSha256": "e" * 64,
         "publicationEligible": False,
+        **({
+            "version": context.version, "channel": "nightly" if fault == "wrong-channel" else context.channel,
+            "rootfsLockSha256": "3" * 64, "cargoLockSha256": "7" * 64, "openApiSha256": "8" * 64,
+            **({"storageProofSha256": "1" * 64, "storageSerialSha256": "2" * 64, "firmwareSha256": "4" * 64}
+               if cpu != "armv7" else {}),
+        } if lane not in {"gnu-s390x", "gnu-loong64"} else {}),
     }), encoding="utf-8")
     bundle = tmp_path / "incoming" / (candidate.DISTRIBUTION_ARTIFACT_PREFIX + lane)
     proof_sha = "d" * 64 if fault == "wrong-receipt-digest" else _sha256(proof)
     if fault:
-        with pytest.raises(RuntimeError, match="required release identity|verifier output digest|after the bound assembly attempt"):
+        expected = ("exact Rust Stable" if fault in {"other-caller", "diagnostic"} else
+                    "required release identity|verifier output digest|after the bound assembly attempt")
+        with pytest.raises(RuntimeError, match=expected):
             candidate.write_qualified_gnu_port(bundle, core, package, proof, lane=lane, proof_sha256=proof_sha, **options)
         assert not bundle.exists()
         return

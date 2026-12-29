@@ -18,7 +18,7 @@ def _repo_root() -> Path:
     "android-debug-apk-smoke", "android-guest", "android-unsigned-apk-reproduction",
     "baseline", "ci-linux-images", "release-scoop", "reusable-android-native-unsigned",
     "rust-distribution-candidates", "rust-distribution-qualification", "rust-gnu-port-diagnostic-package",
-    "rust-ibm-z-diagnostic", "rust-loongarch-install", "rust-loongarch-media-intake",
+    "rust-gnu-port-guest", "rust-ibm-z-diagnostic", "rust-loongarch-install", "rust-loongarch-media-intake",
     "rust-nas-candidate", "rust-phase2-catalog-smoke", "rust-netbsd-toolchain",
     "rust-dragonfly-toolchain", "rust-freebsd-arm64-diagnostic",
 ])
@@ -357,6 +357,10 @@ def test_build_baseline_uses_supported_reusable_inputs() -> None:
     assert "extra_commands:" in text
     assert "python -m pip install -e .[dev]" in text
     assert "python -m pytest tests/test_ci_workflows.py" in text
+    for suite in ("test_release.py", "test_rust_images.py", "test_builder_unit.py", "test_artifact_receipts.py"):
+        assert suite in baseline["with"]["extra_commands"].split()
+        assert any(suite in step.get("run", "").split()
+                   for step in yaml.safe_load(text)["jobs"]["lifecycle-linux"]["steps"])
     assert {"tests/test_layout.py", "tests/test_materialize.py", "tests/test_public_presence_checks.py"} <= set(text.split())
 
 
@@ -382,6 +386,13 @@ def test_linux_lifecycle_proof_cannot_skip_os_process_tests_or_drift_dependency_
         if step.get("uses", "").startswith("actions/setup-python@"):
             assert step["with"]["python-version-file"] == ".python-version"
     commands = [shlex.split(step["run"]) for step in steps if "run" in step]
+    contract = next(command for command in commands if "tests/test_release_workflow_contract.py" in command)
+    assert {"tests/test_port_workflow_transfers.py", "tests/test_armv7_guest_evidence.py"} <= set(contract)
+    assert "-B" in contract and "no:cacheprovider" in contract
+    assert contract[contract.index("--basetemp") + 1].startswith("${{ runner.temp }}/")
+    assert not {"-k", "-m", "--deselect", "--ignore", "||"} & set(contract[4:])
+    tools = shlex.split("command -v bash && command -v jq")
+    assert commands.index(tools) < commands.index(contract)
     test = next(command for command in commands if "pytest" in command)
     assert {"tests/test_workstreams.py", "tests/test_locks.py", "tests/test_cli.py", "tests/test_public_presence_checks.py"} <= set(test)
     assert not {"-k", "-m", "--deselect", "--ignore", "||"} & set(test[4:])

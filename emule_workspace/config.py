@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import stat
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -351,9 +352,10 @@ class EmulebbRustPackageOptions(BaseModel):
 
     model_config = ConfigDict(frozen=True)
 
-    release_version: str = "0.1.0-beta.1"
+    release_version: str
     clean: bool = False
     skip_build: bool = False
+    stable_rehearsal: bool = False
     target_os: RustTargetOs = "windows"
     linux_formats: tuple[RustLinuxPackageFormat, ...] = ("deb", "appimage")
     prepared_image_receipt: Path | None = None
@@ -461,22 +463,42 @@ def resolve_required_workspace_roots() -> tuple[Path, Path]:
     return workspace_root, output_root
 
 
+def canonical_cargo_target(output_root: Path) -> Path:
+    """Check every existing component before bootstrap creates missing directories."""
+    if not output_root.is_absolute() or output_root.resolve() != output_root:
+        raise ValueError(f"{CARGO_TARGET_DIR_ENV} requires a direct output root: {output_root}")
+    target = output_root / "builds" / "rust" / "target"
+    # Resolving the expected path as well as the supplied one would silently
+    # accept a redirected ancestor, including a junction back into output.
+    for directory in (output_root, target.parent.parent, target.parent, target):
+        try:
+            info = directory.lstat()
+        except FileNotFoundError:
+            break
+        if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise ValueError(f"{CARGO_TARGET_DIR_ENV} requires a direct directory: {directory}")
+    return target
+
+
+def validate_cargo_target_dir(output_root: Path, target_value: str) -> Path:
+    """Require the inherited directory itself to be the canonical, existing target."""
+    expected = canonical_cargo_target(output_root)
+    if Path(target_value) != expected:
+        raise ValueError(f"{CARGO_TARGET_DIR_ENV} must be the existing directory {expected}, got {target_value}.")
+    if not expected.is_dir():
+        raise ValueError(f"{CARGO_TARGET_DIR_ENV} must point to an existing directory: {expected}")
+    return expected
+
+
 def resolve_required_cargo_target_dir(output_root: Path | None = None) -> Path:
     """Resolves and validates the mandatory canonical Cargo target directory."""
 
     target_value = os.environ.get(CARGO_TARGET_DIR_ENV, "").strip()
     if not target_value:
         raise ValueError(f"{CARGO_TARGET_DIR_ENV} is required.")
-    target_dir = Path(target_value).expanduser().resolve()
-    if not target_dir.is_dir():
-        raise ValueError(f"{CARGO_TARGET_DIR_ENV} must point to an existing directory: {target_dir}")
-    resolved_output_root = output_root
-    if resolved_output_root is None:
-        _workspace_root, resolved_output_root = resolve_required_workspace_roots()
-    expected = (resolved_output_root / "builds" / "rust" / "target").resolve()
-    if _normalized_path(target_dir) != _normalized_path(expected):
-        raise ValueError(f"{CARGO_TARGET_DIR_ENV} must be {expected}, got {target_dir}.")
-    return target_dir
+    if output_root is None:
+        _workspace_root, output_root = resolve_required_workspace_roots()
+    return validate_cargo_target_dir(output_root, target_value)
 
 
 def _path_is_relative_to(path: Path, root: Path) -> bool:

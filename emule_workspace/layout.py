@@ -11,6 +11,7 @@ from .config import (
     CARGO_TARGET_DIR_ENV,
     WORKSPACE_OUTPUT_ROOT_ENV,
     WORKSPACE_ROOT_ENV,
+    canonical_cargo_target,
     resolve_required_cargo_target_dir,
     resolve_required_workspace_roots,
 )
@@ -178,7 +179,7 @@ class WorkspaceLayout:
     def output_rust_target_root(self) -> Path:
         """Returns the canonical Cargo target directory for orchestrated Rust builds."""
 
-        return self.output_build_root / "rust" / "target"
+        return canonical_cargo_target(self._resolved_output_root())
 
     def subprocess_environment(self) -> dict[str, Path]:
         """Returns validated process environment roots for child workspace processes."""
@@ -195,10 +196,10 @@ class WorkspaceLayout:
                 f"{WORKSPACE_OUTPUT_ROOT_ENV} must match the loaded workspace layout: "
                 f"{self._resolved_output_root().resolve()}, got {env_output_root}."
             )
-        if _normcase_path(env_cargo_target_dir) != _normcase_path(self.output_rust_target_root):
+        if env_cargo_target_dir != self.output_rust_target_root:
             raise RuntimeError(
                 f"{CARGO_TARGET_DIR_ENV} must match the loaded workspace layout: "
-                f"{self.output_rust_target_root.resolve()}, got {env_cargo_target_dir}."
+                f"{self.output_rust_target_root}, got {env_cargo_target_dir}."
             )
         return {
             WORKSPACE_ROOT_ENV: env_workspace_root,

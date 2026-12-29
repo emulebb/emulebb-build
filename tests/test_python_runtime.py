@@ -212,6 +212,32 @@ def test_executable_read_does_not_extract_archive_paths(tmp_path, kind):
     assert not (tmp_path.parent / "outside.txt").exists()
 
 
+@pytest.mark.parametrize("folder", ["tools/python", "tools/python/workspace", "cache/uv", "tmp/workspace-python"])
+def test_bootstrap_rejects_redirects_before_install(installation, monkeypatch, folder):
+    root, _, output = installation
+    path = output / folder
+    path.parent.mkdir(parents=True)
+    try:
+        path.symlink_to(root, target_is_directory=True)
+    except OSError:
+        pytest.skip("Directory symlinks unavailable")
+    monkeypatch.setattr(runtime, "ensure_uv", lambda _: pytest.fail("Install must not start"))
+    with pytest.raises(RuntimeError, match="Redirected"):
+        runtime.bootstrap()
+
+
+def test_manager_cannot_overwrite_a_shared_file(installation):
+    root, _, output = installation
+    original = root / "operator-file"
+    original.write_bytes(b"keep")
+    dest = output / "tools/uv/manager"
+    dest.parent.mkdir(parents=True)
+    dest.hardlink_to(original)
+    with pytest.raises(RuntimeError, match="independent"):
+        runtime._private_path(output, dest, file=True)
+    assert original.read_bytes() == b"keep"
+
+
 def test_bootstrap_does_not_change_system_paths_or_install_global_launchers(installation, monkeypatch):
     _, _, output = installation
     commands = []
@@ -261,6 +287,50 @@ def test_bootstrap_recomputes_the_environment_after_updating_the_lock(installati
     after = runtime.environment_root(output)
     assert synchronized == [after] and after != before
     assert executable == runtime.environment_python(after)
+
+
+def test_cli_child_python_disables_source_bytecode_and_restores_environment(monkeypatch):
+    from emule_workspace import cli
+
+    monkeypatch.setattr(runtime.sys, "argv", ["emule_workspace", "audit-artifacts"])
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "")
+    monkeypatch.setattr(runtime, "python_version", runtime.platform.python_version)
+
+    def child():
+        assert runtime.os.environ["PYTHONDONTWRITEBYTECODE"] == "1"
+        raise SystemExit(1)
+
+    monkeypatch.setattr(cli, "main", child)
+    with pytest.raises(SystemExit):
+        runtime.main()
+    assert runtime.os.environ["PYTHONDONTWRITEBYTECODE"] == ""
+
+
+@pytest.mark.parametrize("host, override", [("win32", None), ("win32", "0"), ("linux", None)])
+def test_local_browser_cache_is_scoped_to_the_windows_command(installation, monkeypatch, host, override):
+    from emule_workspace import cli
+
+    _, _, output = installation
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    monkeypatch.delenv("PLAYWRIGHT_BROWSERS_PATH", raising=False)
+    if override is not None:
+        monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", override)
+    monkeypatch.setattr(runtime.sys, "platform", host)
+    monkeypatch.setattr(runtime.sys, "argv", ["emule_workspace", "audit-artifacts"])
+    monkeypatch.setattr(runtime, "selected_python", lambda: Path(runtime.sys.prefix) / "Scripts/python.exe")
+    monkeypatch.setattr(runtime, "python_version", runtime.platform.python_version)
+
+    def child():
+        expected = str(output.resolve() / "cache/ms-playwright") if host == "win32" and override is None else override
+        assert runtime.os.environ.get("PLAYWRIGHT_BROWSERS_PATH") == expected
+        raise SystemExit(1)
+
+    monkeypatch.setattr(cli, "main", child)
+    with pytest.raises(SystemExit):
+        runtime.main()
+    assert runtime.os.environ.get("PLAYWRIGHT_BROWSERS_PATH") == override
+    assert not (output / "cache").exists()
 
 
 def test_child_python_uses_the_active_interpreter_without_resolving_venv_links(monkeypatch):

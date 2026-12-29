@@ -54,6 +54,19 @@ def test_routine_cleanup_selects_old_generated_artifacts(tmp_path: Path) -> None
     assert categories == {"arr-acquisition", "build-logs", "caches", "report-payload", "test-artifacts"}
 
 
+def test_routine_and_deep_preserve_historical_and_held_reports(tmp_path):
+    layout = make_layout(tmp_path)
+    reports = layout.output_root / "reports"
+    for family, run in (("distribution-phase-4", "goal-1"), ("storage", "20260101T000000Z-run"),
+                        ("live-e2e-suite", "20260101T000000Z-run"), ("rest-api-smoke", "20260101-run")):
+        payload = write_file(reports / family / run / "temp" / "archive.zip", 1)
+        if family == "rest-api-smoke":
+            (payload.parent / ".retain").touch()
+        make_old(payload, tmp_path)
+    for profile in ("routine", "deep"):
+        assert not plan_cleanup(layout, CleanupOptions(profile=profile))
+
+
 def test_release_state_cleanup_is_explicit(tmp_path: Path) -> None:
     layout = make_layout(tmp_path)
     current_release = write_file(layout.output_root / "release" / "emulebb-v0.7.3-rc.2" / "package.zip", 10)

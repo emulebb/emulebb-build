@@ -1,11 +1,144 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from click.testing import CliRunner
 
 from emule_workspace import cli
+
+
+@pytest.mark.parametrize("fault", [None, "missing", "extra", "newline", "branch", "not-string"])
+def test_android_replay_pin_output_checks_all_three_before_writing(tmp_path, monkeypatch, fault):
+    from emule_workspace import android_apk_qualification
+
+    pins = {"emulebbTooling": "a" * 40, "emulebbMiniupnp": "b" * 40, "emulebbLibpcpnatpmp": "c" * 40}
+    if fault == "missing":
+        pins.pop("emulebbTooling")
+    if fault == "extra":
+        pins["emulebbBuild"] = "e" * 40
+    if fault in {"newline", "branch", "not-string"}:
+        pins["emulebbLibpcpnatpmp"] = {"newline": "c" * 40 + "\n", "branch": "main", "not-string": None}[fault]
+
+    def read_pins(*, producer_run_id, producer_source_sha):
+        assert producer_run_id == "123" and producer_source_sha == "f" * 40
+        return pins
+
+    monkeypatch.setattr(android_apk_qualification, "replay_support_pins", read_pins)
+    output = tmp_path / "outputs"
+    output.write_bytes(b"earlier=untouched\n")
+    result = CliRunner().invoke(cli.main, ["read-rust-android-replay-pins-ci", "--producer-run-id", "123",
+        "--producer-source-sha", "f" * 40, "--github-output", str(output)])
+    if fault:
+        assert result.exit_code == 1 and "exactly three immutable support revisions" in result.output
+        assert output.read_bytes() == b"earlier=untouched\n"
+    else:
+        assert result.exit_code == 0, result.output
+        assert output.read_bytes() == (
+            f"earlier=untouched\ntooling={'a' * 40}\nminiupnp={'b' * 40}\npcpnatpmp={'c' * 40}\n".encode()
+        )
+
+
+def test_check_sources_requires_one_id_and_preserves_other_workstream_resolution(tmp_path, monkeypatch):
+    from emule_workspace import workstreams
+
+    options = cli.WorkspaceOptions(workspace_root=tmp_path / "source")
+    monkeypatch.setattr(cli, "resolve_workspace_options", lambda **_: options)
+    monkeypatch.setattr(cli, "load_layout", lambda *args, **kwargs: SimpleNamespace(
+        emule_workspace_root=options.workspace_root, output_root=tmp_path / "output"))
+    caller = options.workspace_root / "workspaces/agents/alpha/emulebb-build"
+    caller.mkdir(parents=True)
+    monkeypatch.chdir(caller)
+    runner = CliRunner()
+    command = ["workstream", "status"]
+    for selectors in ([], ["alpha", "--workstream", "other"]):
+        result = runner.invoke(cli.main, [*command, *selectors, "--check-sources"])
+        assert result.exit_code == 2 and "one positional workstream ID" in result.output
+    result = runner.invoke(cli.main, [*command, "alpha", "--check-sources", "--json"])
+    assert result.exit_code == 1
+    assert json.loads(result.output)[0]["verification"] == "invalid"
+
+    def refuse(*args, **kwargs):
+        raise RuntimeError("caller registration invalid")
+
+    monkeypatch.setattr(workstreams, "resolve_workstream", refuse)
+    for action in ("status", "readiness"):
+        result = runner.invoke(cli.main, ["workstream", action, "alpha"])
+        assert result.exit_code == 1 and "caller registration invalid" in result.output
+
+
+@pytest.mark.parametrize("dirty", [True, False, None])
+def test_check_sources_exit_and_output(tmp_path, monkeypatch, dirty):
+    from emule_workspace import workstreams
+
+    monkeypatch.setattr(cli, "resolve_workspace_options", lambda **_: cli.WorkspaceOptions(workspace_root=tmp_path))
+    monkeypatch.setattr(cli, "load_layout", lambda *args, **kwargs: object())
+    source = {"revision": "a" * 40, "dirty": dirty} if dirty is not None else {
+        "revision": None, "dirty": None, "error": "cannot read index"}
+    report = [{"id": "alpha", "verification": "valid", "sources": {"emulebb-build": source}}]
+
+    def status(layout, workstream_id, *, check_sources):
+        assert workstream_id == "alpha" and check_sources
+        return report
+
+    monkeypatch.setattr(workstreams, "workstream_status", status)
+    runner = CliRunner()
+    command = ["workstream", "status", "alpha", "--check-sources"]
+    result = runner.invoke(cli.main, [*command, "--json"])
+    assert result.exit_code == int(dirty is not False)
+    assert json.loads(result.output) == report
+    text = runner.invoke(cli.main, command)
+    assert text.exit_code == result.exit_code
+    assert "emulebb-build" in text.output
+    assert {True: "dirty", False: "clean", None: "unreadable"}[dirty] in text.output
+    if dirty is not None:
+        assert source["revision"] in text.output
+
+
+@pytest.mark.parametrize("ci", [False, True], ids=["local", "ci"])
+@pytest.mark.parametrize("override", [None, "", "0.1.0-beta.1", "2.4.6-nightly.20261228.gabcdef12"])
+def test_native_rust_package_uses_locked_checkout_version(tmp_path, monkeypatch, ci, override):
+    from dataclasses import replace
+
+    rust = tmp_path / "selected"
+    rust.mkdir()
+    output = tmp_path / "output"
+    layout = replace(cli.build_ci_layout(output_root=output), emulebb_rust_repo_root=rust)
+    command = ["package-emulebb-rust"]
+    if ci:
+        monkeypatch.setattr(cli, "os", SimpleNamespace(environ={
+            cli.WORKSPACE_OUTPUT_ROOT_ENV: str(output),
+            "EMULEBB_RUST_REPO": str(rust),
+            "EMULEBB_TOOLING_REPO": str(tmp_path / "tools"),
+        }))
+        command = ["package-emulebb-rust-ci", "--target-os", "windows", "--platform", "x64"]
+    else:
+        options = cli.WorkspaceOptions(workspace_root=tmp_path, output_root=output)
+        monkeypatch.setattr(cli, "resolve_workspace_options", lambda **_: options)
+        monkeypatch.setattr(cli, "load_layout", lambda *_args, **_kwargs: layout)
+        command += ["--skip-build"]
+    if override is not None:
+        command += ["--release-version", override]
+
+    def lock(name, operation):
+        def run(**kwargs):
+            # Only the checkout selected under the lock is authoritative.
+            (rust / "Cargo.toml").write_text('[workspace.package]\nversion = "2.4.6"\n', encoding="utf-8")
+            operation(**kwargs)
+
+        return run
+
+    calls = []
+    monkeypatch.setattr(cli, "_locked", lock)
+    monkeypatch.setattr(cli, "create_emulebb_rust_package", lambda *args: calls.append(args))
+    result = CliRunner().invoke(cli.main, command)
+    assert result.exit_code == 0, result.output
+    [(selected, _, package)] = calls
+    assert selected.emulebb_rust_repo_root == rust.resolve()
+    assert package.release_version == ("2.4.6" if override is None else override)
+    assert package.skip_build == (not ci)
 
 
 @pytest.mark.parametrize("packages", [(), ("emulebb-core",), ("emulebb-rest", "emulebb-core")])
@@ -68,7 +201,16 @@ def test_rust_unit_exact_target_uses_workspace_lock(tmp_path, monkeypatch):
     result = runner.invoke(cli.main, base + package)
     assert result.exit_code == 0, result.output
     assert lock_calls == ["test rust-unit"]
-    assert calls == [(layout, ("emulebb-core",), "kad_swarm")]
+    assert calls == [(layout, ("emulebb-core",), ("kad_swarm",))]
+    batch = base + package + ["--test-target", "profile_persistence"]
+    for extra in (["--filter", "specific"], ["--ignored"], ["--test-target", "kad_swarm"],
+                  ["--test-target", "other*"]):
+        assert runner.invoke(cli.main, batch + extra).exit_code == 2
+    assert lock_calls == ["test rust-unit"]
+    result = runner.invoke(cli.main, batch)
+    assert result.exit_code == 0, result.output
+    assert lock_calls == ["test rust-unit", "test rust-unit"]
+    assert calls[-1] == (layout, ("emulebb-core",), ("kad_swarm", "profile_persistence"))
 
 
 def test_rust_unit_ignored_requires_named_target_and_exact_filter_before_lock(tmp_path, monkeypatch):
@@ -87,15 +229,22 @@ def test_rust_unit_ignored_requires_named_target_and_exact_filter_before_lock(tm
     base = ["test", "rust-unit", "--package", "emulebb-core", "--ignored"]
     target = ["--test-target", "kad_swarm"]
     filter_name = ["--filter", "diagnose_overlapping_kad_downloads_from_one_seeder"]
-    for options in ([], target, filter_name, [*target, "--filter", "  "]):
+    for options in ([], target, filter_name, [*target, "--filter", "  "], ["--lib"]):
         result = runner.invoke(cli.main, base + options)
         assert result.exit_code == 2
-        assert "requires --test-target and a non-empty exact --filter" in result.output
+        assert "requires --lib or --test-target and a non-empty exact --filter" in result.output
+    lib = ["test", "rust-unit", "--lib", "--ignored", *filter_name]
+    for options in ([], ["--package", "*"], ["--package", "a", "--package", "b"],
+                    ["--package", "a", "--affected-since", "HEAD"], ["--package", "a", *target]):
+        assert runner.invoke(cli.main, lib + options).exit_code == 2
     assert not locks and not calls
     result = runner.invoke(cli.main, base + target + filter_name)
     assert result.exit_code == 0, result.output
     assert locks == ["test rust-unit"]
     assert calls[0]["ignored_only"] is True and calls[0]["test_filter"] == filter_name[-1]
+    result = runner.invoke(cli.main, lib + ["--package", "emulebb-ed2k"])
+    assert result.exit_code == 0, result.output
+    assert calls[1]["library_only"] and calls[1]["ignored_only"] and calls[1]["test_target"] is None
 
 
 def test_local_check_stage_dispatch_keeps_fast_hooks_outside_heavy_lock(tmp_path, monkeypatch):
@@ -1274,6 +1423,92 @@ def test_rust_network_proof_help_exposes_consumer_live_lane() -> None:
     assert "--restore-operator-executable" in result.output
 
 
+@pytest.mark.parametrize("mapping", [True, False])
+def test_direct_iso_uses_locked_harness(tmp_path, monkeypatch, mapping):
+    from emule_workspace import test_runs
+
+    script = tmp_path / "scripts" / "rust-windows-direct-smoke.py"
+    script.parent.mkdir()
+    script.touch()
+    inputs = tmp_path / "operator.json"
+    layout = SimpleNamespace(tests_repo_root=tmp_path, subprocess_environment=lambda: {})
+    events = []
+    lock = SimpleNamespace(acquire=lambda: events.append("lock") or True,
+                           release=lambda: events.append("unlock"), delegation_token=None)
+    monkeypatch.setattr(cli, "WorkspaceLock", lambda **_: lock)
+    monkeypatch.setattr(cli, "resolve_workspace_options", lambda **_: cli.WorkspaceOptions(workspace_root=tmp_path))
+    monkeypatch.setattr(cli, "load_layout", lambda *_args, **_kwargs: layout)
+    monkeypatch.setattr(test_runs, "get_python_invocation", lambda: SimpleNamespace(command=list))
+    monkeypatch.setattr(test_runs, "run_native", lambda argv, **_: events.append(argv))
+    flag = ["--enable-upnp"] if mapping else []
+    result = CliRunner().invoke(cli.main, [
+        "test", "rust-network-proof", "--lane", "windows-direct", "--inputs", str(inputs),
+        "--complete-transfers", "--disposable-iso-entry", "3", "--transfer-timeout-seconds", "2700", *flag,
+    ])
+    assert result.exit_code == 0, result.output
+    assert events == ["lock", [
+        script, "--inputs", inputs.resolve(), "--observe-seconds", 60.0,
+        "--transfer-timeout-seconds", 2700.0, "--probe-count", 0, "--complete-transfers",
+        "--disposable-iso-entry", 3, *flag,
+    ], "unlock"]
+
+
+@pytest.mark.parametrize("lane, flags", [
+    ("local-kad", ["--enable-upnp"]),
+    ("windows-consumer", ["--disposable-iso-entry", "2", "--complete-transfers"]),
+    ("windows-direct", ["--disposable-iso-entry", "1"]),
+    ("windows-direct", ["--disposable-iso-entry", "2", "--complete-transfers", "--probe-count", "1"]),
+])
+def test_direct_iso_refuses_other_lanes_or_probes(tmp_path, monkeypatch, lane, flags):
+    monkeypatch.setattr(cli, "resolve_workspace_options", lambda **_: cli.WorkspaceOptions(workspace_root=tmp_path))
+    monkeypatch.setattr(cli, "load_layout", lambda *_args, **_kwargs: object())
+    lock = SimpleNamespace(acquire=lambda: True, release=lambda: None, delegation_token=None)
+    monkeypatch.setattr(cli, "WorkspaceLock", lambda **_: lock)
+    result = CliRunner().invoke(cli.main, ["test", "rust-network-proof", "--lane", lane, *flags])
+    assert result.exit_code != 0
+    assert "require --lane windows-direct" in result.output or "without probes" in result.output
+
+
+@pytest.mark.parametrize("scenario", [None, *cli.RUST_REASK_SCENARIOS])
+def test_local_reask_uses_the_scenario_runner_owned_builds(tmp_path, monkeypatch, scenario):
+    from emule_workspace import test_runs
+
+    script = tmp_path / "scripts" / "emulebb-rust-reask-cross-client.py"
+    script.parent.mkdir()
+    script.touch()
+    layout = SimpleNamespace(tests_repo_root=tmp_path, subprocess_environment=lambda: {})
+    commands = []
+    monkeypatch.setattr(cli, "resolve_workspace_options", lambda **_: cli.WorkspaceOptions(workspace_root=tmp_path))
+    monkeypatch.setattr(cli, "load_layout", lambda *_args, **_kwargs: layout)
+    monkeypatch.setattr(cli, "_locked", lambda name, operation: operation)
+    monkeypatch.setattr(test_runs, "os", SimpleNamespace(environ={"X_LOCAL_IP": "192.0.2.17"}))
+    monkeypatch.setattr(test_runs, "get_python_invocation", lambda: SimpleNamespace(command=list))
+    monkeypatch.setattr(test_runs, "run_native", lambda argv, **_: commands.append(argv))
+    args = ["test", "rust-network-proof", "--lane", "local-reask"]
+    if scenario:
+        args.extend(["--reask-scenario", scenario])
+    result = CliRunner().invoke(cli.main, args)
+    assert result.exit_code == 0, result.output
+    assert commands == [[
+        script, "--lan-bind-addr", "192.0.2.17", "--keep-artifacts", "--scenario", scenario or "v4",
+    ]]
+
+
+def test_local_reask_scenarios_do_not_apply_to_other_lanes(tmp_path, monkeypatch):
+    monkeypatch.setattr(cli, "resolve_workspace_options", lambda **_: cli.WorkspaceOptions(workspace_root=tmp_path))
+    monkeypatch.setattr(cli, "load_layout", lambda *_args, **_kwargs: object())
+    events = []
+    lock = SimpleNamespace(acquire=lambda: events.append("acquire") or True,
+                           release=lambda: events.append("release"), delegation_token=None)
+    monkeypatch.setattr(cli, "WorkspaceLock", lambda **kwargs: lock)
+    result = CliRunner().invoke(
+        cli.main, ["test", "rust-network-proof", "--lane", "local-kad", "--reask-scenario", "v1"],
+    )
+    assert result.exit_code != 0
+    assert "--reask-scenario requires --lane local-reask" in result.output
+    assert events == ["acquire", "release"]
+
+
 def test_rust_webui_help_exposes_stateful_playwright_gate() -> None:
     result = CliRunner().invoke(cli.main, ["test", "rust-webui", "--help"])
 
@@ -1357,7 +1592,9 @@ def test_rest_campaign_help_uses_the_fixed_persisted_runner():
     assert "--executable" not in result.output
 
 
-@pytest.mark.parametrize("action,replay", [("describe", None), ("prepare", None), ("run", None), ("run", "verified-run")])
+@pytest.mark.parametrize("action,replay", [
+    ("describe", None), ("prepare", None), ("run", None), ("run", "verified-run"), ("offerfiles-scale", None),
+])
 def test_shared_library_campaign_selects_workstream_under_existing_lock(tmp_path, monkeypatch, action, replay):
     from types import SimpleNamespace
     from emule_workspace import workstreams
@@ -1374,16 +1611,20 @@ def test_shared_library_campaign_selects_workstream_under_existing_lock(tmp_path
                                active_owner_text=lambda: "fixture owner")
         monkeypatch.setattr(cli, "WorkspaceLock", lambda **kwargs: lock)
         monkeypatch.setattr(cli, "invoke_rust_shared_library_io",
-                            lambda layout, **kwargs: events.append((layout, kwargs)))
+                            lambda layout, options, **kwargs: events.append((layout, options.workspace_root, kwargs)))
         arguments = ["test", "rust-shared-library-io", action, "--workstream", "alpha"]
+        resume = "20261224T004412Z-13248" if action == "offerfiles-scale" else None
+        if resume:
+            arguments += ["--resume-run-id", resume]
         if replay is not None:
             arguments += ["--watcher-replay-from", replay]
         result = CliRunner().invoke(cli.main, arguments)
         if acquired:
             assert result.exit_code == 0, result.output
-            assert events == ["acquire", (selected, {"action": action, "allow_non_ssd": False,
-                                                    "timeout_seconds": 7200.0, "poll_seconds": 2.0,
-                                                    "watcher_replay_from": replay}), "release"]
+            assert events == ["acquire", (selected, root, {
+                "action": action, "allow_non_ssd": False, "timeout_seconds": 7200.0,
+                "poll_seconds": 2.0, "watcher_replay_from": replay, "resume_run_id": resume,
+            }), "release"]
         else:
             assert result.exit_code != 0 and "Workspace busy" in result.output
             assert events == ["acquire"]
@@ -1426,8 +1667,10 @@ def test_package_campaign_uses_selected_sources_and_existing_lock(tmp_path, monk
             assert events == ["acquire"]
 
 
-@pytest.mark.parametrize("command", ["rust-rest-openapi", "rust-windows-vpn", "rust-nat-lease"])
-def test_rust_campaign_uses_selected_sources_and_existing_lock(tmp_path, monkeypatch, command):
+@pytest.mark.parametrize("command, gluetun", [("rust-rest-openapi", False), ("rust-profile-imports", False),
+                                               ("rust-windows-vpn", False),
+                                               ("rust-nat-lease", False), ("rust-nat-lease", True)])
+def test_rust_campaign_uses_selected_sources_and_existing_lock(tmp_path, monkeypatch, command, gluetun):
     import os
     from types import SimpleNamespace
     from emule_workspace import workstreams
@@ -1445,6 +1688,10 @@ def test_rust_campaign_uses_selected_sources_and_existing_lock(tmp_path, monkeyp
         private_inputs.write_text("{}", encoding="utf-8")
         arguments.extend(("--inputs", str(private_inputs), "--transition-timeout", "15"))
         expected_options = {"inputs": private_inputs, "transition_timeout": 15}
+    if command == "rust-nat-lease":
+        if gluetun:
+            arguments.append("--gluetun-control")
+        expected_options = {"gluetun_control": gluetun}
     before = os.environ.copy()
     for acquired in (True, False):
         events = []

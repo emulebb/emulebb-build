@@ -26,4 +26,7 @@ RUN set -eu; \
     apt-get -o Dir::Etc::sourcelist=/tmp/emulebb-snapshot.list -o Dir::Etc::sourceparts=- \
         install -y --no-install-recommends "gcc-$GNU_TRIPLE" "libc6-dev-$DEBIAN_ARCH-cross" binutils cmake "$@"; \
     rm -rf /var/lib/apt/lists/* /tmp/emulebb-snapshot.list
-RUN rustup target add --toolchain 1.98.1 "$RUST_TARGET"
+ENV RUSTUP_TOOLCHAIN=1.101.0
+RUN rustup toolchain install 1.101.0 --profile minimal --no-self-update --target "$RUST_TARGET" \
+    && test "$(rustc --version | cut -d' ' -f2)" = "$RUSTUP_TOOLCHAIN" \
+    && test "$(cargo --version | cut -d' ' -f2)" = "$RUSTUP_TOOLCHAIN"

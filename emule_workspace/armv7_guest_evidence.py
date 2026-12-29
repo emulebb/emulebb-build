@@ -1,4 +1,4 @@
-"""Read back same-attempt GNU archives and offline guest diagnostic evidence."""
+"""Read back same-attempt GNU archives and offline full-system guest evidence."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import json
 from pathlib import Path
 from zipfile import ZipFile
 
-from . import debian_guest_media, i686_media, ppc64le_media, riscv64_media, ubuntu_qemu_firmware
+from . import armv7_media, debian_guest_media, i686_media, ppc64le_media, riscv64_media, ubuntu_qemu_firmware
 from .release import _sha256
 from .release_candidate import (
     CandidateContext, HASH, _fields, _hosted, _object, _positive, _read, _regular_artifact, _same,
@@ -111,6 +111,49 @@ def _verify_base_profile(archive: ZipFile, runtime: dict, port: _Port) -> None:
         "coldCheckErrors": 0, "pristine": True, "virtualBytes": 8 * 1024**3, "baseSha256": runtime["base"],
         "qemuSha256": runtime["qemu"], "qemuImgSha256": runtime["qemu_img"], "publicationEligible": False,
     }, f"{port.label} pristine base")
+
+
+def _verify_armv7_media(archive: ZipFile, media: dict, runtime: dict, context: CandidateContext) -> dict:
+    """Bind the ARM hard-float guest to the signed kernel and both exact package closures."""
+    _verify_base_profile(archive, runtime, _PORTS["armv7"])
+    index, rows, rootfs_sha = armv7_media._load_rootfs_lock()
+    smoke_sha = _sha256(armv7_media._SMOKE_LOCK)
+    common = {
+        "workflow": context.workflow, "origin": "github-actions", "status": "passed", "guestArchitecture": "armhf",
+        "snapshot": debian_guest_media._SNAPSHOT, "signer": debian_guest_media._STABLE_SIGNER,
+        "inReleaseSha256": debian_guest_media._INRELEASE[1], "archiveKeyringSha256": debian_guest_media._KEYRING_SHA256,
+        "runtimeExecuted": False, "publicationEligible": False,
+    }
+    kernel = {"kernelSha256": armv7_media._KERNEL[1], "kernelBytes": armv7_media._KERNEL[2]}
+    _fields(media, {"kernelSha256": kernel["kernelSha256"], "rootfsLockSha256": rootfs_sha,
+                    "smokeDependencyLockSha256": smoke_sha}, "ARMv7 signed replay media")
+    boot = _pinned_document(archive, "armv7-media-preflight.json", media.get("signedBootReceiptSha256"))
+    _fields(boot, {**common, **kernel, "schema": "emulebb.armv7.media-preflight/1",
+                   "installerChecksumsSha256": armv7_media._CHECKSUMS[1],
+                   "netbootInitrdSha256": armv7_media._INITRD[1], "netbootInitrdBytes": armv7_media._INITRD[2]},
+            "ARMv7 signed boot")
+    common["packageIndexSha256"] = index[1]
+    storage = _pinned_document(archive, "armv7-storage-kernel.json", media.get("storageKernelReceiptSha256"))
+    _fields(storage, {**common, **kernel, "schema": "emulebb.armv7.storage-kernel/1",
+                      "scope": "signed-storage-kernel", "kernelRelease": armv7_media._KERNEL_RELEASE},
+            "ARMv7 signed storage kernel")
+    package = _object(storage.get("kernelPackage"), "ARMv7 storage kernel package")
+    filename, sha, size = armv7_media._KERNEL_PACKAGE
+    _fields(package, {"filename": filename, "sha256": sha, "bytes": size, "architecture": "armhf",
+                      "name": armv7_media._KERNEL_PACKAGE_NAME, "version": armv7_media._KERNEL_PACKAGE_VERSION},
+            "ARMv7 storage kernel package")
+    for kind, field, lock, packages, extra in (
+        ("rootfs-packages", "stagedPackageReceiptSha256", rootfs_sha, rows,
+         {"scope": "signed-deb-inputs", "rootfsAssembled": False, "roleCounts": armv7_media._ROOTFS_ROLES}),
+        ("smoke-dependencies", "smokeDependenciesReceiptSha256", smoke_sha, _read(armv7_media._SMOKE_LOCK)["packages"],
+         {"scope": "signed-smoke-dependencies", "basePackageLockSha256": rootfs_sha}),
+    ):
+        receipt = _pinned_document(archive, f"armv7-{kind}.json", media.get(field))
+        _fields(receipt, {**common, **extra, "schema": f"emulebb.armv7.{kind}/1", "packageLockSha256": lock,
+                          "packageCount": len(packages)}, f"ARMv7 signed {kind}")
+        expected = [{**row, "localFile": "debs/" + row["filename"].rsplit("/", 1)[1]} for row in packages]
+        _same(receipt.get("packages"), expected, f"ARMv7 exact {kind} package rows")
+    return {"rootfsLockSha256": rootfs_sha, "smokeDependencyLockSha256": smoke_sha}
 
 
 def _verify_storage_probe(
@@ -291,7 +334,7 @@ def verify_hosted_gnu_package(
     package_artifact_id: int, package_artifact_sha256: str, guest_archive_sha256: str, base_sha256: str,
     cargo_lock_sha256: str, openapi_sha256: str, read_serial_evidence: Callable[[str, bytes], dict],
 ) -> dict:
-    """Verify the exact hosted diagnostic without granting release intake."""
+    """Verify a Builder diagnostic or a fresh Rust Stable run without granting publication."""
     if target not in _PORTS:
         raise ValueError("Select a reviewed GNU runtime target")
     port = _PORTS[target]
@@ -301,10 +344,14 @@ def verify_hosted_gnu_package(
     pins_available = all(isinstance(value, str) and HASH.fullmatch(value) for value in (
         package_artifact_sha256, guest_archive_sha256, base_sha256, cargo_lock_sha256, openapi_sha256,
     ))
-    if (context.channel != "nightly" or context.workflow["repository"] != _BUILDER_REPOSITORY
-            or context.workflow["workflowSha"] != context.source["emulebbBuild"] or not pins_available
+    stable = context.channel == "stable"
+    repository = "emulebb/emulebb-rust" if stable else _BUILDER_REPOSITORY
+    revision = context.source["emulebbRust" if stable else "emulebbBuild"]
+    if (context.channel not in {"nightly", "stable"} or context.workflow["repository"] != repository
+            or context.workflow["workflowSha"] != revision or not pins_available
             or not guest_archive.is_file() or guest_archive.is_symlink() or _sha256(guest_archive) != guest_archive_sha256):
-        raise ValueError(f"Select the exact nonpublishing Builder {label} guest diagnostic")
+        raise ValueError(f"Select the exact {label} Builder diagnostic or Rust Stable guest run")
+    mode = "stable" if stable else "diagnostic"
     asset = f"{context.stem}-{port.platform}.tar.zst"
     package = _regular_artifact(package_root, asset)
     manifest = _regular_artifact(package_root, asset + ".manifest.json")
@@ -328,7 +375,7 @@ def verify_hosted_gnu_package(
         authority = _document(archive, "package-artifact.json")
         _fields(authority, {
             "id": package_artifact_id, "digest": "sha256:" + package_artifact_sha256, "expired": False,
-            "name": f"{target}-diagnostic-package-{context.workflow['runAttempt']}",
+            "name": f"{target}-{mode}-package-{context.workflow['runAttempt']}",
         }, f"{label} package artifact")
         _fields(_object(authority.get("workflow_run"), f"{label} package Actions run"), {
             "id": int(context.workflow["runId"]), "head_sha": context.workflow["workflowSha"],
@@ -352,25 +399,37 @@ def verify_hosted_gnu_package(
         runtime = _object(inputs.get("mediaSha256"), f"{label} guest media")
         _fields(runtime, {"base": base_sha256, "initrd": initramfs, "kernel": kernel}, f"{label} guest media")
         storage = {}
-        if target != "armv7":
+        if stable or target != "armv7":
             if any(not isinstance(runtime.get(key), str) or not HASH.fullmatch(runtime[key]) for key in ("qemu", "qemu_img")):
                 raise ValueError(f"{label} readback requires the pinned QEMU disk tools")
-            if target == "riscv64":
+            if target in {"armv7", "riscv64"}:
                 if "executionOrigin" in inputs or "mediaReceiptSha256" in inputs:
-                    raise ValueError("A local RISC-V64 replay cannot stand in for hosted runtime evidence")
+                    raise ValueError(f"A local {label} replay cannot stand in for hosted runtime evidence")
             else:
                 _fields(inputs, {"executionOrigin": "github-actions",
                                  "mediaReceiptSha256": hashlib.sha256(media_raw).hexdigest()},
                         f"{label} hosted runtime inputs")
             package_authority = _pinned_document(archive, "package-authority.json", media.get("packageAuthoritySha256"))
+            if target == "armv7":
+                identity = {
+                    "schema": "emulebb.armv7-gnu-package-authority/1", "origin": "github-actions",
+                    "packageSha256": pins["packageSha256"], "sourceSha": pins["sourceSha"],
+                    "version": context.version, "channel": context.channel,
+                }
+            else:
+                identity = {
+                    "scope": "archive and hosted producer provenance", "target": port.target, "status": "passed",
+                    "archiveSha256": pins["packageSha256"], "rustSha": pins["sourceSha"], "sameRunGuestExecuted": False,
+                }
             _fields(package_authority, {
-                "scope": "archive and hosted producer provenance", "target": port.target, "status": "passed",
-                "archiveSha256": pins["packageSha256"], "manifestSha256": pins["manifestSha256"],
-                "rustSha": pins["sourceSha"], "sbomSha256": metadata["sbomSha256"], "artifactId": package_artifact_id,
-                **transport, "workflow": context.workflow, "sameRunGuestExecuted": False, "publicationEligible": False,
+                **identity, **transport, "manifestSha256": pins["manifestSha256"], "sbomSha256": metadata["sbomSha256"],
+                "artifactId": package_artifact_id, "workflow": context.workflow, "publicationEligible": False,
             }, f"{label} sealed archive authority")
-            _fields(media, {"sbomSha256": metadata["sbomSha256"]}, f"{label} replay SBOM")
-            if target == "riscv64":
+            _fields(media, {"sbomSha256": metadata["sbomSha256"], "version": context.version, "channel": context.channel,
+                            "packageSmokeExecuted": False}, f"{label} replay SBOM and channel")
+            if target == "armv7":
+                storage = _verify_armv7_media(archive, media, runtime, context)
+            elif target == "riscv64":
                 _fields(runtime, {"firmware": riscv64_media._FIRMWARE_SHA256}, "RISC-V64 guest firmware")
                 storage = _verify_riscv64_storage(archive, media, runtime, context, read_serial_evidence)
             else:
@@ -401,6 +460,7 @@ def verify_hosted_gnu_package(
         "sbomSha256": metadata["sbomSha256"], "guestArchiveSha256": guest_archive_sha256,
         "serialSha256": serial_sha256, "baseSha256": base_sha256, "cargoLockSha256": cargo_lock_sha256,
         "openApiSha256": openapi_sha256, "publicationEligible": False, **storage,
+        **({"version": context.version, "channel": context.channel} if stable else {}),
     }
 
 

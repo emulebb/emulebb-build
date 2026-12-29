@@ -826,17 +826,19 @@ def test_new_failure_diagnostics_are_closed_and_never_publish_raw_values(tmp_pat
     assert 'private' not in json.dumps(result)
 
 
-@pytest.mark.parametrize("stage, fields", [
-    ("initial-wait-running", {
+@pytest.mark.parametrize("stage, browser_phase, fields", [
+    ("initial-wait-running", "confirm", {
         "networkWait": {"state": "waiting"},
         "startupRoutes": {"frameworkDefault": "present", "kernelIpv6MainDefault": "unavailable",
                           "uidIpv4RouteSources": "one-reported",
                           "uidIpv4RouteQueries": ["query-failed", "source-present"]},
     }),
-    ("file-link-webui-confirmation", {"fileLinkBrowser": {"phase": "confirm"}}),
-    ("wait-stopped", {}),
+    *(("file-link-webui-confirmation", phase, {"fileLinkBrowser": {"phase": phase}})
+      for phase in ("handoff-navigation", "sign-in", "api-key-input", "connect-submit", "link-prefill", "confirm")),
+    ("file-link-webui-confirmation", "synthetic-private", {}),
+    ("wait-stopped", "link-prefill", {}),
 ])
-def test_startup_and_browser_failure_evidence_is_stage_bound(tmp_path, stage, fields):
+def test_startup_and_browser_failure_evidence_is_stage_bound(tmp_path, stage, browser_phase, fields):
     guest = tmp_path / "guest"
     guest.mkdir()
     (guest / "report.json").write_text(json.dumps({"schema": "emulebb.android.emulator-boot/1", "phase": "apk-lifecycle"}))
@@ -847,7 +849,7 @@ def test_startup_and_browser_failure_evidence_is_stage_bound(tmp_path, stage, fi
                               "kernelIpv6MainDefault": "unavailable", "uidIpv4RouteSources": "one-reported",
                               "uidIpv4RouteQueries": ["query-failed", "source-present"],
                               "raw": "synthetic-private"},
-            "fileLinkBrowser": {"phase": "confirm", "raw": "synthetic-private"},
+            "fileLinkBrowser": {"phase": browser_phase, "raw": "synthetic-private"},
         },
     }))
     result = subject._guest_failure_details(tmp_path, apk_case_names=frozenset({"install"}),
@@ -876,6 +878,45 @@ def test_android_startup_uid_query_sanitizer_rejects_unexpected_shapes_and_value
         apk_failure_stages=frozenset({"initial-wait-running"}), apk_failure_codes=frozenset({"test"}))
     assert result["apkProgress"]["failure"]["startupRoutes"] == {"uidIpv4RouteSources": "neither-reported"}
     assert "synthetic-private" not in json.dumps(result)
+
+
+@pytest.mark.parametrize("stage, code, details, expected", [
+    ("notification-denial", "device-locked", {
+        "guard": "before-start", "source": "window-policy", "hierarchyOwner": "mixed",
+        "policySignal": "mShowingLockscreen", "wakefulness": "Dozing", "isPowered": "true",
+        "stayOn": "false", "windowFocus": "unavailable", "keyguard": "showing", "resumed": "other",
+        "raw": "synthetic-private",
+    }, {
+        "guard": "before-start", "source": "window-policy", "hierarchyOwner": "mixed",
+        "policySignal": "mShowingLockscreen", "wakefulness": "Dozing", "isPowered": "true",
+        "stayOn": "false", "windowFocus": "unavailable", "keyguard": "showing", "resumed": "other",
+    }),
+    ("notification-denial", "app-not-visible", {
+        "source": "hierarchy", "guard": "synthetic-private", "isPowered": True, "stayOn": 1,
+        "resumed": ["synthetic-private"], "windowFocus": {"raw": "synthetic-private"}, "keyguard": "owned",
+    }, {"source": "hierarchy"}),
+    ("notification-denial", "device-locked", {"wakefulness": "synthetic-private"}, None),
+    ("notification-denial", "device-locked", {"policySignal": "mIsShowing"}, {"policySignal": "mIsShowing"}),
+    ("notification-denial", "device-locked", {"policySignal": "mInputRestricted"}, {"policySignal": "mInputRestricted"}),
+    ("notification-denial", "app-not-visible", {"policySignal": "monitor-unavailable"}, {"policySignal": "monitor-unavailable"}),
+    ("notification-denial", "app-not-visible", {"policySignal": "synthetic-private"}, None),
+    ("notification-denial", "device-locked", ["synthetic-private"], None),
+    ("wait-stopped", "device-locked", {"source": "system-ui"}, None),
+    ("notification-denial", "timeout", {"source": "system-ui"}, None),
+])
+def test_notification_visibility_is_closed_and_bound_to_failure(tmp_path, stage, code, details, expected):
+    guest = tmp_path / "guest"
+    guest.mkdir()
+    (guest / "report.json").write_text(json.dumps({"schema": "emulebb.android.emulator-boot/1", "phase": "apk-lifecycle"}))
+    (guest / "apk-lifecycle.json").write_text(json.dumps({"schema": "emulebb.android.apk-lifecycle/1",
+        "failure": {"stage": stage, "code": code, "notificationVisibility": details}}))
+    report = subject._guest_failure_details(tmp_path, apk_case_names=frozenset({"install"}),
+        apk_failure_stages=frozenset({stage}), apk_failure_codes=frozenset({code}))
+    failure = {"stage": stage, "code": code}
+    if expected is not None:
+        failure["notificationVisibility"] = expected
+    assert report["apkProgress"]["failure"] == failure
+    assert "synthetic-private" not in json.dumps(report)
 
 
 @pytest.mark.parametrize("stage, changes, allowed", [

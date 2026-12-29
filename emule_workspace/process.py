@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Mapping, Sequence
 
-from .config import CARGO_TARGET_DIR_ENV, WORKSPACE_OUTPUT_ROOT_ENV
+from .config import CARGO_TARGET_DIR_ENV, WORKSPACE_OUTPUT_ROOT_ENV, validate_cargo_target_dir
 
 
 @dataclass(frozen=True)
@@ -59,19 +59,13 @@ def _validate_cargo_target_dir(
     target_value = env.get(CARGO_TARGET_DIR_ENV, "").strip()
     if not target_value:
         raise RuntimeError(f"{CARGO_TARGET_DIR_ENV} is required for cargo commands.")
-    output_root = Path(output_root_value).expanduser().resolve()
-    target_dir = Path(target_value).expanduser().resolve()
+    output_root = Path(output_root_value).expanduser()
     if not output_root.is_dir():
         raise RuntimeError(f"{WORKSPACE_OUTPUT_ROOT_ENV} must point to an existing directory: {output_root}")
-    if not target_dir.is_dir():
-        raise RuntimeError(f"{CARGO_TARGET_DIR_ENV} must point to an existing directory: {target_dir}")
-    expected = (output_root / "builds" / "rust" / "target").resolve()
-    if _normcase_path(target_dir) != _normcase_path(expected):
-        raise RuntimeError(f"{CARGO_TARGET_DIR_ENV} must be {expected}, got {target_dir}.")
-
-
-def _normcase_path(path: Path) -> str:
-    return str(path.resolve()).casefold().rstrip("\\/")
+    try:
+        validate_cargo_target_dir(output_root, target_value)
+    except ValueError as exc:
+        raise RuntimeError(str(exc)) from exc
 
 
 def run_native(

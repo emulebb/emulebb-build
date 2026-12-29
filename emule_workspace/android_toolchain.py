@@ -187,6 +187,27 @@ def _upgrade_delivery_timeout(phase: str, transfer: object) -> dict:
     return {"phase": transfer["phase"], "code": transfer["code"], "completion": completion}
 
 
+def _safe_notification_visibility(value: object) -> dict[str, str]:
+    """Keep only closed visibility facts, excluding raw window and hierarchy data."""
+    if not isinstance(value, dict):
+        return {}
+    allowed = {
+        "guard": {"wait-stopped", "navigate-start", "before-start", "recheck-start", "wait-running"},
+        "source": {"window-policy", "system-ui", "hierarchy"},
+        "hierarchyOwner": {"owned", "mixed", "other", "empty"},
+        "policySignal": {"mShowingLockscreen", "mKeyguardShowing", "showingAndNotOccluded", "multiple",
+                         "mIsShowing", "mInputRestricted", "monitor-unavailable"},
+        "wakefulness": {"Awake", "Asleep", "Dreaming", "Dozing"},
+        "isPowered": {"true", "false"},
+        "stayOn": {"true", "false"},
+        "windowFocus": {"owned", "other", "absent", "unavailable"},
+        "keyguard": {"showing", "hidden", "unavailable"},
+        "resumed": {"owned", "other", "unavailable"},
+    }
+    return {key: value[key] for key, choices in allowed.items()
+            if isinstance(value.get(key), str) and value[key] in choices}
+
+
 def _safe_visibility_recovery(value: object) -> dict:
     """Project the bounded fresh-activity recovery without retaining raw UI data."""
     if not isinstance(value, dict):
@@ -274,6 +295,8 @@ def author_apk_guest_inputs(layout, *, images: tuple[str, ...] = ()) -> Path:
     _workspace, output = resolve_required_workspace_roots()
     if layout.output_root.resolve() != output:
         raise RuntimeError("Android guest authoring requires the inherited output root")
+    from .pinned_cache import input_directory
+    inputs = input_directory(output)
     declaration = json.loads(APK_GUEST_AUTHORING.read_text(encoding="utf-8"))
     if len(set(images)) != len(images) or any("system-image-" + image not in declaration["assets"] for image in images):
         raise ValueError("Select unique authorable APK guest images")
@@ -283,9 +306,9 @@ def author_apk_guest_inputs(layout, *, images: tuple[str, ...] = ()) -> Path:
     for role, item in declaration["assets"].items():
         if images and role not in {"system-image-" + image for image in images}:
             continue
-        folder = output / "cache/android-emulator-authoring" / item["sha1"]
-        if not folder.resolve().is_relative_to(output):
-            raise RuntimeError("Android guest authoring cache must remain under output")
+        folder = inputs / "android-emulator-authoring" / item["sha1"]
+        if not folder.resolve().is_relative_to(inputs):
+            raise RuntimeError("Android guest authoring cache must remain under its cache root")
         folder.mkdir(parents=True, exist_ok=True)
         index = folder / "pin.json"
         temporary = None
@@ -296,8 +319,8 @@ def author_apk_guest_inputs(layout, *, images: tuple[str, ...] = ()) -> Path:
                 prior = json.loads(index.read_text(encoding="utf-8"))
                 if not isinstance(prior.get("sha256"), str) or re.fullmatch(r"[0-9a-f]{64}", prior["sha256"]) is None:
                     raise RuntimeError("Android authoring index requires a SHA-256 cache identity")
-                source = output / "cache/android-emulator-inputs" / prior["sha256"] / urlsplit(item["url"]).path.rsplit("/", 1)[-1]
-                if source.is_symlink() or not source.resolve().is_relative_to(output):
+                source = inputs / "android-emulator-inputs" / prior["sha256"] / urlsplit(item["url"]).path.rsplit("/", 1)[-1]
+                if source.is_symlink() or not source.resolve().is_relative_to(inputs):
                     raise RuntimeError("Android authoring requires an owned regular cached archive")
                 stream = source.open("rb")
             else:
@@ -329,8 +352,8 @@ def author_apk_guest_inputs(layout, *, images: tuple[str, ...] = ()) -> Path:
             package_revision = _guest_package_revision(archive, api=api)
             record = {"version": item["version"], "url": item["url"], "sha256": archive_digest.hexdigest(),
                       "kind": "zip", "packageRevision": package_revision}
-            cache = output / "cache/android-emulator-inputs" / record["sha256"] / urlsplit(item["url"]).path.rsplit("/", 1)[-1]
-            if cache.is_symlink() or not cache.resolve().is_relative_to(output):
+            cache = inputs / "android-emulator-inputs" / record["sha256"] / urlsplit(item["url"]).path.rsplit("/", 1)[-1]
+            if cache.is_symlink() or not cache.resolve().is_relative_to(inputs):
                 raise RuntimeError("Android authored archive requires an owned cache path")
             if temporary is not None:
                 cache.parent.mkdir(parents=True, exist_ok=True)
@@ -356,6 +379,8 @@ def author_apk_guest_inputs(layout, *, images: tuple[str, ...] = ()) -> Path:
 def fetch_tool_inputs(*, external_output: Path | None = None) -> Path:
     """Cache exact archives and record verified bytes without running SDK tools."""
     if external_output is not None:
+        from .pinned_cache import require_standalone
+        require_standalone()
         # WHY: Catalog buildservers have a scratch volume without a managed
         # workspace. Keep the same verified cache without editing host state.
         external_output = external_output.expanduser().resolve(strict=True)
@@ -379,9 +404,15 @@ def _fetch_inputs(inputs: dict, cache_name: str, schema: str, output: Path | Non
     from .config import resolve_required_workspace_roots
 
     if output is None:
+        from .pinned_cache import input_directory
         _workspace, output = resolve_required_workspace_roots()
-    cache = output / "cache" / cache_name
-    if not cache.resolve().is_relative_to(output):
+        parent = input_directory(output)
+    else:
+        parent = output / "cache"
+    cache = parent / cache_name
+    cold = parent != output / "cache"
+    boundary = parent if cold else output
+    if not cache.resolve().is_relative_to(boundary):
         raise RuntimeError("Android tool cache must remain within the selected output root")
     records = {}
     for role, item in sorted(inputs["assets"].items()):
@@ -399,11 +430,13 @@ def _fetch_inputs(inputs: dict, cache_name: str, schema: str, output: Path | Non
         # it is never an SDK installation or release-provenance claim.
         if not target.is_file() or sha256(target) != item["sha256"]:
             raise RuntimeError(f"Android input checksum mismatch: {role}")
-        records[role] = {**item, "path": target.relative_to(output).as_posix(), "size": target.stat().st_size}
+        records[role] = {**item, "path": target.relative_to(boundary).as_posix(), "size": target.stat().st_size}
     receipt = cache / "verified-inputs.json"
     if receipt.is_symlink():
         raise RuntimeError("Android input receipt cannot replace a symlink")
     value = {"schema": schema, "host": inputs["host"], "assets": records}
+    if cold:
+        value.update(schema=schema.removesuffix("/1") + "/2", root="EMULEBB_COLD_CACHE_ROOT")
     temporary = None
     try:
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=cache, delete=False) as stream:
@@ -426,7 +459,8 @@ def prepare_apk_toolchain(layout, *, wsl_distro: str = "Ubuntu", x86_diagnostic:
     from .linux_containers import LinuxDocker, _builder_user, run_owned_container
     prepare_toolchain(layout, wsl_distro=wsl_distro, hosted=hosted)
     root = Path(__file__).resolve().parents[1]
-    cache = layout.output_root.resolve() / "cache/android-tool-inputs"
+    from .pinned_cache import input_directory
+    cache = input_directory(layout.output_root.resolve()) / "android-tool-inputs"
     report = layout.output_root.resolve() / "reports/android-apk-toolchain" / uuid4().hex / "toolchain-probe.json"
     report.parent.mkdir(parents=True)
     log = report.with_suffix(".log")
@@ -862,6 +896,10 @@ def _guest_failure_details(directory: Path, *, apk_case_names: frozenset[str] = 
                     and failure["stage"] in apk_failure_stages and isinstance(failure.get("code"), str)
                     and failure["code"] in apk_failure_codes):
                 safe_failure = {key: failure[key] for key in ("stage", "code")}
+                if failure["stage"] == "notification-denial" and failure["code"] in {"device-locked", "app-not-visible"}:
+                    visibility = _safe_notification_visibility(failure.get("notificationVisibility"))
+                    if visibility:
+                        safe_failure["notificationVisibility"] = visibility
                 network = failure.get("networkWait")
                 if isinstance(network, dict):
                     safe_network = {}
@@ -895,7 +933,8 @@ def _guest_failure_details(directory: Path, *, apk_case_names: frozenset[str] = 
                 browser = failure.get("fileLinkBrowser")
                 if (failure["stage"] == "file-link-webui-confirmation" and isinstance(browser, dict)
                         and isinstance(browser.get("phase"), str) and browser["phase"] in {
-                            "identity", "browser-launch", "browser-context", "baseline", "sign-in", "cancel",
+                            "identity", "browser-launch", "browser-context", "baseline", "handoff-navigation",
+                            "sign-in", "api-key-input", "connect-submit", "link-prefill", "cancel",
                             "confirm", "verify-persistence", "repeat-navigation", "cleanup",
                         }):
                     safe_failure["fileLinkBrowser"] = {"phase": browser["phase"]}

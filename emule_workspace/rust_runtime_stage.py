@@ -379,6 +379,13 @@ def runtime_stage_retirement(layout, workstream_id: str, *, enabled: bool = True
             for child, data in owned:
                 _remove_owned_stage(child, data)
             root.rmdir()
+            parent = _safe_path(output, root.parent)
+            if not any(parent.iterdir()):
+                try:
+                    parent.rmdir()
+                except OSError:
+                    if parent.exists() and not any(parent.iterdir()):
+                        raise
 
     try:
         yield retire

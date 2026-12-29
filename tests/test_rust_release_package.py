@@ -35,7 +35,13 @@ def package_context(tmp_path, monkeypatch):
     def smoke(command, **kwargs):
         calls.append((command, kwargs))
         report = Path(command[command.index("--report-path") + 1])
-        report.write_text('{"status":"passed"}', encoding="utf-8")
+        (Path(kwargs["env"]["TEMP"]) / "probe.tmp").touch()
+        report.write_text(json.dumps({
+            "schema": "emulebb.rust.package-smoke/3", "status": "passed",
+            "sourceSha": snapshot["emulebb-rust"]["revision"],
+            "harnessSha": snapshot["emulebb-build-tests"]["revision"],
+            "results": [{"status": "passed", "sourceSha": snapshot["emulebb-rust"]["revision"]}],
+        }), encoding="utf-8")
 
     monkeypatch.setattr(test_runs, "run_native", smoke)
     return layout, release, snapshot, calls
@@ -58,8 +64,15 @@ def test_package_adapter_binds_current_sources_and_retains_both_proofs(package_c
     assert "--verify-profile-ownership" in command and "--render-webui" in command
     assert command[command.index("--expected-channel") + 1] == "nightly"
     assert "--capture-public-webui" in command
+    assert Path(command[command.index("--failure-report-path") + 1]) == report / "failure.json"
     assert context["cwd"] == layout.tests_repo_root
-    assert Path(context["env"]["TEMP"]).is_relative_to(layout.output_root / "tmp/rust-release-package")
+    scratch = Path(context["env"]["TEMP"])
+    assert scratch == layout.output_root / "tmp/local-check" / report.name
+    assert not scratch.exists()
+    assert (report / "report.json").is_file()
+    from emule_workspace.artifact_receipts import read_receipt
+    run = read_receipt(layout.output_root, report)
+    assert (run["stage"], run["workstream"], run["state"]) == ("rust-release-package", "sample", "passed")
     receipt = json.loads((report / "sources.json").read_text())
     assert receipt["sources"] == snapshot and receipt["status"] == "passed"
 
@@ -94,6 +107,27 @@ def test_changed_clean_support_head_cannot_borrow_successful_package_result(pack
     report = Path(calls[0][0][calls[0][0].index("--report-path") + 1])
     assert json.loads(report.with_name("sources.json").read_text())["status"] == "failed"
     assert json.loads(report.read_text())["status"] == "passed"
+
+
+@pytest.mark.parametrize("fault", [
+    {"schema": "wrong"}, {"status": "failed"}, {"sourceSha": "e" * 40}, {"harnessSha": "e" * 40},
+    {"results": []}, {"results": [{"status": "passed", "sourceSha": "b" * 40}]},
+    {"results": [{"status": "passed", "sourceSha": "a" * 40}, {"status": "failed", "sourceSha": "a" * 40}]},
+])
+def test_package_proof_rejects_wrong_result_and_keeps_reproducible_failure(package_context, monkeypatch, fault):
+    from emule_workspace.artifact_receipts import local_check_receipt
+    layout, _, _, calls = package_context
+    original = test_runs.run_native
+    def rewrite(command, **kwargs):
+        original(command, **kwargs)
+        result = Path(command[command.index("--report-path") + 1])
+        result.write_text(json.dumps({**json.loads(result.read_text(encoding="utf-8")), **fault}), encoding="utf-8")
+    monkeypatch.setattr(test_runs, "run_native", rewrite)
+    with pytest.raises(RuntimeError, match="incomplete or belongs"):
+        invoke(package_context)
+    scratch = Path(calls[0][1]["env"]["TEMP"])
+    assert (scratch / "probe.tmp").is_file()
+    assert local_check_receipt(layout.output_root, scratch)["state"] == "failed"
 
 
 def test_missing_persisted_result_cannot_count_as_success(package_context, monkeypatch):

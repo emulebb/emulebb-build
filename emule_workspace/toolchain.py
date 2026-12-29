@@ -68,40 +68,48 @@ def _go_validation_tool(repo: Path, expected: str, environment: dict[str, str]) 
     return RustValidationTool(expected, path, detected, "path")
 
 
-def _npm_validation_tool(repo: Path, output: Path, expected: str,
-                         environment: dict[str, str]) -> RustValidationTool:
-    command = "npm.cmd" if os.name == "nt" else "npm"
-    probe_environment = {**environment, "NPM_CONFIG_OFFLINE": "true", "NPM_CONFIG_UPDATE_NOTIFIER": "false"}
-    found = shutil.which(command, path=environment.get("PATH", ""))
-    path = Path(found).absolute() if found else None
-    detected = _probe_tool(path, ("--version",), repo, probe_environment) if path else None
-    if detected == expected:
-        return RustValidationTool(expected, path, detected, "path")
-    managed = output / "tools" / "npm" / expected
-    if os.name != "nt":
-        managed /= "bin"
-    candidate = managed / command
-    if candidate.is_file() and _probe_tool(candidate, ("--version",), repo, probe_environment) == expected:
-        return RustValidationTool(expected, candidate, expected, "managed-npm")
-    return RustValidationTool(expected, path, detected or None, "path" if path else None)
+def _versioned_tool(repo: Path, output: Path, name: str, expected: str,
+                    environment: dict[str, str]) -> RustValidationTool:
+    """Prefer the reviewed version directory, then an exact PATH match."""
+    tool = name.replace("_", "-")
+    command = tool + (".cmd" if name == "npm" else ".exe") if os.name == "nt" else tool
+    managed = output / "tools" / tool / expected
+    candidate = managed / command if os.name == "nt" else managed / "bin" / command
+    if name == "npm":
+        environment = {**environment, "NPM_CONFIG_OFFLINE": "true", "NPM_CONFIG_UPDATE_NOTIFIER": "false"}
+    prefix = {"node": "v", "cargo_deny": "cargo-deny ", "npm": ""}[name]
+    if candidate.is_file():
+        if candidate.resolve() != candidate:
+            raise RuntimeError(f"Redirected validation tool: {candidate}")
+        path, origin = candidate, f"managed-{tool}"
+    else:
+        found = shutil.which(command, path=environment.get("PATH", ""))
+        if not found:
+            return RustValidationTool(expected, None, None, None)
+        path, origin = Path(found).absolute(), "path"
+    detected = _probe_tool(path, ("--version",), repo, environment).removeprefix(prefix)
+    return RustValidationTool(expected, path, detected or None, origin)
 
 
 def rust_validation_tools(
     repo: Path, output: Path, environment: dict[str, str],
-    *, names: tuple[Literal["go", "npm"], ...] = ("go", "npm"),
+    *, names: tuple[Literal["go", "node", "npm", "cargo_deny"], ...] = ("go", "node", "npm", "cargo_deny"),
 ) -> dict[str, RustValidationTool]:
     """Resolve selected validation pins without installing tools or changing the operator environment."""
     manifest = json.loads((repo / "tools" / "ci-toolchain.json").read_text(encoding="utf-8"))
     if not isinstance(manifest, dict):
         raise RuntimeError("tools/ci-toolchain.json must contain version pins")
-    for tool in names:
-        if not isinstance(manifest.get(tool), str) or not re.fullmatch(r"\d+\.\d+\.\d+", manifest[tool]):
-            raise RuntimeError(f"Invalid {tool} version in tools/ci-toolchain.json")
-    return {
-        name: (_go_validation_tool(repo, manifest[name], environment) if name == "go"
-               else _npm_validation_tool(repo, output, manifest[name], environment))
-        for name in names
-    }
+    tools = {}
+    child = environment.copy()
+    for name in names:
+        if not isinstance(manifest.get(name), str) or not re.fullmatch(r"\d+\.\d+\.\d+", manifest[name]):
+            raise RuntimeError(f"Invalid {name} version in tools/ci-toolchain.json")
+        tool = (_go_validation_tool(repo, manifest[name], child) if name == "go"
+                else _versioned_tool(repo, output, name, manifest[name], child))
+        tools[name] = tool
+        if name == "node" and tool.ready:
+            bind_rust_validation_tools({"node": tool}, child)
+    return tools
 
 
 def bind_rust_validation_tools(tools: dict[str, RustValidationTool], environment: dict[str, str]) -> None:

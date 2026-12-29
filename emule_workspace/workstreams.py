@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 from dataclasses import replace
 from contextlib import ExitStack, contextmanager
 from functools import wraps
@@ -30,7 +31,8 @@ OPTIONAL_REPOSITORY_FIELDS = {
 REPOSITORY_FIELDS = {**CORE_REPOSITORY_FIELDS, **OPTIONAL_REPOSITORY_FIELDS}
 
 
-def _git(repo: Path, *args: str, check: bool = True, input_text: str | None = None) -> str:
+def _git(repo: Path, *args: str, check: bool = True, input_text: str | None = None,
+         reject_warnings: bool = False) -> str:
     # WHY: Git's stdin transaction protocol requires literal LF. Windows text
     # pipes translate LF to CRLF, so only this optional input uses UTF-8 bytes.
     pipe = {"text": True} if input_text is None else {"input": input_text.encode("utf-8")}
@@ -38,9 +40,12 @@ def _git(repo: Path, *args: str, check: bool = True, input_text: str | None = No
                             env=git_environment(), **pipe)
     stdout = result.stdout if isinstance(result.stdout, str) else result.stdout.decode("utf-8", errors="replace")
     stderr = result.stderr if isinstance(result.stderr, str) else result.stderr.decode("utf-8", errors="replace")
-    if check and result.returncode:
+    if check and (result.returncode or (reject_warnings and stderr.strip())):
         raise RuntimeError(stderr.strip() or f"Git {' '.join(args)} failed")
-    return stdout.strip() if result.returncode == 0 else ""
+    if result.returncode:
+        return ""
+    # NUL-terminated Git records can start with whitespace in a filename.
+    return stdout if stdout.endswith("\0") else stdout.strip()
 
 
 def _id(value: str) -> str:
@@ -356,17 +361,113 @@ def register_bootstrap(layout, workstream_id: str, branch: str, owner: str,
     return registration
 
 
-def workstream_status(layout, workstream_id: str | None = None) -> list[dict[str, Any]]:
+def _source_status(entry: dict[str, Any], *, include_ignored: bool = False) -> dict[str, Any]:
+    """Read the local HEAD and changes together, without refreshing the index."""
+    try:
+        # WHY: Git can skip unreadable directories with only a warning. Never
+        # report a clean checkout when the untracked inventory is incomplete.
+        inventory = ("--untracked-files=normal", "--ignored=matching") if include_ignored else ("--untracked-files=all",)
+        status = _git(Path(entry["path"]), "--no-optional-locks", "--no-lazy-fetch",
+                      "-c", "core.fsmonitor=false", "status", "--porcelain=v2", "--branch",
+                      "--no-ahead-behind", *inventory, "--ignore-submodules=none",
+                      reject_warnings=True)
+        lines = status.splitlines()
+        heads = [line.removeprefix("# branch.oid ") for line in lines if line.startswith("# branch.oid ")]
+        if len(heads) != 1 or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", heads[0]):
+            raise RuntimeError("Cannot establish the local HEAD commit")
+        if f"# branch.head {entry['branch']}" not in lines:
+            raise RuntimeError("Workstream branch changed during inspection")
+        if include_ignored:
+            changes = [line for line in lines if not line.startswith("# ")]
+            if any(not line.startswith(("1 ", "2 ", "u ", "? ", "! ")) for line in changes):
+                raise RuntimeError("Unrecognized Git status record")
+            return {"revision": heads[0], "dirty": any(not line.startswith("! ") for line in changes),
+                    "ignored": any(line.startswith("! ") for line in changes)}
+        return {"revision": heads[0], "dirty": any(not line.startswith("# ") for line in lines)}
+    except (OSError, ValueError, RuntimeError) as exc:
+        return {"revision": None, "dirty": None, "error": str(exc)}
+
+
+RETIREMENT_NOTICE = "Local preview only. origin/main may be stale. No PR checks or removal authorization."
+
+
+def _integration_evidence(repo: Path, head: str, main: str) -> str:
+    """Use identical ancestry and patch checks for previews and guarded removal."""
+    def read(*args: str) -> str:
+        return _git(repo, "--no-optional-locks", "--no-lazy-fetch", "--no-replace-objects",
+                    *args, reject_warnings=True)
+
+    if read("merge-base", head, main) == head:
+        return "ancestor"
+    # WHY: git cherry omits merges. Matching both parents does not prove
+    # that a unique resolution in the merge itself reached main.
+    commits = read("rev-list", "--right-only", "--cherry-mark", f"{main}...{head}", "--").splitlines()
+    if commits and all(re.fullmatch(r"=(?:[0-9a-f]{40}|[0-9a-f]{64})", line) for line in commits):
+        return "patch-equivalent"
+    return "requires-review"
+
+
+def _retirement_preview(entry: dict[str, Any]) -> dict[str, Any]:
+    """Compare a checkout snapshot with the exact local tracking tip, without fetching."""
+    source = _source_status(entry, include_ignored=True)
+    report = {"ignored": None, **source, "origin_main": None, "integration": "requires-review"}
+    if "error" in source:
+        return report
+
+    try:
+        path = Path(entry["path"])
+        main = _git(path, "--no-optional-locks", "--no-lazy-fetch", "--no-replace-objects",
+                    "rev-parse", "--verify", "refs/remotes/origin/main^{commit}", reject_warnings=True)
+        if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", main):
+            raise RuntimeError("Cannot establish local origin/main")
+        report["origin_main"] = main
+        report["integration"] = _integration_evidence(path, source["revision"], main)
+    except (OSError, ValueError, RuntimeError) as exc:
+        report["error"] = f"Cannot compare with local origin/main: {exc}"
+    return report
+
+
+def workstream_status(layout, workstream_id: str | None = None, *, check_sources: bool = False,
+                      retirement_plan: bool = False) -> list[dict[str, Any]]:
     """Report registrations and verification errors without changing Git or disk state."""
+    if check_sources and retirement_plan:
+        raise ValueError("--check-sources and --retirement-plan are mutually exclusive")
+    if check_sources and not workstream_id:
+        raise ValueError("--check-sources requires an explicit workstream ID")
     root, output = layout.emule_workspace_root, layout.output_root
-    ids = [workstream_id] if workstream_id else [p.stem for p in sorted(_registry(root, output).glob("*.json"))]
+    if workstream_id or (retirement_plan and workstream_id is not None):
+        ids = [workstream_id]
+    elif retirement_plan:
+        # WHY: glob silently skips unreadable directories. A failed inventory
+        # must not look like an empty retirement plan.
+        try:
+            ids = [p.stem for p in sorted(_registry(root, output).iterdir()) if p.match("*.json")]
+        except FileNotFoundError:
+            return []
+        except (OSError, ValueError, RuntimeError) as exc:
+            return [{"id": None, "verification": "invalid", "error": f"Cannot read registry: {exc}",
+                     "notice": RETIREMENT_NOTICE, "requires_review": True}]
+    else:
+        ids = [p.stem for p in sorted(_registry(root, output).glob("*.json"))]
     result = []
     for selected in ids:
         try:
             registration = resolve_workstream(root, output, workstream_id=selected)
-            result.append({**registration, "verification": "valid"})
-        except (OSError, ValueError, RuntimeError, KeyError) as exc:
-            result.append({"id": selected, "verification": "invalid", "error": str(exc)})
+            status = {**registration, "verification": "valid"}
+            if check_sources:
+                status["sources"] = {name: _source_status(entry)
+                                     for name, entry in registration["repositories"].items()}
+            if retirement_plan:
+                status["retirement_plan"] = {name: _retirement_preview(entry)
+                                             for name, entry in registration["repositories"].items()}
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
+            status = {"id": selected, "verification": "invalid", "error": str(exc)}
+        if retirement_plan:
+            status["notice"] = RETIREMENT_NOTICE
+            status["requires_review"] = status["verification"] != "valid" or any(
+                item["dirty"] is not False or item["ignored"] is not False or item["integration"] == "requires-review"
+                for item in status["retirement_plan"].values())
+        result.append(status)
     return result
 
 
@@ -402,13 +503,25 @@ def _check_checkout_root(path: Path) -> None:
         ) from exc
 
 
+def _clean_retirement_head(entry: dict[str, Any]) -> str:
+    """Do not let local Git configuration hide ignored or untracked files."""
+    source = _source_status(entry, include_ignored=True)
+    if "error" in source:
+        raise RuntimeError(f"Cannot verify checkout for removal: {source['error']}")
+    if source["dirty"] or source["ignored"]:
+        raise RuntimeError("Dirty worktree; cleanup refused")
+    return source["revision"]
+
+
 def _removal_preflight(entry: dict[str, Any], *, abandoned: bool = False,
                        checkout_present: bool = True) -> str:
     """Verify cleanup eligibility without discarding a branch or checkout."""
-    path, canonical = Path(entry["path"]), Path(entry["canonical_path"])
-    if checkout_present and _git(path, "status", "--porcelain", "--ignored"):
-        raise RuntimeError("Dirty worktree; cleanup refused")
+    canonical = Path(entry["canonical_path"])
+    checked_head = _clean_retirement_head(entry) if checkout_present else None
     _git(canonical, "fetch", "origin", "main")
+    main = _git(canonical, "rev-parse", "--verify", "FETCH_HEAD^{commit}")
+    if main != _git(canonical, "rev-parse", "--verify", "refs/remotes/origin/main^{commit}"):
+        raise RuntimeError("Fetched main does not match origin/main; cleanup refused")
     requests = _open_pull_requests(entry)
     if not isinstance(requests, list):
         raise RuntimeError("Cannot establish PR state; cleanup refused")
@@ -416,20 +529,14 @@ def _removal_preflight(entry: dict[str, Any], *, abandoned: bool = False,
         raise RuntimeError("Open pull request; cleanup refused")
     ref = "refs/heads/" + entry["branch"]
     head = _git(canonical, "rev-parse", "--verify", ref + "^{commit}")
-    merged = bool(_git(canonical, "branch", "-r", "--contains", head, "origin/main"))
-    if not merged:
-        # WHY: a rebase merge rewrites commit identities. Git's patch comparison
-        # recognizes equivalent published outcomes without deleting history.
-        merged = not any(line.startswith("+") for line in
-                         _git(canonical, "cherry", "origin/main", head).splitlines())
-    if not merged:
+    if checked_head is not None and head != checked_head:
+        raise RuntimeError("Checkout changed during removal preflight")
+    if not abandoned and _integration_evidence(canonical, head, main) == "requires-review":
         upstream_ref = entry["branch"] + "@{upstream}"
         upstream = _git(canonical, "rev-parse", "--verify", upstream_ref, check=False)
-        if (not abandoned
-                and (not upstream or _git(canonical, "rev-list", "--count", f"{upstream}..{head}") != "0")):
+        if not upstream or _git(canonical, "rev-list", "--count", f"{upstream}..{head}") != "0":
             raise RuntimeError("Unpublished work; cleanup refused")
-        if not abandoned:
-            raise RuntimeError("Unmerged branch; explicit parent abandonment is required")
+        raise RuntimeError("Unmerged branch; explicit parent abandonment is required")
     return head
 
 
@@ -461,11 +568,9 @@ def _check_removal_snapshot(layout, registration: dict[str, Any], heads: dict[st
         raise RuntimeError("Workstream registration changed during removal preflight")
     for name, entry in registration["repositories"].items():
         _check_entry(layout.emule_workspace_root, registration["id"], name, entry)
-        path = Path(entry["path"])
-        if (_git(path, "status", "--porcelain", "--ignored")
-                or _git(path, "rev-parse", "HEAD") != heads[name]):
+        if _clean_retirement_head(entry) != heads[name]:
             raise RuntimeError("Checkout changed during removal preflight")
-        _check_checkout_root(path)
+        _check_checkout_root(Path(entry["path"]))
 
 
 def _retirement_identity(layout, registration: dict[str, Any], name: str,
@@ -510,6 +615,22 @@ def remove_repository(layout, workstream_id: str, name: str, owner: str) -> dict
         return _remove_repository(layout, workstream_id, name, owner, retire_runtime=retire)
 
 
+def _check_storage_task(root: Path, checkout: Path) -> None:
+    """Keep the daily job runnable when retiring the workstream that hosts it."""
+    from .storage_plan import INVENTORY
+
+    inventory = root / INVENTORY
+    if not inventory.is_file():
+        return
+    document = json.loads(_safe_path(root, inventory).read_text(encoding="utf-8-sig"))
+    for key in ("dailyTask", "healthTask", "upstreamTask"):
+        task = document.get("storage", {}).get(key)
+        if task:
+            working = Path(task.get("workingDirectory", ""))
+            if not working.is_absolute() or working.resolve().is_relative_to(checkout.resolve()):
+                raise RuntimeError(f"Rebind {key} and update its local inventory before retiring this checkout")
+
+
 def _remove_repository(layout, workstream_id: str, name: str, owner: str, *, retire_runtime) -> dict[str, Any]:
     """Retire one integrated companion, resuming only its exact atomic journal.
 
@@ -526,6 +647,7 @@ def _remove_repository(layout, workstream_id: str, name: str, owner: str, *, ret
     if len(registration["repositories"]) <= 1:
         raise RuntimeError("Cannot retire the last repository; use workstream remove")
     entry = registration["repositories"][name]
+    _check_storage_task(root, Path(entry["path"]))
     state = registration.get("state")
     journal = registration.get("retirement")
     if state == "ready":
@@ -559,8 +681,7 @@ def _remove_repository(layout, workstream_id: str, name: str, owner: str, *, ret
         # Recheck after network probes and the durable transition; Git's normal
         # removal is an additional dirty/untracked guard, never a force removal.
         _check_entry(root, workstream_id, name, entry)
-        if (_git(Path(entry["path"]), "status", "--porcelain", "--ignored")
-                or _git(Path(entry["path"]), "rev-parse", "HEAD") != head):
+        if _clean_retirement_head(entry) != head:
             raise RuntimeError("Checkout changed during repository retirement")
         _git(Path(entry["canonical_path"]), "worktree", "remove", entry["path"])
     if _retirement_identity(layout, registration, name, entry):
@@ -586,11 +707,27 @@ def remove_workstream(layout, workstream_id: str, owner: str, *, abandoned: bool
         _remove_workstream(layout, workstream_id, owner, abandoned=abandoned, retire_runtime=retire)
 
 
+def _check_retirement_directory(root: Path, registration: dict[str, Any]) -> Path:
+    """Keep ownership intact if the parent cannot be retired with its checkouts."""
+    directory = _safe_path(root, root / "workspaces" / "agents" / _id(registration["id"]))
+    if Path.cwd().resolve().is_relative_to(directory):
+        raise RuntimeError(f"Run workstream remove from outside {directory}")
+    expected = {Path(entry["path"]) for entry in registration["repositories"].values()}
+    for child in directory.iterdir():
+        if child not in expected:
+            raise RuntimeError(f"Unexpected workstream entry, preserve and review before retirement: {child}")
+    return directory
+
+
 def _remove_workstream(layout, workstream_id: str, owner: str, *, abandoned: bool, retire_runtime) -> None:
     """Parent cleanup archives explicit abandonment; ordinary removal remains strict."""
     registration = resolve_workstream(layout.emule_workspace_root, layout.output_root, workstream_id=workstream_id)
     if owner != registration["owner"]:
         raise RuntimeError("Removal must identify the assigned parent owner")
+    root = layout.emule_workspace_root.resolve()
+    _check_retirement_directory(root, registration)
+    for entry in registration["repositories"].values():
+        _check_storage_task(layout.emule_workspace_root, Path(entry["path"]))
     heads = {name: _removal_preflight(entry, abandoned=abandoned)
              for name, entry in registration["repositories"].items()}
     _check_removal_snapshot(layout, registration, heads)
@@ -598,14 +735,22 @@ def _remove_workstream(layout, workstream_id: str, owner: str, *, abandoned: boo
         for name, entry in registration["repositories"].items():
             _archive_abandoned_head(workstream_id, name, entry, heads[name])
         _check_removal_snapshot(layout, registration, heads)
+    directory = _check_retirement_directory(root, registration)
     retire_runtime()
     registration["state"] = "removing"
     _write(layout.emule_workspace_root, layout.output_root, registration)
     for name, entry in registration["repositories"].items():
-        if (_git(Path(entry["path"]), "status", "--porcelain", "--ignored")
-                or _git(Path(entry["path"]), "rev-parse", "HEAD") != heads[name]):
+        if _clean_retirement_head(entry) != heads[name]:
             raise RuntimeError("Checkout changed during removal")
         _git(Path(entry["canonical_path"]), "worktree", "remove", entry["path"])
     # WHY: GitHub rebase merges and explicit abandonment can leave valuable local
     # history unmerged by identity. Keep branches; this command never force-deletes.
     (_registry(layout.emule_workspace_root, layout.output_root) / f"{_id(workstream_id)}.json").unlink()
+    # WHY: Git removes each checkout but keeps its parent. A nonrecursive rmdir
+    # preserves any operator files or sibling directories left in that parent.
+    try:
+        _safe_path(root, directory).rmdir()
+    except FileNotFoundError:
+        pass
+    except (OSError, RuntimeError) as error:
+        print(f"Retired {workstream_id} but kept its directory {directory} ({error})", file=sys.stderr)

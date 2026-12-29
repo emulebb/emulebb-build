@@ -10,7 +10,6 @@ import os
 import platform
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import time
 import urllib.error
@@ -28,15 +27,21 @@ from .config import (
 )
 from .build import (
     APP_EXE_NAME,
+    DIAGNOSTICS_APP_EXE_NAME,
     ED2K_SERVER_BINARY,
+    amule_stage_matches,
     app_build_binary_path,
+    build_amule_client,
+    build_amule_linux,
     build_apps,
+    build_managed_ed2k_server,
     fetch_current_amule_revision,
     remove_rust_target_runtime_artifacts,
     resolve_current_ed2k_server,
     staged_ed2k_server_root,
     verify_managed_ed2k_server,
 )
+from .build_state import BuildSession
 from .cleanup import run_pre_test_cleanup
 from .hide_me_split_tunnel import ensure_split_tunnel_apps, restart_hide_me_after_upnp_failure_if_requested
 from .layout import WorkspaceLayout, get_test_build_tag
@@ -48,7 +53,7 @@ from .network_context import (
     resolve_workspace_network_context,
     validate_lan_ip,
 )
-from .process import find_tool, get_python_invocation, run_native
+from .process import get_python_invocation, run_native
 from .rust_affected import affected_rust_packages
 from .rust_source_cache import ensure_rust_source_cache
 from .toolchain import bind_rust_validation_tools, rust_validation_tools
@@ -56,6 +61,9 @@ from .toolchain import bind_rust_validation_tools, rust_validation_tools
 MATERIALIZED_ARR_SERVICE_WAIT_SECONDS = 120.0
 MATERIALIZED_ARR_SERVICE_POLL_SECONDS = 1.0
 RUST_PACKAGE_SMOKE_CHANNELS = ("development", "candidate", "beta", "nightly", "stable")
+MFC_PACKET_SUITES = frozenset({
+    "deterministic-two-client-transfer", "native-ed2k-duplicate-blocks", "local-parity-swarm-matrix",
+})
 # Native doctest suites run by ``test all`` across every certification tier. The
 # core three (parity, protocol-parity, web_api) carry the bulk of parity/REST
 # coverage; the rest are fast, seam-driven behavior suites that were previously
@@ -380,16 +388,60 @@ def invoke_community_core_coverage(
     )
 
 
-def current_multi_client_inputs(layout: WorkspaceLayout, server: Path | None = None) -> tuple[Path, str]:
-    """Select the run's managed server and current aMule source revision."""
+def current_ed2k_server_input(
+    layout: WorkspaceLayout, options: WorkspaceOptions, server: Path | None = None,
+) -> Path:
+    """Resolve the official server tip and refresh its owned stage under the caller's lock."""
+    default = staged_ed2k_server_root(layout) / ED2K_SERVER_BINARY
+    server = server or default
+    upstream_tip = resolve_current_ed2k_server(layout)
+    try:
+        verify_managed_ed2k_server(server, upstream_tip=upstream_tip)
+    except RuntimeError:
+        # WHY: an explicit external stage belongs to the caller and must never be replaced.
+        if server != default or options.configuration != "Release" or options.platform != "x64":
+            raise
+        session = BuildSession(layout, options, "build ed2k-server")
+        try:
+            build_managed_ed2k_server(session, clean=False, upstream_tip=upstream_tip)
+        finally:
+            session.write_recap()
+        verify_managed_ed2k_server(server, upstream_tip=upstream_tip)
+    return server
 
-    server = server or staged_ed2k_server_root(layout) / ED2K_SERVER_BINARY
-    fork_revision, upstream_tip = resolve_current_ed2k_server(layout)
-    verify_managed_ed2k_server(server, fork_revision=fork_revision, upstream_tip=upstream_tip)
-    return server, fetch_current_amule_revision(layout.amule_repo_root)
+
+def current_multi_client_inputs(
+    layout: WorkspaceLayout, options: WorkspaceOptions, server: Path | None = None,
+) -> tuple[Path, str]:
+    """Pin both official heads and refresh only workspace-owned stages under the caller's lock."""
+    server = current_ed2k_server_input(layout, options, server)
+    return server, current_amule_input(layout, options)
 
 
-def _verify_live_rust_stage(layout: WorkspaceLayout) -> None:
+def current_amule_input(layout: WorkspaceLayout, options: WorkspaceOptions) -> str:
+    """Select the current official daemon and matching control tool, including for Kad-only suites."""
+    revision = fetch_current_amule_revision(layout.amule_repo_root)
+    _ensure_amule_stage(layout, options, revision, linux=False)
+    return revision
+
+
+def _ensure_amule_stage(layout: WorkspaceLayout, options: WorkspaceOptions, revision: str, *,
+                       linux: bool, only: str | None = None) -> None:
+    """The native rendezvous reader and target must use the same official source."""
+    selection = {"only": only} if only is not None else {}
+    if amule_stage_matches(layout, revision, linux=linux, **selection):
+        return
+    session = BuildSession(layout, options, "build clients")
+    try:
+        build_reader = build_amule_linux if linux else build_amule_client
+        build_reader(session, clean=False, revision=revision, **selection)
+    finally:
+        session.write_recap()
+    if not amule_stage_matches(layout, revision, linux=linux, **selection):
+        raise RuntimeError("The staged aMule binaries do not match the selected upstream revision.")
+
+
+def _verify_live_rust_stage(layout: WorkspaceLayout, *, linux: bool = False) -> None:
     """Bind the Harness's checkout-relative Rust lookup to the selected native runtime."""
     from .rust_runtime_stage import verify_stage
     from .workstreams import resolve_workstream
@@ -397,41 +449,97 @@ def _verify_live_rust_stage(layout: WorkspaceLayout) -> None:
     rust = layout.emulebb_rust_repo_root
     registration = resolve_workstream(layout.emule_workspace_root, layout.output_root, repo=rust)
     if registration is None:
+        if linux:
+            raise RuntimeError("The private Linux fixture requires a registered workstream.")
         return
     # WHY: A canonical Harness resolves canonical Rust even when Builder selected a worktree.
     repositories = registration["repositories"]
     for name, path in (("emulebb-rust", rust), ("emulebb-build-tests", layout.tests_repo_root)):
         if name not in repositories or Path(repositories[name]["path"]) != path:
             raise RuntimeError("Live native suites require Rust and Harness in the same registered workstream.")
-    verify_stage(layout, diagnostics=True)
+    if linux:
+        verify_stage(layout, diagnostics=True, target="x86_64-unknown-linux-gnu")
+    else:
+        verify_stage(layout, diagnostics=True)
 
 
 def invoke_live_e2e_suite(layout: WorkspaceLayout, options: WorkspaceOptions, live_options: LiveE2eOptions) -> None:
     """Runs the aggregate live E2E suite."""
 
     _assert_live_e2e_execution_platform_supported(options)
+    if live_options.dependency_cache_root is not None:
+        from .workstreams import _safe_path
+
+        cache_root = layout.output_cache_root / "test-tools-cache"
+        if Path(os.path.expandvars(live_options.dependency_cache_root)) != cache_root:
+            raise ValueError("--dependency-cache-root must match EMULEBB_WORKSPACE_OUTPUT_ROOT/cache/test-tools-cache")
+        _safe_path(layout.output_cache_root.parent, cache_root)
     effective_test_network = _live_e2e_effective_test_network(live_options)
     amule_revision = None
     ed2k_server = (
         Path(_resolve_workspace_path_argument(layout, live_options.ed2k_server_exe))
         if live_options.ed2k_server_exe else None
     )
-    runs_multi_client_matrix = bool(
-        {"multi-client-p2p-matrix", "native-ed2k-file-metadata"}.intersection(live_options.suites)
+    dual_input_suites = {
+        "multi-client-p2p-matrix", "native-ed2k-file-metadata",
+        "native-ed2k-secure-ident-amule", "native-ed2k-queued-grant-amule",
+    }
+    needs_both_inputs = bool(
+        dual_input_suites.intersection(live_options.suites)
         if live_options.suites
         else live_options.profile in {"multi-client-p2p", "multi-client-p2p-required"}
     )
-    if effective_test_network in {"default", "lan", "all"} and not live_options.plan_only:
+    packet_suites = MFC_PACKET_SUITES.intersection(live_options.suites)
+    run_lan = effective_test_network in {"default", "lan", "all"} and not live_options.plan_only
+    if run_lan:
+        needs_local_server = packet_suites or {
+            "native-ed2k-queued-grant-stock", "native-ed2k-secure-ident-stock",
+        }.intersection(live_options.suites)
         native_suite = (
-            any(suite.startswith("native-") or suite == "deterministic-two-client-transfer"
-                for suite in live_options.suites)
+            any(suite.startswith("native-") for suite in live_options.suites)
             if live_options.suites
             else live_options.profile in {"protocol-parity", "release-expanded", "stabilization-stress"}
         )
-        if runs_multi_client_matrix or native_suite:
+        translators = {
+            "native-kad-buddy-nat": None, "native-kad-buddy-nat-restricted": None,
+            "native-kad-buddy-nat-quic": "quic", "native-kad-buddy-nat-utp": "utp",
+        }
+        paired = translators.keys() & set(live_options.suites)
+        if (not paired or set(live_options.suites) - paired) and (needs_both_inputs or needs_local_server or native_suite):
             _verify_live_rust_stage(layout)
-        if runs_multi_client_matrix:
-            ed2k_server, amule_revision = current_multi_client_inputs(layout, ed2k_server)
+        if paired:
+            _verify_live_rust_stage(layout, linux=True)
+        if packet_suites and (options.configuration != "Release" or options.platform != "x64"):
+            raise RuntimeError("MFC packet diagnostics require Release x64.")
+        if needs_both_inputs:
+            ed2k_server, amule_revision = current_multi_client_inputs(layout, options, ed2k_server)
+        else:
+            # Scripted listeners need no server. The real transfer cases share
+            # one verified server stage, even when no aMule reader is selected.
+            if needs_local_server:
+                ed2k_server = current_ed2k_server_input(layout, options, ed2k_server)
+            if any(
+                name in {"native-kad-buddy-rotation", "native-kad-buddy-rendezvous",
+                         "native-kad-buddy-promotion", "native-kad-buddy-fallback",
+                         "native-kad-tcp-check-amule",
+                         "native-kad-buddy-crypt-amule",
+                         "native-ed2k-listener-amule", "native-ed2k-smart-id-amule"}
+                or name.startswith(("native-kad-verify-amule-", "native-kad-source-replay-"))
+                for name in live_options.suites
+            ):
+                amule_revision = current_amule_input(layout, options)
+        readers = [translators[name] for name in live_options.suites if name in paired]
+        if {"native-kad-buddy-rendezvous", "native-kad-buddy-crypt-stock",
+                "native-kad-buddy-crypt-amule"}.intersection(live_options.suites):
+            readers.append(None)
+        # The stock relay needs only its Linux aMule target on this host.
+        if readers and not amule_revision:
+            amule_revision = fetch_current_amule_revision(layout.amule_repo_root)
+        if readers:
+            if not amule_revision:
+                raise RuntimeError("The native aMule reader requires a verified official revision.")
+            for only in dict.fromkeys(readers):
+                _ensure_amule_stage(layout, options, amule_revision, linux=True, only=only)
 
     if live_options.pre_run_cleanup:
         run_pre_test_cleanup(layout)
@@ -446,6 +554,9 @@ def invoke_live_e2e_suite(layout: WorkspaceLayout, options: WorkspaceOptions, li
     app_exe: Path | None = None
     profile_seed_config_dir: Path | None = None
     live_process_monitor_profile_dir: Path | None = None
+    packet_oracle = None
+    if run_lan and packet_suites:
+        packet_oracle = _build_mfc_packet_oracle(layout, options)
     if materialize_test_install:
         materialized = materialize_test_local_install(
             layout,
@@ -465,6 +576,8 @@ def invoke_live_e2e_suite(layout: WorkspaceLayout, options: WorkspaceOptions, li
         app_exe = materialized.app_exe
         profile_seed_config_dir = materialized.profile_seed_config_dir
         live_process_monitor_profile_dir = materialized.profile_dir
+    elif packet_oracle and packet_suites.issuperset(live_options.suites):
+        app_exe = packet_oracle
     elif _live_e2e_requires_startup_diagnostics_workspace_build(live_options):
         build_apps(
             layout,
@@ -478,7 +591,7 @@ def invoke_live_e2e_suite(layout: WorkspaceLayout, options: WorkspaceOptions, li
             _resolve_workspace_path_argument(layout, live_options.live_process_monitor_profile_dir)
         )
     resolved_app_exe = _resolve_live_e2e_app_exe(layout, app_root, app_exe, options)
-    resolved_client2_app_exe = _resolve_live_e2e_client2_app_exe(layout, options, live_options)
+    resolved_client2_app_exe = packet_oracle or _resolve_live_e2e_client2_app_exe(layout, options, live_options)
     _ensure_hide_me_split_tunnel_for_live(
         test_network=live_options.test_network,
         p2p_bind_interface_name=live_options.p2p_bind_interface_name,
@@ -655,8 +768,8 @@ def invoke_live_e2e_suite(layout: WorkspaceLayout, options: WorkspaceOptions, li
     _append_optional_flag(args, live_options.keep_admin_fixtures, "--keep-admin-fixtures")
     args.extend(["--dependency-mode", live_options.dependency_mode])
     args.extend(["--dependency-channel", live_options.dependency_channel])
-    if live_options.dependency_cache_root:
-        args.extend(["--dependency-cache-root", _resolve_workspace_path_argument(layout, live_options.dependency_cache_root)])
+    if live_options.dependency_cache_root is not None:
+        args.extend(["--dependency-cache-root", str(cache_root)])
     _append_optional_flag(args, live_options.refresh_dependencies, "--refresh-dependencies")
     if live_options.prowlarr_exe:
         args.extend(["--prowlarr-exe", _resolve_workspace_path_argument(layout, live_options.prowlarr_exe)])
@@ -934,11 +1047,15 @@ def invoke_release_campaign_report(
 
 
 
+RUST_REASK_SCENARIOS = ("v1", "v2", "v3", "v4", "clear", "encrypted", "queue-full", "file-not-found")
+
+
 def invoke_rust_network_proof(
     layout: WorkspaceLayout,
     options: WorkspaceOptions,
     *,
     lane: str,
+    reask_scenario: str | None = None,
     inputs: str | None,
     release_zip: str | None,
     search_term: str | None,
@@ -949,6 +1066,8 @@ def invoke_rust_network_proof(
     max_transfer_bytes: int,
     max_completion_bytes: int,
     complete_transfers: bool,
+    disposable_iso_entry: int | None = None,
+    enable_upnp: bool = False,
     probe_count: int,
     network_timeout_seconds: float,
     observe_seconds: float,
@@ -957,6 +1076,12 @@ def invoke_rust_network_proof(
     """Runs one persisted Rust network-proof lane under the workspace lock."""
 
     _assert_test_execution_platform_supported(options)
+    if reask_scenario is not None and lane != "local-reask":
+        raise ValueError("--reask-scenario requires --lane local-reask")
+    if (disposable_iso_entry is not None or enable_upnp) and lane != "windows-direct":
+        raise ValueError("Port mapping and disposable ISO options require --lane windows-direct")
+    if disposable_iso_entry is not None and (disposable_iso_entry < 1 or not complete_transfers or probe_count):
+        raise ValueError("--disposable-iso-entry needs a positive row and --complete-transfers without probes")
     scripts = {
         "local-cross": "emulebb-rust-emulebb-cross-client.py",
         "local-kad": "emulebb-rust-emulebb-cross-client.py",
@@ -1021,21 +1146,29 @@ def invoke_rust_network_proof(
                      "--transfer-timeout-seconds", transfer_timeout_seconds, "--probe-count", probe_count])
         if complete_transfers:
             args.append("--complete-transfers")
+        if disposable_iso_entry is not None:
+            args.extend(["--disposable-iso-entry", disposable_iso_entry])
+        if enable_upnp:
+            args.append("--enable-upnp")
     else:
         lan_ip = os.environ.get("X_LOCAL_IP", "").strip()
         if not lan_ip:
             raise RuntimeError("Local Rust network proof requires inherited X_LOCAL_IP.")
-        mfc_exe = (
-            layout.output_build_root / "app" / "main" / "x64" /
-            "Release" / "diagnostics" / "bin" / "emulebb-diagnostics.exe"
-        )
-        if not mfc_exe.is_file():
-            raise RuntimeError(f"Staged MFC diagnostics executable is missing: {mfc_exe}")
-        args.extend(["--app-exe", mfc_exe, "--lan-bind-addr", lan_ip, "--diagnostics", "--keep-artifacts"])
-        if lane == "local-protocol":
-            args.extend(["--client2-app-exe", mfc_exe])
-        if lane == "local-kad":
-            args.append("--rust-kad-enabled")
+        if lane == "local-reask":
+            # The bilateral runner builds both diagnostic binaries and the server itself.
+            args.extend(["--lan-bind-addr", lan_ip, "--keep-artifacts", "--scenario", reask_scenario or "v4"])
+        else:
+            mfc_exe = (
+                layout.output_build_root / "app" / "main" / "x64" /
+                "Release" / "diagnostics" / "bin" / "emulebb-diagnostics.exe"
+            )
+            if not mfc_exe.is_file():
+                raise RuntimeError(f"Staged MFC diagnostics executable is missing: {mfc_exe}")
+            args.extend(["--app-exe", mfc_exe, "--lan-bind-addr", lan_ip, "--diagnostics", "--keep-artifacts"])
+            if lane == "local-protocol":
+                args.extend(["--client2-app-exe", mfc_exe])
+            if lane == "local-kad":
+                args.append("--rust-kad-enabled")
     python = get_python_invocation()
     run_native(
         python.command(args),
@@ -1092,7 +1225,7 @@ def invoke_rust_native_peer_browse(
     if harness_entry is None or Path(harness_entry["path"]) != harness:
         raise RuntimeError("The Harness must share the selected registered Rust workstream.")
     verify_stage(layout, diagnostics=True)
-    server, amule_revision = current_multi_client_inputs(layout, server)
+    server, amule_revision = current_multi_client_inputs(layout, options, server)
 
     arguments = [
         "-B", script, "--configuration", options.configuration,
@@ -1177,9 +1310,9 @@ def invoke_builder_unit_tests(layout: WorkspaceLayout, *, paths: tuple[str, ...]
     import hashlib
     import re
     import xml.etree.ElementTree as ET
-    from uuid import uuid4
+    from .artifact_receipts import builder_check_run
     from .git_environment import git_environment
-    from .workstreams import _safe_path, _git
+    from .workstreams import _safe_path, _git, resolve_workstream
 
     def source_git(*arguments):
         return _git(source, "--no-optional-locks", *arguments)
@@ -1200,62 +1333,61 @@ def invoke_builder_unit_tests(layout: WorkspaceLayout, *, paths: tuple[str, ...]
         raise RuntimeError("Builder unit qualification requires committed clean source")
     environment = git_environment()
     environment.update({key: str(value) for key, value in layout.subprocess_environment().items()})
-    run_id = uuid4().hex[:12]
-    report = _safe_path(output, output / "reports/builder-unit" / run_id)
-    scratch = _safe_path(output, output / "tmp/builder-unit" / run_id)
-    report.mkdir(parents=True)
-    scratch.mkdir(parents=True)
-    environment.update(TEMP=str(scratch), TMP=str(scratch), TMPDIR=str(scratch),
-                       PYTHONPYCACHEPREFIX=str(output / "cache/pycache"))
-    junit, log = report / "junit.xml", report / "stdout.log"
-    command = get_python_invocation().command([
-        "-B", "-m", "pytest", *dict.fromkeys(paths), "-q", "-p", "no:cacheprovider",
-        "--basetemp", str(scratch / "t"), "--junitxml", str(junit)])
-    value = {"schema": "emulebb.builder-unit/1", "source": {"path": str(source), "head": head},
-             "command": command, "status": "failed", "exitCode": None}
-    started = time.monotonic()
-    print(f"Builder unit evidence: {report}", flush=True)
-    try:
-        with log.open("w", encoding="utf-8", newline="\n") as stream:
-            result = subprocess.run(command, cwd=source, env=environment, stdout=stream, stderr=subprocess.STDOUT)
-        value["exitCode"] = result.returncode
-        if result.returncode:
-            raise RuntimeError(f"Builder unit tests failed ({result.returncode}); inspect {log}")
-        root = ET.parse(junit).getroot()
-        suites = [root] if root.tag == "testsuite" else list(root.iter("testsuite"))
-        counts = {name: sum(int(suite.get(name, "0")) for suite in suites)
-                  for name in ("tests", "failures", "errors", "skipped")}
-        value["junit"] = counts
-        if not counts["tests"] or any(counts[name] for name in ("skipped", "failures", "errors")):
-            raise RuntimeError("Builder unit JUnit does not prove a passing nonempty suite without skips")
-        if source_git("rev-parse", "HEAD") != head or source_git("status", "--porcelain"):
-            raise RuntimeError("Selected Builder source changed during unit qualification")
-        value["status"] = "passed"
-        return report
-    except BaseException as error:
-        value["error"] = str(error)
-        raise
-    finally:
-        value["elapsedSeconds"] = round(time.monotonic() - started, 3)
-        for name, path in (("stdoutSha256", log), ("junitSha256", junit)):
-            if path.is_file():
-                with path.open("rb") as stream:
-                    value[name] = hashlib.file_digest(stream, "sha256").hexdigest()
-        (report / "results.json").write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
-        print(f"Builder unit {value['status']}; evidence: {report}", flush=True)
+    registration = resolve_workstream(workspace, output, repo=source)
+    with builder_check_run(output, stage="builder-unit",
+                           workstream=registration["id"] if registration else None) as (scratch, report):
+        environment.update(TEMP=str(scratch), TMP=str(scratch), TMPDIR=str(scratch),
+                           PYTHONDONTWRITEBYTECODE="1", PYTHONPYCACHEPREFIX=str(output / "cache/pycache"))
+        junit, log = report / "junit.xml", report / "stdout.log"
+        command = get_python_invocation().command([
+            "-B", "-m", "pytest", *dict.fromkeys(paths), "-q", "-p", "no:cacheprovider",
+            "--basetemp", str(scratch / "pytest"), "--junitxml", str(junit)])
+        value = {"schema": "emulebb.builder-unit/1", "source": {"path": str(source), "head": head},
+                 "command": command, "status": "failed", "exitCode": None}
+        started = time.monotonic()
+        print(f"Builder unit evidence: {report}", flush=True)
+        try:
+            with log.open("w", encoding="utf-8", newline="\n") as stream:
+                result = subprocess.run(command, cwd=source, env=environment, stdout=stream, stderr=subprocess.STDOUT)
+            value["exitCode"] = result.returncode
+            if result.returncode:
+                raise RuntimeError(f"Builder unit tests failed ({result.returncode}); inspect {log}")
+            root = ET.parse(junit).getroot()
+            suites = [root] if root.tag == "testsuite" else list(root.iter("testsuite"))
+            counts = {name: sum(int(suite.get(name, "0")) for suite in suites)
+                      for name in ("tests", "failures", "errors", "skipped")}
+            value["junit"] = counts
+            if not counts["tests"] or any(counts[name] for name in ("skipped", "failures", "errors")):
+                raise RuntimeError("Builder unit JUnit does not prove a passing nonempty suite without skips")
+            if source_git("rev-parse", "HEAD") != head or source_git("status", "--porcelain"):
+                raise RuntimeError("Selected Builder source changed during unit qualification")
+            value["status"] = "passed"
+            return report
+        except BaseException as error:
+            value["error"] = str(error)
+            raise
+        finally:
+            value["elapsedSeconds"] = round(time.monotonic() - started, 3)
+            for name, path in (("stdoutSha256", log), ("junitSha256", junit)):
+                if path.is_file():
+                    with path.open("rb") as stream:
+                        value[name] = hashlib.file_digest(stream, "sha256").hexdigest()
+            (report / "results.json").write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
+            print(f"Builder unit {value['status']}; evidence: {report}", flush=True)
 
 
-def invoke_rust_shared_library_io(layout: WorkspaceLayout, *, action: str,
+def invoke_rust_shared_library_io(layout: WorkspaceLayout, options: WorkspaceOptions, *, action: str,
                                   allow_non_ssd: bool = False,
                                   timeout_seconds: float = 7200.0,
                                   poll_seconds: float = 2.0,
-                                  watcher_replay_from: str | None = None) -> None:
+                                  watcher_replay_from: str | None = None,
+                                  resume_run_id: str | None = None) -> None:
     """Invoke only the existing synthetic-library campaign with selected sources."""
     from uuid import uuid4
     from .local_checks import _source_snapshot
     from .workstreams import _safe_path, resolve_workstream
 
-    if action not in {"describe", "prepare", "run", "mixed-transfer"}:
+    if action not in {"describe", "prepare", "run", "mixed-transfer", "offerfiles-scale"}:
         raise ValueError("Invalid shared-library campaign action")
     if timeout_seconds <= 0 or poll_seconds <= 0:
         raise ValueError("Shared-library timeouts must be positive")
@@ -1263,6 +1395,10 @@ def invoke_rust_shared_library_io(layout: WorkspaceLayout, *, action: str,
         raise ValueError(f"{action} does not override fixture storage admission")
     if watcher_replay_from is not None and action != "run":
         raise ValueError("watcher replay requires the run action")
+    if resume_run_id is not None and (
+        action != "offerfiles-scale" or not re.fullmatch(r"[0-9]{8}T[0-9]{6}Z-[0-9]+", resume_run_id)
+    ):
+        raise ValueError("Only offerfiles-scale accepts a retained scale run ID")
     if layout.emulebb_rust_repo_root is None:
         raise RuntimeError("Shared-library campaign requires selected Rust sources")
     root, output = layout.emule_workspace_root.resolve(), layout.output_root.resolve()
@@ -1281,15 +1417,29 @@ def invoke_rust_shared_library_io(layout: WorkspaceLayout, *, action: str,
     arguments.append(action)
     if allow_non_ssd:
         arguments.append("--allow-non-ssd")
-    if action == "run":
+    environment = _workspace_env(layout)
+    if action == "offerfiles-scale":
+        address = str(environment.get(X_LOCAL_IP_ENV) or os.environ.get(X_LOCAL_IP_ENV, "")).strip()
+        if not address:
+            raise RuntimeError(f"OFFERFILES scale requires inherited {X_LOCAL_IP_ENV}.")
+        validate_lan_ip(address)
+        # Keep staging under our existing lock. The Harness rechecks the receipt
+        # and current upstream tip before it starts the independent server.
+        server = current_ed2k_server_input(layout, options)
+        arguments.extend(["--lan-bind-addr", address, "--ed2k-server-exe", server])
+        if resume_run_id is not None:
+            arguments.extend(["--resume-run-id", resume_run_id])
+    if action in {"run", "offerfiles-scale"}:
         arguments.extend(["--timeout-seconds", str(timeout_seconds), "--poll-seconds", str(poll_seconds)])
         if watcher_replay_from is not None:
             arguments.extend(["--watcher-replay-from", watcher_replay_from])
     receipt = {"schema": "emulebb.shared-library-campaign-source/1", "action": action,
                "sources": before, "status": "failed"}
+    if resume_run_id is not None:
+        receipt["resumeRunId"] = resume_run_id
     try:
         run_native(get_python_invocation().command(arguments), label="Rust shared-library I/O",
-                   cwd=harness, env=_workspace_env(layout))
+                   cwd=harness, env=environment)
         if _source_snapshot(sources, clean=True) != before:
             raise RuntimeError("Selected shared-library sources changed during campaign")
         receipt["status"] = "passed"
@@ -1302,6 +1452,66 @@ def invoke_rust_shared_library_io(layout: WorkspaceLayout, *, action: str,
             report.mkdir(parents=True)
             (report / "sources.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
             print(f"Shared-library source evidence: {report}", flush=True)
+
+
+def invoke_rust_profile_imports(layout: WorkspaceLayout) -> None:
+    """Use the same published fixture, native Harness entry and verifier as Stable."""
+    from tempfile import TemporaryDirectory
+
+    from .artifact_receipts import builder_check_run
+    from .release_support import _emulebb_rust_workspace_version
+    from .rust_runtime_stage import verify_stage
+    from .workstreams import _safe_path
+
+    if os.name != "nt":
+        raise RuntimeError("test rust-profile-imports requires native Windows")
+    workspace = layout.emule_workspace_root.resolve()
+    if layout.emulebb_rust_repo_root is None:
+        raise RuntimeError("test rust-profile-imports requires the selected Rust repository")
+    rust = _safe_path(workspace, layout.emulebb_rust_repo_root)
+    harness = _safe_path(workspace, layout.tests_repo_root)
+    verifier = _safe_path(workspace, rust / "tools/nightly_release.py")
+    suite = _safe_path(workspace, harness / "tests/python/test_profile_import_job.py")
+    if not verifier.is_file() or not suite.is_file():
+        raise RuntimeError("Missing selected Windows profile import verifier or Harness suite")
+    stage = verify_stage(layout)
+    version = _emulebb_rust_workspace_version(rust)
+    if stage["target"] != "x86_64-pc-windows-msvc":
+        raise RuntimeError("The published Windows upgrade fixture requires the x64 stage")
+    identity = subprocess.run([stage["executable"], "--version"], cwd=rust, capture_output=True,
+                              text=True, timeout=20, check=True).stdout.strip()
+    expected = f"emulebb-rust {version} (stable; x64; {stage['source']['revision']})"
+    if identity != expected:
+        raise RuntimeError("Windows imports require the exact Stable client. Run package-emulebb-rust "
+                           f"--stable-rehearsal --workstream {stage['workstream']} first")
+    output = layout.output_root.resolve()
+    python = get_python_invocation()
+    with (
+        builder_check_run(output, stage="rust-profile-imports",
+                          workstream=stage["workstream"]) as (scratch, report_dir),
+        TemporaryDirectory(prefix="fixture-", dir=scratch) as fixture,
+    ):
+        env = {**_workspace_env(layout), "PYTHONDONTWRITEBYTECODE": "1",
+               "TEMP": scratch, "TMP": scratch, "TMPDIR": scratch}
+        previous = Path(fixture) / "published-nightly-windows-x64.zip"
+        run_native(python.command(["-B", verifier, "profile-upgrade-fixture", "--output", previous]),
+                   label="Verify the published Windows upgrade fixture", cwd=rust, env=env)
+        report = report_dir / "profile-upgrade.xml"
+        (report_dir / "stage.json").write_text(json.dumps(stage, indent=2) + "\n", encoding="utf-8")
+        # The native Harness prefers a ZIP over a binary. Do not let a prior
+        # package selection replace the verified workstream executable.
+        native = {**env, "EMULEBB_IMPORT_TEST_WINDOWS_ZIP": "",
+                  "EMULEBB_IMPORT_TEST_BINARY": stage["executable"],
+                  "EMULEBB_IMPORT_TEST_PREVIOUS_WINDOWS_ZIP": previous}
+        test = "test_operator_import_reuses_shareddir_hashes_with_existing_profile"
+        run_native(python.command(["-B", "-m", "pytest", "-q", "-p", "no:cacheprovider", "-m", "native",
+                                   "--basetemp", scratch / "pytest", "--junitxml", report,
+                                   f"{suite}::{test}"]),
+                   label="Windows stock and MFC profile imports", cwd=harness, env=native)
+        run_native(python.command(["-B", verifier, "verify-windows-profile-imports",
+                                   "--report", report, "--source-root", rust]),
+                   label="Verify the Windows profile import matrix", cwd=rust, env=env)
+        print(f"Windows import evidence for {stage['source']['revision']}: {report}")
 
 
 def invoke_rust_rest_openapi(layout: WorkspaceLayout) -> None:
@@ -1339,9 +1549,11 @@ def invoke_rust_windows_vpn(layout: WorkspaceLayout, *, inputs: Path, transition
     )
 
 
-def invoke_rust_nat_lease(layout: WorkspaceLayout) -> None:
-    """Run the isolated translated lease campaign on the selected staged daemon."""
-    _invoke_registered_rust_network(layout, "smoke-rust-nat-lease.py", "Rust NAT-PMP lease qualification")
+def invoke_rust_nat_lease(layout: WorkspaceLayout, *, gluetun_control: bool = False) -> None:
+    """Run the isolated lease campaign on the selected staged daemon."""
+    flags = ("--gluetun-control",) if gluetun_control else ()
+    label = "Rust Gluetun control qualification" if gluetun_control else "Rust NAT-PMP lease qualification"
+    _invoke_registered_rust_network(layout, "smoke-rust-nat-lease.py", label, *flags)
 
 
 def _invoke_registered_rust_network(layout: WorkspaceLayout, script_name: str, label: str,
@@ -1364,6 +1576,61 @@ def _invoke_registered_rust_network(layout: WorkspaceLayout, script_name: str, l
                cwd=harness, env=_workspace_env(layout))
 
 
+def invoke_rust_armv7_resource(
+    layout: WorkspaceLayout, *, archive: Path, archive_sha256: str, manifest_sha256: str,
+    inputs: Path, inputs_sha256: str, preflight: bool,
+) -> Path:
+    """Select clean registered sources for the 256 MiB local ARMv7 regression."""
+    from uuid import uuid4
+
+    from .local_checks import _source_snapshot
+    from .workstreams import _safe_path, resolve_workstream
+
+    workspace, output = layout.emule_workspace_root.resolve(), layout.output_root.resolve()
+    if layout.emulebb_rust_repo_root is None or os.environ.get("GITHUB_ACTIONS") == "true":
+        raise RuntimeError("Use a local Rust workstream for the ARMv7 resource test")
+    sources = {"emulebb-build": layout.build_repo_root, "emulebb-rust": layout.emulebb_rust_repo_root,
+               "emulebb-build-tests": layout.tests_repo_root, "emulebb-tooling": layout.tooling_repo_root}
+    sources = {name: _safe_path(workspace, path) for name, path in sources.items()}
+    rust, harness = sources["emulebb-rust"], sources["emulebb-build-tests"]
+    if resolve_workstream(workspace, output, repo=rust) is None:
+        raise RuntimeError("This resource campaign requires a registered Rust workstream")
+    archive, inputs = (_safe_path(output, path.absolute()) for path in (archive, inputs))
+    before = _source_snapshot(sources, clean=True)
+    label = "armv7-" + uuid4().hex
+    report = _safe_path(output, output / "reports/armv7-local" / label)
+    report.mkdir(parents=True)
+    arguments = [
+        "-B", "-m", "emule_test_harness.armv7_local_resource", "--run-id", label,
+        "--rust", rust, "--builder", sources["emulebb-build"], "--tooling", sources["emulebb-tooling"],
+        "--source-sha", before["emulebb-rust"]["revision"], "--harness-sha", before["emulebb-build-tests"]["revision"],
+        "--package", archive, archive_sha256, "--manifest-sha256", manifest_sha256,
+        "--inputs", inputs, inputs_sha256,
+    ]
+    if preflight:
+        arguments.append("--preflight")
+    receipt = {"schema": "emulebb.armv7-local-sources/1", "sources": before, "status": "failed",
+               "preflightOnly": preflight, "publicationEligible": False}
+    print(f"ARMv7 resource evidence: {report}", flush=True)
+    try:
+        run_native(get_python_invocation().command(arguments), label="ARMv7 mixed resource workload",
+                   cwd=harness, env=_workspace_env(layout))
+        if before != _source_snapshot(sources, clean=True):
+            raise RuntimeError("Selected sources changed during ARMv7 validation")
+        evidence = json.loads((report / "preflight.json").read_bytes())
+        if evidence["status"] != "verified" or evidence["inputsSha256"] != inputs_sha256:
+            raise RuntimeError("Missing ARMv7 input proof")
+        if not preflight:
+            result = json.loads((report / "runtime/resource-regression.json").read_bytes())
+            if (result.get("status") != "passed" or result.get("hostLifecycleVerified") is not True
+                    or result.get("mediaReceiptSha256") != evidence["mediaSha256"]
+                    or result.get("packageSha256") != archive_sha256 or result.get("manifestSha256") != manifest_sha256):
+                raise RuntimeError("Missing the verified ARMv7 overlap result")
+        receipt["status"] = "passed"
+        return report
+    finally:
+        (report / "sources.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+
 def invoke_rust_release_package(
     layout: WorkspaceLayout, options: WorkspaceOptions, *, release_dir: Path,
     release_version: str, target_os: str, linux_libc: str | None = None, linux_install: str | None = None,
@@ -1372,7 +1639,7 @@ def invoke_rust_release_package(
     capture_public_webui: bool = False,
 ) -> Path:
     """Smoke exact selected-source packages through the existing native Harness owner."""
-    from uuid import uuid4
+    from .artifact_receipts import builder_check_run
     from .local_checks import _source_snapshot
     from .release import _is_release_version
     from .workstreams import _safe_path, resolve_workstream
@@ -1384,7 +1651,7 @@ def invoke_rust_release_package(
                "emulebb-build-tests": layout.tests_repo_root, "emulebb-tooling": layout.tooling_repo_root}
     sources = {name: _safe_path(workspace, path) for name, path in sources.items()}
     rust, harness = sources["emulebb-rust"], sources["emulebb-build-tests"]
-    resolve_workstream(workspace, output, repo=rust)
+    registration = resolve_workstream(workspace, output, repo=rust)
     script = _safe_path(harness, harness / "scripts/smoke-rust-release-package.py")
     release_dir = _safe_path(output, release_dir.absolute())
     if not release_dir.is_dir() or not script.is_file():
@@ -1397,76 +1664,94 @@ def invoke_rust_release_package(
         raise ValueError("Public capture requires rendered WebUI and explicit expected channel")
     before = _source_snapshot(sources, clean=True)
     environment = dict(_workspace_env(layout))
-    run_id = uuid4().hex[:12]
-    report = _safe_path(output, output / "reports/rust-release-package" / run_id)
-    scratch = _safe_path(output, output / "tmp/rust-release-package" / run_id)
-    report.mkdir(parents=True)
-    scratch.mkdir(parents=True)
-    environment.update(TEMP=str(scratch), TMP=str(scratch), TMPDIR=str(scratch))
-    arguments = ["-B", script, "--release-dir", release_dir, "--release-version", release_version,
-                 "--rust-repo", rust, "--target-os", target_os, "--platform", options.platform,
-                 "--expected-source-sha", before["emulebb-rust"]["revision"], "--report-path", report / "report.json"]
-    if linux_libc:
-        arguments.extend(["--linux-libc", linux_libc])
-    if linux_install:
-        arguments.extend(["--linux-install", linux_install])
-    if verify_profile_ownership:
-        arguments.append("--verify-profile-ownership")
-    if render_webui:
-        arguments.append("--render-webui")
-    if expected_channel is not None:
-        arguments.extend(["--expected-channel", expected_channel])
-    if capture_public_webui:
-        arguments.append("--capture-public-webui")
-    # WHY: retain orchestration provenance separately from the persisted runner's
-    # package/SBOM/CPU/restart proof; a changed clean support HEAD cannot borrow it.
-    receipt = {"schema": "emulebb.rust-package-smoke-source/1", "sources": before, "status": "failed"}
-    print(f"Native package smoke evidence: {report}", flush=True)
-    try:
-        run_native(get_python_invocation().command(arguments), label="Rust native package smoke", cwd=harness, env=environment)
-        if _source_snapshot(sources, clean=True) != before:
-            raise RuntimeError("Selected package-smoke source set changed during validation")
-        if not (report / "report.json").is_file():
-            raise RuntimeError("Native package smoke did not retain its result")
-        receipt["status"] = "passed"
-        return report
-    finally:
-        (report / "sources.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+    with builder_check_run(output, stage="rust-release-package",
+                           workstream=registration["id"] if registration else None) as (scratch, report):
+        environment.update(TEMP=str(scratch), TMP=str(scratch), TMPDIR=str(scratch), PYTHONDONTWRITEBYTECODE="1")
+        arguments = ["-B", script, "--release-dir", release_dir, "--release-version", release_version,
+                     "--rust-repo", rust, "--target-os", target_os, "--platform", options.platform,
+                     "--expected-source-sha", before["emulebb-rust"]["revision"], "--report-path", report / "report.json",
+                     "--failure-report-path", report / "failure.json"]
+        if linux_libc:
+            arguments.extend(["--linux-libc", linux_libc])
+        if linux_install:
+            arguments.extend(["--linux-install", linux_install])
+        if verify_profile_ownership:
+            arguments.append("--verify-profile-ownership")
+        if render_webui:
+            arguments.append("--render-webui")
+        if expected_channel is not None:
+            arguments.extend(["--expected-channel", expected_channel])
+        if capture_public_webui:
+            arguments.append("--capture-public-webui")
+        # WHY: retain orchestration provenance separately from the persisted runner's
+        # package/SBOM/CPU/restart proof; a changed clean support HEAD cannot borrow it.
+        receipt = {"schema": "emulebb.rust-package-smoke-source/1", "sources": before, "status": "failed"}
+        print(f"Native package smoke evidence: {report}", flush=True)
+        try:
+            run_native(get_python_invocation().command(arguments), label="Rust native package smoke", cwd=harness, env=environment)
+            if _source_snapshot(sources, clean=True) != before:
+                raise RuntimeError("Selected package-smoke source set changed during validation")
+            result_path = _safe_path(report, report / "report.json")
+            if not result_path.is_file():
+                raise RuntimeError("Native package smoke did not retain its result")
+            result = json.loads(result_path.read_text(encoding="utf-8"))
+            if (not isinstance(result, dict) or result.get("schema") != "emulebb.rust.package-smoke/3"
+                    or result.get("status") != "passed" or result.get("sourceSha") != before["emulebb-rust"]["revision"]
+                    or result.get("harnessSha") != before["emulebb-build-tests"]["revision"]
+                    or not isinstance(result.get("results"), list) or not result["results"]
+                    or (report / "failure.json").exists()
+                    or any(not isinstance(row, dict) or row.get("status") != "passed"
+                           or row.get("sourceSha") != result["sourceSha"] for row in result["results"])):
+                raise RuntimeError("Native package smoke evidence is incomplete or belongs to another source")
+            receipt["status"] = "passed"
+            return report
+        finally:
+            (report / "sources.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
 
 
 _LIBTEST_SUMMARY = re.compile(r"^test result: (?:ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored;")
 
 
 def validate_rust_test_target(
-    test_target: str | None, packages: tuple[str, ...], *, library_only: bool, affected_since: str | None,
+    test_target: str | tuple[str, ...] | None, packages: tuple[str, ...], *, library_only: bool, affected_since: str | None,
     ignored_only: bool = False, test_filter: str | None = None,
-) -> None:
-    """Require an exact integration target and a single explicit Cargo package."""
-    if ignored_only and (test_target is None or not test_filter or not test_filter.strip()):
-        raise ValueError("--ignored requires --test-target and a non-empty exact --filter.")
-    if test_target is None:
-        return
-    if library_only or affected_since is not None:
+) -> tuple[str, ...]:
+    """Batch explicit targets while keeping diagnostic filters scoped to one binary."""
+    targets = (test_target,) if isinstance(test_target, str) else test_target or ()
+    if len(targets) > 1 and (ignored_only or test_filter is not None):
+        raise ValueError("Use a single --test-target with --ignored or --filter.")
+    if ignored_only and ((not targets and not library_only) or not (test_filter or "").strip()):
+        raise ValueError("--ignored requires --lib or --test-target and a non-empty exact --filter.")
+    if not targets and not ignored_only:
+        return ()
+    if targets and (library_only or affected_since is not None):
         raise ValueError("--test-target cannot be combined with --lib or --affected-since.")
+    if ignored_only and affected_since is not None:
+        raise ValueError("--ignored cannot be combined with --affected-since.")
     if len(packages) != 1 or not packages[0] or any(char in packages[0] for char in "*?[]"):
-        raise ValueError("--test-target requires exactly one explicit --package.")
-    if re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", test_target) is None:
+        option = "--ignored" if ignored_only else "--test-target"
+        raise ValueError(f"{option} requires exactly one explicit --package.")
+    if any(not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", target) for target in targets):
         raise ValueError("--test-target requires an exact Cargo integration target name.")
+    if len(set(targets)) != len(targets):
+        raise ValueError("Repeated --test-target names must be distinct.")
+    return targets
 
 
 def invoke_rust_unit_tests(
     layout: WorkspaceLayout, *, packages: tuple[str, ...] = (), library_only: bool = False,
     refresh_workspace_lock: bool = False,
     features: tuple[str, ...] = (), test_filter: str | None = None, nocapture: bool = False,
-    affected_since: str | None = None, test_target: str | None = None, ignored_only: bool = False,
+    affected_since: str | None = None, test_target: str | tuple[str, ...] | None = None, ignored_only: bool = False,
 ) -> None:
     """Run Rust tests with per-run scratch, preserving it only for diagnosis."""
     from uuid import uuid4
+    from .build_capacity import limit_native_jobs
     from .storage import remove_storage_tree
     from .workstreams import _safe_path
 
-    validate_rust_test_target(test_target, packages, library_only=library_only, affected_since=affected_since,
-                              ignored_only=ignored_only, test_filter=test_filter)
+    targets = validate_rust_test_target(test_target, packages, library_only=library_only, affected_since=affected_since,
+                                        ignored_only=ignored_only, test_filter=test_filter)
     if affected_since is not None and (packages or refresh_workspace_lock):
         raise ValueError("--affected-since cannot be combined with --package or --refresh-workspace-lock.")
     extra_args = []
@@ -1492,6 +1777,7 @@ def invoke_rust_unit_tests(
     marker = None
     try:
         environment = dict(_workspace_env(layout))
+        limit_native_jobs(environment)
         output = layout.output_root.resolve()
         scratch_root = output / "tmp/rust-unit"
         scratch = _safe_path(output, scratch_root / uuid4().hex)
@@ -1527,8 +1813,8 @@ def invoke_rust_unit_tests(
                 print("Running library unit tests for developer feedback.", flush=True)
             args.extend([argument for name in selected_packages for argument in ("-p", name)]
                         if selected_packages else ["--workspace"])
-            if test_target is not None:
-                args.extend(["--test", test_target])
+            for target in targets:
+                args.extend(["--test", target])
             ensure_rust_source_cache(layout, prefetch=True)
             run_native(
                 [*args, *extra_args],
@@ -1575,7 +1861,7 @@ def invoke_rust_webui_tests(layout: WorkspaceLayout, *, unit_only: bool = False)
         args.append("--unit-only")
     workspace_env = _workspace_env(layout)
     environment = {**os.environ, **{name: str(path) for name, path in workspace_env.items()}}
-    tools = rust_validation_tools(rust_root, workspace_env[WORKSPACE_OUTPUT_ROOT_ENV], environment, names=("npm",))
+    tools = rust_validation_tools(rust_root, workspace_env[WORKSPACE_OUTPUT_ROOT_ENV], environment, names=("node", "npm"))
     bind_rust_validation_tools(tools, environment)
     run_native(get_python_invocation().command(args), label="Rust WebUI tests",
                cwd=rust_root, env=environment)
@@ -1797,12 +2083,24 @@ def _resolve_live_e2e_app_exe(
     )
 
 
+def _build_mfc_packet_oracle(layout: WorkspaceLayout, options: WorkspaceOptions) -> Path:
+    """Startup tracing alone does not emit process-bound packet diagnostics."""
+    build_apps(layout, options, clean=False, app_variant_names=("main",), enable_diagnostics=True)
+    executable = app_build_binary_path(
+        layout, "main", options.configuration, options.platform, executable_name=DIAGNOSTICS_APP_EXE_NAME,
+    )
+    if not executable.is_file():
+        raise RuntimeError(f"Missing MFC packet diagnostics executable after build: {executable}")
+    return executable
+
+
+
 def _resolve_live_e2e_client2_app_exe(
     layout: WorkspaceLayout,
     options: WorkspaceOptions,
     _live_options: LiveE2eOptions,
 ) -> Path | None:
-    """Returns only the current built MFC diagnostics oracle for client2."""
+    """Returns the standard MFC peer when no packet diagnostics are needed."""
 
     candidate = _resolve_live_e2e_mfc_oracle_app_exe(layout, options)
     return candidate if candidate.is_file() else None
@@ -1812,7 +2110,7 @@ def _resolve_live_e2e_mfc_oracle_app_exe(
     layout: WorkspaceLayout,
     options: WorkspaceOptions,
 ) -> Path:
-    """Returns the current output-root build of the MFC diagnostics oracle."""
+    """Returns the current standard output-root MFC executable."""
 
     variant = layout.get_app_variant("main")
     return app_build_binary_path(

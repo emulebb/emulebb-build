@@ -17,7 +17,7 @@ import pytest
 
 from emule_workspace import release
 from emule_workspace.config import EmulebbRustPackageOptions, WorkspaceOptions
-from emule_workspace.layout import AppVariant, TestTargets, WorkspaceLayout
+from emule_workspace.layout import AppVariant, TestTargets as WorkspaceTestTargets, WorkspaceLayout
 
 
 def test_portable_bundle_contains_ready_bootstrap_with_private_archive_mode(tmp_path):
@@ -262,7 +262,7 @@ def _make_rust_package_layout(tmp_path: Path) -> WorkspaceLayout:
         seed_repo_branch="main",
         dependencies=(),
         app_variants=(),
-        test_targets=TestTargets(test_build_variant="main", test_run_variant="main", baseline_variant="community"),
+        test_targets=WorkspaceTestTargets(test_build_variant="main", test_run_variant="main", baseline_variant="community"),
         toolset_override_variable="EMULEBB_VS_PLATFORM_TOOLSET",
         emulebb_rust_repo_root=workspace_root / "repos" / "emulebb-rust",
         output_root=output_root,
@@ -1297,6 +1297,32 @@ def test_windows_nightly_passes_exact_identity_to_native_build(monkeypatch, tmp_
     assert len(seen) == 1
 
 
+@pytest.mark.parametrize("invalid", [None, "hosted", "skip", "beta", "linux"])
+def test_stable_rehearsal_binds_only_a_fresh_numbered_local_windows_package(monkeypatch, tmp_path, invalid):
+    layout = _make_rust_package_layout(tmp_path)
+    _stage_rust_package_inputs(layout, staged_runtime="emulebb-rust-x86")
+    version = "1.2.3-beta.1" if invalid == "beta" else "1.2.3"
+    (layout.emulebb_rust_repo_root / "Cargo.toml").write_text(
+        f'[workspace.package]\nversion = "{version}"\n', encoding="utf-8")
+    options = WorkspaceOptions(workspace_root=layout.emule_workspace_root, output_root=layout.output_root,
+                               configuration="Release", platform="x64")
+    package = EmulebbRustPackageOptions(release_version=version, stable_rehearsal=True, skip_build=invalid == "skip",
+                                        target_os="linux" if invalid == "linux" else "windows")
+    monkeypatch.setenv("GITHUB_ACTIONS", "true" if invalid == "hosted" else "false")
+    source = "b" * 40
+    monkeypatch.setattr(release, "_emulebb_rust_package_provenance",
+                        lambda *_args, **_kwargs: {"source": {"emulebbRust": {"commit": source}}})
+    builds = []
+    def capture(_session, **kwargs):
+        builds.append(kwargs["release_environment"])
+        raise RuntimeError("captured local build")
+    monkeypatch.setattr(release, "build_emulebb_rust_client", capture)
+    with pytest.raises(RuntimeError, match="Stable rehearsal" if invalid else "captured local build"):
+        release.create_emulebb_rust_package(layout, options, package)
+    assert builds == ([] if invalid else [{"EMULEBB_RELEASE_VERSION": version, "EMULEBB_RELEASE_CHANNEL": "stable",
+                                          "EMULEBB_SOURCE_REVISION": source}])
+
+
 def test_emulebb_rust_hosted_package_cannot_promote_a_staged_binary(monkeypatch, tmp_path):
     layout = _make_rust_package_layout(tmp_path)
     monkeypatch.setenv("GITHUB_ACTIONS", "true")
@@ -1923,7 +1949,7 @@ def test_emulebb_rust_image_context_stages_only_verified_packages(
     assets = tmp_path / "output" / "release" / "rust-v0.1.0-beta.1"
     assets.mkdir(parents=True)
     _write_image_inputs(assets, "0.1.0-beta.1", ("amd64", "arm64"))
-    commands = _fake_image_builder(monkeypatch)
+    commands, staged = _fake_image_builder(monkeypatch)
     archive = release.build_emulebb_rust_image_ci(
         rust_root=rust_root,
         output_root=tmp_path / "output",
@@ -1932,9 +1958,10 @@ def test_emulebb_rust_image_context_stages_only_verified_packages(
         package_builder_sha="a" * 40,
     )
     assert archive == tmp_path / "output" / "artifacts" / "emulebb-rust-v0.1.0-beta.1-debian-multiarch.oci.tar"
-    context = tmp_path / "output" / "packages" / "build" / "emulebb-rust-image-debian"
-    assert (context / "dist" / "emulebb-rust-v0.1.0-beta.1-linux-arm64.deb").read_bytes() == b"arm64"
     command = next(command for command in commands if command[:3] == ["docker", "buildx", "build"])
+    assert not Path(command[-1]).parent.exists()
+    assert staged == {f"emulebb-rust-v0.1.0-beta.1-linux-{arch}.deb": arch.encode()
+                      for arch in ("amd64", "arm64")}
     assert "--push" not in command
     assert "linux/amd64,linux/arm64" in command
     assert "--no-cache" in command
@@ -1957,7 +1984,7 @@ def test_emulebb_rust_nightly_image_is_an_archive_without_channel_promotion(
     assets = tmp_path / "output" / "release" / f"rust-v{version}"
     assets.mkdir(parents=True)
     _write_image_inputs(assets, version, ("amd64", "arm64"))
-    commands = _fake_image_builder(monkeypatch)
+    commands, staged = _fake_image_builder(monkeypatch)
 
     release.build_emulebb_rust_image_ci(
         rust_root=rust_root,
@@ -1968,6 +1995,8 @@ def test_emulebb_rust_nightly_image_is_an_archive_without_channel_promotion(
     )
 
     command = next(command for command in commands if command[:3] == ["docker", "buildx", "build"])
+    assert not Path(command[-1]).parent.exists()
+    assert set(staged) == {f"emulebb-rust-v{version}-linux-{arch}.deb" for arch in ("amd64", "arm64")}
     assert command.count("--tag") == 1
     assert f"ghcr.io/emulebb/emulebb-rust:{version}-debian" in command
     assert "ghcr.io/emulebb/emulebb-rust:nightly" not in command
@@ -1992,7 +2021,7 @@ def test_emulebb_rust_local_image_archives_verified_amd64_asset(
     assets.mkdir(parents=True)
     asset = assets / f"emulebb-rust-v{version}-linux-amd64.deb"
     _write_image_inputs(assets, version, ("amd64",))
-    commands = _fake_image_builder(monkeypatch)
+    commands, staged = _fake_image_builder(monkeypatch)
 
     image = release.build_emulebb_rust_image_local(
         rust_root=rust_root,
@@ -2008,8 +2037,8 @@ def test_emulebb_rust_local_image_archives_verified_amd64_asset(
     command = next(command for command in commands if command[:3] == ["docker", "buildx", "build"])
     assert "linux/amd64" in command
     assert "--tag" in command and "--push" not in command
-    context = tmp_path / "output" / "packages" / "build" / "emulebb-rust-image-debian"
-    assert (context / "dist" / asset.name).read_bytes() == b"amd64"
+    assert not Path(command[-1]).parent.exists()
+    assert staged == {asset.name: b"amd64"}
 
 
 def _write_image_inputs(assets: Path, version: str, architectures: tuple[str, ...]) -> None:
@@ -2029,7 +2058,7 @@ def _write_image_inputs(assets: Path, version: str, architectures: tuple[str, ..
 def _fake_image_builder(monkeypatch):
     from emule_workspace import rust_images
 
-    calls = []
+    calls, staged = [], {}
     monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
     class Docker:
         prefix = []
@@ -2051,13 +2080,18 @@ def _fake_image_builder(monkeypatch):
         assert command[:3] == ["docker", "buildx", "build"]
         calls.append(command)
         value = command[command.index("--output") + 1]
-        Path(value.removeprefix("type=oci,dest=")).write_bytes(b"OCI fixture")
+        archive = Path(value.removeprefix("type=oci,dest="))
+        context = Path(command[-1])
+        assert context.parent.parent == archive.parent.parent / "tmp"
+        assert context.parent.name.startswith("emulebb-rust-image-debian-")
+        staged.update((p.name, p.read_bytes()) for p in (context / "dist").iterdir())
+        archive.write_bytes(b"OCI fixture")
     monkeypatch.setattr(rust_images, "LinuxDocker", Docker)
     monkeypatch.setattr(rust_images, "git_output", lambda repo, *args: "" if args[0] == "status" else "a" * 40)
     monkeypatch.setattr(rust_images, "archive_digest", lambda *args, **kwargs: "sha256:" + "b" * 64)
     monkeypatch.setattr(rust_images, "run_logged_progress", build)
     monkeypatch.setattr(rust_images.subprocess, "run", run)
-    return calls
+    return calls, staged
 
 
 def test_emulebb_rust_package_contents_reject_dead_ui_and_diagnostics(tmp_path: Path) -> None:

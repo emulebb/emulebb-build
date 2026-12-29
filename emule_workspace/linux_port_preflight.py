@@ -14,6 +14,7 @@ import tomllib
 from uuid import uuid4
 
 from . import release
+from .ci_image_sources import UPSTREAM_RUST
 from .config import resolve_required_cargo_target_dir
 from .git import git_output
 from .linux_containers import (
@@ -22,8 +23,12 @@ from .linux_containers import (
 )
 from .release import _emulebb_rust_native_source_roots, _sha256
 from .release_candidate import DIGEST, _fields, _object, _positive
-from .rust_source_cache import ensure_rust_source_cache
+from .rust_source_cache import container_cargo_jobs, ensure_rust_source_cache
 from .workstreams import _safe_path
+
+
+# Keep the original memory budget for small runners unless the operator selects more jobs.
+PORT_CARGO_JOBS = 2
 
 
 @dataclass(frozen=True)
@@ -62,7 +67,7 @@ PORTS = {
 }
 TOOLCHAIN_BASES = {
     "trixie": "docker.io/library/rust:1.98.1-trixie@sha256:a8a5f0a1e5fe7dfe1d352591e4a1c7dd2c08fd70475cae872cf3458ba0df0546",
-    "bookworm": "docker.io/library/rust:1.98.1-bookworm@sha256:93ce27a88655056a51dbdd8f5f2d7ddc071c7b0070fb288a37b5a285fc83971e",
+    "bookworm": UPSTREAM_RUST["gnu"],
     "forky": "docker.io/library/buildpack-deps:forky-curl@sha256:c38a09f3eded440f2196f21510de194e8806ae8d413041e2fae96d38749b7079",
 }
 DEBIAN_RELEASES = {"bookworm": "Debian 12", "trixie": "Debian 13", "forky": "Debian Forky (testing)"}
@@ -95,7 +100,8 @@ fn main() {
 PROBE = """\
 set -eu
 rustc -vV
-rustup target list --toolchain 1.98.1 --installed | grep -Fx "$RUST_TARGET"
+cargo -V
+rustup target list --toolchain 1.101.0 --installed | grep -Fx "$RUST_TARGET"
 command -v "$CC"
 "$CC" --version | head -1
 "$CC" -print-sysroot
@@ -263,7 +269,7 @@ def _guarded_port_target(layout, docker: LinuxDocker, port: LinuxPort, user: str
         nonlocal cache_invocation
         cache_invocation += 1
         return run_owned_container(
-            docker, ["--network", "none", *command, *options, execution_image, "cargo", "+1.98.1", *arguments],
+            docker, ["--network", "none", *command, *options, execution_image, "cargo", "+1.101.0", *arguments],
             report / f"source-cache-{cache_invocation}.log", timeout=120, capture=True,
         )
 
@@ -274,12 +280,20 @@ def _guarded_port_target(layout, docker: LinuxDocker, port: LinuxPort, user: str
     return directory, options, execution_image
 
 
-def preflight_linux_port(layout, *, target: str, build_dependencies: bool, check_dependencies: bool = False) -> Path:
+def _require_port_toolchain(rust: Path) -> None:
+    with (rust / "rust-toolchain.toml").open("rb") as stream:
+        channel = tomllib.load(stream).get("toolchain", {}).get("channel")
+    if channel != "1.101.0":
+        raise RuntimeError("The pinned Linux port image and Rust toolchain must match")
+
+
+def preflight_linux_port(layout, *, target: str, build_dependencies: bool, check_dependencies: bool = False,
+                         cargo_jobs: int = PORT_CARGO_JOBS) -> Path:
     """Record exact compiler and link diagnostics separately from runtime qualification."""
+    jobs = container_cargo_jobs(cargo_jobs)
     port = PORTS[target]
     rust = layout.emulebb_rust_repo_root.resolve()
-    if not re.search(r'(?m)^channel\s*=\s*"1\.98\.1"\s*$', (rust / "rust-toolchain.toml").read_text(encoding="utf-8")):
-        raise RuntimeError("The Linux-port probe toolchain must match Rust's toolchain pin")
+    _require_port_toolchain(rust)
     sources = {"rust": rust, **dict(zip(("miniupnp", "pcpnatpmp"), _emulebb_rust_native_source_roots(layout)))}
     def source_state():
         return {name: {"commit": git_output(root, "rev-parse", "HEAD").strip(),
@@ -293,7 +307,7 @@ def preflight_linux_port(layout, *, target: str, build_dependencies: bool, check
     scratch.mkdir(parents=True)
     receipt = scratch / "preflight.json"
     report = {"schema": "emulebb.rust.linux-port-preflight/1", "status": "running",
-              "target": target, "distribution": DEBIAN_RELEASES[port.suite],
+              "target": target, "distribution": DEBIAN_RELEASES[port.suite], "cargoJobs": jobs,
               "sysrootSuite": port.suite, "sources": identity,
               "cargoLockSha256": _sha256(rust / "Cargo.lock"), "producerRecipeSha256": _sha256(RECIPE),
               "producerBase": TOOLCHAIN_BASES[port.suite],
@@ -336,7 +350,7 @@ def preflight_linux_port(layout, *, target: str, build_dependencies: bool, check
                         "--env", "MINIUPNP_ROOT=/native/miniupnp", "--env", "PCPNATPMP_ROOT=/native/pcpnatpmp",
                     ]
                     container = ["--rm", "--user", user, *mounts, *environment, *dependency_environment,
-                                 "--workdir", "/rust", image, "cargo", "+1.98.1"]
+                                 "--workdir", "/rust", image, "cargo", "+1.101.0"]
                     fetch = _locked_cargo_fetch(target)
                     run_linux_cargo_stage(docker, [*container, *fetch], scratch / "cargo-fetch.log",
                                           lane=f"GNU {port.asset_arch}", fetching=True)
@@ -347,7 +361,8 @@ def preflight_linux_port(layout, *, target: str, build_dependencies: bool, check
                         # Core links SQLite and AWS-LC TLS. Include both native NAT crates explicitly.
                         run_linux_cargo_stage(
                             docker, ["--network", "none", *container, "test", "--offline", "--locked", "--no-run",
-                                     "--lib", "--jobs", "2", "--target", target, "--target-dir", "/diagnostic/target",
+                                     "--lib", "--jobs", str(jobs), "--target", target,
+                                     "--target-dir", "/diagnostic/target",
                                      "-p", "emulebb-core", "-p", "emulebb-miniupnpc", "-p", "emulebb-pcpnatpmp"],
                             scratch / "dependencies.log", lane=f"GNU {port.asset_arch}",
                         )
@@ -366,8 +381,10 @@ def preflight_linux_port(layout, *, target: str, build_dependencies: bool, check
 
 
 def package_linux_port(layout, *, target: str, version: str, expected_source_sha: str,
-                       destination: Path | None = None, reuse_cargo_target: bool = False) -> Path:
+                       destination: Path | None = None, reuse_cargo_target: bool = False,
+                       cargo_jobs: int = PORT_CARGO_JOBS) -> Path:
     """Build the exact GNU port and produce a standard package manifest and SPDX SBOM."""
+    jobs = container_cargo_jobs(cargo_jobs)
     port = PORTS[target]
     rust = layout.emulebb_rust_repo_root.resolve()
     output = layout.output_root.resolve()
@@ -376,9 +393,7 @@ def package_linux_port(layout, *, target: str, version: str, expected_source_sha
     if not release._is_release_version(version):
         raise ValueError("Linux port packaging requires a valid release version")
     release._assert_emulebb_rust_version_matches(rust, version)
-    with (rust / "rust-toolchain.toml").open("rb") as stream:
-        if tomllib.load(stream)["toolchain"]["channel"] != "1.98.1":
-            raise RuntimeError("The pinned Linux port image and Rust toolchain must match")
+    _require_port_toolchain(rust)
     provenance = release._emulebb_rust_package_provenance(layout, rust)
     if reuse_cargo_target:
         if provenance["origin"] != "local-development":
@@ -403,6 +418,7 @@ def package_linux_port(layout, *, target: str, version: str, expected_source_sha
     image = f"local/emulebb-linux-port:{run_id}"
     miniupnp, pcpnatpmp = _emulebb_rust_native_source_roots(layout)
     print(f"Linux GNU {port.asset_arch} build logs: {report}", flush=True)
+    print(f"Cargo jobs (GNU {port.asset_arch}): {jobs}", flush=True)
 
     with TemporaryDirectory(prefix=f"{port.asset_arch}-", dir=scratch_root) as directory, LinuxDocker() as docker:
         scratch = _safe_path(output, Path(directory))
@@ -428,7 +444,7 @@ def package_linux_port(layout, *, target: str, version: str, expected_source_sha
                                         metadata=report / "toolchain-build.json" if reuse_cargo_target else None)
             # The image installs this exact toolchain. Select it explicitly so offline Cargo
             # does not try to download the source checkout's optional lint or format components.
-            cargo = [image, "cargo", "+1.98.1"]
+            cargo = [image, "cargo", "+1.101.0"]
             # WHY: Target-only fetch misses host-only build dependencies. Fill the
             # AMD64 host cache here so the cross build can stay offline.
             run_linux_cargo_stage(docker, [*command, *cargo, *_locked_cargo_fetch(target)],
@@ -448,11 +464,11 @@ def package_linux_port(layout, *, target: str, version: str, expected_source_sha
                 else:
                     command.extend(options)
                     container_target = PORT_CACHE_TARGET
-                    cargo = [execution_image, "cargo", "+1.98.1"]
+                    cargo = [execution_image, "cargo", "+1.101.0"]
                     print(f"GNU {port.asset_arch} Cargo target verified for {execution_image}", flush=True)
             run_linux_cargo_stage(
                 docker, ["--network", "none", *command, *cargo, "build", "--offline", "--locked",
-                         "--release", "--target", target, "--target-dir", container_target, "--jobs", "2",
+                         "--release", "--target", target, "--target-dir", container_target, "--jobs", str(jobs),
                          "-p", "emulebb-daemon", "--bin", "emulebb-rust", "--bin", "emulebb-profile-init"],
                 report / "cargo-build.log", lane=f"GNU {port.asset_arch}",
             )
