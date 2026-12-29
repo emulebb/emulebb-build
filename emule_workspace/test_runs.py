@@ -1639,7 +1639,7 @@ def invoke_rust_release_package(
     capture_public_webui: bool = False,
 ) -> Path:
     """Smoke exact selected-source packages through the existing native Harness owner."""
-    from uuid import uuid4
+    from .artifact_receipts import builder_check_run
     from .local_checks import _source_snapshot
     from .release import _is_release_version
     from .workstreams import _safe_path, resolve_workstream
@@ -1651,7 +1651,7 @@ def invoke_rust_release_package(
                "emulebb-build-tests": layout.tests_repo_root, "emulebb-tooling": layout.tooling_repo_root}
     sources = {name: _safe_path(workspace, path) for name, path in sources.items()}
     rust, harness = sources["emulebb-rust"], sources["emulebb-build-tests"]
-    resolve_workstream(workspace, output, repo=rust)
+    registration = resolve_workstream(workspace, output, repo=rust)
     script = _safe_path(harness, harness / "scripts/smoke-rust-release-package.py")
     release_dir = _safe_path(output, release_dir.absolute())
     if not release_dir.is_dir() or not script.is_file():
@@ -1664,41 +1664,49 @@ def invoke_rust_release_package(
         raise ValueError("Public capture requires rendered WebUI and explicit expected channel")
     before = _source_snapshot(sources, clean=True)
     environment = dict(_workspace_env(layout))
-    run_id = uuid4().hex[:12]
-    report = _safe_path(output, output / "reports/rust-release-package" / run_id)
-    scratch = _safe_path(output, output / "tmp/rust-release-package" / run_id)
-    report.mkdir(parents=True)
-    scratch.mkdir(parents=True)
-    environment.update(TEMP=str(scratch), TMP=str(scratch), TMPDIR=str(scratch))
-    arguments = ["-B", script, "--release-dir", release_dir, "--release-version", release_version,
-                 "--rust-repo", rust, "--target-os", target_os, "--platform", options.platform,
-                 "--expected-source-sha", before["emulebb-rust"]["revision"], "--report-path", report / "report.json"]
-    if linux_libc:
-        arguments.extend(["--linux-libc", linux_libc])
-    if linux_install:
-        arguments.extend(["--linux-install", linux_install])
-    if verify_profile_ownership:
-        arguments.append("--verify-profile-ownership")
-    if render_webui:
-        arguments.append("--render-webui")
-    if expected_channel is not None:
-        arguments.extend(["--expected-channel", expected_channel])
-    if capture_public_webui:
-        arguments.append("--capture-public-webui")
-    # WHY: retain orchestration provenance separately from the persisted runner's
-    # package/SBOM/CPU/restart proof; a changed clean support HEAD cannot borrow it.
-    receipt = {"schema": "emulebb.rust-package-smoke-source/1", "sources": before, "status": "failed"}
-    print(f"Native package smoke evidence: {report}", flush=True)
-    try:
-        run_native(get_python_invocation().command(arguments), label="Rust native package smoke", cwd=harness, env=environment)
-        if _source_snapshot(sources, clean=True) != before:
-            raise RuntimeError("Selected package-smoke source set changed during validation")
-        if not (report / "report.json").is_file():
-            raise RuntimeError("Native package smoke did not retain its result")
-        receipt["status"] = "passed"
-        return report
-    finally:
-        (report / "sources.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+    with builder_check_run(output, stage="rust-release-package",
+                           workstream=registration["id"] if registration else None) as (scratch, report):
+        environment.update(TEMP=str(scratch), TMP=str(scratch), TMPDIR=str(scratch), PYTHONDONTWRITEBYTECODE="1")
+        arguments = ["-B", script, "--release-dir", release_dir, "--release-version", release_version,
+                     "--rust-repo", rust, "--target-os", target_os, "--platform", options.platform,
+                     "--expected-source-sha", before["emulebb-rust"]["revision"], "--report-path", report / "report.json",
+                     "--failure-report-path", report / "failure.json"]
+        if linux_libc:
+            arguments.extend(["--linux-libc", linux_libc])
+        if linux_install:
+            arguments.extend(["--linux-install", linux_install])
+        if verify_profile_ownership:
+            arguments.append("--verify-profile-ownership")
+        if render_webui:
+            arguments.append("--render-webui")
+        if expected_channel is not None:
+            arguments.extend(["--expected-channel", expected_channel])
+        if capture_public_webui:
+            arguments.append("--capture-public-webui")
+        # WHY: retain orchestration provenance separately from the persisted runner's
+        # package/SBOM/CPU/restart proof; a changed clean support HEAD cannot borrow it.
+        receipt = {"schema": "emulebb.rust-package-smoke-source/1", "sources": before, "status": "failed"}
+        print(f"Native package smoke evidence: {report}", flush=True)
+        try:
+            run_native(get_python_invocation().command(arguments), label="Rust native package smoke", cwd=harness, env=environment)
+            if _source_snapshot(sources, clean=True) != before:
+                raise RuntimeError("Selected package-smoke source set changed during validation")
+            result_path = _safe_path(report, report / "report.json")
+            if not result_path.is_file():
+                raise RuntimeError("Native package smoke did not retain its result")
+            result = json.loads(result_path.read_text(encoding="utf-8"))
+            if (not isinstance(result, dict) or result.get("schema") != "emulebb.rust.package-smoke/3"
+                    or result.get("status") != "passed" or result.get("sourceSha") != before["emulebb-rust"]["revision"]
+                    or result.get("harnessSha") != before["emulebb-build-tests"]["revision"]
+                    or not isinstance(result.get("results"), list) or not result["results"]
+                    or (report / "failure.json").exists()
+                    or any(not isinstance(row, dict) or row.get("status") != "passed"
+                           or row.get("sourceSha") != result["sourceSha"] for row in result["results"])):
+                raise RuntimeError("Native package smoke evidence is incomplete or belongs to another source")
+            receipt["status"] = "passed"
+            return report
+        finally:
+            (report / "sources.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
 
 
 _LIBTEST_SUMMARY = re.compile(r"^test result: (?:ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored;")

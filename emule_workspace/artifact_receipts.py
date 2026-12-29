@@ -152,7 +152,7 @@ def local_check_run(root: Path, *, repo: str, stage: str, run_id: str, workstrea
         print(f"Preserved validation scratch: {exc}")
 
 
-BUILDER_STAGES = frozenset({"builder-unit", "rust-profile-imports"})
+BUILDER_STAGES = frozenset({"builder-unit", "rust-profile-imports", "rust-release-package"})
 
 
 @contextmanager

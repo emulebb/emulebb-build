@@ -84,11 +84,14 @@ def test_builder_failure_is_retained_without_running_another_suite(builder, monk
     assert local_check_receipt(layout.output_root, scratch)["state"] == "failed"
 
 
-def test_builder_runner_honors_a_new_retention_marker(builder, monkeypatch):
+def test_builder_runner_honors_a_new_retention_marker(builder, monkeypatch, request):
     layout, _ = builder
     execute = test_runs.subprocess.run
     def retain(command, **kwargs):
-        (Path(kwargs["env"]["TEMP"]) / ".retain").touch()
+        # A nested synthetic hold must not retain the outer successful test run.
+        hold = Path(kwargs["env"]["TEMP"]) / ".retain"
+        hold.touch(exist_ok=False)
+        request.addfinalizer(hold.unlink)
         return execute(command, **kwargs)
     monkeypatch.setattr(test_runs.subprocess, "run", retain)
     report = test_runs.invoke_builder_unit_tests(layout, paths=("tests/test_sample.py",))
