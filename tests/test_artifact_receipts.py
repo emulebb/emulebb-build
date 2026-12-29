@@ -53,7 +53,7 @@ def test_report_survives_scratch_and_uses_terminal_state(tmp_path, error, state,
 
 
 @pytest.mark.parametrize("damage", ["scratch", "report", "tamper", "traversal", "relocated", "redirect", "held"])
-def test_preserve_ambiguous_or_held_scratch(tmp_path, damage):
+def test_preserve_ambiguous_or_held_scratch(tmp_path, damage, request):
     with check(tmp_path) as owner:
         pass
     scratch = tmp_path / "tmp/local-check" / RUN
@@ -61,7 +61,9 @@ def test_preserve_ambiguous_or_held_scratch(tmp_path, damage):
     marker = scratch / receipts.RECEIPT
     record = receipts.read_receipt(tmp_path, scratch)
     if damage == "held":
-        (reports / ".retain").touch()
+        hold = reports / ".retain"
+        hold.touch(exist_ok=False)
+        request.addfinalizer(hold.unlink)
         assert receipts.local_check_retention(tmp_path, scratch, 10**10) is None
         storage.discard_check_scratch(tmp_path, scratch, owner=owner)
         assert scratch.exists()

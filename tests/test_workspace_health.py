@@ -89,7 +89,10 @@ def test_intermediate_link_requires_direct_directory_in_same_fixture(tmp_path):
     sibling = tmp_path / "pytest/test_other0"
     sibling.mkdir()
     alias.symlink_to(sibling, target_is_directory=True)
-    assert storage._check_usage(tmp_path) is None
+    try:
+        assert storage._check_usage(tmp_path) is None
+    finally:
+        alias.unlink()
 
 
 def test_fixture_cycle_cannot_mask_an_external_destination(tmp_path):

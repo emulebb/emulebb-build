@@ -84,10 +84,12 @@ def test_workstream_pin_and_incomplete_registration_block_retirement(installatio
 
 
 @pytest.mark.parametrize("fault", ["hold", "unexpected", "archive", "binary", "consumer", "path", "changed", "link"])
-def test_retirement_requires_complete_evidence_and_idle_consumers(installation, monkeypatch, fault):
+def test_retirement_requires_complete_evidence_and_idle_consumers(installation, monkeypatch, fault, request):
     layout, binary, archive = installation
     if fault == "hold":
-        (layout.output_root / "tools/.retain").touch()
+        hold = layout.output_root / "tools/.retain"
+        hold.touch(exist_ok=False)
+        request.addfinalizer(hold.unlink)
     if fault == "unexpected":
         (binary.parent / "operator-input").touch()
     if fault == "link":
