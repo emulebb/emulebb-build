@@ -13,6 +13,7 @@ import re
 import shlex
 import shutil
 import struct
+import tomllib
 from uuid import uuid4
 
 from .android_inputs import tool_inputs
@@ -30,6 +31,7 @@ X86_RUST_TARGET = "i686-linux-android"
 TARGETS_32 = {ARMV7_ABI: (ARMV7_RUST_TARGET, 40), X86_ABI: (X86_RUST_TARGET, 3)}
 ELF_TARGETS = {**TARGETS, **TARGETS_32}
 PAGE_SIZE_32 = 4096
+ANDROID_RUST_CHANNEL = "1.101.0"
 MIN_API = 28
 PAGE_SIZE = 16384
 SYSTEM_LIBRARIES = frozenset({"libc.so", "libm.so", "libdl.so", "liblog.so", "libandroid.so", "libz.so"})
@@ -325,6 +327,21 @@ def _export_tls_payload(docker, base: list[str], image: str, output: Path, direc
     return {"path": manifest.relative_to(output).as_posix(), "sha256": release._sha256(manifest)}
 
 
+def require_rust_toolchain(source: Path) -> None:
+    """Reject a stale client pin before fetching the NDK or compiling a single crate."""
+    manifest = source / "rust-toolchain.toml"
+    try:
+        config = tomllib.loads(manifest.read_text(encoding="utf-8"))
+        channel = config["toolchain"]["channel"]
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise ValueError("Android validation requires a readable Rust toolchain channel") from exc
+    if channel != ANDROID_RUST_CHANNEL:
+        raise ValueError(
+            f"Android validation requires Rust {ANDROID_RUST_CHANNEL}, source selects {channel!r}. "
+            "Update the reviewed Rust source pin and Android toolchain together."
+        )
+
+
 def validate_android(layout, *, abis: tuple[str, ...] = ("arm64-v8a", "x86_64"), wsl_distro: str = "Ubuntu",
                      release_version: str | None = None, channel: str = "development",
                      expected_source_sha: str | None = None, tls_payload: bool = False,
@@ -342,6 +359,7 @@ def validate_android(layout, *, abis: tuple[str, ...] = ("arm64-v8a", "x86_64"),
         raise RuntimeError("Android validation requires the inherited output root")
     rust = layout.emulebb_rust_repo_root
     provenance = release._emulebb_rust_package_provenance(layout, rust)
+    require_rust_toolchain(rust)
     version = release_version or release._emulebb_rust_workspace_version(rust)
     if channel not in {"development", "nightly", "stable"} or not release._is_release_version(version):
         raise ValueError("Android compilation requires a valid explicit distribution identity")
@@ -390,7 +408,7 @@ def validate_android(layout, *, abis: tuple[str, ...] = ("arm64-v8a", "x86_64"),
                      "CARGO_HOME": "/output/" + cargo_home.relative_to(output).as_posix(),
                      "CARGO_TARGET_DIR": "/output/" + target_dir.relative_to(output).as_posix(),
                      "MINIUPNP_ROOT": "/native/miniupnp", "PCPNATPMP_ROOT": "/native/pcpnatpmp",
-                     "CARGO_BUILD_JOBS": str(cargo_jobs), "RUSTUP_TOOLCHAIN": "1.101.0",
+                     "CARGO_BUILD_JOBS": str(cargo_jobs), "RUSTUP_TOOLCHAIN": ANDROID_RUST_CHANNEL,
                      "EMULEBB_SOURCE_REVISION": provenance["source"]["emulebbRust"]["commit"],
                      "EMULEBB_RELEASE_VERSION": version,
                      "EMULEBB_RELEASE_CHANNEL": channel}

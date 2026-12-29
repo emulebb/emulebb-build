@@ -133,7 +133,7 @@ def test_android_tls_runtime_is_additional_pinned_source_bound_guest_proof():
     inputs = events["workflow_dispatch"]["inputs"]
     assert set(inputs) == {"rust_ref"}
     assert inputs["rust_ref"]["type"] == "string" and inputs["rust_ref"]["required"] is True
-    baseline = "23e685b87bb76db21489c9b1cc725dd0da4241c1"
+    baseline = "1fc16bd2e37240dafd013b7aff66b838148c183e"
     assert "default" not in inputs["rust_ref"]
     assert f"rust_sha='{baseline}'" in select["run"]
     assert select["env"] == {
@@ -209,7 +209,7 @@ def test_android_tls_automatic_selector_ignores_manual_data(tmp_path, event):
     result = _run_tls_script(select["run"], tmp_path, SOURCE_EVENT=event,
                              REQUESTED_RUST_SHA="$(touch injected)", GITHUB_OUTPUT=output.as_posix(), mock_remote="untrusted")
     assert result.returncode == 0, result.stderr
-    assert output.read_text() == "rust_sha=23e685b87bb76db21489c9b1cc725dd0da4241c1\n"
+    assert output.read_text() == "rust_sha=1fc16bd2e37240dafd013b7aff66b838148c183e\n"
     assert not (tmp_path / "injected").exists()
     assert not (tmp_path / "git-called").exists()
 

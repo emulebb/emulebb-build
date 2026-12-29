@@ -180,8 +180,9 @@ jobs:
           set -euo pipefail
           # WHY: a main-branch job can write the default-branch Actions cache.
           # Execute only independently resolved official main code on dispatch,
-          # never arbitrary input-selected code; automatic events stay pinned.
-          rust_sha='23e685b87bb76db21489c9b1cc725dd0da4241c1'
+          # never arbitrary input-selected code. Refresh this reviewed fixture
+          # with the Android Rust channel so Clippy checks compatible source.
+          rust_sha='1fc16bd2e37240dafd013b7aff66b838148c183e'
           if [[ "$SOURCE_EVENT" == 'workflow_dispatch' ]]; then
             if [[ ! "$REQUESTED_RUST_SHA" =~ ^[0-9a-f]{40}$ ]]; then
               echo 'Rust source must be an exact lowercase 40-character commit SHA' >&2

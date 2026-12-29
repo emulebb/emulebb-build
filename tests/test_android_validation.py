@@ -1,18 +1,45 @@
 """Android target checks must verify ABI and loader compatibility truthfully."""
 from __future__ import annotations
 
-import os
-import struct
 import hashlib
 import json
+import os
 import shlex
+import struct
 from dataclasses import replace
 from io import BytesIO
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from emule_workspace import android_validation as android
+
+
+@pytest.mark.parametrize("manifest", [None, "[toolchain]", "broken =", 'toolchain = "stable"'])
+def test_android_requires_a_toolchain_channel(tmp_path, manifest):
+    if manifest is not None:
+        (tmp_path / "rust-toolchain.toml").write_text(manifest, encoding="utf-8")
+    with pytest.raises(ValueError, match="readable Rust toolchain channel"):
+        android.require_rust_toolchain(tmp_path)
+
+
+def test_android_tls_rejects_stale_source_before_preparing_tools(tmp_path, monkeypatch):
+    from emule_workspace import release
+
+    layout = SimpleNamespace(output_root=tmp_path, emulebb_rust_repo_root=tmp_path)
+    (tmp_path / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.98.1"\n', encoding="utf-8")
+    monkeypatch.setattr(android, "resolve_required_workspace_roots", lambda: (tmp_path, tmp_path))
+    monkeypatch.setattr(android, "resolve_required_cargo_target_dir", lambda *_: tmp_path)
+    monkeypatch.setattr(release, "_emulebb_rust_package_provenance", lambda *_: {})
+    monkeypatch.setattr(android, "prepare_toolchain", lambda *args, **kwargs: pytest.fail("unexpected tool setup"))
+    with pytest.raises(ValueError, match=r"requires Rust .*source selects '1\.98\.1'"):
+        android.validate_android(layout, abis=("x86_64",), tls_payload=True)
+
+
+def test_android_validator_uses_the_reviewed_image_channel():
+    dockerfile = Path(android.__file__).parent / "release_assets/android/Dockerfile"
+    assert f"ENV RUSTUP_TOOLCHAIN={android.ANDROID_RUST_CHANNEL}" in dockerfile.read_text(encoding="utf-8").splitlines()
 
 
 def elf(tmp_path, *, machine=183, alignment=16384, interpreter=b"/system/bin/linker64\0", shared=False):
@@ -292,6 +319,10 @@ def test_prefetch_covers_host_dependencies_and_failures_never_report_success(tmp
     output = tmp_path / "output"
     output.mkdir()
     layout = SimpleNamespace(output_root=output, emulebb_rust_repo_root=tmp_path / "rust")
+    layout.emulebb_rust_repo_root.mkdir()
+    (layout.emulebb_rust_repo_root / "rust-toolchain.toml").write_text(
+        f'[toolchain]\nchannel = "{android.ANDROID_RUST_CHANNEL}"\n', encoding="utf-8",
+    )
     provenance = {"source": {"emulebbRust": {"commit": "a" * 40}},
                   "origin": "github-actions" if is_hosted else "local-development"}
     monkeypatch.setattr(release, "_emulebb_rust_package_provenance", lambda *args: provenance)
@@ -355,6 +386,9 @@ def test_android_release_build_receives_identity_before_fresh_link(tmp_path, mon
     layout = SimpleNamespace(output_root=output, emulebb_rust_repo_root=tmp_path/"rust")
     version = "1.0.0" if channel == "stable" else VERSION
     layout.emulebb_rust_repo_root.mkdir()
+    (layout.emulebb_rust_repo_root / "rust-toolchain.toml").write_text(
+        f'[toolchain]\nchannel = "{android.ANDROID_RUST_CHANNEL}"\n', encoding="utf-8",
+    )
     (layout.emulebb_rust_repo_root / "Cargo.toml").write_text('[workspace.package]\nversion="1.0.0"\n')
     sha = "1"*40
     provenance = {"source": {"emulebbRust": {"commit": sha}}, "origin": "local-development"}
