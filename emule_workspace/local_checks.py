@@ -666,5 +666,10 @@ def run_checks(*, repo: Path, stage: str, remote: str, updates: str | None, root
                 raise RuntimeError("Participating sources changed during validation; validate the intended revisions")
         if wsl is not None:
             wsl.check("plan-complete")
+    from .storage import discard_check_scratch
+    try:
+        discard_check_scratch(output, scratch)
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(f"Preserved validation scratch: {exc}")
     print(f"Local checks passed; evidence: {reports}")
     print("Other OS builds, hosted CodeQL, permissions and publication still require GitHub.")

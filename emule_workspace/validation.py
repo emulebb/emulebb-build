@@ -253,6 +253,8 @@ def validate_workspace(
     layout.require_mfc_harness()
     env_check(layout)
     assert_required_workspace_paths(layout)
+    from .storage_plan import validate_placement
+    validate_placement(layout)
     assert_generated_workspace_manifest(layout)
     assert_generated_repo_role_manifest(layout)
     assert_root_agents_file(layout)

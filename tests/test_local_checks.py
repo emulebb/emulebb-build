@@ -730,7 +730,10 @@ def test_each_commit_check_has_independent_inputs(tmp_path, monkeypatch):
         local_checks.run_checks(repo=repo, stage="commit", remote="origin", updates=None,
                                root=tmp_path, output=tmp_path / "output")
     assert inputs[0] != inputs[1]
-    assert all(path.read_text() == '["sample.py"]' for path in inputs)
+    assert all(not path.parent.exists() for path in inputs)
+    for path in inputs:
+        report = tmp_path / "output/reports/local-check/emulebb-build" / path.parent.name
+        assert json.loads((report / "identity.json").read_text())["paths"] == ["sample.py"]
 
 
 def test_checks_do_not_export_hook_repository_context_to_test_children(tmp_path, monkeypatch):

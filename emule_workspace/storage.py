@@ -229,7 +229,20 @@ def remove_storage_tree(root: Path, path: Path) -> None:
     target = str(safe)
     if os.name == "nt" and not target.startswith("\\\\?\\"):
         target = "\\\\?\\UNC\\" + target[2:] if target.startswith("\\\\") else "\\\\?\\" + target
-    shutil.rmtree(target)
+    def retry_fixture_unlink(function, name, error):
+        # WHY: Git makes loose test objects read-only. Never change the attributes
+        # of a linked file, another checkout or a general output tree.
+        if (os.name != "nt" or function is not os.unlink or not isinstance(error, PermissionError)
+                or not safe.is_relative_to(root / "tmp")):
+            raise error
+        info = os.lstat(name)
+        if (_redirected(info) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or not info.st_file_attributes & stat.FILE_ATTRIBUTE_READONLY):
+            raise error
+        os.chmod(name, stat.S_IWRITE)
+        os.unlink(name)
+
+    shutil.rmtree(target, onexc=retry_fixture_unlink)
 
 
 def _directories(path: Path):
@@ -304,6 +317,40 @@ def _scratch_roots(root: Path, cutoff: float, pids: set[int]):
                         continue
             usage = _scan(path)
             yield path, usage, usage.newest < cutoff and not (usage.errors or usage.links or usage.held)
+
+
+def _check_usage(path: Path) -> Usage | None:
+    usage = _scan(path)
+    if usage.errors or usage.held:
+        return None
+    if usage.links:
+        # WHY: pytest creates a sibling "current" symlink per fixture. Only those
+        # exact links are disposable. Never follow a test-supplied redirection.
+        parent = path / "pytest"
+        if not parent.exists() or _redirected(parent.lstat()):
+            return None
+        links = 0
+        for link in parent.iterdir():
+            if not link.name.endswith("current") or not link.is_symlink():
+                continue
+            target = link.readlink()
+            if not target.is_absolute():
+                target = parent / target
+            if (target.parent == parent and target.name not in (".", "..")
+                    and not _redirected(target.lstat()) and target.is_dir()):
+                links += 1
+        if links != usage.links:
+            return None
+    return usage
+
+
+def discard_check_scratch(root: Path, path: Path) -> None:
+    """Discard only this process's successful local check after its receipts are durable."""
+    if path.parent != root / "tmp/local-check" or not re.fullmatch(r"\d{8}T\d{6}Z-[a-f0-9]{8}", path.name):
+        raise ValueError("Unexpected check scratch identity")
+    _storage_path(root, path)
+    if not any(_held(p) for p in (root, path.parent.parent, path.parent)) and _check_usage(path):
+        remove_storage_tree(root, path)
 
 
 def _passed_result(path: Path, suite: str) -> dict | None:
