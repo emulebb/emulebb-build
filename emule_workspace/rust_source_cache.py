@@ -204,11 +204,20 @@ def ensure_rust_source_cache(layout, *, target: Path | None = None, runner=None,
     if output.is_relative_to(workspace):
         raise RuntimeError("Cargo cache OUTPUT must be outside the source workspace")
     target = _safe_path(output, (target or layout.output_rust_target_root).absolute())
-    if (target.parent != output / "builds/rust" or not re.fullmatch(
-            r"target(?:-wsl|-linux-(?:gnu|musl)-(?:amd64|arm64)-uid-[0-9]+-gid-[0-9]+"
-            r"|-android(?:-apk)?-uid-[0-9]+-gid-[0-9]+"
-            r"|-linux-port-[a-z0-9]{1,16}-uid-[0-9]+-gid-[0-9]+-image-[a-f0-9]{64})?",
-            target.name)):
+    # The hosted one-shot TLS guest releases its private Cargo tree before
+    # creating the AVD. Admit only that translated Android target, keeping the
+    # shared and host cache roles confined to their canonical locations.
+    relative = target.relative_to(output).as_posix()
+    tls_scratch = (layout.workspace_name == "ci" and runner is not None
+                   and execution_source == "/source" and execution_target == "/output/" + relative
+                   and re.fullmatch(r"tmp/android-tls-build-[a-z0-9_]{8}/builds/rust/"
+                                    r"target-android-uid-[0-9]+-gid-[0-9]+", relative))
+    shared_role = (target.parent == output / "builds/rust" and re.fullmatch(
+        r"target(?:-wsl|-linux-(?:gnu|musl)-(?:amd64|arm64)-uid-[0-9]+-gid-[0-9]+"
+        r"|-android(?:-apk)?-uid-[0-9]+-gid-[0-9]+"
+        r"|-linux-port-[a-z0-9]{1,16}-uid-[0-9]+-gid-[0-9]+-image-[a-f0-9]{64})?",
+        target.name))
+    if not (shared_role or tls_scratch):
         raise RuntimeError("Cargo cache target must be an owned Rust target role")
     if runner is None and target != inherited_target:
         raise RuntimeError("Host Cargo cache must use the inherited target directory")

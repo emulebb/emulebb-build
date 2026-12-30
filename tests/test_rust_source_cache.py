@@ -50,7 +50,7 @@ def repository(path, files, *, before_commit=None):
 
 
 @pytest.fixture
-def guarded(tmp_path_factory, monkeypatch):
+def guarded(tmp_path_factory, monkeypatch, request):
     # Keep real Git/Cargo fixtures below OUTPUT without Windows path-length noise.
     tmp_path = tmp_path_factory.mktemp("rust-cache")
     workspace, output = tmp_path / "workspace", tmp_path / "output"
@@ -59,10 +59,11 @@ def guarded(tmp_path_factory, monkeypatch):
     target.mkdir(parents=True)
     layout = SimpleNamespace(emule_workspace_root=workspace, output_root=output,
                              output_tmp_root=output / "tmp", output_rust_target_root=target,
-                             workspace_name="workspace", emulebb_rust_repo_root=None)
+                             workspace_name=getattr(request, "param", "workspace"), emulebb_rust_repo_root=None)
     monkeypatch.setattr(cache, "resolve_required_workspace_roots", lambda: (workspace, output))
     monkeypatch.setattr(cache, "resolve_required_cargo_target_dir", lambda output: target)
-    lock = WorkspaceLock(layout, "synthetic source-cache regression", WorkspaceOptions(workspace_root=workspace))
+    lock = WorkspaceLock(layout, "synthetic source-cache regression",
+                         WorkspaceOptions(workspace_root=workspace, workspace_name=layout.workspace_name))
     assert lock.acquire()
     monkeypatch.setenv(WORKSPACE_LOCK_TOKEN_ENV, lock.delegation_token)
     try:
@@ -79,15 +80,16 @@ def source(layout, name="first", value="one"):
     })
 
 
-def fake_runner(layout, calls, *, fail_clean=False, target=None):
+def fake_runner(layout, calls, *, fail_clean=False, target=None, execution_root=None):
+    workspace = execution_root or layout.emulebb_rust_repo_root
     def run(arguments):
         calls.append(arguments)
         if arguments[0] == "metadata":
-            return json.dumps({"workspace_root": str(layout.emulebb_rust_repo_root),
+            return json.dumps({"workspace_root": str(workspace),
                                "target_directory": str(target or layout.output_rust_target_root),
                                "workspace_members": ["sample"], "packages": [{"id": "sample",
                                "name": "source-cache-sample", "manifest_path":
-                               str(layout.emulebb_rust_repo_root / "sample/Cargo.toml")}]})
+                               str(Path(workspace) / "sample/Cargo.toml")}]})
         if fail_clean:
             raise RuntimeError("synthetic Cargo clean failure")
         return ""
@@ -190,6 +192,42 @@ def test_unqualified_cache_cleans_workspace_host_and_target_then_reuses_binding(
     calls.clear()
     cache.ensure_rust_source_cache(layout, runner=runner, native_roots=(layout.emulebb_rust_repo_root,))
     assert calls == [["metadata", "--offline", "--locked", "--no-deps", "--format-version", "1"]]
+
+
+@pytest.mark.parametrize("guarded", ["ci", "workspace"], indirect=True)
+def test_hosted_android_tls_compile_root_uses_the_real_cache_fence(guarded):
+    from emule_workspace.android_validation import _compile_root
+
+    layout = guarded
+    layout.emulebb_rust_repo_root = source(layout)
+    output = layout.output_root
+    calls = []
+    with _compile_root(output, hosted=True, tls_payload=True) as root:
+        target = root / "builds/rust/target-android-uid-1001-gid-1001"
+        target.mkdir(parents=True)
+        translated = "/output/" + target.relative_to(output).as_posix()
+        runner = fake_runner(layout, calls, target=translated, execution_root="/source")
+        options = dict(runner=runner, execution_source="/source", execution_target=translated,
+                       native_roots=(layout.emulebb_rust_repo_root,))
+        for bad, changes in (
+            (target, {"runner": None}),
+            (target, {"execution_source": "/other"}),
+            (target, {"execution_target": "/output/builds/rust/target"}),
+            (target.with_name("target"), {}),
+            (target.with_name("target-android-apk-uid-1001-gid-1001"), {}),
+            (output / "tmp/unrelated/builds/rust" / target.name, {}),
+        ):
+            with pytest.raises(RuntimeError, match="owned Rust target role"):
+                cache.ensure_rust_source_cache(layout, target=bad, **{**options, **changes})
+        assert not calls
+        if layout.workspace_name == "ci":
+            cache.ensure_rust_source_cache(layout, target=target, **options)
+            assert (target / cache.RECEIPT).is_file() and calls[0][0] == "metadata"
+        else:
+            with pytest.raises(RuntimeError, match="owned Rust target role"):
+                cache.ensure_rust_source_cache(layout, target=target, **options)
+            assert not calls
+    assert not root.exists() and layout.output_rust_target_root.is_dir()
 
 
 @pytest.mark.parametrize("role", [

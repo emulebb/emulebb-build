@@ -384,6 +384,8 @@ def test_build_baseline_uses_supported_reusable_inputs() -> None:
     assert "$env:PYTEST_ADDOPTS = '-p no:cacheprovider'" in windows
     assert linux["env"]["PYTHONDONTWRITEBYTECODE"] == "1"
     for suite in ("tests/test_cleanup.py", "tests/test_bytecode_cleanup.py", "tests/test_artifact_audit.py",
+                  "tests/test_android_validation.py", "tests/test_android_guest.py", "tests/test_android_signed_smoke.py",
+                  "tests/test_rust_source_cache.py::test_hosted_android_tls_compile_root_uses_the_real_cache_fence",
                   "test_release.py", "test_rust_images.py", "test_builder_unit.py", "test_artifact_receipts.py"):
         assert suite in baseline["with"]["extra_commands"].split()
         assert any(suite in step.get("run", "").split()
