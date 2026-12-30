@@ -1592,10 +1592,11 @@ def test_rest_campaign_help_uses_the_fixed_persisted_runner():
     assert "--executable" not in result.output
 
 
-@pytest.mark.parametrize("action,replay", [
-    ("describe", None), ("prepare", None), ("run", None), ("run", "verified-run"), ("offerfiles-scale", None),
+@pytest.mark.parametrize("action,replay,verify", [
+    ("describe", None, False), ("prepare", None, False), ("run", None, False),
+    ("run", "verified-run", False), ("offerfiles-scale", None, False), ("run", None, True),
 ])
-def test_shared_library_campaign_selects_workstream_under_existing_lock(tmp_path, monkeypatch, action, replay):
+def test_shared_library_campaign_selects_workstream_under_existing_lock(tmp_path, monkeypatch, action, replay, verify):
     from types import SimpleNamespace
     from emule_workspace import workstreams
 
@@ -1613,6 +1614,8 @@ def test_shared_library_campaign_selects_workstream_under_existing_lock(tmp_path
         monkeypatch.setattr(cli, "invoke_rust_shared_library_io",
                             lambda layout, options, **kwargs: events.append((layout, options.workspace_root, kwargs)))
         arguments = ["test", "rust-shared-library-io", action, "--workstream", "alpha"]
+        if verify:
+            arguments.append("--verify-warm-reuse")
         resume = "20261224T004412Z-13248" if action == "offerfiles-scale" else None
         if resume:
             arguments += ["--resume-run-id", resume]
@@ -1624,6 +1627,7 @@ def test_shared_library_campaign_selects_workstream_under_existing_lock(tmp_path
             assert events == ["acquire", (selected, root, {
                 "action": action, "allow_non_ssd": False, "timeout_seconds": 7200.0,
                 "poll_seconds": 2.0, "watcher_replay_from": replay, "resume_run_id": resume,
+                "verify_warm_reuse": verify,
             }), "release"]
         else:
             assert result.exit_code != 0 and "Workspace busy" in result.output

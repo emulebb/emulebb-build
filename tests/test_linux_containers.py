@@ -2041,11 +2041,20 @@ def test_hosted_arm64_library_rejects_amd64_engine_before_runtime(hosted_arm64_l
         linux_containers.run_library_resource_campaign(layout, archive=archive, resource_profile="regression-256", hosted=True)
 
 
+def test_library_warm_reuse_rejects_low_resource_fixture(tmp_path):
+    with pytest.raises(ValueError, match="full library campaign"):
+        linux_containers.run_library_resource_campaign(
+            None, archive=tmp_path / "unused", resource_profile="regression-256", verify_warm_reuse=True,
+        )
+
+
 @pytest.mark.parametrize(("fault", "library_files", "policy", "larger_host", "hosted"), [
     (fault, files, None, False, False)
     for files in (50_000, 100_000)
     for fault in ("none", "kernel", "cleanup", "partial-campaign", "source-drift", "wrong-tier", "wrong-files", "wrong-jobs")
 ] + [
+    ("warm-missing", 50_000, None, False, False),
+    ("warm-rebuilt", 100_000, None, False, False),
     ("none", 50_000, "fixed", False, False),
     ("none", 50_000, "adaptive", False, False),
     ("none", 100_000, "adaptive", False, False),
@@ -2076,6 +2085,7 @@ def test_library_campaign_requires_full_workload_budget_cleanup_and_frozen_sourc
         manifest_path.write_text(json.dumps(manifest))
         with pytest.raises(RuntimeError, match="Archive qualification flavor"):
             linux_containers._library_inputs(layout, archive)
+    verify = fault.startswith("warm-") or (policy == "adaptive" and not hosted and not larger_host)
     memory_mib = 4096 if larger_host else 512 if library_files == 50_000 else 1024
     memory_bytes = memory_mib * 1024 * 1024
     capacity = {"libraryFiles": library_files, "memoryBytes": memory_bytes, "retainedJobs": 100_000}
@@ -2129,11 +2139,21 @@ def test_library_campaign_requires_full_workload_budget_cleanup_and_frozen_sourc
         root = arguments[arguments.index("--report-root") + 1]
         host = layout.output_root / root.removeprefix("/output/")
         campaign = host / "campaign/full.json"
+        assert ("--verify-warm-reuse" in arguments) is verify
+        evidence = {}
+        if verify and fault != "warm-missing":
+            evidence = {"warmReuseWitness": {
+                "completionSource": "structuredLog", "acceptance": {"ok": True},
+                "progress": {"scannedCount": library_files, "reloadExecution": {
+                    "catalogReused": fault != "warm-rebuilt", "inventoryStaged": True,
+                }},
+            }}
         campaign.write_text(json.dumps({"schema": "emulebb.rust-shared-library-io.v8", "status": "passed",
             "capacityTarget": capacity if fault != "wrong-tier" else {**capacity, "memoryBytes": memory_bytes * 2},
             "fixture": {"fileCount": library_files if fault != "wrong-files" else library_files // 2},
             "retainedDownloadFixture": {"downloadJobs": 100_000 if fault != "wrong-jobs" else 1000},
-            "acceptance": {"ok": True}, "qualificationScope": {"fullCampaign": fault != "partial-campaign",
+            **evidence, "acceptance": {"ok": True, "globalChecks": {"warmCatalogReuse": verify}},
+            "qualificationScope": {"fullCampaign": fault != "partial-campaign",
                 "physicalLibrary": True, "initialPayloadHashing": True, "containerLimitsEnforced": True,
                 "downloadHistory": "metadata-only"}}))
         result = {"status": "passed", "capacityTarget": capacity, "sourceSha": "a" * 40,
@@ -2149,7 +2169,7 @@ def test_library_campaign_requires_full_workload_budget_cleanup_and_frozen_sourc
         (host / "container-result.json").write_text(json.dumps(result))
         return ""
     monkeypatch.setattr(linux_containers, "run_owned_container", owned)
-    options = {"archive": archive, "library_files": library_files,
+    options = {"archive": archive, "library_files": library_files, "verify_warm_reuse": verify,
                "persistence_policy": policy, "larger_host": larger_host, "hosted": hosted}
     if fault == "none":
         receipt = linux_containers.run_library_resource_campaign(layout, **options)
@@ -2163,6 +2183,7 @@ def test_library_campaign_requires_full_workload_budget_cleanup_and_frozen_sourc
     if policy is not None:
         assert (receipt.parent / "image.log").read_text() == "#1 [1/1] RUN install runtime packages\n"
     assert result["workloadQualified"] is (fault == "none")
+    assert result.get("verifyWarmReuse") is (True if verify else None)
     assert result["volume"]["retained"] is True
     assert result["status"] == ("passed" if fault == "none" else "failed")
     arguments = next(args for args in commands if "container-run" in args)

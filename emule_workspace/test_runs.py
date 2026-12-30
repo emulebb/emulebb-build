@@ -493,7 +493,7 @@ def invoke_live_e2e_suite(layout: WorkspaceLayout, options: WorkspaceOptions, li
     run_lan = effective_test_network in {"default", "lan", "all"} and not live_options.plan_only
     if run_lan:
         needs_local_server = packet_suites or {
-            "native-ed2k-queued-grant-stock", "native-ed2k-secure-ident-stock",
+            "native-ed2k-queued-grant-stock", "native-ed2k-secure-ident-stock", "native-ed2k-sx2-clock-stock",
         }.intersection(live_options.suites)
         native_suite = (
             any(suite.startswith("native-") for suite in live_options.suites)
@@ -522,7 +522,7 @@ def invoke_live_e2e_suite(layout: WorkspaceLayout, options: WorkspaceOptions, li
                 name in {"native-kad-buddy-rotation", "native-kad-buddy-rendezvous",
                          "native-kad-buddy-promotion", "native-kad-buddy-fallback",
                          "native-kad-tcp-check-amule",
-                         "native-kad-buddy-crypt-amule",
+                         "native-kad-buddy-crypt-amule", "native-kad-buddy-reask-relay-amule",
                          "native-ed2k-listener-amule", "native-ed2k-smart-id-amule"}
                 or name.startswith(("native-kad-verify-amule-", "native-kad-source-replay-"))
                 for name in live_options.suites
@@ -1381,7 +1381,8 @@ def invoke_rust_shared_library_io(layout: WorkspaceLayout, options: WorkspaceOpt
                                   timeout_seconds: float = 7200.0,
                                   poll_seconds: float = 2.0,
                                   watcher_replay_from: str | None = None,
-                                  resume_run_id: str | None = None) -> None:
+                                  resume_run_id: str | None = None,
+                                  verify_warm_reuse: bool = False) -> None:
     """Invoke only the existing synthetic-library campaign with selected sources."""
     from uuid import uuid4
     from .local_checks import _source_snapshot
@@ -1393,6 +1394,8 @@ def invoke_rust_shared_library_io(layout: WorkspaceLayout, options: WorkspaceOpt
         raise ValueError("Shared-library timeouts must be positive")
     if action in {"describe", "mixed-transfer"} and allow_non_ssd:
         raise ValueError(f"{action} does not override fixture storage admission")
+    if verify_warm_reuse and (action != "run" or watcher_replay_from is not None):
+        raise ValueError("--verify-warm-reuse requires a full library run without watcher replay")
     if watcher_replay_from is not None and action != "run":
         raise ValueError("watcher replay requires the run action")
     if resume_run_id is not None and (
@@ -1437,6 +1440,9 @@ def invoke_rust_shared_library_io(layout: WorkspaceLayout, options: WorkspaceOpt
                "sources": before, "status": "failed"}
     if resume_run_id is not None:
         receipt["resumeRunId"] = resume_run_id
+    if verify_warm_reuse:
+        arguments.append("--verify-warm-reuse")
+        receipt["verifyWarmReuse"] = True
     try:
         run_native(get_python_invocation().command(arguments), label="Rust shared-library I/O",
                    cwd=harness, env=environment)

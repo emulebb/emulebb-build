@@ -75,7 +75,8 @@ eMuleBB Rust is the universal eMule daemon. One headless eD2K/Kad client
 serves the embedded WebUI and authenticated REST API. Stock eMule v0.72a
 defines stock wire behavior. Follow official aMule for interoperability
 and shared extensions. Track the upstream Rust `ed2k-server` for controlled
-eD2K tests. Keep all three reference checkouts unmodified. For protocol
+eD2K tests. Use njMule and Ember as additional code references without
+requiring interoperability. Keep reference sources unmodified. For protocol
 work read `docs/products/emulebb-rust/reference/PROTOCOL-POLICY.md`.
 
 Use the registered checkout for assigned work and its Builder companion
