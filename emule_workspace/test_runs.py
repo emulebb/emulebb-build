@@ -1808,6 +1808,7 @@ def invoke_rust_unit_tests(
     refresh_workspace_lock: bool = False,
     features: tuple[str, ...] = (), test_filter: str | None = None, nocapture: bool = False,
     affected_since: str | None = None, test_target: str | tuple[str, ...] | None = None, ignored_only: bool = False,
+    release: bool = False,
 ) -> None:
     """Run Rust tests with per-run scratch, preserving it only for diagnosis."""
     from uuid import uuid4
@@ -1873,6 +1874,8 @@ def invoke_rust_unit_tests(
             )
         if selected_packages != ():
             args = ["cargo", "test", "--locked"]
+            if release:
+                args.append("--release")
             if library_only:
                 args.append("--lib")
                 print("Running library unit tests for developer feedback.", flush=True)

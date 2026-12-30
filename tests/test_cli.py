@@ -163,6 +163,7 @@ def test_rust_unit_package_flags_select_one_locked_run(tmp_path, monkeypatch, pa
     assert calls == [(layout, {
         "packages": packages, "library_only": True, "test_target": None, "test_filter": "route_fixture",
         "affected_since": None, "refresh_workspace_lock": False, "features": (), "nocapture": False, "ignored_only": False,
+        "release": False,
     })]
 
     if packages:
@@ -242,9 +243,10 @@ def test_rust_unit_ignored_requires_named_target_and_exact_filter_before_lock(tm
     assert result.exit_code == 0, result.output
     assert locks == ["test rust-unit"]
     assert calls[0]["ignored_only"] is True and calls[0]["test_filter"] == filter_name[-1]
-    result = runner.invoke(cli.main, lib + ["--package", "emulebb-ed2k"])
+    result = runner.invoke(cli.main, lib + ["--package", "emulebb-ed2k", "--release"])
     assert result.exit_code == 0, result.output
     assert calls[1]["library_only"] and calls[1]["ignored_only"] and calls[1]["test_target"] is None
+    assert calls[1]["release"] is True
 
 
 def test_local_check_stage_dispatch_keeps_fast_hooks_outside_heavy_lock(tmp_path, monkeypatch):

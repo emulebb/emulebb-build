@@ -2703,6 +2703,7 @@ def test_rust_release_package(*, release_dir, release_version, target_os, linux_
 @click.option("--package", "packages", multiple=True,
               help="Limit to selected Rust workspace packages. Repeat to test them together.")
 @click.option("--lib", "library_only", is_flag=True, help="Run only library unit tests for fast developer feedback.")
+@click.option("--release", is_flag=True, help="Run tests in the optimized Cargo release profile for measurement.")
 @click.option("--test-target", multiple=True, metavar="NAME",
               help="Repeat to build and run several exact integration targets together for one --package.")
 @click.option("--affected-since", metavar="REF",
@@ -2715,7 +2716,7 @@ def test_rust_release_package(*, release_dir, release_version, target_os, linux_
 @click.option("--nocapture", is_flag=True, help="Show Rust test output during diagnostics.")
 @click.option("--refresh-workspace-lock", is_flag=True,
               help="Authoring only: resolve workspace lock changes, including new dependencies, before locked tests.")
-def test_rust_unit(*, packages: tuple[str, ...], library_only: bool, test_target: tuple[str, ...],
+def test_rust_unit(*, packages: tuple[str, ...], library_only: bool, release: bool, test_target: tuple[str, ...],
                    affected_since: str | None, refresh_workspace_lock: bool,
                    features: tuple[str, ...], test_filter: str | None, nocapture: bool, ignored_only: bool,
                    workspace_options: WorkspaceOptions, layout) -> None:
@@ -2733,7 +2734,7 @@ def test_rust_unit(*, packages: tuple[str, ...], library_only: bool, test_target
         lambda **kwargs: invoke_rust_unit_tests(
             kwargs["layout"], packages=packages, library_only=library_only, test_target=test_target or None,
             refresh_workspace_lock=refresh_workspace_lock, features=features, test_filter=test_filter, nocapture=nocapture,
-            affected_since=affected_since, ignored_only=ignored_only,
+            affected_since=affected_since, ignored_only=ignored_only, release=release,
         ),
     )(workspace_options=workspace_options, layout=layout)
 
