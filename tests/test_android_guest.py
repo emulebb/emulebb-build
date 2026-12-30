@@ -1058,6 +1058,21 @@ def test_missing_or_invalid_failure_receipt_cannot_claim_a_boot_phase(tmp_path, 
     assert subject._guest_failure_details(tmp_path) == {"phase": "unknown"}
 
 
+@pytest.mark.parametrize("step, file, expected", [
+    ("sha256sum", "daemon-tests", {"uploadStep": "sha256sum", "uploadFile": "daemon-tests"}),
+    ("mkdir", None, {"uploadStep": "mkdir"}),
+    (["sha256sum"], "/private/path/core-tests", {}),
+    ("private", {"private": True}, {}),
+])
+def test_tls_file_failure_exposes_only_fixed_names(tmp_path, step, file, expected):
+    directory = tmp_path / "guest"
+    directory.mkdir()
+    progress = {"failureStage": "payload-upload", "uploadFile": file, "uploadStep": step}
+    (directory / "report.json").write_text(json.dumps({"schema": "emulebb.android.emulator-boot/1",
+        "phase": "tls-execution", "tlsProgress": progress}))
+    assert subject._guest_failure_details(tmp_path)["tlsProgress"] == {"failureStage": "payload-upload", **expected}
+
+
 @pytest.mark.parametrize("private", [False, True])
 def test_tls_failure_diagnostics_allow_only_fixed_owner_codes_and_stages(tmp_path, private):
     directory = tmp_path / "guest"

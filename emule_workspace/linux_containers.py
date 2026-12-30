@@ -1790,7 +1790,8 @@ def _build_linux_artifacts(layout, docker: LinuxDocker, *, libc: str, architectu
     if libc == "gnu" and not persistence_qualification:
         deb_files = _package_gnu_deb(layout, docker, root=root, stage=stage, version=version,
                                      architecture=architecture, build_arch=build_arch,
-                                     builder=builder, user=user, mounts=mounts, manifest=manifest, log_root=log_root)
+                                     builder=builder, base=base, user=user, mounts=mounts, manifest=manifest,
+                                     log_root=log_root)
     release._assert_emulebb_rust_package_provenance(layout, rust, provenance)
     release._write_sha256sums(root / "SHA256SUMS", (archive, manifest_path, sbom, *deb_files))
     print(f"Linux {architecture}/{libc} package: {archive}")
@@ -1798,7 +1799,8 @@ def _build_linux_artifacts(layout, docker: LinuxDocker, *, libc: str, architectu
 
 
 def _package_gnu_deb(layout, docker, *, root: Path, stage: Path, version: str, architecture: str,
-                     build_arch: str, builder: str, user: str, mounts: list[str], manifest: dict, log_root: Path) -> tuple[Path, ...]:
+                     build_arch: str, builder: str, base: str, user: str, mounts: list[str],
+                     manifest: dict, log_root: Path) -> tuple[Path, ...]:
     """Package the exact GNU payload without touching the canonical Windows stage."""
     from . import release
     deb_root = root / "deb"
@@ -1810,8 +1812,23 @@ def _package_gnu_deb(layout, docker, *, root: Path, stage: Path, version: str, a
         destination=deb_root / "usr", executable=stage / "emulebb-rust", webui=stage / "webui",
         rust_root=layout.emulebb_rust_repo_root, tooling_root=layout.tooling_repo_root,
         version=version, arch=architecture)
-    release._write_emulebb_rust_deb_control(deb_root, version=version, arch=architecture,
-                                           dependencies="libc6 (>= 2.36), libgcc-s1, ca-certificates")
+    # Use the target's package database, including for ARM64 on an AMD64 builder.
+    # Cross builds have already admitted ARM64 execution before compiling.
+    resolver = builder if architecture == build_arch else base
+    payload = docker.path(deb_root / "usr/lib/emulebb-rust")
+    dependency_output = run_owned_container(docker, [
+        "--rm", "--platform", f"linux/{architecture}", "--user", user, "--network", "none",
+        "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only",
+        "--mount", f"type=bind,source={payload},target=/payload,readonly",
+        "--tmpfs", "/tmp:rw,nosuid,nodev,noexec,size=32m,mode=1777", "--workdir", "/tmp",
+        resolver, "sh", "-ec",
+        'test "$(dpkg --print-architecture)" = "$1"\nmkdir debian\nprintf "%s" "$2" > debian/control\n'
+        'shift 2\nexec "$@"',
+        "deb-dependencies", architecture, release._DEB_SHLIBS_CONTROL,
+        *release._deb_shlibdeps_command("/payload/emulebb-rust", "/payload/emulebb-profile-init"),
+    ], log_root / "deb-dependencies.log", timeout=None, capture=True)
+    dependencies = release._parse_deb_dependencies(dependency_output)
+    release._write_emulebb_rust_deb_control(deb_root, version=version, arch=architecture, dependencies=dependencies)
     docs = deb_root / "usr/share/doc/emulebb-rust"
     shutil.copytree(stage / "licenses", docs / "licenses")
     deb = root / f"emulebb-rust-v{version}-linux-{architecture}.deb"
@@ -1832,6 +1849,7 @@ def _package_gnu_deb(layout, docker, *, root: Path, stage: Path, version: str, a
         "set -eu", f"cp -a {q(source)}/. {q(native)}/",
         f"find {q(native)} -type d -exec chmod 0755 {{}} +",
         f"find {q(native)} -type f -exec chmod 0644 {{}} +",
+        "chmod 0600 " + q(native + "/usr/lib/emulebb-rust/emulebb-rust-settings.toml"),
         "chmod 0755 " + " ".join(q(native + path) for path in
             ("/usr/bin/emulebb-rust", "/usr/bin/emulebb-rust-launch",
              "/usr/lib/emulebb-rust/emulebb-rust", "/usr/lib/emulebb-rust/emulebb-profile-init",
@@ -1852,7 +1870,7 @@ def _package_gnu_deb(layout, docker, *, root: Path, stage: Path, version: str, a
     deb_manifest = {**manifest, "asset": deb.name, "sha256": release._sha256(deb),
                     "sbom": sbom.name, "sbomSha256": release._sha256(sbom),
                     "executable": "/usr/lib/emulebb-rust/emulebb-rust",
-                    "webuiRoot": "/usr/lib/emulebb-rust/webui",
+                    "webuiRoot": "/usr/lib/emulebb-rust/webui", "runtimeDependencies": dependencies,
                     "files": release._staged_package_file_hashes(deb_root)}
     manifest_path = deb.with_name(deb.name + ".manifest.json")
     manifest_path.write_text(json.dumps(deb_manifest, indent=2) + "\n", encoding="utf-8")

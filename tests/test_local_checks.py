@@ -777,7 +777,7 @@ def test_checks_do_not_export_hook_repository_context_to_test_children(tmp_path,
 
 
 @pytest.mark.parametrize("change", ["revision", "dirty"])
-def test_workstream_push_rejects_changes_to_supporting_sources(tmp_path, monkeypatch, change):
+def test_workstream_push_rejects_changes_to_supporting_sources(tmp_path, monkeypatch, change, capsys):
     import json
     root, output = tmp_path, tmp_path / "output"
     repo = root / "workspaces/agents/sample/emulebb-build"
@@ -800,8 +800,12 @@ def test_workstream_push_rejects_changes_to_supporting_sources(tmp_path, monkeyp
         state[change] = "b" * 40 if change == "revision" else " M sample.py"
         return subprocess.CompletedProcess(command, 0)
     monkeypatch.setattr(local_checks.subprocess, "run", check)
-    with pytest.raises(RuntimeError, match="Participating sources changed|clean worktree"):
+    with pytest.raises(RuntimeError, match="emulebb-tooling") as failure:
         local_checks.run_checks(repo=repo, stage="push", remote="origin", updates=None, root=root, output=output)
+    assert ("Participating sources changed" if change == "revision" else "clean worktree") in str(failure.value)
+    output_text = capsys.readouterr().out
+    assert "until emulebb-build push validation finishes" in output_text
+    assert "emulebb-build@aaaaaaaaaa, emulebb-tooling@aaaaaaaaaa" in output_text
     evidence = json.loads(next((output / "reports").rglob("sources.json")).read_text())
     assert evidence["sources"]["emulebb-tooling"]["revision"] == "a" * 40
     assert evidence["sources"]["emulebb-build"]["path"] == str(repo)

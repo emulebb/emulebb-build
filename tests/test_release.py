@@ -1595,9 +1595,13 @@ def test_emulebb_rust_linux_deb_only_does_not_require_appimagetool(
     "libc6 (>= 2.39), libgcc-s1 (>= 3.0)",
     "libc6:arm64 (>= 2.34), libstdc++6 (>= 14.1)",
 ])
-def test_native_deb_dependencies_use_debian_symbol_resolution(tmp_path, monkeypatch, dependencies):
+@pytest.mark.parametrize("wsl", [False, True])
+def test_native_deb_dependencies_use_debian_symbol_resolution(tmp_path, monkeypatch, dependencies, wsl):
     executable = tmp_path / "staged daemon"
     executable.write_bytes(b"ELF fixture")
+    initializer = executable.with_name("emulebb-profile-init")
+    initializer.write_bytes(b"ELF fixture")
+    monkeypatch.setattr(release, "os", SimpleNamespace(name="nt" if wsl else "posix"))
     scratch = tmp_path / "shlibdeps"
     calls = []
     monkeypatch.setattr(release, "wsl_path", lambda path: "/mapped/" + path.name)
@@ -1612,12 +1616,14 @@ def test_native_deb_dependencies_use_debian_symbol_resolution(tmp_path, monkeypa
     assert "dpkg-shlibdeps" in command and "-O" in command
     assert "--ignore-missing-info" not in command
     assert arguments["cwd"] == scratch and arguments["capture_output"]
-    assert command[-1].startswith("-e")
-    assert executable.name in command[-1]
+    prefix = ("wsl.exe", "--cd", "/mapped/shlibdeps", "--") if wsl else ()
+    paths = ["/mapped/" + path.name if wsl else str(path.resolve()) for path in (executable, initializer)]
+    assert command == (*prefix, "dpkg-shlibdeps", "-O", f"-e{paths[0]}", f"-e{paths[1]}")
+    assert len(calls) == 1
 
 
 @pytest.mark.parametrize("output", [
-    "", "shlibs:Depends=\n", "shlibs:Depends=libc6\nInjected: value\n",
+    "", "shlibs:Depends=\n", "shlibs:Depends= \n", "shlibs:Depends=libc6\nInjected: value\n",
     "shlibs:Depends=libc6\nshlibs:Depends=libgcc-s1\n",
     "shlibs:Recommends=libc6\n", "shlibs:Depends=libc6\x00\n",
 ])
@@ -1697,6 +1703,47 @@ def test_appimage_runtime_rejects_corrupt_cached_download_without_using_it(tmp_p
     assert runtime.read_bytes() == b"corrupt cache"
 
 
+@pytest.mark.parametrize("dependencies", ["libc6", "libc6, ca-certificates-java", "libc6, ca-certificates | fallback"])
+def test_deb_control_requires_direct_system_certificates(tmp_path, dependencies):
+    with pytest.raises(RuntimeError, match="direct ca-certificates"):
+        release._write_emulebb_rust_deb_control(
+            tmp_path / "deb", version="0.1.2", arch="amd64", dependencies=dependencies)
+
+
+@pytest.mark.parametrize("package", ["appimage", "deb", "rpm"])
+def test_native_linux_modes_keep_both_elf_files_executable(tmp_path, monkeypatch, package):
+    binaries = tmp_path / "usr/lib/emulebb-rust"
+    binaries.mkdir(parents=True)
+    for name in ("emulebb-rust", "emulebb-profile-init", "emulebb-rust-settings.toml", "launch"):
+        (binaries / name).touch()
+    scripts = tmp_path / "usr/bin"
+    scripts.mkdir()
+    for name in ("emulebb-rust", "emulebb-rust-launch"):
+        (scripts / name).touch()
+    if package == "appimage":
+        (tmp_path / "AppRun").touch()
+    if package == "deb":
+        (tmp_path / "DEBIAN").mkdir()
+        (tmp_path / "DEBIAN/control").touch()
+    modes = {}
+
+    def record_mode(path, mode):
+        assert path.exists(), f"{package} attempted to chmod absent {path.name}"
+        modes[path] = mode
+
+    # DrvFS and Windows do not report Unix executable bits reliably.
+    with monkeypatch.context() as patch:
+        patch.setattr(type(tmp_path), "chmod", record_mode)
+        release._normalize_emulebb_rust_linux_modes(tmp_path, is_appdir=package == "appimage")
+    assert modes[binaries / "emulebb-rust"] == modes[binaries / "emulebb-profile-init"] == 0o755
+    assert modes[binaries / "emulebb-rust-settings.toml"] == 0o600
+    if package == "deb":
+        assert modes[tmp_path / "DEBIAN/control"] == 0o644
+        assert modes[tmp_path / "DEBIAN"] == 0o755
+    elif package == "appimage":
+        assert modes[tmp_path / "AppRun"] == 0o755
+
+
 def test_emulebb_rust_deb_normalizes_modes_in_wsl(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1718,7 +1765,8 @@ def test_emulebb_rust_deb_normalizes_modes_in_wsl(
 
     assert commands[0][:4] == ("wsl.exe", "--", "bash", "-lc")
     assert "/tmp/emulebb-rust-deb-" in commands[0][4]
-    assert "chmod 0755" in commands[0][4]
+    assert any(line.startswith("chmod 0755 ") and line.endswith("/usr/lib/emulebb-rust/emulebb-profile-init")
+               for line in commands[0][4].splitlines())
     assert "dpkg-deb --build --root-owner-group" in commands[0][4]
 
 

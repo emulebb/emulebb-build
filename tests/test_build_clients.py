@@ -290,7 +290,9 @@ def test_stage_amule_runtime_receipt_matches_built_executables(tmp_path: Path, m
     daemon = source_root / "amule-portable-x64" / "bin" / "amuled.exe"
     control = daemon.parent / "amulecmd.exe"
     gui = daemon.parent / "amule.exe"
-    for executable in (daemon, control, gui):
+    probe = daemon.parent / build.AMULE_MEDIA_PROBE
+    layout.output_tmp_root.mkdir(parents=True, exist_ok=True)
+    for executable in (daemon, control, gui, probe):
         executable.parent.mkdir(parents=True, exist_ok=True)
         executable.write_bytes(executable.name.encode())
     revision = "a" * 40
@@ -303,6 +305,13 @@ def test_stage_amule_runtime_receipt_matches_built_executables(tmp_path: Path, m
         build.stage_amule_runtime(layout, source_root=source_root, revision=revision)
 
     monkeypatch.setattr(build, "git_output", lambda _repo, command, *_args: revision if command == "rev-parse" else "")
+    def standalone(_layout, source, work):
+        assert source == source_root
+        helper = work / build.AMULE_MEDIA_PROBE
+        helper.write_bytes(b"verified standalone")
+        return helper
+
+    monkeypatch.setattr(build, "_build_amule_media_probe", standalone)
     build.stage_amule_runtime(layout, source_root=source_root, revision=revision)
 
     stage = layout.output_tools_root / "amule" / "bin"
@@ -315,11 +324,40 @@ def test_stage_amule_runtime_receipt_matches_built_executables(tmp_path: Path, m
         "target": "x86_64-pc-windows-gnu",
         "binaries": {
             executable.name: hashlib.sha256((stage / executable.name).read_bytes()).hexdigest()
-            for executable in (daemon, control, gui)
+            for executable in (daemon, control, gui, probe)
         },
     }
+    staged_helper = stage / probe.name
+    assert staged_helper.read_bytes() == b"verified standalone"
+    assert probe.read_bytes() == probe.name.encode()
+    staged_helper.write_bytes(b"changed")
+    assert not build.amule_stage_matches(layout, revision)
+    staged_helper.write_bytes(b"verified standalone")
+    assert build.amule_stage_matches(layout, revision)
     (stage / "amulecmd.exe").write_bytes(b"changed")
     assert not build.amule_stage_matches(layout, revision)
+
+
+def test_amule_media_probe_requires_upstream_sandbox_startup(tmp_path, monkeypatch):
+    layout = make_layout(tmp_path)
+    calls = []
+
+    def run(args, **kwargs):
+        assert kwargs["cwd"] == tmp_path
+        assert kwargs["check"]
+        calls.append(args)
+        if args[0].name == "ctest.exe":
+            raise subprocess.CalledProcessError(1, args)
+
+    monkeypatch.setattr(build, "resolve_msys2_root", lambda: tmp_path)
+    monkeypatch.setattr(build, "msys2_clang64_environment", lambda *_: {})
+    monkeypatch.setattr(build.subprocess, "run", run)
+    with pytest.raises(subprocess.CalledProcessError):
+        build._build_amule_media_probe(layout, layout.amule_repo_root, tmp_path)
+    assert "-DCMAKE_EXE_LINKER_FLAGS=-static" in calls[0]
+    assert layout.amule_repo_root / "src" / "mediaprobe" in calls[0]
+    assert "--no-tests=error" in calls[-1]
+    assert "^MediaProbeStartup$" in calls[-1]
 
 
 def test_amule_build_source_root_is_output_owned(tmp_path: Path) -> None:

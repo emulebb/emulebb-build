@@ -17,6 +17,7 @@ from .platform_profiles import PLATFORM_PROFILES, package_layout as platform_pac
 from .release import (
     STABLE_VERSION_PATTERN,
     _assert_emulebb_rust_package_contents,
+    _has_deb_ca_dependency,
     _is_release_version,
     _sha256,
     _sha256sums_text,
@@ -1117,6 +1118,12 @@ def admit_optional_distributions(release_dir: Path, proof_dir: Path, context: Ca
     return result
 
 
+def _requires_linux_dependency_proof(version: str) -> bool:
+    # Numbered releases from 0.1.2 require this evidence. Retained Nightlies
+    # and the first two Stable releases keep their original receipt contracts.
+    return STABLE_VERSION_PATTERN.fullmatch(version) is not None and version not in {"0.1.0", "0.1.1"}
+
+
 def _validate_package(root: Path, asset: str, platform: str, version: str,
                       materials: dict[str, str], metadata: dict) -> None:
     sbom = package_sbom(asset)
@@ -1136,10 +1143,12 @@ def _validate_package(root: Path, asset: str, platform: str, version: str,
             "libraryTestExecution": "native", "testCompilation": "workspace",
             "testExecution": "workspace", "testProfile": "test",
         }, asset)
-        audit = metadata.get("elfAudit")
-        if not isinstance(audit, str):
-            raise RuntimeError(f"{asset} requires its ELF audit")
-        validate_elf_audit(audit, libc="musl", architecture=arch)
+        audits = ("elfAudit", "initializerElfAudit") if _requires_linux_dependency_proof(version) else ("elfAudit",)
+        for field in audits:
+            audit = metadata.get(field)
+            if not isinstance(audit, str):
+                raise RuntimeError(f"{asset} requires {field}")
+            validate_elf_audit(audit, libc="musl", architecture=arch)
 
 
 def _packages(root: Path, context: CandidateContext) -> dict[str, dict]:
@@ -1281,7 +1290,7 @@ _DEB_IMAGES = {
 }
 
 
-def _stable_linux_runtime(result: dict, metadata: dict, platform: str, name: str) -> None:
+def _stable_linux_runtime(result: dict, metadata: dict, platform: str, name: str, *, version: str) -> None:
     """Check the shipped launcher and both native package installations independently of the producer."""
     x64 = platform == "linux-x64"
     if result["asset"].endswith(".AppImage"):
@@ -1305,6 +1314,9 @@ def _stable_linux_runtime(result: dict, metadata: dict, platform: str, name: str
     dependencies = metadata.get("runtimeDependencies")
     if not isinstance(dependencies, str) or not dependencies.strip() or dependencies.splitlines() != [dependencies]:
         raise RuntimeError(f"{name} requires the DEB Depends field")
+    require_ca = _requires_linux_dependency_proof(version)
+    if require_ca and not _has_deb_ca_dependency(dependencies):
+        raise RuntimeError(f"{name} requires ca-certificates in DEB Depends")
     identity = {key: result[key] for key in (
         "asset", "assetSha256", "packageManifestSha256", "sbomSha256", "sourceSha", "status", "appVersion",
         "appBuild", "appPlatform", "appChannel", "appSourceRevision", "profile", "restStatus", "gracefulShutdown",
@@ -1323,6 +1335,8 @@ def _stable_linux_runtime(result: dict, metadata: dict, platform: str, name: str
             "packageArchitecture": "amd64" if x64 else "arm64", "runtimeDependencies": dependencies,
         }, label)
         _positive(audit.get("installedFileCount"), f"{label} installed file count")
+        if require_ca:
+            _positive(audit.get("trustedCACertificates"), f"{label} trusted CA certificates")
         for key in ("distributionVersion", "kernel"):
             if not isinstance(audit.get(key), str) or not audit[key].strip():
                 raise RuntimeError(f"{label} requires {key}")
@@ -1346,7 +1360,7 @@ def _package_smoke(root: Path, context: CandidateContext, packages: dict[str, di
                         f"{name} runtime channel and source revision")
                 _stable_desktop_runtime(report, result, platform, name)
                 if platform in {"linux-x64", "linux-arm64"}:
-                    _stable_linux_runtime(result, metadata, platform, name)
+                    _stable_linux_runtime(result, metadata, platform, name, version=context.version)
         evidence.append({"platform": platform, "report": name, "sha256": _sha256(root / name),
                          "assets": sorted(assets), "workflow": report["workflow"]})
     return evidence

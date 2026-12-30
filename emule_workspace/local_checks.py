@@ -574,6 +574,11 @@ def run_checks(*, repo: Path, stage: str, remote: str, updates: str | None, root
         # The imported lifecycle code is a selected validation input too.
         source_paths.setdefault("emulebb-build-tests", root / "repos/emulebb-build-tests")
     snapshot = _source_snapshot(source_paths, clean=stage not in {"commit", "dev"})
+    if stage in {"push", "full"} and len(snapshot) > 1:
+        # A successful check of one repository cannot release the remaining
+        # participants of an in-progress cross-repository validation.
+        selected = ", ".join(f"{name}@{row['revision'][:10]}" for name, row in sorted(snapshot.items()))
+        print(f"Keep these checkouts unchanged until {repo.name} {stage} validation finishes: {selected}", flush=True)
     if resume is not None and any(source["dirty"] for source in snapshot.values()):
         raise RuntimeError("Resume requires clean, immutable companion sources")
     identity_environment = git_environment()
@@ -680,8 +685,12 @@ def run_checks(*, repo: Path, stage: str, remote: str, updates: str | None, root
                     raise RuntimeError("HEAD changed during validation; validate the intended commit before pushing")
                 if stage != "dev" and git(repo, "status", "--porcelain"):
                     raise RuntimeError("Validation changed the worktree; review changes before pushing")
-                if _source_snapshot(source_paths, clean=stage != "dev") != snapshot:
-                    raise RuntimeError("Participating sources changed during validation; validate the intended revisions")
+                observed = _source_snapshot(source_paths, clean=stage != "dev")
+                if observed != snapshot:
+                    changed = sorted(name for name in snapshot.keys() | observed.keys()
+                                     if snapshot.get(name) != observed.get(name))
+                    raise RuntimeError("Participating sources changed during validation: "
+                                       + ", ".join(changed) + ". Recheck the intended revisions before pushing.")
             if wsl is not None:
                 wsl.check("plan-complete")
     print(f"Local checks passed; evidence: {reports}")

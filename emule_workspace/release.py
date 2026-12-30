@@ -898,15 +898,13 @@ def _normalize_emulebb_rust_linux_modes(root: Path, *, is_appdir: bool) -> None:
         root / "usr" / "bin" / "emulebb-rust",
         root / "usr" / "bin" / "emulebb-rust-launch",
         root / "usr" / "lib" / "emulebb-rust" / "emulebb-rust",
+        root / "usr" / "lib" / "emulebb-rust" / "emulebb-profile-init",
         root / "usr" / "lib" / "emulebb-rust" / "launch",
     ]
     if is_appdir:
         executable_paths.append(root / "AppRun")
     for path in executable_paths:
         path.chmod(0o755)
-    if not is_appdir:
-        (root / "DEBIAN").chmod(0o755)
-        (root / "DEBIAN" / "control").chmod(0o644)
 
 
 def _write_emulebb_rust_linux_sbom(
@@ -992,40 +990,59 @@ def _run_packaging_tool(command: tuple[str, ...], label: str) -> None:
         raise RuntimeError(f"{label} failed with exit code {completed.returncode}: {detail}")
 
 
+_DEB_SHLIBS_CONTROL = (
+    "Source: emulebb-rust\nSection: net\nPriority: optional\n"
+    "Maintainer: eMuleBB project <noreply@github.com>\n\n"
+    "Package: emulebb-rust\nArchitecture: any\nDescription: Headless eMuleBB Rust daemon\n"
+)
+
+
+def _deb_shlibdeps_command(daemon: str, initializer: str) -> tuple[str, ...]:
+    # Resolve both ELFs together so Debian combines symbol versions and deduplicates packages.
+    return ("dpkg-shlibdeps", "-O", f"-e{daemon}", f"-e{initializer}")
+
+
 def _emulebb_rust_deb_dependencies(executable: Path, scratch: Path) -> str:
     """Read actual ELF dependencies from Debian's symbol database, failing closed."""
     control = scratch / "debian/control"
     control.parent.mkdir(parents=True, exist_ok=True)
-    control.write_text(
-        "Source: emulebb-rust\nSection: net\nPriority: optional\n"
-        "Maintainer: eMuleBB project <noreply@github.com>\n\n"
-        "Package: emulebb-rust\nArchitecture: any\nDescription: Headless eMuleBB Rust daemon\n",
-        encoding="ascii", newline="\n",
-    )
+    control.write_text(_DEB_SHLIBS_CONTROL, encoding="ascii", newline="\n")
+    initializer = executable.with_name("emulebb-profile-init")
     if os.name == "nt":
-        command = ("wsl.exe", "--cd", wsl_path(scratch), "--", "dpkg-shlibdeps",
-                   "-O", f"-e{wsl_path(executable)}")
+        command = ("wsl.exe", "--cd", wsl_path(scratch), "--",
+                   *_deb_shlibdeps_command(wsl_path(executable), wsl_path(initializer)))
     else:
-        command = ("dpkg-shlibdeps", "-O", f"-e{executable.resolve()}")
+        command = _deb_shlibdeps_command(str(executable.resolve()), str(initializer.resolve()))
     completed = subprocess.run(command, cwd=scratch, check=False, capture_output=True, text=True)
     if completed.returncode != 0:
         detail = completed.stderr.strip() or completed.stdout.strip()
         raise RuntimeError(f"dpkg-shlibdeps failed with exit code {completed.returncode}: {detail}")
-    lines = completed.stdout.splitlines()
+    return _parse_deb_dependencies(completed.stdout)
+
+
+def _parse_deb_dependencies(output: str) -> str:
+    lines = output.splitlines()
     if len(lines) != 1 or not lines[0].startswith("shlibs:Depends="):
         raise RuntimeError("dpkg-shlibdeps must emit exactly one shlibs:Depends field")
     dependencies = lines[0].removeprefix("shlibs:Depends=")
     # WHY: Debian owns dependency resolution; only validate the single control field
     # here so unexpected tool output cannot introduce additional control fields.
-    if not dependencies or re.fullmatch(r"[a-zA-Z0-9.+:()<> =,|~\-]+", dependencies) is None:
+    if not dependencies.strip() or re.fullmatch(r"[a-zA-Z0-9.+:()<> =,|~\-]+", dependencies) is None:
         raise RuntimeError("dpkg-shlibdeps emitted an invalid dependency control field")
-    return f"{dependencies}, ca-certificates"
+    return dependencies if _has_deb_ca_dependency(dependencies) else f"{dependencies}, ca-certificates"
+
+
+def _has_deb_ca_dependency(dependencies: str) -> bool:
+    # A fallback alternative would allow installation without the system trust bundle.
+    return any(clause.strip() == "ca-certificates" for clause in dependencies.split(","))
 
 
 def _write_emulebb_rust_deb_control(root: Path, *, version: str, arch: str, dependencies: str) -> None:
     """Stage the common DEB identity for native and container-based packaging."""
     if not isinstance(dependencies, str) or not dependencies or "\n" in dependencies or "\r" in dependencies:
         raise RuntimeError("DEB packaging requires a nonempty runtime dependency control field")
+    if not _has_deb_ca_dependency(dependencies):
+        raise RuntimeError("DEB packaging requires a direct ca-certificates dependency")
     control = root / "DEBIAN"
     control.mkdir(parents=True)
     lines = ["Package: emulebb-rust", f"Version: {version}", "Section: net", "Priority: optional",
@@ -1054,6 +1071,7 @@ def _build_emulebb_rust_deb(source: Path, destination: Path) -> None:
                 f"chmod 0755 {quoted_root}/usr/bin/emulebb-rust",
                 f"chmod 0755 {quoted_root}/usr/bin/emulebb-rust-launch",
                 f"chmod 0755 {quoted_root}/usr/lib/emulebb-rust/emulebb-rust",
+                f"chmod 0755 {quoted_root}/usr/lib/emulebb-rust/emulebb-profile-init",
                 f"chmod 0755 {quoted_root}/usr/lib/emulebb-rust/launch",
                 "dpkg-deb --build --root-owner-group "
                 f"{quoted_root} {shlex.quote(wsl_destination)}",

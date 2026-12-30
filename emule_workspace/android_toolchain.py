@@ -847,6 +847,13 @@ def _guest_failure_details(directory: Path, *, apk_case_names: frozenset[str] = 
                                           "AttributeError", "AssertionError", "OSError", "PermissionError",
                                           "FileNotFoundError", "TimeoutExpired", "TimeoutError", "JSONDecodeError"}:
             public_progress["errorType"] = progress["errorType"]
+        if value["phase"] == "tls-execution" and public_progress.get("failureStage") == "payload-upload":
+            for key, allowed in (
+                ("uploadStep", {"mkdir", "push", "sha256sum", "chmod"}),
+                ("uploadFile", {"core-tests", "daemon-tests", "emulebb-rust", "libc++_shared.so"}),
+            ):
+                if isinstance(progress.get(key), str) and progress[key] in allowed:
+                    public_progress[key] = progress[key]
         if isinstance(progress.get("activeCase"), str) and progress["activeCase"] in TLS_CASE_NAMES:
             public_progress["activeCase"] = progress["activeCase"]
         completed = progress.get("completedCases")
