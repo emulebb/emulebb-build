@@ -68,6 +68,19 @@ def test_first_push_includes_all_branch_commits_and_deletions(repo):
     assert changed_paths(repo, "push", "origin", update) == {"base.txt", "new.txt"}
 
 
+def test_renaming_a_manifest_preserves_the_input_for_lock_selection(repo):
+    git(repo, "mv", "base.txt", "Cargo.toml")
+    git(repo, "commit", "-m", "manifest")
+    base = git(repo, "rev-parse", "HEAD")
+    git(repo, "update-ref", "refs/remotes/origin/main", base)
+    git(repo, "mv", "Cargo.toml", "archived.txt")
+    assert changed_paths(repo, "dev", "origin", None) == {"Cargo.toml", "archived.txt"}
+    git(repo, "commit", "-m", "rename")
+    tip = git(repo, "rev-parse", "HEAD")
+    update = f"refs/heads/chore/checks {tip} refs/heads/chore/checks {base}\n"
+    assert changed_paths(repo, "push", "origin", update) == {"Cargo.toml", "archived.txt"}
+
+
 def test_deletion_only_push_has_no_checks(repo):
     assert changed_paths(repo, "push", "origin", f"(delete) {'0'*40} refs/heads/old {'1'*40}\n") == set()
 
@@ -135,6 +148,29 @@ def test_daytime_push_never_selects_broad_runtime_or_container_validation(tmp_pa
         assert not {"pre-push", "emule_workspace", "--registered-stage", "tests", "tests/python"}.intersection(command)
     if repository == "emulebb-rust":
         assert plan[-1][1][-1] == ("branch-ci" if path.startswith(".github/") else "branch-check")
+
+
+@pytest.mark.parametrize("stage", ["dev", "push", "full"])
+def test_selected_rust_lock_check_uses_the_same_paths_before_later_gates(tmp_path, stage):
+    repo = tmp_path / "repos/emulebb-rust"
+    paths_file = tmp_path / "scratch" / "selection.json"
+    helper = "tools/check_local_cargo_locks.py"
+
+    def commands(selected_stage, paths):
+        return [args for _, args in check_plan(repo, paths, selected_stage, tmp_path, tmp_path / "out",
+                                               paths_file=paths_file)]
+
+    paths = {"crates/emulebb-kad-net/Cargo.toml"}
+    assert not any(helper in args for args in commands(stage, paths))
+    assert any(helper in args for args in commands(stage, {helper}))
+    (repo / "tools").mkdir(parents=True)
+    (repo / helper).touch()
+    assert not any(helper in args for args in commands("commit", paths))
+    plan = commands(stage, paths)
+    selected = [i for i, args in enumerate(plan) if helper in args]
+    assert len(selected) == 1
+    assert plan[selected[0]][-2:] == plan[0][-2:] == ["--paths-file", str(paths_file)]
+    assert selected[0] < next(i for i, args in enumerate(plan) if "tools/rust_quality_gate.py" in args)
 
 
 def test_fast_python_owners_do_not_fall_back_to_a_whole_suite_and_use_unique_scratch(tmp_path):
@@ -484,6 +520,23 @@ def test_full_linux_gate_covers_mixed_image_and_package_changes_once(tmp_path, n
     assert len(gates) == 1 and gates[0][-1] == "full"
 
 
+@pytest.mark.parametrize("stage", ["dev", "push", "full"])
+@pytest.mark.parametrize("name,test", [("emulebb-build", "tests/test_example.py"),
+                                       ("emulebb-build-tests", "tests/python/test_example.py")])
+def test_pytest_uses_only_the_current_checks_scratch(tmp_path, stage, name, test):
+    repo = tmp_path / "repos" / name
+    (repo / test).parent.mkdir(parents=True)
+    (repo / test).touch()
+    output = tmp_path / "out"
+    for run in ("first", "second"):
+        scratch = output / "tmp" / "local-check" / run
+        plan = check_plan(repo, {test}, stage, tmp_path, output, paths_file=scratch / "paths.json")
+        command = next(command for _, command in plan if "pytest" in command)
+        assert command[command.index("--basetemp") + 1] == str(scratch / "pytest")
+        assert command[command.index("-p") + 1] == "no:cacheprovider"
+        assert "-B" in command
+
+
 def test_harness_push_selects_the_changed_scripts_test_owner(tmp_path):
     repo = tmp_path / "repos/emulebb-build-tests"
     tests = repo / "tests/python"
@@ -680,6 +733,8 @@ def test_validation_inputs_are_consumers_not_the_lifecycle_catalog(tmp_path, mon
 
 
 def test_each_commit_check_has_independent_inputs(tmp_path, monkeypatch):
+    from emule_workspace.artifact_receipts import read_receipt
+
     repo = tmp_path / "repos/emulebb-build"
     repo.mkdir(parents=True)
     monkeypatch.setattr(local_checks, "git", lambda repo, *args: str(repo) if args[0] == "rev-parse" else "")
@@ -694,7 +749,13 @@ def test_each_commit_check_has_independent_inputs(tmp_path, monkeypatch):
         local_checks.run_checks(repo=repo, stage="commit", remote="origin", updates=None,
                                root=tmp_path, output=tmp_path / "output")
     assert inputs[0] != inputs[1]
-    assert all(path.read_text() == '["sample.py"]' for path in inputs)
+    assert all(not path.parent.exists() for path in inputs)
+    for path in inputs:
+        report = tmp_path / "output/reports/local-check/emulebb-build" / path.parent.name
+        assert json.loads((report / "identity.json").read_text())["paths"] == ["sample.py"]
+        record = read_receipt(tmp_path / "output", report)
+        assert record["state"] == "passed" and record["stage"] == "commit"
+        assert record["runId"] == path.parent.name
 
 
 def test_checks_do_not_export_hook_repository_context_to_test_children(tmp_path, monkeypatch):
@@ -795,6 +856,58 @@ def _synthetic_check_runner(tmp_path, monkeypatch, paths, *, windows=True):
         return {name: {"revision": "a" * 40, "dirty": ""} for name in sources}
     monkeypatch.setattr(local_checks, "_source_snapshot", snapshot)
     return root, output, repo, snapshots
+
+
+def test_invalid_resume_leaves_no_run_directories(tmp_path, monkeypatch):
+    root, output, repo, _ = _synthetic_check_runner(tmp_path, monkeypatch, {"README.md"})
+    with pytest.raises(RuntimeError, match="Resume receipt must belong"):
+        local_checks.run_checks(repo=repo, stage="full", remote="origin", updates=None, root=root,
+                                output=output, resume=tmp_path / "other")
+    assert not (output / "tmp/local-check").exists()
+    assert not (output / "reports/local-check").exists()
+
+
+@pytest.mark.parametrize("mode", ["startup", "exit", "cancelled", "final-source-check"])
+def test_local_check_records_failure_and_interruption_for_retirement(tmp_path, monkeypatch, mode):
+    from emule_workspace.artifact_receipts import local_check_receipt
+
+    root, output, repo, _ = _synthetic_check_runner(tmp_path, monkeypatch, {"README.md"})
+    monkeypatch.setattr(local_checks, "check_plan", lambda *args: [(repo, ["check"])])
+
+    def execute(command, **kwargs):
+        scratch = Path(kwargs["env"]["TMP"])
+        assert local_check_receipt(output, scratch)["state"] == "running"
+        assert not list(scratch.glob("*-paths.json"))
+        if mode == "startup":
+            raise OSError("cannot launch")
+        if mode == "cancelled":
+            raise KeyboardInterrupt
+        if mode == "final-source-check":
+            monkeypatch.setattr(local_checks, "git", lambda *_: "b" * 40)
+        return subprocess.CompletedProcess(command, 1 if mode == "exit" else 0)
+
+    monkeypatch.setattr(local_checks.subprocess, "run", execute)
+    with pytest.raises(KeyboardInterrupt if mode == "cancelled" else RuntimeError):
+        local_checks.run_checks(repo=repo, stage="full", remote="origin", updates=None, root=root, output=output)
+    scratch, = (output / "tmp/local-check").iterdir()
+    row = local_check_receipt(output, scratch)
+    assert row["state"] == ("cancelled" if mode == "cancelled" else "failed")
+    assert (output / row["reports"] / "results.json").exists()
+
+
+@pytest.mark.parametrize("parent", ["tmp", "reports"])
+def test_checks_reject_redirected_output_before_creation(tmp_path, monkeypatch, parent):
+    root, output, repo, _ = _synthetic_check_runner(tmp_path, monkeypatch, {"README.md"})
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    output.mkdir(exist_ok=True)
+    try:
+        (output / parent).symlink_to(outside, target_is_directory=True)
+    except OSError:
+        pytest.skip("Directory symlinks unavailable")
+    with pytest.raises(RuntimeError, match="Redirected"):
+        local_checks.run_checks(repo=repo, stage="full", remote="origin", updates=None, root=root, output=output)
+    assert not list(outside.iterdir())
 
 
 def test_local_resume_runs_only_the_unfinished_suffix(tmp_path, monkeypatch):
@@ -942,3 +1055,22 @@ def test_owned_wsl_lifetime_spans_source_fence_host_and_final_identity_check(tmp
     assert events.index("enter") < events.index("source-fence") < events.index("host")
     assert events[-2:] == ["plan-complete", "stop"]
     assert len(snapshots) == 2 and all("emulebb-build-tests" in sources for sources in snapshots)
+
+
+def test_push_checks_pinned_rest_only_for_affected_committed_rust_paths(tmp_path, monkeypatch):
+    repo = tmp_path / "repos/emulebb-rust"
+    (repo / "tools").mkdir(parents=True)
+    (repo / "tools/check_rest_contract.py").touch()
+    monkeypatch.setattr(local_checks, "git", lambda *args: "e" * 40)
+
+    def rest(stage, path):
+        plan = check_plan(repo, {path}, stage, tmp_path, tmp_path / "out", workstream="delivery")
+        return [args for _, args in plan if "check-rust-rest-inputs" in args]
+
+    for path in ("crates/emulebb-rest/src/error_code.rs", "crates/emulebb-settings/src/surface.rs",
+                 "tools/ci-toolchain.json", ".github/workflows/ci-contracts.yml"):
+        command, = rest("push", path)
+        assert command[-4:] == ["--rust-sha", "e" * 40, "--workstream", "delivery"]
+        assert not rest("commit", path)
+    assert not rest("push", "crates/emulebb-core/src/lib.rs")
+    assert not rest("push", "README.md")

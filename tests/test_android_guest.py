@@ -324,7 +324,8 @@ def test_shared_boot_owner_enforces_identity_isolation_and_source_freeze(tmp_pat
         return
     if tls:
         from emule_workspace import android_validation
-        monkeypatch.setattr(subject.shutil, "disk_usage", lambda path: SimpleNamespace(free=30 * 1024**3))
+        monkeypatch.setattr(subject.shutil, "disk_usage",
+                            lambda path: SimpleNamespace(free=(30 if path == output else 17) * 1024**3))
         layout.emulebb_rust_repo_root = workspace / "repos/emulebb-rust"
         payload_root = output / "tls-payload"
         payload_root.mkdir()
@@ -444,6 +445,8 @@ def test_shared_boot_owner_enforces_identity_isolation_and_source_freeze(tmp_pat
         assert "--tls-source-sha" in captured and "--tls-manifest-sha256" in captured
         assert str(payload_root) + ",target=/tls-payload,readonly" in " ".join(captured)
         assert value["tls"]["status"] == ("passed" if outcome == "tls-success" else "failed")
+        assert value["tls"]["capacityBefore"]["freeBytes"] == 30 * 1024**3
+        assert value["tls"]["freeBytesBeforeBoot"] == 17 * 1024**3
     prepare.assert_called_once_with(layout, **({"image": image} if apk_role else {"images": (image,)}), wsl_distro="Ubuntu")
     unused_prepare.assert_not_called()
 
@@ -468,6 +471,39 @@ def test_failure_evidence_publishes_only_bounded_os_facts(tmp_path):
     assert subject._guest_failure_details(tmp_path) == {
         "phase": "guest-validation", "property": "pageSize", "emulatorExitCode": 1,
         "observedGuest": {"sdk": "28", "codename": "REL", "pageSize": "4096", "qemu": "1"}}
+
+
+@pytest.mark.parametrize(("diagnostic", "expected"), [
+    (b"ERROR | Not enough disk space to create userdata partition", "insufficient-storage"),
+    (b"qemu-system-x86_64: Cannot allocate memory", "insufficient-memory"),
+    (b"Could not access KVM kernel module: Permission denied", "kvm-unavailable"),
+    (b"PANIC: Broken AVD system path. Check ANDROID_SDK_ROOT", "system-image"),
+    (b"error while loading shared libraries: libexample.so", "missing-library"),
+    (b"FATAL: Cannot start emulator. Private path and credentials", "unclassified"),
+])
+def test_boot_exit_classifies_a_bounded_private_log_without_copying_it(tmp_path, diagnostic, expected):
+    guest = tmp_path / "guest"
+    guest.mkdir()
+    report = {"schema": "emulebb.android.emulator-boot/1", "phase": "guest-boot",
+              "error": "Owned Android emulator exited before boot; inspect the private emulator log",
+              "emulatorExitCode": 1}
+    (guest / "report.json").write_text(json.dumps(report))
+    private = guest / "emulator.log"
+    private.write_bytes(b"private-marker " * 18000 + diagnostic + b" private-marker")
+    details = subject._guest_failure_details(tmp_path)
+    assert details == {"phase": "guest-boot", "reason": "emulator-exited-before-boot",
+                       "emulatorExitCode": 1, "emulatorDiagnostic": expected}
+    report["phase"] = "apk-lifecycle"
+    (guest / "report.json").write_text(json.dumps(report))
+    assert "emulatorDiagnostic" not in subject._guest_failure_details(tmp_path)
+    private.unlink()
+    try:
+        private.symlink_to(guest / "report.json")
+    except OSError:
+        return
+    report["phase"] = "guest-boot"
+    (guest / "report.json").write_text(json.dumps(report))
+    assert "emulatorDiagnostic" not in subject._guest_failure_details(tmp_path)
 
 
 @pytest.mark.parametrize("message,reason", [
@@ -826,17 +862,19 @@ def test_new_failure_diagnostics_are_closed_and_never_publish_raw_values(tmp_pat
     assert 'private' not in json.dumps(result)
 
 
-@pytest.mark.parametrize("stage, fields", [
-    ("initial-wait-running", {
+@pytest.mark.parametrize("stage, browser_phase, fields", [
+    ("initial-wait-running", "confirm", {
         "networkWait": {"state": "waiting"},
         "startupRoutes": {"frameworkDefault": "present", "kernelIpv6MainDefault": "unavailable",
                           "uidIpv4RouteSources": "one-reported",
                           "uidIpv4RouteQueries": ["query-failed", "source-present"]},
     }),
-    ("file-link-webui-confirmation", {"fileLinkBrowser": {"phase": "confirm"}}),
-    ("wait-stopped", {}),
+    *(("file-link-webui-confirmation", phase, {"fileLinkBrowser": {"phase": phase}})
+      for phase in ("handoff-navigation", "sign-in", "api-key-input", "connect-submit", "link-prefill", "confirm")),
+    ("file-link-webui-confirmation", "synthetic-private", {}),
+    ("wait-stopped", "link-prefill", {}),
 ])
-def test_startup_and_browser_failure_evidence_is_stage_bound(tmp_path, stage, fields):
+def test_startup_and_browser_failure_evidence_is_stage_bound(tmp_path, stage, browser_phase, fields):
     guest = tmp_path / "guest"
     guest.mkdir()
     (guest / "report.json").write_text(json.dumps({"schema": "emulebb.android.emulator-boot/1", "phase": "apk-lifecycle"}))
@@ -847,7 +885,7 @@ def test_startup_and_browser_failure_evidence_is_stage_bound(tmp_path, stage, fi
                               "kernelIpv6MainDefault": "unavailable", "uidIpv4RouteSources": "one-reported",
                               "uidIpv4RouteQueries": ["query-failed", "source-present"],
                               "raw": "synthetic-private"},
-            "fileLinkBrowser": {"phase": "confirm", "raw": "synthetic-private"},
+            "fileLinkBrowser": {"phase": browser_phase, "raw": "synthetic-private"},
         },
     }))
     result = subject._guest_failure_details(tmp_path, apk_case_names=frozenset({"install"}),
@@ -876,6 +914,45 @@ def test_android_startup_uid_query_sanitizer_rejects_unexpected_shapes_and_value
         apk_failure_stages=frozenset({"initial-wait-running"}), apk_failure_codes=frozenset({"test"}))
     assert result["apkProgress"]["failure"]["startupRoutes"] == {"uidIpv4RouteSources": "neither-reported"}
     assert "synthetic-private" not in json.dumps(result)
+
+
+@pytest.mark.parametrize("stage, code, details, expected", [
+    ("notification-denial", "device-locked", {
+        "guard": "before-start", "source": "window-policy", "hierarchyOwner": "mixed",
+        "policySignal": "mShowingLockscreen", "wakefulness": "Dozing", "isPowered": "true",
+        "stayOn": "false", "windowFocus": "unavailable", "keyguard": "showing", "resumed": "other",
+        "raw": "synthetic-private",
+    }, {
+        "guard": "before-start", "source": "window-policy", "hierarchyOwner": "mixed",
+        "policySignal": "mShowingLockscreen", "wakefulness": "Dozing", "isPowered": "true",
+        "stayOn": "false", "windowFocus": "unavailable", "keyguard": "showing", "resumed": "other",
+    }),
+    ("notification-denial", "app-not-visible", {
+        "source": "hierarchy", "guard": "synthetic-private", "isPowered": True, "stayOn": 1,
+        "resumed": ["synthetic-private"], "windowFocus": {"raw": "synthetic-private"}, "keyguard": "owned",
+    }, {"source": "hierarchy"}),
+    ("notification-denial", "device-locked", {"wakefulness": "synthetic-private"}, None),
+    ("notification-denial", "device-locked", {"policySignal": "mIsShowing"}, {"policySignal": "mIsShowing"}),
+    ("notification-denial", "device-locked", {"policySignal": "mInputRestricted"}, {"policySignal": "mInputRestricted"}),
+    ("notification-denial", "app-not-visible", {"policySignal": "monitor-unavailable"}, {"policySignal": "monitor-unavailable"}),
+    ("notification-denial", "app-not-visible", {"policySignal": "synthetic-private"}, None),
+    ("notification-denial", "device-locked", ["synthetic-private"], None),
+    ("wait-stopped", "device-locked", {"source": "system-ui"}, None),
+    ("notification-denial", "timeout", {"source": "system-ui"}, None),
+])
+def test_notification_visibility_is_closed_and_bound_to_failure(tmp_path, stage, code, details, expected):
+    guest = tmp_path / "guest"
+    guest.mkdir()
+    (guest / "report.json").write_text(json.dumps({"schema": "emulebb.android.emulator-boot/1", "phase": "apk-lifecycle"}))
+    (guest / "apk-lifecycle.json").write_text(json.dumps({"schema": "emulebb.android.apk-lifecycle/1",
+        "failure": {"stage": stage, "code": code, "notificationVisibility": details}}))
+    report = subject._guest_failure_details(tmp_path, apk_case_names=frozenset({"install"}),
+        apk_failure_stages=frozenset({stage}), apk_failure_codes=frozenset({code}))
+    failure = {"stage": stage, "code": code}
+    if expected is not None:
+        failure["notificationVisibility"] = expected
+    assert report["apkProgress"]["failure"] == failure
+    assert "synthetic-private" not in json.dumps(report)
 
 
 @pytest.mark.parametrize("stage, changes, allowed", [

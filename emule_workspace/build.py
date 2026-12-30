@@ -27,8 +27,9 @@ from .git import git_output, repo_branch, test_app_branch_allowed
 from .layout import WorkspaceLayout, file_token
 from .msbuild import env_override, invoke_msbuild_project
 from .process import find_tool
+from .python_runtime import download_verified
 from .toolchain import get_cmake_path, get_dumpbin_path, get_perl_path
-from .topology import AMULE_UPSTREAM_URL, ED2K_SERVER_FORK_URL, ED2K_SERVER_UPSTREAM_URL, load_json, write_json
+from .topology import AMULE_UPSTREAM_URL, ED2K_SERVER_UPSTREAM_URL, load_json, write_json
 
 APP_EXE_NAME = "emulebb.exe"
 DIAGNOSTICS_APP_EXE_NAME = "emulebb-diagnostics.exe"
@@ -247,7 +248,9 @@ def build_clients(layout: WorkspaceLayout, options: WorkspaceOptions, build_opti
     try:
         selected_clients = tuple(dict.fromkeys(build_options.clients or ("emulebb-rust",)))
         for client in selected_clients:
-            if client == "amule":
+            if client == "amule" and build_options.target_os == "linux":
+                build_amule_linux(session, clean=build_options.clean)
+            elif client == "amule":
                 build_amule_client(session, clean=build_options.clean)
             elif client == "emulebb-rust":
                 build_emulebb_rust_client(
@@ -265,7 +268,7 @@ def build_clients(layout: WorkspaceLayout, options: WorkspaceOptions, build_opti
 def build_ed2k_server(
     layout: WorkspaceLayout, options: WorkspaceOptions, *, clean: bool, upstream_revision: str | None = None,
 ) -> None:
-    """Build the published fork containing the current upstream server."""
+    """Build the current official server or replay a specific upstream commit."""
 
     if options.configuration != "Release":
         raise RuntimeError("build ed2k-server supports only --config Release.")
@@ -284,61 +287,17 @@ def build_ed2k_server(
 ED2K_SERVER_LINUX_TARGET = "x86_64-unknown-linux-gnu"
 ED2K_SERVER_MANAGED_BUILD = "emulebb.ed2k-server-managed-build/1"
 ED2K_SERVER_BINARY = "bin/ed2k-server"
-_ED2K_SERVER_FORK_ADDITIONS = frozenset({
-    ".editorconfig",
-    ".gitattributes",
-    ".github/dependabot.yml",
-    ".github/workflows/ci.yml",
-    ".github/workflows/dependency-review.yml",
-    ".gitignore",
-    "AGENTS.md",
-    "tools/package_ci_artifact.py",
-})
 
 
-def _remote_head(repo: Path, remote: str, expected_url: str) -> str:
-    if git_output(repo, "remote", "get-url", remote).strip() != expected_url:
-        raise RuntimeError(f"ed2k-server {remote} must point to {expected_url}.")
-    revision, separator, ref = git_output(repo, "ls-remote", "--exit-code", remote, "HEAD").strip().partition("\t")
-    if not separator or ref != "HEAD" or not re.fullmatch(r"[0-9a-f]{40}", revision):
-        raise RuntimeError(f"Could not resolve ed2k-server {remote} HEAD.")
-    # WHY: qualify the advertised commits even if a remote moves after discovery.
-    # Leave the canonical checkout, its tracking refs and FETCH_HEAD independent.
-    git_output(repo, "fetch", "--no-tags", "--no-write-fetch-head", "--refmap=", remote, revision)
-    return revision
-
-
-def verify_ed2k_server_upstream_tree(repo: Path, *, fork_revision: str, upstream_tip: str) -> None:
-    """Admit only fork-owned CI and metadata additions to the upstream source tree."""
-    fields = git_output(repo, "diff", "--name-status", "--no-renames", "-z", upstream_tip, fork_revision, "--")
-    changes = fields.removesuffix("\0").split("\0") if fields else []
-    for status, path in zip(changes[::2], changes[1::2], strict=True):
-        if status != "A" or path not in _ED2K_SERVER_FORK_ADDITIONS:
-            raise RuntimeError(f"The ed2k-server fork diverges from official upstream at {path!r} ({status}).")
-        if path == ".gitattributes":
-            # WHY: archive attributes can otherwise change the source staged for Cargo.
-            if git_output(repo, "show", f"{fork_revision}:.gitattributes") != "* text=auto eol=lf\n":
-                raise RuntimeError("The ed2k-server fork adds unsupported archive attributes.")
-
-
-def resolve_current_ed2k_server(layout: WorkspaceLayout) -> tuple[str, str]:
-    """Resolve both published heads and verify that the fork preserves upstream source."""
-    repo = layout.ed2k_server_repo_root
-    upstream_tip = _remote_head(repo, "upstream", ED2K_SERVER_UPSTREAM_URL)
-    fork_revision = _remote_head(repo, "origin", ED2K_SERVER_FORK_URL)
-    if git_output(repo, "merge-base", fork_revision, upstream_tip).strip() != upstream_tip:
-        raise RuntimeError(
-            f"The published ed2k-server fork at {fork_revision} does not contain official upstream "
-            f"{upstream_tip}. Integrate the upstream update before current-source qualification."
-        )
-    verify_ed2k_server_upstream_tree(repo, fork_revision=fork_revision, upstream_tip=upstream_tip)
-    return fork_revision, upstream_tip
+def resolve_current_ed2k_server(layout: WorkspaceLayout) -> str:
+    """Fetch the exact published default head, independent of local checkout contents."""
+    return _fetch_reference_revision(layout.ed2k_server_repo_root, ED2K_SERVER_UPSTREAM_URL)
 
 
 def verify_managed_ed2k_server(
-    server: Path, *, fork_revision: str, upstream_tip: str,
+    server: Path, *, upstream_tip: str,
 ) -> dict[str, object]:
-    """Verify the staged bytes against the selected fork and upstream revisions."""
+    """Verify the staged bytes against the selected official revision."""
     receipt_path = server.parent.parent / "build-receipt.json"
     if server.name != "ed2k-server" or server.parent.name != "bin" or not server.is_file():
         raise RuntimeError(f"Invalid managed ed2k-server executable path: {server}")
@@ -350,8 +309,8 @@ def verify_managed_ed2k_server(
         raise RuntimeError(f"Invalid managed ed2k-server build receipt: {receipt_path}") from error
     if (
         receipt.get("schema") != ED2K_SERVER_MANAGED_BUILD
-        or receipt.get("sourceUrl") != ED2K_SERVER_FORK_URL
-        or receipt.get("sourceRevision") != fork_revision
+        or receipt.get("sourceUrl") != ED2K_SERVER_UPSTREAM_URL
+        or receipt.get("sourceRevision") != upstream_tip
         or receipt.get("upstreamUrl") != ED2K_SERVER_UPSTREAM_URL
         or receipt.get("upstreamTip") != upstream_tip
         or receipt.get("target") != ED2K_SERVER_LINUX_TARGET
@@ -359,24 +318,24 @@ def verify_managed_ed2k_server(
         or not re.fullmatch(r"[0-9a-f]{40}", str(receipt.get("builderRevision", "")))
     ):
         raise RuntimeError(f"Managed ed2k-server receipt does not match current sources: {receipt_path}")
-    if receipt.get("sha256") != _server_digest(server):
+    if receipt.get("sha256") != _executable_digest(server):
         raise RuntimeError(f"Managed ed2k-server binary digest differs from its receipt: {server}")
     return receipt
 
 
-def _server_digest(binary: Path) -> str:
+def _executable_digest(binary: Path) -> str:
     with binary.open("rb") as file:
         return hashlib.file_digest(file, "sha256").hexdigest()
 
 
-def build_managed_ed2k_server(session: BuildSession, *, clean: bool) -> None:
-    """Stage a receipt-backed binary built from the exact qualifying fork tree."""
-    fork_revision, upstream_tip = resolve_current_ed2k_server(session.layout)
+def build_managed_ed2k_server(session: BuildSession, *, clean: bool, upstream_tip: str | None = None) -> None:
+    """Stage a receipt-backed binary built from the official upstream archive."""
+    upstream_tip = upstream_tip or resolve_current_ed2k_server(session.layout)
     stage = staged_ed2k_server_root(session.layout)
     if not clean:
         try:
             verify_managed_ed2k_server(
-                stage / ED2K_SERVER_BINARY, fork_revision=fork_revision, upstream_tip=upstream_tip,
+                stage / ED2K_SERVER_BINARY, upstream_tip=upstream_tip,
             )
         except RuntimeError:
             pass
@@ -389,7 +348,7 @@ def build_managed_ed2k_server(session: BuildSession, *, clean: bool) -> None:
     if git_output(builder, "status", "--porcelain").strip():
         raise RuntimeError("Build the managed server from a clean Builder checkout.")
     run_stage = session.log_directory / "ed2k-server"
-    _build_archived_ed2k_server(session, fork_revision, run_stage)
+    _build_archived_ed2k_server(session, upstream_tip, run_stage)
     if (git_output(builder, "rev-parse", "HEAD").strip() != builder_revision
             or git_output(builder, "status", "--porcelain").strip()):
         raise RuntimeError("Builder checkout changed during the managed server build.")
@@ -398,14 +357,14 @@ def build_managed_ed2k_server(session: BuildSession, *, clean: bool) -> None:
     receipt = run_stage / "build-receipt.json"
     write_json(receipt, {
         "schema": ED2K_SERVER_MANAGED_BUILD,
-        "sourceUrl": ED2K_SERVER_FORK_URL,
-        "sourceRevision": fork_revision,
+        "sourceUrl": ED2K_SERVER_UPSTREAM_URL,
+        "sourceRevision": upstream_tip,
         "upstreamUrl": ED2K_SERVER_UPSTREAM_URL,
         "upstreamTip": upstream_tip,
         "builderRevision": builder_revision,
         "target": ED2K_SERVER_LINUX_TARGET,
         "binary": ED2K_SERVER_BINARY,
-        "sha256": _server_digest(binary),
+        "sha256": _executable_digest(binary),
     })
     staged_binary = stage / ED2K_SERVER_BINARY
     staged_binary.parent.mkdir(parents=True, exist_ok=True)
@@ -439,10 +398,9 @@ def build_upstream_ed2k_server(session: BuildSession, revision: str) -> None:
     if not re.fullmatch(r"[0-9a-f]{40}", revision):
         raise RuntimeError("ed2k-server upstream revision must be a full lowercase commit SHA.")
     managed_repo = session.layout.ed2k_server_repo_root
-    upstream_tip = git_output(managed_repo, "rev-parse", "--verify", "refs/remotes/upstream/master^{commit}").strip()
+    upstream_tip = resolve_current_ed2k_server(session.layout)
     if git_output(managed_repo, "merge-base", revision, upstream_tip).strip() != revision:
-        raise RuntimeError("Selected ed2k-server revision is outside fetched upstream/master.")
-    upstream_url = git_output(managed_repo, "remote", "get-url", "upstream").strip()
+        raise RuntimeError("Selected ed2k-server revision is outside official default branch history.")
     builder = Path(__file__).resolve().parent.parent
     builder_revision = git_output(builder, "rev-parse", "HEAD").strip()
     if git_output(builder, "status", "--porcelain").strip():
@@ -458,13 +416,13 @@ def build_upstream_ed2k_server(session: BuildSession, revision: str) -> None:
     write_json(receipt, {
         "schema": "emulebb.ed2k-server-upstream-build/1",
         "sourceRevision": revision,
-        "upstreamRef": "refs/remotes/upstream/master",
+        "upstreamRef": "refs/remotes/origin/HEAD",
         "upstreamTip": upstream_tip,
-        "upstreamUrl": upstream_url,
+        "upstreamUrl": ED2K_SERVER_UPSTREAM_URL,
         "builderRevision": builder_revision,
         "target": ED2K_SERVER_LINUX_TARGET,
         "binary": ED2K_SERVER_BINARY,
-        "sha256": _server_digest(binary),
+        "sha256": _executable_digest(binary),
     })
     print(f"Upstream ed2k-server receipt: {receipt}")
 
@@ -779,21 +737,22 @@ def _build_emulebb_rust_client(
         wsl_output = wsl_path(session.layout.output_root)
         wsl_target = wsl_path(source_target_root)
         wsl_repo = wsl_path(repo_root)
-        command = [
-            "wsl.exe",
-            "--",
-            "bash",
-            "-lc",
-            " && ".join(
-                (
-                    f"export EMULEBB_WORKSPACE_ROOT={shlex.quote(wsl_workspace)}",
-                    f"export EMULEBB_WORKSPACE_OUTPUT_ROOT={shlex.quote(wsl_output)}",
-                    f"export CARGO_TARGET_DIR={shlex.quote(wsl_target)}",
-                    f"cd {shlex.quote(wsl_repo)}",
-                    f"exec cargo {shlex.join(cargo_arguments)}",
-                )
-            ),
-        ]
+        from .rust_source_cache import inherited_native_roots
+
+        # WHY: a WSL login profile can select a stale or unrelated native
+        # checkout. Bind both builders to the exact inputs in the host receipt.
+        native_roots = inherited_native_roots(session.layout)
+        miniupnp, pcpnatpmp = map(wsl_path, native_roots)
+        wsl_prefix = (
+            f"export EMULEBB_WORKSPACE_ROOT={shlex.quote(wsl_workspace)}",
+            f"export EMULEBB_WORKSPACE_OUTPUT_ROOT={shlex.quote(wsl_output)}",
+            f"export CARGO_TARGET_DIR={shlex.quote(wsl_target)}",
+            f"export MINIUPNP_ROOT={shlex.quote(miniupnp)}",
+            f"export PCPNATPMP_ROOT={shlex.quote(pcpnatpmp)}",
+            f"cd {shlex.quote(wsl_repo)}",
+        )
+        command = ["wsl.exe", "--", "bash", "-lc",
+                   " && ".join((*wsl_prefix, f"exec cargo {shlex.join(cargo_arguments)}"))]
     else:
         cargo_command = "cargo.exe" if os.name == "nt" else "cargo"
         command = [cargo_command, *cargo_arguments]
@@ -804,16 +763,14 @@ def _build_emulebb_rust_client(
     from .rust_source_cache import ensure_rust_source_cache
     if use_wsl:
         def cache_cargo(arguments):
-            script = " && ".join((
-                f"export EMULEBB_WORKSPACE_ROOT={shlex.quote(wsl_workspace)}",
-                f"export EMULEBB_WORKSPACE_OUTPUT_ROOT={shlex.quote(wsl_output)}",
-                f"export CARGO_TARGET_DIR={shlex.quote(wsl_target)}",
-                f"cd {shlex.quote(wsl_repo)}", f"cargo {shlex.join(arguments)}"))
+            script = " && ".join((*wsl_prefix, f"cargo {shlex.join(arguments)}"))
             return subprocess.run(["wsl.exe", "--", "bash", "-lc", script], env=env,
                                   text=True, capture_output=True, check=True,
                                   timeout=None if arguments[0] == "fetch" else 120).stdout
         ensure_rust_source_cache(session.layout, target=source_target_root, runner=cache_cargo,
-                                 execution_source=wsl_repo, execution_target=wsl_target, prefetch=True)
+                                 execution_source=wsl_repo, execution_target=wsl_target,
+                                 native_roots=native_roots, prefetch=True,
+                                 execution_identity={"miniupnp": miniupnp, "pcpnatpmp": pcpnatpmp})
     else:
         ensure_rust_source_cache(session.layout, prefetch=True)
     started_at = time.monotonic()
@@ -1142,6 +1099,7 @@ AMULE_MSYS2_PACKAGE_SNAPSHOT = (
 )
 
 AMULE_BUILD_TARGET = "x86_64-pc-windows-gnu"
+AMULE_LINUX_TARGET = "x86_64-unknown-linux-musl"
 AMULE_EXPERIMENTAL_CMAKE_FLAGS = (
     "-DENABLE_ALL_EXPERIMENTAL=ON",
     "-DBUILD_FILEVIEW=ON",
@@ -1152,33 +1110,250 @@ AMULE_EXPERIMENTAL_CMAKE_FLAGS = (
 def fetch_current_amule_revision(repo: Path) -> str:
     """Fetches the official default branch and returns its exact revision."""
 
-    if git_output(repo, "remote", "get-url", "origin").strip() != AMULE_UPSTREAM_URL:
-        raise RuntimeError("aMule origin must point to the official amule-org/amule repository.")
+    return _fetch_reference_revision(repo, AMULE_UPSTREAM_URL)
+
+
+def _fetch_reference_revision(repo: Path, official_url: str) -> str:
+    """Resolve and fetch an upstream default branch without building the working tree."""
+    if git_output(repo, "remote", "get-url", "origin").strip() != official_url:
+        raise RuntimeError(f"Reference origin must point to {official_url}.")
     advertised = git_output(repo, "ls-remote", "--symref", "origin", "HEAD")
     match = re.search(r"^ref: refs/heads/(.+)\tHEAD$", advertised, re.MULTILINE)
     head = re.search(r"^([0-9a-f]{40})\tHEAD$", advertised, re.MULTILINE)
     if match is None or head is None:
-        raise RuntimeError("Official aMule upstream did not advertise a default branch and commit.")
+        raise RuntimeError("Official upstream did not advertise a default branch and commit.")
     revision = head.group(1)
     tracking_ref = f"refs/remotes/origin/{match.group(1)}"
     # WHY: the branch may advance between discovery and fetch. Qualify the exact advertised commit.
     git_output(repo, "fetch", "--no-tags", "origin", f"+{revision}:{tracking_ref}")
     if git_output(repo, "rev-parse", "--verify", f"{tracking_ref}^{{commit}}").strip() != revision:
-        raise RuntimeError("The fetched aMule commit differs from the advertised upstream commit.")
+        raise RuntimeError("The fetched reference commit differs from the advertised upstream commit.")
     git_output(repo, "symbolic-ref", "refs/remotes/origin/HEAD", tracking_ref)
     return revision
 
 
-def build_amule_client(session: BuildSession, *, clean: bool) -> None:
+def _amule_linux_bin(layout: WorkspaceLayout, only: str | None) -> Path:
+    root = layout.output_tools_root / "amule-linux"
+    if only is None:
+        return root / "bin"
+    if only not in ("quic", "utp"):
+        raise ValueError("Unknown Linux aMule transport selection")
+    return root / f"{only}-only" / "bin"
+
+
+def _amule_transport_recipe(archive: Path, only: str) -> str:
+    """Keep every pinned source byte. Add a build instruction for one supported CMake option."""
+    from io import BytesIO
+
+    if only not in ("quic", "utp"):
+        raise ValueError("Expected exactly one Linux aMule transport")
+    with tarfile.open(archive, "r:") as files:
+        source = files.getmember("packaging/linux/static/Dockerfile")
+        name = f"emulebb-{only}-only.Dockerfile"
+        if not source.isfile() or source.size > 1024 * 1024 or name in files.getnames():
+            raise RuntimeError("Unexpected static aMule build input")
+        original = files.extractfile(source).read()
+        # Do not silently label a changed upstream recipe as single-transport.
+        for option in (b"UTP", b"QUIC", b"NAT_TRAVERSAL"):
+            prefix = b"-DENABLE_" + option + b"="
+            if original.count(prefix) != 1 or not re.search(rb"(?m)^\s*" + prefix + rb"ON\s+\\$", original):
+                raise RuntimeError("Review the upstream aMule transport options")
+        off = b"-DENABLE_UTP=" if only == "quic" else b"-DENABLE_QUIC="
+        data = original.replace(off + b"ON", off + b"OFF")
+        recipe = tarfile.TarInfo(name)
+        recipe.size = len(data)
+        recipe.mtime = source.mtime
+    with tarfile.open(archive, "a:") as files:
+        files.addfile(recipe, BytesIO(data))
+    return name
+
+
+def amule_stage_matches(layout: WorkspaceLayout, revision: str, *, linux: bool = False,
+                        only: str | None = None) -> bool:
+    """Require a current official receipt and matching executables before reuse."""
+    if only is not None and not linux:
+        raise ValueError("Transport selection requires Linux aMule")
+    root = _amule_linux_bin(layout, only) if linux else staged_amule_root(layout) / "bin"
+    try:
+        receipt = load_json(root / "amule-build.json")
+        binaries = receipt.get("binaries")
+        if (receipt.get("schema") != "emulebb.amule-build/1"
+                or receipt.get("source_url") != AMULE_UPSTREAM_URL
+                or receipt.get("revision") != revision
+                or receipt.get("singleTransport") != only
+                or receipt.get("target") != (AMULE_LINUX_TARGET if linux else AMULE_BUILD_TARGET)
+                or not isinstance(binaries, dict)):
+            return False
+        names = ["amuled", "amulecmd"] if linux else ["amuled.exe", "amulecmd.exe"]
+        if not linux and ("amule.exe" in binaries or (root / "amule.exe").exists()):
+            names.append("amule.exe")
+        return all(binaries.get(name) == _executable_digest(root / name) for name in names)
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def _amule_static_inputs(versions: str, wrapper: str, dockerfile: str) -> dict[str, str]:
+    """Resolve the official static recipe without sourcing shell from the checkout."""
+    from string import Template
+
+    values = {}
+    section = wrapper.partition("\nbuild_static() {")[2].partition("\n}")[0]
+    selected = dict(re.findall(r'--build-arg "([A-Z0-9_]+)=\$\{([A-Z0-9_]+)\}"', section))
+    required = re.findall(r"^ARG ([A-Z0-9_]+)$", dockerfile, re.MULTILINE)
+    if not {"ALPINE_STATIC_BASE", "NGTCP2_TARBALL_URL", "NGTCP2_SHA256"}.issubset(required):
+        raise RuntimeError("The current aMule static build has no recognized inputs")
+    try:
+        for name, value in re.findall(r"^([A-Z0-9_]+)=(\S+)$", versions, re.MULTILINE):
+            values[name] = Template(value).substitute(values)
+        inputs = {name: values[selected[name]] for name in required}
+    except (KeyError, ValueError) as error:
+        raise RuntimeError("The current aMule static pins cannot be resolved") from error
+    if any((key.endswith("_SHA256") and re.fullmatch(r"[0-9a-f]{64}", value) is None)
+           or (key.endswith("_URL") and not value.startswith("https://")) for key, value in inputs.items()):
+        raise RuntimeError("The official aMule static input has an invalid URL or SHA-256")
+    return inputs
+
+
+def _stage_amule_linux(layout: WorkspaceLayout, revision: str, export: Path, *, only: str | None = None) -> None:
+    """Stage the paired daemon and control tool. An interrupted stage cannot validate stale bytes."""
+    stage = _amule_linux_bin(layout, only)
+    stage.mkdir(parents=True, exist_ok=True)
+    binaries = {}
+    for name in ("amuled", "amulecmd"):
+        source = export / name
+        if source.is_symlink() or not source.is_file():
+            raise RuntimeError(f"Missing regular Linux aMule executable: {name}")
+        with source.open("rb") as stream:
+            elf = stream.read(20)
+        if elf[:6] != b"\x7fELF\x02\x01" or elf[18:20] != b"\x3e\x00":
+            raise RuntimeError(f"Expected a Linux x86-64 executable for {name}")
+        binaries[name] = _executable_digest(source)
+    for name in binaries:
+        with tempfile.NamedTemporaryFile(dir=stage, delete=False) as temporary:
+            copied = Path(temporary.name)
+        try:
+            shutil.copy2(export / name, copied)
+            copied.chmod(0o755)
+            copied.replace(stage / name)
+        finally:
+            copied.unlink(missing_ok=True)
+    write_json(stage / "amule-build.json", {
+        "schema": "emulebb.amule-build/1", "source_url": AMULE_UPSTREAM_URL,
+        "revision": revision, "target": AMULE_LINUX_TARGET, "binaries": binaries,
+        **({"singleTransport": only} if only else {}),
+    })
+    if not amule_stage_matches(layout, revision, linux=True, only=only):
+        raise RuntimeError("Linux aMule executables differ from their stage")
+
+
+def _archive_amule_linux(repo: Path, revision: str, archive: Path) -> None:
+    """Keep executable script shebangs intact even when the Windows checkout uses CRLF."""
+    git_output(repo, "-c", "core.autocrlf=false", "-c", "core.eol=lf", "archive",
+               "--format=tar", f"--output={archive}", revision)
+
+
+def build_amule_linux(session: BuildSession, *, revision: str | None = None, clean: bool = False,
+                      only: str | None = None) -> None:
+    """Build the official static reader. Windows aMule allows only one local core."""
+    from .linux_containers import LinuxDocker
+
+    if session.options.platform != "x64":
+        raise RuntimeError("The native Linux aMule reader requires --platform x64.")
+    repo = session.layout.amule_repo_root
+    revision = revision or fetch_current_amule_revision(repo)
+    if only is not None and only not in ("quic", "utp"):
+        raise ValueError("Unknown Linux aMule transport selection")
+    label = f"-{only}-only" if only else ""
+    log = session.log_directory / f"client-amule-linux-x64{label}.log"
+    started = time.monotonic()
+    succeeded = False
+    try:
+        with (tempfile.TemporaryDirectory(prefix="amule-linux-", dir=log.parent) as work,
+              LinuxDocker("Ubuntu") as docker, log.open("w", encoding="utf-8") as stream):
+            if docker.run("version", "--format", "{{.Server.Os}}/{{.Server.Arch}}", capture=True).stdout.strip() != "linux/amd64":
+                raise RuntimeError("The aMule reader requires native Linux AMD64 Docker")
+            archive = Path(work) / "source.tar"
+            export = Path(work) / "export"
+            export.mkdir()
+            recipe = "packaging/linux/static/Dockerfile"
+            inputs = _amule_static_inputs(
+                git_output(repo, "show", f"{revision}:packaging/linux/versions.env"),
+                git_output(repo, "show", f"{revision}:packaging/linux/build.sh"),
+                git_output(repo, "show", f"{revision}:{recipe}"),
+            )
+            _archive_amule_linux(repo, revision, archive)
+            if only:
+                recipe = _amule_transport_recipe(archive, only)
+            command = [*docker.prefix, "docker", "buildx", "build", "--platform", "linux/amd64", "--progress", "plain",
+                       "--file", recipe, "--output", "type=local,dest=" + docker.path(export)]
+            if clean:
+                command.append("--no-cache")
+            for name, value in inputs.items():
+                command.extend(["--build-arg", f"{name}={value}"])
+            print(f"Building official aMule Linux {revision} with {recipe}. Log {log}", flush=True)
+            print(revision, file=stream, flush=True)
+            with archive.open("rb") as source:
+                result = subprocess.run([*command, "-"], stdin=source, stdout=stream, stderr=subprocess.STDOUT)
+            if result.returncode != 0:
+                raise RuntimeError(f"Upstream Linux aMule build failed with exit code {result.returncode}. See {log}")
+            _stage_amule_linux(session.layout, revision, export, only=only)
+            succeeded = True
+    finally:
+        session.add_step(name=f"CLIENT aMule Linux{label}", succeeded=succeeded, log_path=log, warning_count=0,
+                         duration_seconds=time.monotonic() - started)
+
+
+_AMULE_CODEC_NOTICES = (
+    ("libx264", "0.165.r3222.b35605a",
+     "https://raw.githubusercontent.com/mirror/x264/b35605ace3ddf7c1a5d67a2eb553f034aef41d55/COPYING",
+     "32b1062f7da84967e7019d01ab805935caa7ab7321a7ced0e30ebe75e5df1670"),
+    ("x265", "4.3",
+     "https://raw.githubusercontent.com/Multicorewareinc/x265/e9b88125dc21393b3fd8d68e98083bdfb89778a8/COPYING",
+     "d8afb1bcc7a2cfc603683b168d6987ef0a48e59e0da3693bf55c5d33b67e2b49"),
+    # MSYS2 4.4-1 still omits COPYING. Verified against its x265_4.4.tar.gz source.
+    ("x265", "4.4",
+     "https://raw.githubusercontent.com/Multicorewareinc/x265/8a37c0476b0399002f45c371bfafaea1c3176838/COPYING",
+     "d8afb1bcc7a2cfc603683b168d6987ef0a48e59e0da3693bf55c5d33b67e2b49"),
+)
+
+
+def prepare_amule_license_fallbacks(layout: WorkspaceLayout, msys2_root: Path) -> None:
+    """Supply missing MSYS2 package notices only in the disposable build worktree."""
+    # WHY: wxWidgets splits its licenses into a sibling package and some codec DLL
+    # packages omit COPYING. Let the upstream collector decide which DLLs need them.
+    licenses = amule_build_source_root(layout) / "packaging/licenses"
+    if not licenses.is_dir():
+        return
+    wx = licenses / "wxwidgets3.3-msw-libs"
+    installed = msys2_root / "clang64/share/licenses/wxWidgets3.3"
+    if not wx.exists() and (installed / "licence.txt").is_file():
+        shutil.copytree(installed, wx)
+    for package, version, url, digest in _AMULE_CODEC_NOTICES:
+        target = licenses / package
+        if target.exists():
+            continue
+        # Keep unknown package versions subject to the upstream missing-license error.
+        database = msys2_root / "var/lib/pacman/local"
+        if not any(database.glob(f"mingw-w64-clang-x86_64-{package}-{version}-*/desc")):
+            continue
+        cached = layout.output_cache_root / "amule/licenses" / digest
+        download_verified(url, cached, digest)
+        target.mkdir()
+        shutil.copyfile(cached, target / "COPYING")
+
+
+def build_amule_client(session: BuildSession, *, clean: bool, revision: str | None = None) -> None:
     """Builds the aMule Windows portable client and stages daemon tools under the output root."""
 
     if session.options.platform != "x64":
         raise RuntimeError("build clients --client amule currently supports only --platform x64 via MSYS2 CLANG64.")
     msys2_root = resolve_msys2_root()
     bash = msys2_root / "usr" / "bin" / "bash.exe"
-    revision = fetch_current_amule_revision(session.layout.amule_repo_root)
+    revision = revision or fetch_current_amule_revision(session.layout.amule_repo_root)
     source_root = amule_build_source_root(session.layout)
-    remove_amule_build_worktree(session.layout)
+    from .release_support import _safe_path
+    if os.path.lexists(_safe_path(session.layout.output_root, source_root)):
+        raise RuntimeError(f"Review the pre-existing aMule build tree before rebuilding: {source_root}")
     if clean:
         for path in (
             amule_build_output_root(session.layout),
@@ -1189,21 +1364,25 @@ def build_amule_client(session: BuildSession, *, clean: bool) -> None:
 
     log_path = session.log_directory / "client-amule-build-release-x64.log"
     started_at = time.monotonic()
+    owned = None
     try:
         prepare_amule_build_worktree(session.layout, revision=revision)
+        owned = source_root.lstat()
         _verify_amule_build_source(source_root, revision)
         script_path = source_root / "packaging" / "windows" / "build.sh"
         if not script_path.is_file():
             raise RuntimeError(f"aMule Windows build script was not found at {revision}: {script_path}")
+        prepare_amule_license_fallbacks(session.layout, msys2_root)
         build_command = build_amule_msys2_command(source_root)
         with log_path.open("w", encoding="utf-8", newline="\n") as stream:
             stream.write(f"MSYS2 root: {msys2_root}\n")
             stream.write(f"MSYS2 bash: {bash}\n")
             stream.write(f"aMule source: {source_root}\n")
             stream.write(f"aMule revision: {revision}\n")
-            stream.write(f"MSYSTEM: CLANG64\n")
-            stream.write(f"WINDOWS_MSYSTEM: CLANG64\n")
+            stream.write("MSYSTEM: CLANG64\n")
+            stream.write("WINDOWS_MSYSTEM: CLANG64\n")
             stream.write(f"{bash} -lc {build_command}\n\n")
+            stream.flush()
             completed = subprocess.run(
                 [str(bash), "-lc", build_command],
                 cwd=msys2_root,
@@ -1234,7 +1413,10 @@ def build_amule_client(session: BuildSession, *, clean: bool) -> None:
         )
         raise
     finally:
-        remove_amule_build_worktree(session.layout)
+        if owned is not None:
+            if not os.path.samestat(owned, source_root.lstat()):
+                raise RuntimeError(f"Temporary aMule build directory was replaced: {source_root}")
+            remove_amule_build_worktree(session.layout)
 
 
 def resolve_msys2_root() -> Path:
@@ -1361,12 +1543,9 @@ def prepare_amule_build_worktree(layout: WorkspaceLayout, *, revision: str) -> P
 
 
 def remove_amule_build_worktree(layout: WorkspaceLayout) -> None:
-    """Removes the temporary aMule build worktree and prunes its registration."""
-
-    source_root = amule_build_source_root(layout)
-    output_root = layout.output_root.resolve()
-    if not source_root.resolve().is_relative_to(output_root):
-        raise RuntimeError(f"Refusing to remove aMule build worktree outside the output root: {source_root}")
+    """Remove only this build's worktree. Preserve failures and unrelated registrations."""
+    from .storage import _storage_path
+    source_root = _storage_path(layout.output_root, amule_build_source_root(layout))
 
     completed = subprocess.run(
         ["git", "-C", str(layout.amule_repo_root), "worktree", "remove", "--force", str(source_root)],
@@ -1374,14 +1553,8 @@ def remove_amule_build_worktree(layout: WorkspaceLayout) -> None:
         text=True,
         check=False,
     )
-    if completed.returncode != 0 and source_root.exists():
-        remove_tree_if_present(source_root)
-    subprocess.run(
-        ["git", "-C", str(layout.amule_repo_root), "worktree", "prune"],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
+    if completed.returncode != 0:
+        raise RuntimeError(f"Could not retire aMule worktree {source_root}: {completed.stderr.strip()}")
 
 
 def _verify_amule_build_source(source_root: Path, revision: str) -> None:
@@ -1404,11 +1577,13 @@ def verify_amule_experimental_build(source_root: Path) -> dict[str, str]:
             raise RuntimeError(f"aMule did not enable the requested CMake option {flag}.")
         verified[flag] = enabled.group(1)
     source_options = (source_root / "cmake/options.cmake").read_text(encoding="utf-8")
-    declared = re.search(r"(?m)^set\s*\(\s*AMULE_EXPERIMENTAL_OPTIONS\s+([^)]*)\)", source_options)
-    if not declared or not (experiments := declared.group(1).split()):
+    # WHY: upstream explicitly declares an empty list after graduating its last
+    # experiment. A missing or ambiguous declaration must still fail validation.
+    declared = re.findall(r"(?m)^set\s*\(\s*AMULE_EXPERIMENTAL_OPTIONS\b([^)]*)\)", source_options)
+    if len(declared) != 1:
         raise RuntimeError("Cannot identify the aMule upstream experimental option list.")
     commands = (build_root / "compile_commands.json").read_text(encoding="utf-8")
-    for flag in experiments:
+    for flag in declared[0].split():
         if re.fullmatch(r"[A-Z0-9_]+", flag) is None or re.search(rf"-D{flag}(?=[\s=])", commands) is None:
             raise RuntimeError(f"aMule experimental definition {flag} is missing from the compiled targets.")
         verified[flag] = "ON"
@@ -1430,8 +1605,7 @@ def stage_amule_runtime(layout: WorkspaceLayout, *, source_root: Path, revision:
         executable = bin_root / name
         if name == "amule.exe" and not executable.is_file():
             continue
-        with executable.open("rb") as stream:
-            binaries[name] = hashlib.file_digest(stream, "sha256").hexdigest()
+        binaries[name] = _executable_digest(executable)
     receipt = {
         "schema": "emulebb.amule-build/1",
         "source_url": AMULE_UPSTREAM_URL,

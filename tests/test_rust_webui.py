@@ -58,7 +58,13 @@ def test_rust_webui_delegates_to_selected_persisted_owner_and_preserves_environm
     script = layout.emulebb_rust_repo_root / "tools/test_webui.py"
     script.parent.mkdir()
     script.write_text("# Synthetic selected source owner\n", encoding="utf-8")
-    (script.parent / "ci-toolchain.json").write_text('{"npm": "11.20.0"}', encoding="utf-8")
+    (script.parent / "ci-toolchain.json").write_text('{"node": "26.15.0", "npm": "11.20.0"}', encoding="utf-8")
+    node_dir = layout.output_root / "tools/node/26.15.0"
+    if os.name != "nt":
+        node_dir /= "bin"
+    node_dir.mkdir(parents=True)
+    node = node_dir / ("node.exe" if os.name == "nt" else "node")
+    node.touch()
     npm_name = "npm.cmd" if os.name == "nt" else "npm"
     global_npm = tmp_path / "global" / npm_name
     managed_directory = layout.output_root / "tools/npm/11.20.0"
@@ -75,6 +81,8 @@ def test_rust_webui_delegates_to_selected_persisted_owner_and_preserves_environm
 
     def probe(path, args, repo, env):
         assert args == ("--version",) and repo == layout.emulebb_rust_repo_root
+        if path == node:
+            return "v26.15.0"
         assert env["NPM_CONFIG_OFFLINE"] == "true"
         assert path in (global_npm, managed_npm)
         return "11.20.0" if path == managed_npm else "12.2.3"
@@ -96,7 +104,7 @@ def test_rust_webui_delegates_to_selected_persisted_owner_and_preserves_environm
         assert command == expected
         assert cwd == str(layout.emulebb_rust_repo_root) and text is True and check is False
         assert env["OPERATOR_SENTINEL"] == "preserved"
-        assert env["PATH"].split(os.pathsep) == [str(managed_directory), before["PATH"]]
+        assert env["PATH"].split(os.pathsep) == [str(node_dir), str(managed_directory), before["PATH"]]
         assert env["GOTOOLCHAIN"] == before["GOTOOLCHAIN"]
         for name in ("EMULEBB_WORKSPACE_ROOT", "EMULEBB_WORKSPACE_OUTPUT_ROOT", "CARGO_TARGET_DIR"):
             assert env[name] == before[name]

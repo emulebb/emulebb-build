@@ -22,9 +22,12 @@ def test_exported_python_dependencies_are_hash_locked_to_workspace_authority():
             version = version.split()[0]
             assert versions[name] == version
             packages[name] = version
-    assert {"click", "pydantic", "pyyaml", "jsonschema"} <= packages.keys()
+    runtime = next(item for item in lock["package"] if item["name"] == "emule-workspace")
+    required = {item["name"] for item in runtime["dependencies"]} | {"pyyaml", "jsonschema"}
+    assert "psutil" in required
+    assert required <= packages.keys()
     assert {name.lower(): version for name, version in tools.tool_inputs()["pythonPackages"].items()} == {
-        name: packages[name] for name in ("click", "pydantic", "pyyaml", "jsonschema")
+        name: packages[name] for name in required
     }
     assert requirements.count("--hash=sha256:") >= len(packages)
     assert "file:" not in requirements and "C:\\" not in requirements

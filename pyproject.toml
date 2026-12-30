@@ -5,6 +5,7 @@ description = "Python workspace orchestration for the canonical eMuleBB workspac
 requires-python = ">=3.11"
 dependencies = [
     "click==8.5.1",
+    "psutil==7.2.2",
     "pydantic==2.14.4",
 ]
 
@@ -15,7 +16,7 @@ dev = [
     "charset-normalizer>=3.4",
     "PyYAML==6.0.5",
     "jsonschema==4.26.0",
-    "psutil>=6",
+    "pycdlib==1.14.0",
     "playwright==1.66.0",
     "pywin32==312; sys_platform == 'win32'",
     "pywinauto==0.6.9; sys_platform == 'win32'",

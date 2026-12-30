@@ -48,7 +48,7 @@ def test_cached_go_and_managed_npm_supply_the_pins_without_changing_parent(tmp_p
     monkeypatch.setattr(toolchain, "_probe_tool", probe)
     original = {"PATH": str(tmp_path / "path"), "EMULEBB_WORKSPACE_ROOT": str(tmp_path), "GOTOOLCHAIN": "auto"}
     prepared = original.copy()
-    found = toolchain.rust_validation_tools(repo, output, prepared)
+    found = toolchain.rust_validation_tools(repo, output, prepared, names=("go", "npm"))
     assert found["go"].report() == {"expected": "1.27.3", "detected": "1.27.3", "path": str(pinned_go),
                                     "origin": "cached-go-toolchain", "ready": True}
     assert found["npm"].origin == "managed-npm"
@@ -57,6 +57,33 @@ def test_cached_go_and_managed_npm_supply_the_pins_without_changing_parent(tmp_p
     assert prepared["PATH"].split(os.pathsep) == [str(pinned_go.parent), str(pinned_npm.parent), original["PATH"]]
     assert prepared["EMULEBB_WORKSPACE_ROOT"] == original["EMULEBB_WORKSPACE_ROOT"]
     assert original["GOTOOLCHAIN"] == "auto" and prepared["GOTOOLCHAIN"] == "local"
+
+
+def test_versioned_tools_select_private_node_before_probing_npm(tmp_path, monkeypatch):
+    repo, output = tmp_path / "rust", tmp_path / "out"
+    (repo / "tools").mkdir(parents=True)
+    pins = {"node": "26.15.0", "npm": "12.2.3", "cargo_deny": "0.22.3"}
+    (repo / "tools/ci-toolchain.json").write_text(json.dumps(pins))
+    private = {}
+    for key, version in pins.items():
+        name = key.replace("_", "-")
+        folder = output / "tools" / name / version
+        if os.name != "nt":
+            folder /= "bin"
+        folder.mkdir(parents=True)
+        private[key] = folder / (name + (".cmd" if key == "npm" else ".exe") if os.name == "nt" else name)
+        private[key].touch()
+
+    def probe(path, args, cwd, environment):
+        if path == private["npm"]:
+            assert environment["PATH"].split(os.pathsep)[0] == str(private["node"].parent)
+        return {private["node"]: "v26.15.0", private["npm"]: "12.2.3", private["cargo_deny"]: "cargo-deny 0.22.3"}[path]
+
+    monkeypatch.setattr(toolchain, "_probe_tool", probe)
+    inherited = {"PATH": "original"}
+    resolved = toolchain.rust_validation_tools(repo, output, inherited, names=tuple(pins))
+    assert all(tool.ready for tool in resolved.values())
+    assert inherited == {"PATH": "original"}
 
 
 def test_unavailable_pins_do_not_mutate_the_child(tmp_path):

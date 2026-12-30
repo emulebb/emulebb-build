@@ -1,4 +1,4 @@
-"""Source-bound universal Android application production and external signing."""
+"""Source-bound Android application production and external signing."""
 from __future__ import annotations
 
 import json
@@ -18,6 +18,7 @@ from .android_inputs import tool_inputs
 from .android_package import identity
 from .android_apk_notices import (audit_packaged_notices, notice_inventory, spdx_components,
                                  stage_runtime_notices, stage_source_notices)
+from .android_apk_variants import apk_record, assemble_variants, strip_jni as strip_jni, verify_variants
 from .android_toolchain import APK_TOOLCHAIN_IMAGE, APK_X86_TOOLCHAIN_IMAGE
 from .android_toolchain import prepare_apk_toolchain as prepare_toolchain
 from .android_validation import (
@@ -220,7 +221,10 @@ def probe_gradle(layout, *, wsl_distro: str = "Ubuntu") -> Path:
     with LinuxDocker(wsl_distro) as docker:
         home = output / "cache/android-apk-gradle-probe"
         home.mkdir(parents=True, exist_ok=True)
-        relative = lambda path: "/output/" + path.relative_to(output).as_posix()
+
+        def relative(path):
+            return "/output/" + path.relative_to(output).as_posix()
+
         run_owned_container(docker, ["--rm", "--platform", "linux/amd64", "--user", _builder_user(docker),
             "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
             "--tmpfs", "/tmp:rw,exec,nosuid,nodev,size=512m,mode=1777",
@@ -234,6 +238,17 @@ def probe_gradle(layout, *, wsl_distro: str = "Ubuntu") -> Path:
 def public_names(version: str) -> dict[str, str]:
     """Keep every published APK sidecar unambiguous beside daemon archives."""
     return _apk_names(version)
+
+
+def standalone_names(version: str) -> dict[str, str]:
+    """Use Android ABI names and share the universal receipt and SPDX document."""
+    prefix = public_names(version)["apk"].removesuffix("universal.apk")
+    return {abi: prefix + abi + ".apk" for abi in UNIVERSAL_API28_ABIS}
+
+
+def verify_standalones(root: Path, metadata: dict, *, version: str) -> dict:
+    """Use independently selected filenames, never paths supplied by a manifest."""
+    return verify_variants(root, metadata, universal=public_names(version)["apk"], names=standalone_names(version))
 
 
 def _apk_names(version: str, *, x86_diagnostic: bool = False) -> dict[str, str]:
@@ -267,6 +282,11 @@ def write_github_outputs(apk: Path, destination: Path, *, version: str, source_s
     outputs = {"apk_path": str(apk), "manifest_path": str(manifest), "manifest_sha256": release._sha256(manifest),
                "sbom_path": str(root / names["sbom"]), "apk_sha256": data["apk"]["sha256"], "signer_sha256": signer_sha256,
                "apk_version_code": str(version_code)}
+    if universal_api28:
+        for abi, record in verify_standalones(root, data, version=version).items():
+            outputs[abi.replace("-", "_") + "_apk_path"] = str(root / record["path"])
+    elif "standaloneApks" in data:
+        raise RuntimeError("Standalone APKs require the API 28 production contract")
     if any("\n" in value or "\r" in value for value in outputs.values()):
         raise RuntimeError("GitHub APK output values must be single-line paths or identities")
     with destination.open("a", encoding="utf-8", newline="\n") as stream:
@@ -360,7 +380,10 @@ def _sign(docker, *, base: list[str], image: str, scratch: Path, output: Path,
         mount = ["--mount", f"type=bind,source={docker.path(secret_root)},target=/signing,readonly"]
         forwarding = [argument for name in passwords for argument in ("--env", name)]
         tools = "/opt/android-tools/sdk/build-tools/" + tool_inputs()["assets"]["build-tools"]["version"]
-        path = lambda item: "/output/" + item.relative_to(output).as_posix()
+
+        def path(item):
+            return "/output/" + item.relative_to(output).as_posix()
+
         # WHY: Supported Android versions start at API 28. Preserve the audited ZIP layout
         # and omit JAR signing entries so apksigcopier can reproduce the release signature.
         run_owned_container(docker, [*base, *mount, *forwarding, "--network", "none", image,
@@ -387,7 +410,7 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
     """Build the selected JNI ABIs, bundled SPA and APK from immutable sources.
 
     Debug builds are explicit test inputs. Publication requires configured
-    production signing and stable publication uses the universal APK.
+    production signing and stable publication includes all three standalone APKs.
     """
     identity(release_version, channel, expected_source_sha)
     if channel == "stable" and (not universal_api28 or debug or reproducibility_input or kotlin_only or lint_only):
@@ -454,8 +477,7 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
     report = {"schema": "emulebb.android.apk-build/1", "status": "failed",
               "source": provenance["source"], "runtimeExecution": "not-run", "checks": []}
     from .rust_source_cache import container_cargo_jobs
-    jobs = container_cargo_jobs(cargo_jobs)
-    report["cargoJobs"] = jobs
+    jobs = container_cargo_jobs(cargo_jobs) if cargo_jobs is not None or "CARGO_BUILD_JOBS" in os.environ else None
     try:
         project = scratch / "android"
         shutil.copytree(rust / "android", project, ignore=shutil.ignore_patterns(".gradle", "build", "local.properties"))
@@ -465,6 +487,9 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
                        env={name: value for name, value in os.environ.items()
                             if name not in {*SIGNING_ENV, "EMULEBB_ANDROID_KEYSTORE_BASE64"}})
         with LinuxDocker(wsl_distro) as docker:
+            if jobs is None:
+                jobs = container_cargo_jobs(docker=None if reproducibility_input else docker)
+            report["cargoJobs"] = jobs
             user = _builder_user(docker)
             if user.split(":")[0] == "0":
                 raise RuntimeError("APK production requires a non-root operator")
@@ -486,10 +511,13 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
                 (home, "/apk-home", False), (cargo_home, "/apk-cargo-home", False),
                 (target, "/apk-cargo-target", False))
                 for argument in ("--mount", f"type=bind,source={docker.path(host)},target={guest}" + (",readonly" if readonly else ""))]
-            path = lambda item: "/output/" + item.relative_to(output).as_posix()
+
+            def path(item):
+                return "/output/" + item.relative_to(output).as_posix()
+
             env = {"HOME": "/apk-home", "CARGO_HOME": "/apk-cargo-home", "CARGO_TARGET_DIR": "/apk-cargo-target",
                    "GRADLE_USER_HOME": "/apk-home/gradle", "CARGO_BUILD_JOBS": str(jobs),
-                   "RUSTUP_TOOLCHAIN": "1.98.1",
+                   "RUSTUP_TOOLCHAIN": "1.101.0",
                    "MINIUPNP_ROOT": "/native/miniupnp", "PCPNATPMP_ROOT": "/native/pcpnatpmp",
                    "EMULEBB_SOURCE_REVISION": expected_source_sha, "EMULEBB_RELEASE_VERSION": release_version,
                    "EMULEBB_RELEASE_CHANNEL": channel}
@@ -530,12 +558,12 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
                 use_maven_mirror = _maven_mirror_preflight(docker, user, image,
                     project / "gradle/verification-metadata.xml", report_root / "kotlin-preflight-maven-central.log")
 
-            def gradle(task, label):
+            def gradle(task, label, *, native_input=native):
                 nonlocal use_maven_mirror
                 try:
                     command = gradle_apk_command(
                         task, project_dir=path(project), project_cache_dir="/apk-home/gradle-project-cache",
-                        build_root=path(gradle_build_root), native_dir=path(native), webui_dir=path(webui),
+                        build_root=path(gradle_build_root), native_dir=path(native_input), webui_dir=path(webui),
                         notices_dir=path(notices), runtime_inventory_dir=path(runtime_inventory),
                         release_version=release_version, version_code=version_code, debug=debug,
                         author_gradle_verification=author_gradle_verification,
@@ -610,6 +638,10 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
                         "cargoHome": env["CARGO_HOME"], "targetDirectory": env["CARGO_TARGET_DIR"],
                     })
             def run_apk_command(label, command, *, environment=None, **options):
+                if universal_api28 and not reproducibility_input and command[:2] == ["cargo", "build"]:
+                    # Retain an address-to-line mapping privately and measure real DWARF as well as static symbols.
+                    environment = {**(environment or {}), "CARGO_PROFILE_RELEASE_STRIP": "none",
+                                   "CARGO_PROFILE_RELEASE_DEBUG": "line-tables-only"}
                 return execute(label, command, extra=_container_environment(environment or {}), **options)
 
             report["native"] = {}
@@ -636,28 +668,50 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
                               versionCode=version_code)
                 return candidate
             names = _apk_names(release_version, x86_diagnostic=x86_diagnostic)
-            signed = root / names["apk"]
-            if signed.is_symlink():
-                raise RuntimeError("APK output cannot replace a symlink")
-            if debug:
-                shutil.copy2(unsigned, signed)
-                tools = "/opt/android-tools/sdk/build-tools/" + tool_inputs()["assets"]["build-tools"]["version"]
-                certificate = execute("debug-signature", [tools + "/apksigner", "verify", "--print-certs", path(signed)], capture=True)
-                signer = certificate_sha256(certificate)
-            else:
-                signer = _sign(docker, base=base, image=image, scratch=scratch, output=output,
-                               unsigned=unsigned, signed=signed, report_root=report_root, signing=selected_signing)
-                if signer != expected_cert_sha256:
-                    raise RuntimeError("Signed APK differs from the expected public certificate identity")
+            variants = {"universal": unsigned}
+            filenames = {"universal": names["apk"]}
+            if universal_api28:
+                def assemble_variant(source, label):
+                    gradle("assembleRelease", label, native_input=source)
+                    return gradle_apk_output(gradle_build_root)
+
+                variants = assemble_variants(unsigned, native, scratch=scratch, report=report,
+                    symbols_dir=report_root / "symbols", assemble=assemble_variant, run=run_apk_command,
+                    execution_path=path, measure_standalones=provenance["origin"] == "local-development")
+                filenames.update(standalone_names(release_version))
             tools = "/opt/android-tools/sdk/build-tools/" + tool_inputs()["assets"]["build-tools"]["version"]
-            execute("zip-alignment", [tools + "/zipalign", "-c", "-P", "16", "4", path(signed)])
-            badging = execute("apk-manifest", [tools + "/aapt2", "dump", "badging", path(signed)], capture=True)
-            audit_badging(badging, version=release_version, version_code=version_code, abis=abis, min_sdk=min_sdk)
             license_assets = notice_inventory(notices)
-            audit_packaged_notices(signed, license_assets)
             sbom_root = scratch / "sbom-payload"
             sbom_root.mkdir()
-            shutil.copy2(signed, sbom_root / signed.name)
+            assets = {}
+            for variant, filename in filenames.items():
+                selected = abis if variant == "universal" else (variant,)
+                prefix = "" if variant == "universal" else variant + "-"
+                package = root / filename
+                if package.is_symlink():
+                    raise RuntimeError("APK output cannot replace a symlink")
+                if debug:
+                    shutil.copy2(variants[variant], package)
+                    certificate = execute("debug-signature",
+                        [tools + "/apksigner", "verify", "--print-certs", path(package)], capture=True)
+                    signer = certificate_sha256(certificate)
+                else:
+                    logs = report_root if variant == "universal" else report_root / variant
+                    logs.mkdir(exist_ok=True)
+                    signer = _sign(docker, base=base, image=image, scratch=scratch, output=output,
+                                   unsigned=variants[variant], signed=package, report_root=logs, signing=selected_signing)
+                    if signer != expected_cert_sha256:
+                        raise RuntimeError("Signed APK differs from the expected public certificate identity")
+                execute(prefix + "zip-alignment", [tools + "/zipalign", "-c", "-P", "16", "4", path(package)])
+                badging = execute(prefix + "apk-manifest",
+                    [tools + "/aapt2", "dump", "badging", path(package)], capture=True)
+                audit_badging(badging, version=release_version, version_code=version_code, abis=selected, min_sdk=min_sdk)
+                audit_packaged_notices(package, license_assets)
+                shutil.copy2(package, sbom_root / filename)
+                assets[variant] = apk_record(package)
+                if universal_api28:
+                    report["apkSizes"][variant]["signedBytes"] = assets[variant]["sizeBytes"]
+            signed = root / names["apk"]
             sbom = release._build_spdx_sbom(
                 name=f"eMuleBB Rust {release_version} Android application",
                 namespace=f"https://github.com/emulebb/emulebb-rust/releases/download/rust-v{release_version}/{names['sbom']}",
@@ -679,14 +733,18 @@ def package_apk(layout, *, release_version: str, channel: str, expected_source_s
                 "source": provenance["source"], "buildIdentity": {"sourceRevision": expected_source_sha,
                 "version": release_version, "channel": channel}, "signerSha256": signer,
                 "runtimeExecution": "not-run", "abis": list(abis), "toolInputs": tool_inputs(),
-                "apk": {"path": signed.name, "sha256": release._sha256(signed), "sizeBytes": signed.stat().st_size},
+                "apk": assets["universal"],
                 "native": report["native"], "runtimeClasspath": runtime, "notices": license_assets}
+            if universal_api28:
+                manifest["standaloneApks"] = {abi: assets[abi] for abi in abis}
+                verify_standalones(root, manifest, version=release_version)
             manifest.update(sbom=names["sbom"], sbomSha256=release._sha256(root / names["sbom"]))
             release._assert_emulebb_rust_package_provenance(layout, rust, provenance)
             _write_json(root / names["manifest"], manifest)
             report["status"] = "passed"
             report["manifest"] = manifest
-            release._write_sha256sums(root / "SHA256SUMS", (signed, root / names["manifest"], root / names["sbom"]))
+            payloads = [root / filename for filename in filenames.values()]
+            release._write_sha256sums(root / "SHA256SUMS", (*payloads, root / names["manifest"], root / names["sbom"]))
             return signed
     finally:
         _write_json(report_root / "build.json", report)

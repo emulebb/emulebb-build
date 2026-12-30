@@ -41,8 +41,30 @@ def test_rust_unit_passes_exact_target_to_existing_cargo_run(tmp_path, monkeypat
     assert cache == [(layout, {"prefetch": True})]
 
 
+def test_batch_uses_one_cache_check_one_command_and_one_scratch(tmp_path, monkeypatch):
+    layout = _layout(tmp_path)
+    checks, calls = [], []
+    monkeypatch.setattr(test_runs, "_workspace_env", lambda _: {})
+    monkeypatch.setattr(test_runs, "ensure_rust_source_cache", lambda *a, **kw: checks.append(kw))
+
+    def run(command, *, env, **kwargs):
+        path = Path(env["EMULEBB_RUST_TEST_SCRATCH"])
+        assert path.is_dir()
+        calls.append((command, path))
+
+    monkeypatch.setattr(test_runs, "run_native", run)
+    test_runs.invoke_rust_unit_tests(layout, packages=("emulebb-core",),
+                                    test_target=("profile_persistence", "search_persistence"))
+    assert checks == [{"prefetch": True}]
+    (command, scratch), = calls
+    assert command == ["cargo", "test", "--locked", "-p", "emulebb-core",
+                       "--test", "profile_persistence", "--test", "search_persistence"]
+    assert not scratch.exists()
+
+
 @pytest.mark.parametrize(("passed", "ignored"), [(1, 0), (0, 1), (0, 0)])
-def test_ignored_rust_unit_selects_one_exact_test_and_requires_execution(tmp_path, monkeypatch, passed, ignored):
+@pytest.mark.parametrize("library", [False, True])
+def test_ignored_rust_unit_selects_one_exact_test_and_requires_execution(tmp_path, monkeypatch, passed, ignored, library):
     layout = _layout(tmp_path)
     commands = []
     monkeypatch.setattr(test_runs, "_workspace_env", lambda _: {})
@@ -55,7 +77,8 @@ def test_ignored_rust_unit_selects_one_exact_test_and_requires_execution(tmp_pat
     monkeypatch.setattr(test_runs, "run_native", run)
 
     def invoke():
-        test_runs.invoke_rust_unit_tests(layout, packages=("emulebb-core",), test_target="kad_swarm",
+        test_runs.invoke_rust_unit_tests(layout, packages=("emulebb-core",), library_only=library,
+                                        test_target=None if library else "kad_swarm",
                                         test_filter="overlap_fixture", ignored_only=True, nocapture=True)
 
     if passed:
@@ -63,7 +86,8 @@ def test_ignored_rust_unit_selects_one_exact_test_and_requires_execution(tmp_pat
     else:
         with pytest.raises(RuntimeError, match="did not execute an ignored test"):
             invoke()
-    assert commands == [["cargo", "test", "--locked", "-p", "emulebb-core", "--test", "kad_swarm",
+    selection = ["--lib", "-p", "emulebb-core"] if library else ["-p", "emulebb-core", "--test", "kad_swarm"]
+    assert commands == [["cargo", "test", "--locked", *selection,
                          "--", "--nocapture", "--ignored", "--exact", "--", "overlap_fixture"]]
 
 
@@ -292,6 +316,35 @@ def test_affected_paths_include_both_rename_ends_and_all_git_layers(tmp_path):
     assert rust_affected._changed_paths(repo, "HEAD^") == (base, {old, new, staged, unstaged, committed, untracked})
     with pytest.raises(ValueError, match="Cannot resolve Rust comparison ref"):
         rust_affected._changed_paths(repo, "--help")
+
+
+@pytest.mark.parametrize("failure", ["diff", "ls-files"])
+def test_affected_listing_failure_runs_workspace_without_metadata(tmp_path, monkeypatch, capsys, failure):
+    layout = _layout(tmp_path)
+    repo = layout.emulebb_rust_repo_root.resolve()
+    base = "a" * 40
+    calls = []
+
+    def git(args, **kwargs):
+        assert args[0] == "git"
+        calls.append(args[1])
+        if args[1] == "rev-parse":
+            return os.fsencode(repo) if "--show-toplevel" in args else base.encode()
+        if args[1] == failure:
+            if failure == "diff":
+                raise subprocess.CalledProcessError(1, args)
+            raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+        return b"crates/leaf/src/lib.rs\0"
+
+    monkeypatch.setattr(rust_affected.subprocess, "check_output", git)
+    monkeypatch.setattr(test_runs, "_workspace_env", lambda _: {})
+    monkeypatch.setattr(test_runs, "ensure_rust_source_cache", lambda *args, **kwargs: None)
+    cargo_calls = []
+    monkeypatch.setattr(test_runs, "run_native", lambda args, **kwargs: cargo_calls.append(args))
+    test_runs.invoke_rust_unit_tests(layout, affected_since="HEAD")
+    assert calls[-1] == failure and calls.count(failure) == 1
+    assert cargo_calls == [["cargo", "test", "--locked", "--workspace"]]
+    assert f"since {base}. Using the workspace Rust test set" in capsys.readouterr().out
 
 
 def _cargo_metadata(repo):

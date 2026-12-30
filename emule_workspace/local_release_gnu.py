@@ -6,7 +6,7 @@ from pathlib import Path
 import tempfile
 from uuid import uuid4
 
-from .linux_containers import LinuxDocker, RUNTIME_IMAGES, _builder_user, run_owned_container
+from .linux_containers import LinuxDocker, RUNTIME_IMAGES, _builder_user, docker_server_field, run_owned_container
 from .local_release_inputs import (
     OPENAPI, PIN_REPOS, _check_inputs, _checkout, _file_sha256, _local_release_version, _release_materials,
 )
@@ -77,7 +77,7 @@ def smoke_local_gnu(output: Path, release_dir: Path, sources: dict[str, Path], *
                                       "\tdirectory = /workspace/repos/emulebb-build-tests\n"
                                       "\tdirectory = /workspace/repos/emulebb-tooling\n", encoding="utf-8", newline="\n")
     with LinuxDocker() as docker:
-        engine = docker.run("version", "--format", "{{.Server.Arch}}", capture=True, timeout=30).stdout.strip()
+        engine = docker_server_field(docker)
         platform = {"amd64": "x64", "arm64": "ARM64"}.get(engine)
         if platform is None:
             raise RuntimeError("Local GNU runtime requires a supported native Docker CPU")

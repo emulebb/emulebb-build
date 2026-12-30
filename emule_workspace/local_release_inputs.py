@@ -107,7 +107,9 @@ from emule_workspace import release_candidate as owner
 
 projected = {}
 for channel, version in json.loads(sys.argv[1]).items():
-    context = owner.CandidateContext(version, channel, {}, {}, apk_sources=owner.ApkSourceContext("b" * 40, "c" * 40))
+    options = {"apk_universal_api28": True} if "apk_universal_api28" in owner.CandidateContext.__dataclass_fields__ else {}
+    context = owner.CandidateContext(version, channel, {}, {}, apk_sources=owner.ApkSourceContext("b" * 40, "c" * 40),
+                                     **options)
     names = owner.public_names(context)
     bsd = {}
     if channel == "stable":
@@ -176,6 +178,11 @@ def _check_download_renderer(rust: Path, rust_sha: str, builder: Path, validator
         packages = {name for assets in layout.values() for name in assets}
         packages.update((f"{stem}-android-universal.apk", f"{stem}-android-arm64-v8a.tar.zst",
                          f"{stem}-android-x86_64.tar.zst"))
+        # A validator with standalone support must expose all three APKs to the renderer.
+        siblings = set(android_apk.standalone_names(version).values())
+        has_standalones = bool(siblings.intersection(projected["names"]))
+        if has_standalones:
+            packages.update(siblings)
         packages.update(row["asset"]["name"] for row in bsd.get("packages", {}).values())
         changelog = f"RELEASE-{version}-CHANGELOG.md"
         names = set(projected["names"])
@@ -188,7 +195,7 @@ def _check_download_renderer(rust: Path, rust_sha: str, builder: Path, validator
             "images": {},
             "workflow": {"repository": "emulebb/emulebb-rust", "runId": 1, "runAttempt": 1},
             "channel": channel,
-            "apkUniversalApi28": stable,
+            "apkUniversalApi28": stable or has_standalones,
             "nativeBsdPackages": bsd,
         }
         try:
@@ -257,6 +264,41 @@ def _check_openapi(workspace: Path, output: Path, rust_sha: str, harness_sha: st
                 "driftReportSha256": hashlib.sha256(result.stdout).hexdigest()}
 
 
+def check_rest_inputs(workspace: Path, output: Path, rust_sha: str) -> dict:
+    """Repeat the pinned CI router check locally without starting a daemon or building packages."""
+    if not re.fullmatch(r"[0-9a-f]{40}", rust_sha):
+        raise ValueError("Pass the proposed Rust commit as a full lowercase SHA")
+    repos = workspace / "repos"
+    manifest = json.loads(_git(repos / "emulebb-rust", "show", f"{rust_sha}:tools/ci-toolchain.json"))
+    # WHY: the workstream docs can already match new routes while CI still checks
+    # an older contract. Read both providers from the outgoing commit, never HEAD.
+    inputs = manifest["inputs"]
+    for name in ("emulebb-build-tests", "emulebb-tooling"):
+        revision = inputs.get(name)
+        if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}", revision):
+            raise RuntimeError(f"Rust CI requires a full {name} commit SHA")
+        if _git(repos / name, "cat-file", "-t", revision).strip() != b"commit":
+            raise RuntimeError(f"Rust CI {name} pin must name a commit")
+    tooling = inputs["emulebb-tooling"]
+    contract = _git(repos / "emulebb-tooling", "show", f"{tooling}:{OPENAPI}")
+    digest = hashlib.sha256(contract).hexdigest()
+    if digest != manifest.get("openapi_sha256"):
+        raise RuntimeError(f"OpenAPI at Tooling {tooling} has SHA-256 {digest}, "
+                           f"expected {manifest.get('openapi_sha256')}. Refresh the Rust CI pins together.")
+    evidence = _check_openapi(workspace, output, rust_sha, inputs["emulebb-build-tests"], contract)
+    return {**evidence, "rustSha": rust_sha, "toolingSha": tooling, "openapiSha256": digest}
+
+
+def _release_workflow(content: bytes) -> dict:
+    try:
+        release = yaml.safe_load(content)
+    except yaml.YAMLError as error:
+        raise RuntimeError("Invalid release.yml workflow YAML") from error
+    if not isinstance(release, dict) or not isinstance(release.get("env"), dict):
+        raise RuntimeError("Release pins require an env mapping in release.yml")
+    return release
+
+
 def _check_inputs(workspace: Path, output: Path, rust_sha: str, *, local_image: Path | None = None,
                   local_apk_signer: str | None = None) -> dict:
     """Check Git objects and the existing immutable image without invoking Actions."""
@@ -267,7 +309,7 @@ def _check_inputs(workspace: Path, output: Path, rust_sha: str, *, local_image: 
     repos = workspace / "repos"
     rust = repos / "emulebb-rust"
     release_bytes = _git(rust, "show", f"{rust_sha}:.github/workflows/release.yml")
-    release = yaml.safe_load(release_bytes)
+    release = _release_workflow(release_bytes)
     base_release = yaml.safe_load(_git(rust, "show", "refs/remotes/origin/main:.github/workflows/release.yml"))
     nightly_bytes = _git(rust, "show", f"{rust_sha}:.github/workflows/nightly.yml")
     nightly = yaml.safe_load(nightly_bytes)
@@ -354,11 +396,11 @@ def _check_inputs(workspace: Path, output: Path, rust_sha: str, *, local_image: 
             if local_image is None:
                 attestation = prepared_native_ci.verify_attestation(image, builder_sha)
             else:
-                from .linux_containers import LinuxDocker
+                from .linux_containers import LinuxDocker, docker_server_field
                 from .local_prepared_image import verify_local_prepared_image
 
                 with LinuxDocker() as docker:
-                    architecture = docker.run("version", "--format", "{{.Server.Arch}}", capture=True, timeout=30).stdout.strip()
+                    architecture = docker_server_field(docker)
                     local_image_evidence = verify_local_prepared_image(
                         docker, output, local_image, source_sha=builder_sha, architecture=architecture, builder_repo=builder,
                     )
@@ -499,13 +541,18 @@ def plan_release_checks(workspace: Path, rust_sha: str, *, proposals: dict[str, 
             evidence.update(android, {"windows-x64"})
         elif not _documentation_path(path):
             evidence.update(FULL_RELEASE_EVIDENCE)
-    if any(not _documentation_path(path) for name, proposal in batch.items() if name != "emulebb-rust"
-           for path in proposal["changedPaths"]):
+    providers = _changed_providers(batch)
+    if providers:
         evidence.update(FULL_RELEASE_EVIDENCE)
     plan = {"rustSha": rust_sha, "baseSha": base, "changedPaths": paths, "proposals": batch,
             "requiredEvidence": sorted(evidence)}
     if coordinated_refresh is not None:
         plan["coordinatedRefresh"] = _coordinated_refresh(rust, rust_sha, coordinated_refresh)
+    if providers:
+        # WHY: A passing check of old pins cannot cover selected provider changes.
+        # Reject the selection while planning, before starting any qualification.
+        release = _release_workflow(_git(rust, "show", f"{rust_sha}:.github/workflows/release.yml"))
+        _verify_proposal_pins(providers, release["env"])
     return plan
 
 
@@ -513,13 +560,26 @@ def _plan_digest(plan: dict) -> str:
     return hashlib.sha256(json.dumps(plan, sort_keys=True).encode("utf-8")).hexdigest()
 
 
-def _verify_proposal_pins(plan: dict, pins: dict[str, str]) -> None:
-    for name, proposal in plan["proposals"].items():
-        if name == "emulebb-rust" or all(_documentation_path(path) for path in proposal["changedPaths"]):
+def _changed_providers(batch: dict) -> dict[str, str]:
+    return {name: proposal["headSha"] for name, proposal in batch.items()
+            if name != "emulebb-rust" and any(not _documentation_path(path) for path in proposal["changedPaths"])}
+
+
+def _verify_proposal_pins(providers: dict[str, str], pins: dict) -> None:
+    failures = []
+    for name, head in providers.items():
+        roles = sorted(pin for pin, repo in PIN_REPOS.items() if repo == name)
+        if any(pins.get(pin) == head for pin in roles):
             continue
-        selected = {pins[pin] for pin, repo in PIN_REPOS.items() if repo == name and pin in pins}
-        if proposal["headSha"] not in selected:
-            raise RuntimeError(f"{name}: selected proposal revision is absent from the release input pins")
+        actual = []
+        for pin in roles:
+            value = pins.get(pin, "<missing>")
+            if pin in pins and (not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{40}", value)):
+                value = "<invalid>"
+            actual.append(f"{pin}={value}")
+        failures.append(f"{name}: expected {head} in one of the release.yml pins, got {', '.join(actual)}")
+    if failures:
+        raise RuntimeError("Selected proposal revisions are absent from the release input pins:\n" + "\n".join(failures))
 
 
 def check_inputs(workspace: Path, output: Path, rust_sha: str, *,
@@ -692,7 +752,7 @@ def verify_receipt(workspace: Path, output: Path, rust_sha: str, report: Path, p
         if _check_inputs(workspace, output, rust_sha, **options) != input_evidence:
             raise RuntimeError("Local release input evidence differs from the selected sources and pins")
     if plan is not None and plan["proposals"]:
-        _verify_proposal_pins(plan, stages["inputs"]["evidence"]["pins"])
+        _verify_proposal_pins(_changed_providers(plan["proposals"]), stages["inputs"]["evidence"]["pins"])
     android_shells = stages.get("android-native-shells")
     if android_shells is not None:
         if android_shells.get("status") != "passed":
@@ -833,18 +893,20 @@ def create_release_pull_request(layout, *, repository: str, approved_head: str, 
         raise ValueError("Pass the full approved repository head SHA")
     if _git(checkout, "rev-parse", "HEAD").decode().strip() != approved_head:
         raise RuntimeError("Target checkout differs from the approved PR head")
+    sources = _selected_sources(proposals, rust_sha, verify_remote=False)
+    for name, source in sources.items():
+        revisions = f"{source['baseSha']}..{source['headSha']}"
+        count = int(_git(proposals[name], "rev-list", "--count", revisions))
+        if count > 100 or (name == repository and count == 0):
+            raise RuntimeError(f"{name}: {count} proposal commits against main, expected 1 to 100 for PR creation")
     refresh_options = {"coordinated_refresh": coordinated_refresh} if coordinated_refresh is not None else {}
     plan = verify_receipt(layout.emule_workspace_root, layout.output_root, rust_sha, receipt,
                           layout.tooling_repo_root / "docs/reference/DELIVERY-POLICY.md",
                           for_pr=True, proposals=proposals, **refresh_options)
     if plan is None or plan["proposals"][repository]["headSha"] != approved_head:
         raise RuntimeError("Verified release evidence differs from the approved PR head")
-    sources = plan["proposals"]
-    for name, source in sources.items():
-        revisions = f"{source['baseSha']}..{source['headSha']}"
-        count = int(_git(proposals[name], "rev-list", "--count", revisions))
-        if count > 100 or (name == repository and count == 0):
-            raise RuntimeError(f"{name}: {count} proposal commits against main, expected 1 to 100 for PR creation")
+    if plan["proposals"] != sources:
+        raise RuntimeError("The selected batch changed during PR verification")
     # WHY: artifact verification may take time. Recheck live refs immediately
     # before the GitHub write so an old receipt cannot authorize a moved branch.
     if _selected_sources(proposals, rust_sha, verify_remote=True) != sources:

@@ -17,6 +17,17 @@ from emule_workspace import linux_containers
 from emule_workspace import linux_port_preflight
 
 
+def test_rust_bootstrap_images_stay_within_the_two_product_versions():
+    assets = linux_port_preflight.RECIPE.parents[1]
+    trixie = linux_port_preflight.TOOLCHAIN_BASES["trixie"]
+    for base in (RUST_IMAGES["gnu"], RUST_IMAGES["musl"], trixie):
+        assert base.split(":", 1)[1].split("-", 1)[0] in {"1.98.1", "1.101.0"}
+    assert linux_port_preflight.TOOLCHAIN_BASES["bookworm"] == RUST_IMAGES["gnu"]
+    assert trixie in linux_port_preflight.RECIPE.read_text(encoding="utf-8")
+    assert "FROM " + trixie in (assets / "android/Dockerfile.fdroid-debian").read_text(encoding="utf-8")
+    assert RUST_IMAGES["musl"] in (assets / "rust_linux/Dockerfile").read_text(encoding="utf-8")
+
+
 @pytest.mark.parametrize(("node", "npm", "error"), [
     ("v26.15.0", "12.2.3", None),
     ("v26.13.0", "12.2.3", "node 26.15.0, found v26.13.0"),
@@ -67,13 +78,25 @@ def test_gnu_toolchain_pins_base_suite_and_target(tmp_path, monkeypatch, target,
         assert not any(argument.startswith("TOOLCHAIN_STAGE=") for argument in command)
 
 
+def test_linux_port_probe_checks_the_selected_toolchain(tmp_path):
+    (tmp_path / "rust-toolchain.toml").write_text(
+        '[toolchain]\nchannel = "stable"\n[other]\nchannel = "1.101.0"\n'
+    )
+    with pytest.raises(RuntimeError, match="Linux port image and Rust toolchain must match"):
+        linux_port_preflight.preflight_linux_port(
+            SimpleNamespace(emulebb_rust_repo_root=tmp_path),
+            target="i686-unknown-linux-gnu",
+            build_dependencies=False,
+        )
+
+
 def test_linux_port_dependency_link_uses_cargo_progress_and_keeps_probes_bounded(tmp_path, monkeypatch):
     from contextlib import nullcontext
 
     module = linux_port_preflight
     rust = tmp_path / "rust"
     rust.mkdir()
-    (rust / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.98.1"\n')
+    (rust / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.101.0"\n')
     (rust / "Cargo.lock").write_text("locked")
     layout = SimpleNamespace(output_root=tmp_path / "output", emulebb_rust_repo_root=rust)
     docker = SimpleNamespace(prefix=[], path=lambda path: path.as_posix())
@@ -93,6 +116,7 @@ def test_linux_port_dependency_link_uses_cargo_progress_and_keeps_probes_bounded
         elif log.name == "dependencies.log":
             assert timeout is None and callable(observe)
             assert "test" in command and "--no-run" in command
+            assert command[command.index("--jobs") + 1] == "8"
         else:
             assert timeout > 0
         if log.name == "link.log":
@@ -101,7 +125,7 @@ def test_linux_port_dependency_link_uses_cargo_progress_and_keeps_probes_bounded
 
     monkeypatch.setattr(module, "run_owned_container", run)
     monkeypatch.setattr(linux_containers, "run_owned_container", run)
-    module.preflight_linux_port(layout, target="i686-unknown-linux-gnu", build_dependencies=True)
+    module.preflight_linux_port(layout, target="i686-unknown-linux-gnu", build_dependencies=True, cargo_jobs=8)
     assert calls == ["link.log", "cargo-fetch.log", "cargo-fetch-offline.log", "dependencies.log"]
 
 
@@ -165,7 +189,7 @@ def test_gnu_port_cache_uses_native_manifest_and_isolates_port_and_owner(tmp_pat
         assert command[command.index("--pull") + 1] == "never"
         assert f"CARGO_TARGET_DIR={module.PORT_CACHE_TARGET}" in command
         assert command[-5] == execution_ids[-1] and tag not in command
-        assert command[-4:] == ["cargo", "+1.98.1", "metadata", "--offline"]
+        assert command[-4:] == ["cargo", "+1.101.0", "metadata", "--offline"]
         return "metadata"
 
     monkeypatch.setattr(module, "ensure_rust_source_cache", guard)
@@ -294,7 +318,7 @@ def test_gnu_port_packages_with_guarded_local_or_fresh_target(tmp_path, monkeypa
     rust = workspace / "rust"
     rust.mkdir(parents=True)
     output.mkdir()
-    (rust / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.98.1"\n')
+    (rust / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.101.0"\n')
     (rust / "Cargo.lock").write_text("example lock")
     layout = SimpleNamespace(emulebb_rust_repo_root=rust, emule_workspace_root=workspace, output_root=output)
     provenance = {"origin": origin, "source": {"emulebbRust": {"commit": source}}}
@@ -354,8 +378,9 @@ def test_gnu_port_packages_with_guarded_local_or_fresh_target(tmp_path, monkeypa
                                       reuse_cargo_target=reuse)
         assert calls == []
         return
+    options = {"cargo_jobs": 8} if origin == "local-development" else {}
     asset = module.package_linux_port(layout, target=target, version="0.1.1", expected_source_sha=source,
-                                      reuse_cargo_target=reuse)
+                                      reuse_cargo_target=reuse, **options)
     warm = reuse and not reject_cache
     assert asset.is_file() and ("buildkit", reuse) in calls
     assert (("guard", target) in calls) is reuse
@@ -364,6 +389,7 @@ def test_gnu_port_packages_with_guarded_local_or_fresh_target(tmp_path, monkeypa
     assert "fetch" in fetch and "--locked" in fetch
     command, = [row for name, row in calls if name == "cargo"]
     assert command[:2] == ["--network", "none"]
+    assert command[command.index("--jobs") + 1] == ("8" if origin == "local-development" else "2")
     assert command[command.index("--target-dir") + 1] == directory and ("persistent" in command) is warm
     assert (toolchain_index in command) is warm and ("--pull" in command) is warm
     if warm:
@@ -613,7 +639,7 @@ def test_linux_build_prepares_user_owned_paths_and_never_runs_cargo_or_packaging
     docs.mkdir(parents=True)
     (docs / "RELEASE-SCOPE.md").write_text("release scope")
     (rust / "Cargo.toml").write_text('[workspace.package]\nversion="0.1.0-beta.2"\n')
-    (rust / "rust-toolchain.toml").write_text('[toolchain]\nchannel="1.98.1"\n')
+    (rust / "rust-toolchain.toml").write_text('[toolchain]\nchannel="1.101.0"\n')
     for name in ("Cargo.lock", "LICENSE", "emulebb-rust-settings.example.toml"):
         (rust / name).write_text("fixture")
     mini, pcp = workspace / "mini", workspace / "pcp"
@@ -869,18 +895,122 @@ def ci_linux_producer(tmp_path, monkeypatch, hosted_context):
         smokes.append((layout, kwargs))
         return receipt
 
+    shared_smoke = linux_containers.smoke_linux_archive
     monkeypatch.setattr(linux_containers, "build_linux_artifacts", build)
     monkeypatch.setattr(linux_containers, "smoke_linux_archive", smoke)
 
-    def invoke(*extra, qualification=False):
+    def invoke(*extra, qualification=False, architecture="amd64"):
         inputs = (["--libc", "gnu", "--persistence-qualification"] if qualification else
                   ["--libc", "musl", "--release-version", "0.1.0-beta.2"])
         return CliRunner().invoke(main, [
-            "package-emulebb-rust-linux-ci", "--architecture", "amd64", *inputs, *map(str, extra),
+            "package-emulebb-rust-linux-ci", "--architecture", architecture, *inputs, *map(str, extra),
         ])
 
     return SimpleNamespace(output=output, archive=archive, receipt=receipt,
-                           builds=builds, smokes=smokes, invoke=invoke)
+                           builds=builds, smokes=smokes, invoke=invoke, shared_smoke=shared_smoke)
+
+
+@pytest.mark.parametrize("architecture,machine,missing", [
+    ("amd64", "x86_64", False), ("arm64", "aarch64", False), ("arm64", "aarch64", True),
+])
+def test_mirrored_ci_builds_runtime_once_before_package_and_launches_by_id(
+    ci_linux_producer, monkeypatch, architecture, machine, missing,
+):
+    producer = ci_linux_producer
+    base = linux_containers.select_image("alpine-runtime", linux_containers.RUNTIME_IMAGES["musl"], True)
+    image = "sha256:" + "e" * 64
+    calls = []
+
+    def docker(self, *args, **kwargs):
+        calls.append(args)
+        if args[0] == "version":
+            return SimpleNamespace(stdout=architecture)
+        if args[0] == "image":
+            return SimpleNamespace(stdout=f"{image} linux/{architecture}\n")
+        if args[0] == "run" and missing:
+            raise RuntimeError("Local image disappeared")
+
+    def package(layout, **kwargs):
+        assert kwargs["use_ci_image_mirrors"] and not kwargs["smoke"]
+        calls.append(("package",))
+        archive = producer.output / f"emulebb-rust-v0.1.0-beta.2-linux-{architecture}-musl.tar.zst"
+        archive.write_bytes(b"synthetic package")
+        manifest = {"origin": "github-actions", "sourceDirty": False, "sha256": "b" * 64,
+                    "workflow": {"repository": "example/project", "runId": "123", "runAttempt": "2",
+                                 "workflowSha": "c" * 40}, "source": {"emulebbRust": {"commit": "a" * 40}}}
+        archive.with_name(archive.name + ".manifest.json").write_text(json.dumps(manifest))
+        return archive
+
+    def launch(docker, arguments, log, **kwargs):
+        calls.append(("lifecycle", *arguments))
+        (log.parent / "package-smoke.json").write_bytes(producer.receipt.read_bytes())
+
+    monkeypatch.setattr(linux_containers.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(linux_containers.platform, "machine", lambda: machine)
+    monkeypatch.setattr(LinuxDocker, "path", lambda self, path: path.as_posix())
+    monkeypatch.setattr(LinuxDocker, "run", docker)
+    monkeypatch.setattr(linux_containers, "git_output", lambda repo, action, *_: "a" * 40 if action == "rev-parse" else "")
+    monkeypatch.setattr(linux_containers.subprocess, "check_output", lambda *args, **kwargs: "1000")
+    monkeypatch.setattr(linux_containers, "build_linux_artifacts", package)
+    monkeypatch.setattr(linux_containers, "smoke_linux_archive", producer.shared_smoke)
+    monkeypatch.setattr(linux_containers, "run_owned_container", launch)
+    target = producer.output / "retained.json"
+    result = producer.invoke("--use-ci-image-mirrors", "--smoke", "--smoke-report-path", target, architecture=architecture)
+    if missing:
+        assert result.exit_code != 0 and "Local image disappeared" in result.output
+        assert [args[0] for args in calls] == ["version", "build", "image", "package", "version", "run"]
+        assert "--pull=never" in calls[-1] and image in calls[-1] and not target.exists()
+        return
+    assert result.exit_code == 0, result.output
+    assert [args[0] for args in calls] == ["version", "build", "image", "package", "version", "run", "lifecycle"]
+    build, inspect = calls[1:3]
+    assert f"BASE_IMAGE={base}" in build and build[build.index("--file") + 1].endswith("/Dockerfile.runtime")
+    assert build[build.index("--platform") + 1] == f"linux/{architecture}"
+    assert inspect[1] == "inspect" and inspect[-1] == build[build.index("--tag") + 1]
+    for arguments, command in zip(calls[-2:], ("chmod", "python3")):
+        assert arguments.index("--pull=never") < arguments.index(image) == arguments.index(command) - 1
+        assert arguments[arguments.index("--platform") + 1] == f"linux/{architecture}"
+    inputs, = (producer.output / "reports/rust-linux").glob("**/runtime-inputs.json")
+    runtime = json.loads(inputs.read_text())
+    assert runtime["runtimeBase"] == base and runtime["preparedImageId"] == image
+    assert target.read_bytes() == producer.receipt.read_bytes()
+
+
+@pytest.mark.parametrize("failure,steps", [
+    ("wrong-engine", ["version"]),
+    ("unavailable", ["version", "build"]),
+    ("wrong-platform", ["version", "build", "image"]),
+    ("mutable-tag", ["version", "build", "image"]),
+])
+def test_mirrored_ci_rejects_unusable_runtime_before_compile(ci_linux_producer, monkeypatch, failure, steps):
+    calls = []
+
+    def docker(self, *args, **kwargs):
+        calls.append(args[0])
+        if args[0] == "version":
+            return SimpleNamespace(stdout="arm64" if failure == "wrong-engine" else "amd64")
+        if failure == "unavailable":
+            raise subprocess.CalledProcessError(1, args)
+        image = "local:latest" if failure == "mutable-tag" else "sha256:" + "e" * 64
+        arch = "arm64" if failure == "wrong-platform" else "amd64"
+        return SimpleNamespace(stdout=f"{image} linux/{arch}")
+
+    monkeypatch.setattr(linux_containers.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(linux_containers.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(LinuxDocker, "path", lambda self, path: path.as_posix())
+    monkeypatch.setattr(LinuxDocker, "run", docker)
+    target = ci_linux_producer.output / "retained.json"
+    result = ci_linux_producer.invoke("--use-ci-image-mirrors", "--smoke", "--smoke-report-path", target)
+    assert result.exit_code != 0 and calls == steps
+    assert not ci_linux_producer.builds and not ci_linux_producer.smokes and not target.exists()
+
+
+def test_mirrored_ci_without_smoke_skips_runtime_preparation(ci_linux_producer, monkeypatch):
+    monkeypatch.setattr(LinuxDocker, "run", lambda *_args, **_kwargs: pytest.fail("unexpected Docker call"))
+    result = ci_linux_producer.invoke("--use-ci-image-mirrors")
+    assert result.exit_code == 0, result.output
+    assert ci_linux_producer.builds[0][1]["use_ci_image_mirrors"] is True
+    assert not ci_linux_producer.smokes
 
 
 def test_ci_linux_retains_exact_receipt_from_shared_native_smoke(ci_linux_producer):
@@ -1424,7 +1554,7 @@ def test_linux_cross_package_checks_arm64_execution_before_build(tmp_path, monke
     rust = tmp_path / "workspace/rust"
     rust.mkdir(parents=True)
     (rust / "Cargo.toml").write_text('[workspace.package]\nversion = "0.1.0-beta.2"\n')
-    (rust / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.98.1"\n')
+    (rust / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.101.0"\n')
     layout = SimpleNamespace(emulebb_rust_repo_root=rust, emule_workspace_root=rust.parent,
                              output_root=tmp_path / "output")
     monkeypatch.setattr(release, "_emulebb_rust_package_provenance", lambda *args: {

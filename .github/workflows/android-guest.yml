@@ -14,6 +14,7 @@ on:
       - '.github/ci/android_guest_scope.py'
       - 'emule_workspace/android_toolchain.py'
       - 'emule_workspace/android_validation.py'
+      - 'emule_workspace/rust_artifacts.py'
       - 'emule_workspace/cli.py'
       - 'emule_workspace/android_install.py'
       - 'emule_workspace/android_inputs.py'
@@ -28,6 +29,7 @@ on:
       - '.github/ci/android_guest_scope.py'
       - 'emule_workspace/android_toolchain.py'
       - 'emule_workspace/android_validation.py'
+      - 'emule_workspace/rust_artifacts.py'
       - 'emule_workspace/cli.py'
       - 'emule_workspace/android_install.py'
       - 'emule_workspace/android_inputs.py'
@@ -108,14 +110,14 @@ jobs:
         with:
           persist-credentials: false
           repository: emulebb/emulebb-build-tests
-          ref: 14dc63021d70b7044c09716808c15917e3b59201
+          ref: fb602b51b03b5a9bbf520e42085846b9a6788418
           path: repos/emulebb-build-tests
       - name: Set up pinned Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.15.3'
       - name: Install pinned workspace CLI dependencies
-        run: python -m pip install click==8.5.1 pydantic==2.14.4
+        run: python -m pip install click==8.5.1 pydantic==2.14.4 psutil==7.2.2
       - name: Set up pinned Docker
         uses: docker/setup-docker-action@73d4724fbf5a35e09681793722cf06186c27f833 # v5.8.0
         with:
@@ -180,8 +182,9 @@ jobs:
           set -euo pipefail
           # WHY: a main-branch job can write the default-branch Actions cache.
           # Execute only independently resolved official main code on dispatch,
-          # never arbitrary input-selected code; automatic events stay pinned.
-          rust_sha='23e685b87bb76db21489c9b1cc725dd0da4241c1'
+          # never arbitrary input-selected code. Refresh this reviewed fixture
+          # with the Android Rust channel so Clippy checks compatible source.
+          rust_sha='1fc16bd2e37240dafd013b7aff66b838148c183e'
           if [[ "$SOURCE_EVENT" == 'workflow_dispatch' ]]; then
             if [[ ! "$REQUESTED_RUST_SHA" =~ ^[0-9a-f]{40}$ ]]; then
               echo 'Rust source must be an exact lowercase 40-character commit SHA' >&2
@@ -212,14 +215,14 @@ jobs:
         with:
           persist-credentials: false
           repository: emulebb/emulebb-tooling
-          ref: 26abd1eab97b28977f2d55adba17e6ba28821498
+          ref: aebbc3742ecf2739f0b1f9b51effeb4a9a632201
           path: repos/emulebb-tooling
       - name: Checkout pinned TLS runtime harness
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           repository: emulebb/emulebb-build-tests
-          ref: 14dc63021d70b7044c09716808c15917e3b59201
+          ref: fb602b51b03b5a9bbf520e42085846b9a6788418
           path: repos/emulebb-build-tests
       - name: Checkout pinned MiniUPnP source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -233,14 +236,14 @@ jobs:
         with:
           persist-credentials: false
           repository: emulebb/emulebb-libpcpnatpmp
-          ref: a6e787f837e507336a8774522c33b54264ef4a4b
+          ref: 2fdee725946eb4e1fba1ef2a2a13b3f7d811d0e8
           path: repos/emulebb-libpcpnatpmp
       - name: Set up pinned Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.15.3'
       - name: Install pinned workspace CLI dependencies
-        run: python -m pip install click==8.5.1 pydantic==2.14.4
+        run: python -m pip install click==8.5.1 pydantic==2.14.4 psutil==7.2.2
       - name: Set up pinned Docker
         uses: docker/setup-docker-action@73d4724fbf5a35e09681793722cf06186c27f833 # v5.8.0
         with:

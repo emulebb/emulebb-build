@@ -6,7 +6,9 @@ import pytest
 WORKFLOWS = Path(__file__).resolve().parents[1] / ".github" / "workflows"
 
 
-@pytest.mark.parametrize("name, count", [("rust-loongarch-install", 2), ("rust-ibm-z-diagnostic", 1)])
+@pytest.mark.parametrize("name, count", [
+    ("rust-loongarch-install", 2), ("rust-ibm-z-diagnostic", 1), ("rust-gnu-port-guest", 1),
+])
 def test_port_artifact_streams_have_no_elapsed_deadline(name, count):
     workflow = (WORKFLOWS / f"{name}.yml").read_text(encoding="utf-8")
     downloads = [line for line in workflow.splitlines() if "{endpoint}/zip" in line]

@@ -241,6 +241,7 @@ version = "0.0.0"
 source = { virtual = "." }
 dependencies = [
     { name = "click" },
+    { name = "psutil" },
     { name = "pydantic" },
 ]
 
@@ -253,7 +254,7 @@ dev = [
     { name = "mkdocs-material" },
     { name = "mkdocs-redirects" },
     { name = "playwright" },
-    { name = "psutil" },
+    { name = "pycdlib" },
     { name = "pymdown-extensions" },
     { name = "pytest" },
     { name = "pywin32", marker = "sys_platform == 'win32'" },
@@ -271,7 +272,8 @@ requires-dist = [
     { name = "mkdocs-material", marker = "extra == 'dev'", specifier = ">=9.5,<10.0" },
     { name = "mkdocs-redirects", marker = "extra == 'dev'", specifier = ">=1.2,<2.0" },
     { name = "playwright", marker = "extra == 'dev'", specifier = "==1.66.0" },
-    { name = "psutil", marker = "extra == 'dev'", specifier = ">=6" },
+    { name = "psutil", specifier = "==7.2.2" },
+    { name = "pycdlib", marker = "extra == 'dev'", specifier = "==1.14.0" },
     { name = "pydantic", specifier = "==2.14.4" },
     { name = "pymdown-extensions", marker = "extra == 'dev'", specifier = ">=11.0.1,<12.0" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8" },
@@ -768,6 +770,15 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/04/78/0acd37ca84ce3ddffaa92ef0f571e073faa6d8ff1f0559ab1272188ea2be/psutil-7.2.2-cp36-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:b58fabe35e80b264a4e3bb23e6b96f9e45a3df7fb7eed419ac0e5947c61e47cc", size = 148266, upload-time = "2026-01-28T18:15:31.597Z" },
     { url = "https://files.pythonhosted.org/packages/b4/90/e2159492b5426be0c1fef7acba807a03511f97c5f86b3caeda6ad92351a7/psutil-7.2.2-cp37-abi3-win_amd64.whl", hash = "sha256:eb7e81434c8d223ec4a219b5fc1c47d0417b12be7ea866e24fb5ad6e84b3d988", size = 137737, upload-time = "2026-01-28T18:15:33.849Z" },
     { url = "https://files.pythonhosted.org/packages/8c/c7/7bb2e321574b10df20cbde462a94e2b71d05f9bbda251ef27d104668306a/psutil-7.2.2-cp37-abi3-win_arm64.whl", hash = "sha256:8c233660f575a5a89e6d4cb65d9f938126312bca76d8fe087b947b3a1aaac9ee", size = 134617, upload-time = "2026-01-28T18:15:36.514Z" },
+]
+
+[[package]]
+name = "pycdlib"
+version = "1.14.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/62/d3/52b8dd7a862aec7cc4043a520490bfc9b408179dc374d0e3416fb0614a86/pycdlib-1.14.0.tar.gz", hash = "sha256:8ec306b31d9c850f28c5fda52438d904edd1e8fcf862c5ffd756272efac9f422", size = 287166, upload-time = "2023-01-14T16:39:31.339Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/0c/dd/95557c0e3bad0e8ba10c0f17d9deffb139b106eda528a744e544799cbbfb/pycdlib-1.14.0-py2.py3-none-any.whl", hash = "sha256:a905827335f0066af3fd416c5cf9b1f29dffaf4d0914b714555213d1809f38d4", size = 213201, upload-time = "2023-01-14T16:39:29.13Z" },
 ]
 
 [[package]]

@@ -108,8 +108,21 @@ def cleanup_workspace(layout: WorkspaceLayout, options: CleanupOptions) -> Clean
         print("Dry run only. Re-run with --apply to delete the listed generated artifacts.")
         return _cleanup_summary(options, candidates, status="planned")
     try:
-        for candidate in candidates:
-            _delete_candidate(candidate)
+        if options.profile == "bytecode":
+            from .bytecode_cleanup import remove_bytecode
+
+            candidates = remove_bytecode(layout, options, candidates)
+        else:
+            from .storage import _storage_path
+
+            for candidate in candidates:
+                # WHY: a generated path can be replaced between discovery and application.
+                # Check its entire managed chain again before touching the directory entry.
+                root = _output_root(layout)
+                if not candidate.path.is_relative_to(root):
+                    root = layout.emule_workspace_root
+                _storage_path(root, candidate.path)
+                _delete_candidate(candidate)
     except Exception as exc:
         summary = _cleanup_summary(options, candidates, status="failed", error=str(exc))
         print(f"Cleanup failed: {exc}")
@@ -144,13 +157,18 @@ def cleanup_summary_payload(summary: CleanupRunSummary | None) -> dict[str, obje
 def plan_cleanup(layout: WorkspaceLayout, options: CleanupOptions) -> list[CleanupCandidate]:
     """Returns cleanup candidates without modifying the filesystem."""
 
+    if options.profile == "bytecode":
+        from .bytecode_cleanup import plan_bytecode
+
+        return plan_bytecode(layout, options)
+
     now = datetime.now()
     candidates: list[CleanupCandidate] = []
     candidates.extend(_path_anomaly_candidates(layout))
     candidates.extend(_test_artifact_candidates(layout, options, now))
     candidates.extend(_legacy_live_e2e_artifact_candidates(layout, options, now))
     candidates.extend(_report_payload_candidates(layout, options, now))
-    candidates.extend(_old_report_run_candidates(layout, options, now))
+    # WHY: directory timestamps prove neither ownership nor success. Archive completed runs separately.
     if options.include_legacy_test_reports:
         candidates.extend(_legacy_test_report_candidates(layout, options, now))
     candidates.extend(_arr_acquisition_candidates(layout, options, now))
@@ -175,7 +193,46 @@ def plan_cleanup(layout: WorkspaceLayout, options: CleanupOptions) -> list[Clean
     candidates = [candidate for candidate in candidates
                   if not candidate.path.resolve().is_relative_to(signing)
                   and not signing.is_relative_to(candidate.path.resolve())]
-    return _dedupe_candidates(candidates)
+    return _dedupe_candidates([row for row in candidates if _safe_output_candidate(layout, row)])
+
+
+def _safe_output_candidate(layout, row: CleanupCandidate) -> bool:
+    """Keep custom reports, release evidence, holds and redirects out of broad cleanup."""
+    from . import storage
+
+    root = _output_root(layout)
+    path = row.path
+    if not path.is_relative_to(root):
+        try:
+            return not storage._storage_path(layout.emule_workspace_root, path).is_relative_to(root.resolve())
+        except (OSError, RuntimeError):
+            return False
+    parts = path.relative_to(root).parts
+    if not parts or parts[0] in {"profiles", "archives", "tools"}:
+        return False
+    if parts[0] == "reports":
+        if len(parts) < 3 or parts[1] in {*storage.REPORT_SUITES, "storage", "storage-maintenance", "local-check"}:
+            return False
+        if row.category == "report-payload" and (parts[1] != "rest-api-smoke" or not parts[2][:8].isdigit()):
+            return False
+        if row.category not in {"report-payload", "profiling-artifact", "path-anomaly"}:
+            return False
+    if parts[0] == "artifacts" and row.category == TEST_ARTIFACTS_DIR_NAME:
+        if len(parts) != 3 or not storage.RUN_ID.fullmatch(parts[2]):
+            return False
+    if not os.path.lexists(path):
+        return True
+    try:
+        storage._storage_path(root, path)
+        if any(storage._held(p) for p in path.parents if p.is_relative_to(root)):
+            return False
+        if row.kind == "directory":
+            usage = storage._scan(path)
+            if usage.held or usage.errors or usage.links:
+                return False
+    except (OSError, RuntimeError):
+        return False
+    return True
 
 
 def _path_anomaly_candidates(layout: WorkspaceLayout) -> list[CleanupCandidate]:
@@ -203,7 +260,7 @@ def _path_anomaly_candidates(layout: WorkspaceLayout) -> list[CleanupCandidate]:
                 kind = "directory" if is_directory else "file"
                 candidates.append(_path_anomaly_candidate(path, kind))
                 continue
-            if is_directory:
+            if is_directory and not entry.is_symlink() and not path.is_junction():
                 stack.append(path)
     return candidates
 
@@ -364,30 +421,6 @@ def _direct_heavy_file_candidates(
         if stat.S_ISDIR(path_stat.st_mode) or path_stat.st_mtime >= cutoff.timestamp():
             continue
         candidates.append(_file_candidate(path, category, f"heavy {reason_label} payload older than {retention_hours:g}h"))
-    return candidates
-
-
-def _old_report_run_candidates(layout: WorkspaceLayout, options: CleanupOptions, now: datetime) -> list[CleanupCandidate]:
-    reports_root = _test_reports_root(layout)
-    cutoff = now - timedelta(days=options.report_run_retention_days)
-    candidates: list[CleanupCandidate] = []
-    if not reports_root.is_dir():
-        return candidates
-    for family in reports_root.iterdir():
-        if not family.is_dir() or family.name.endswith("-latest"):
-            continue
-        if _skip_generic_report_family(family.name, options):
-            continue
-        for run_dir in family.iterdir():
-            if not run_dir.is_dir() or run_dir.name == "latest" or run_dir.stat().st_mtime >= cutoff.timestamp():
-                continue
-            candidates.append(
-                _directory_candidate(
-                    run_dir,
-                    "report-run",
-                    f"timestamped report run older than {options.report_run_retention_days:g}d",
-                )
-            )
     return candidates
 
 
@@ -812,7 +845,8 @@ def _delete_candidate(candidate: CleanupCandidate) -> None:
 
 
 def _delete_path(path: Path) -> str:
-    resolved = str(path.resolve())
+    # Never follow the final entry to its target when translating long Windows paths.
+    resolved = str(path.absolute())
     if os.name != "nt" or resolved.startswith("\\\\?\\"):
         return resolved
     if resolved.startswith("\\\\"):
@@ -861,6 +895,10 @@ def _print_cleanup_summary(layout: WorkspaceLayout, candidates: list[CleanupCand
     print(f"Total reclaimable: {estimate_marker}{_format_bytes(sum(candidate.bytes for candidate in candidates))}")
     if estimate_marker:
         print(f"Some directory size scans were capped at {MAX_DIRECTORY_SIZE_SCAN_FILES} files for responsiveness.")
+    if set(totals) == {"bytecode"}:
+        for candidate in candidates:
+            print(f"  {candidate.path.relative_to(layout.emule_workspace_root)}")
+        return
     print("Largest candidates:")
     for candidate in sorted(candidates, key=lambda item: item.bytes, reverse=True)[:20]:
         print(

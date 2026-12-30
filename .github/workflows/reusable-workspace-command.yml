@@ -85,6 +85,7 @@ jobs:
     timeout-minutes: ${{ inputs.timeout_minutes }}
     env:
       EMULEBB_WORKSPACE_ROOT: ${{ github.workspace }}
+      PYTHONDONTWRITEBYTECODE: "1"
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
 
     steps:
@@ -122,7 +123,7 @@ jobs:
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $true
           python -m pip install --upgrade pip
-          python -m pip install "click>=8.1" "pydantic>=2.0" "jinja2>=3" "jsonschema>=4" "PyYAML>=6" "pywin32" "pywinauto"
+          python -m pip install "click>=8.1" "pydantic>=2.0" "psutil==7.2.2" "jinja2>=3" "jsonschema>=4" "PyYAML>=6" "pywin32" "pywinauto"
 
       - name: Materialize workspace
         shell: pwsh

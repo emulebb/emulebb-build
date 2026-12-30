@@ -147,12 +147,26 @@ STABLE_SHELL_REF = (
     "|| env.EMULEBB_BUILD_REF }}"
 )
 DISTRIBUTIONS_REQUESTED = "needs.prepare.outputs.distributions == 'true'"
+_STABLE_HOLD = "hold-stable-candidate"
+_STABLE_APPROVAL_ENV = {
+    "GH_TOKEN": "${{ secrets.GITHUB_TOKEN }}",
+    "GITHUB_WORKFLOW_SHA": "${{ github.workflow_sha }}",
+    "SOURCE_SHA": "${{ needs.prepare.outputs.source_sha }}",
+    "STABLE_TAG": "${{ inputs.publish_stable }}",
+    "CANDIDATE_SHA": "${{ needs.seal-distributions.outputs.candidate_sha256 }}",
+}
 RELEASE_READBACK_JOB = "verify-publication-release"
 _DISTRIBUTIONS_READY = (f"(({DISTRIBUTIONS_REQUESTED} && needs.seal-distributions.result == 'success') || "
                         "(needs.prepare.outputs.distributions == 'false' && needs.seal-distributions.result == 'skipped'))")
 _GNU_PORT_WORKFLOWS = {
     "ibm-z-guest": "rust-ibm-z-diagnostic",
     "loongarch-guest": "rust-loongarch-install",
+}
+_STABLE_GNU_ADDITIONS = {
+    "armv7": "armv7-unknown-linux-gnueabihf",
+    "riscv64": "riscv64gc-unknown-linux-gnu",
+    "ppc64le": "powerpc64le-unknown-linux-gnu",
+    "i686": "i686-unknown-linux-gnu",
 }
 _GNU_PORT_MEDIA = (
     "loongarch_iso_sha256", "loongarch_checksums_sha256", "loongarch_media_run_id",
@@ -162,13 +176,51 @@ _LOONGARCH_MEDIA_SECRET = {"retained_media_read_token": "${{ secrets.EMULEBB_LOO
 
 
 def _condition(job: dict) -> str:
-    return " ".join(job.get("if", "").strip().removeprefix("${{").removesuffix("}}").split())
+    return " ".join(str(job.get("if", "")).strip().removeprefix("${{").removesuffix("}}").split())
+
+
+def _check_stable_hold(jobs: dict, dispatch: dict, reusable: dict, errors: list[str]) -> None:
+    """@brief Bind opt-in approval to the successful seal and the trusted workflow revision."""
+    option = dispatch.get("await_stable_tag", {})
+    ports = [step for step in jobs.get("prepare", {}).get("steps", ()) if step.get("id") == "ports"]
+    if (not isinstance(option, dict) or option.get("type") != "boolean" or option.get("default") is not False
+            or "await_stable_tag" in reusable or len(ports) != 1
+            or ports[0].get("env", {}).get("AWAIT_STABLE_TAG") != "${{ inputs.await_stable_tag || false }}"
+            or "python -I -B tools/stable_tag_gate.py absent" not in ports[0].get("run", "")):
+        errors.append("prepare: require a dispatch-only Stable tag wait with an absent-tag check")
+    for name, producer in (("seal-distributions", "candidate"), ("publish-image", "published")):
+        job = jobs.get(name, {})
+        digest = "${{ steps." + producer + ".outputs.candidate_sha256 }}"
+        if job.get("continue-on-error") or job.get("outputs", {}).get("candidate_sha256") != digest:
+            errors.append(f"{name}: require the successful producer's candidate digest for approval")
+    hold = jobs.get(_STABLE_HOLD, {})
+    guard = ("!cancelled() && inputs.await_stable_tag && github.event_name == 'workflow_dispatch' && "
+             "github.ref == 'refs/heads/main' && needs.prepare.result == 'success' && "
+             "needs.prepare.outputs.channel == 'stable' && needs.prepare.outputs.publish == 'true' && "
+             "needs.prepare.outputs.platform_profile == 'full' && needs.seal-distributions.result == 'success'")
+    steps = hold.get("steps", ())
+    if (set(hold.get("needs", ())) != {"prepare", "seal-distributions"} or _condition(hold) != guard
+            or hold.get("permissions") != {"contents": "read"} or hold.get("runs-on") != "ubuntu-24.04"
+            or hold.get("timeout-minutes") != 150
+            or hold.get("name") != "Hold the sealed Stable candidate for an approved tag"
+            or set(hold) - {"name", "if", "needs", "permissions", "runs-on", "timeout-minutes", "steps"}
+            or len(steps) != 2 or not re.fullmatch(r"actions/checkout@[0-9a-f]{40}", steps[0].get("uses", ""))
+            or set(steps[0]) - {"name", "uses", "with"}
+            or steps[0].get("with") != {"ref": "${{ github.workflow_sha }}", "persist-credentials": False}
+            or steps[1] != {"name": "Wait for the bound Stable tag", "env": _STABLE_APPROVAL_ENV,
+                            "run": "python -I -B tools/stable_tag_gate.py await"}):
+        errors.append(f"{_STABLE_HOLD}: require read-only approval of the sealed Stable candidate on main")
 
 
 def _check_release_readback(jobs: dict, request: str, errors: list[str]) -> None:
     job = jobs[RELEASE_READBACK_JOB]
     image_permissions = jobs.get("publish-image", {}).get("permissions", {})
-    if (set(job.get("needs", ())) != {"prepare", "assemble-candidate", "seal-distributions"}
+    needs = {"prepare", "assemble-candidate", "seal-distributions"}
+    if _STABLE_HOLD in jobs:
+        needs.add(_STABLE_HOLD)
+        request += (" && ((inputs.await_stable_tag && needs.hold-stable-candidate.result == 'success') || "
+                    "(!inputs.await_stable_tag && needs.hold-stable-candidate.result == 'skipped'))")
+    if (set(job.get("needs", ())) != needs
             or _condition(job) != f"{request} && {_BASE_READY} && {_DISTRIBUTIONS_READY}"
             or job.get("continue-on-error")):
         errors.append(f"{RELEASE_READBACK_JOB}: require the exact publish request and final candidate before readback")
@@ -186,6 +238,12 @@ def _check_release_readback(jobs: dict, request: str, errors: list[str]) -> None
     artifact = {"name": "emulebb-rust-release-candidate", "path": release_dir}
     downloads = [step for step in steps if step.get("uses", "").startswith("actions/download-artifact@")]
     checks = [step for step in steps if "tools/release_publish.py" in step.get("run", "")]
+    if _STABLE_HOLD in jobs:
+        confirm = {"name": "Confirm the approved Stable candidate", "if": "${{ inputs.await_stable_tag }}",
+                   "env": _STABLE_APPROVAL_ENV, "run": "python -I -B emulebb-rust/tools/stable_tag_gate.py confirm"}
+        index = steps.index(checks[0]) if len(checks) == 1 else 0
+        if not index or steps[index - 1] != confirm:
+            errors.append(f"{RELEASE_READBACK_JOB}: confirm the sealed Stable approval immediately before readback")
     digest = ("${{ (needs.prepare.outputs.distributions == 'false' && needs.assemble-candidate.outputs.candidate_sha256) "
               "|| needs.seal-distributions.outputs.candidate_sha256 }}")
     command = ('python -B emulebb-rust/tools/release_publish.py release-assets --release-dir "$RELEASE_DIR" '
@@ -200,9 +258,58 @@ def _check_release_readback(jobs: dict, request: str, errors: list[str]) -> None
         errors.append(f"{RELEASE_READBACK_JOB}: read back release state from the verified same-run candidate")
 
 
+def _check_stable_gnu_additions(workflow: dict, errors: list[str]) -> bool:
+    """Validate the independent opt-ins without retrofitting historical callers."""
+    jobs = workflow.get("jobs", {})
+    events = workflow.get("on", workflow.get(True, {}))
+    dispatch = (events.get("workflow_dispatch") or {}).get("inputs") or {}
+    reusable = (events.get("workflow_call") or {}).get("inputs") or {}
+    env = workflow.get("env", {})
+    needs = jobs.get("seal-distributions", {}).get("needs", ())
+    if not any(f"gnu_{cpu}" in dispatch or f"gnu_{cpu}" in reusable or f"gnu-{cpu}-guest" in jobs
+               or f"gnu-{cpu}-guest" in needs or f"EMULEBB_STABLE_GNU_{cpu.upper()}" in env
+               for cpu in _STABLE_GNU_ADDITIONS):
+        return False
+
+    validator = env.get(VALIDATOR[1])
+    harness = env.get(HARNESS[1])
+    prepare = jobs.get("prepare", {})
+    selected = " || ".join("inputs.gnu_" + cpu for cpu in _STABLE_GNU_ADDITIONS)
+    steps = [step for step in prepare.get("steps", ()) if step.get("id") == "ports"]
+    if (not {"publish_stable", "stable_rehearsal"} <= dispatch.keys() or "port_mode" not in prepare.get("outputs", {})
+            or len(steps) != 1 or steps[0].get("env", {}).get("GNU_ADDITIONS") != "${{ " + selected + " || false }}"
+            or 'if [[ "$GNU_ADDITIONS" == true ]]; then' not in steps[0].get("run", "")
+            or '"$VALIDATED_CHANNEL" != stable || "$RELEASE_PLATFORM_PROFILE" != full || "$APPROVED_SOURCE" != "$SOURCE_SHA"'
+            not in steps[0].get("run", "")):
+        errors.append("prepare: additional GNU ports require a full Stable dispatch on the exact approved source")
+    for cpu, target in _STABLE_GNU_ADDITIONS.items():
+        option, name = f"gnu_{cpu}", f"gnu-{cpu}-guest"
+        selection = dispatch.get(option, {})
+        if (selection.get("type") != "boolean" or selection.get("default") is not False or option in reusable
+                or env.get(f"EMULEBB_STABLE_GNU_{cpu.upper()}") != "${{ inputs." + option + " || false }}"):
+            errors.append(f"{option}: require a dispatch-only opt-in bound to the release inventory")
+        job = jobs.get(name, {})
+        guard = (f"inputs.{option} && needs.prepare.outputs.channel == 'stable' && "
+                 f"needs.prepare.outputs.platform_profile == 'full' && {_PORT_MODE} != 'none' && "
+                 "needs.prepare.outputs.source_sha == github.sha")
+        arguments = {
+            "source_sha": "${{ needs.prepare.outputs.source_sha }}",
+            "release_version": "${{ needs.prepare.outputs.release_version }}",
+            "release_channel": "${{ needs.prepare.outputs.channel }}",
+            "exclusive": False, "target": target, "builder_sha": validator, "harness_sha": harness,
+        }
+        if (name not in needs or set(job.get("needs", ())) != {"prepare", "verify-source"} or _condition(job) != guard
+                or job.get("uses") != f"emulebb/emulebb-build/.github/workflows/rust-gnu-port-guest.yml@{validator}"
+                or job.get("permissions") != {"contents": "read", "actions": "read"} or job.get("with") != arguments
+                or "secrets" in job or "strategy" in job or job.get("continue-on-error")):
+            errors.append(f"{name}: require its own pinned read-only Stable guest before sealing")
+    return True
+
+
 def _check_distribution_jobs(jobs: dict, validator: str | None, harness: str | None, errors: list[str],
                              *, stable_mode: bool = False, split_oci: bool = False,
-                             gnu_ports: bool = False, stable_ports: bool = False) -> None:
+                             gnu_ports: bool = False, stable_ports: bool = False,
+                             gnu_additions: bool = False) -> None:
     producers = {
         "optional-distributions": ("rust-distribution-qualification", None),
         "optional-nas": ("rust-nas-candidate", None),
@@ -272,6 +379,9 @@ def _check_distribution_jobs(jobs: dict, validator: str | None, harness: str | N
                 f"({_PORT_MODE} == 'none' || needs.ibm-z-guest.result == 'success') && "
                 f"({_PORT_MODE} == 'none' || {_LOONG_ISO} == '' || needs.loongarch-guest.result == 'success') && "
             )
+        if gnu_additions:
+            ports += "".join(f"(!inputs.gnu_{cpu} || needs.gnu-{cpu}-guest.result == 'success') && "
+                             for cpu in _STABLE_GNU_ADDITIONS)
         if not set(_GNU_PORT_WORKFLOWS) <= set(seal.get("needs", ())):
             errors.append("seal-distributions: both GNU verifiers must be upstream dependencies")
         exact_dispatch = "inputs.channel == 'nightly' && github.event_name == 'workflow_dispatch' && "
@@ -332,6 +442,7 @@ def check_coordinated_provider_refresh(release: dict, fedora: dict, *, builder: 
         "optional-scoop": ("release-scoop.yml", "ref"),
         "ibm-z-guest": ("rust-ibm-z-diagnostic.yml", "sha"),
         "loongarch-guest": ("rust-loongarch-install.yml", "sha"),
+        **{f"gnu-{cpu}-guest": ("rust-gnu-port-guest.yml", "sha") for cpu in _STABLE_GNU_ADDITIONS},
         "bsd-packages": ("rust-bsd-stable-candidates.yml", "sha"),
     }
     errors = []
@@ -552,7 +663,14 @@ def check_workflow(workflow: dict, *, require_apk_admission: bool = False,
                 or _condition(x86_candidate) != (STABLE_WINDOWS_X86_CANDIDATE_CONDITION if stable_ports else WINDOWS_X86_CANDIDATE_CONDITION)):
             errors.append(f"{WINDOWS_X86_CANDIDATE_JOB}: require the pinned distribution producer and isolated Windows x86 candidate")
     sealed = "seal-distributions" in jobs
+    gnu_additions = _check_stable_gnu_additions(workflow, errors)
     stable_mode = has_stable_rehearsal(workflow)
+    # WHY: Historical workflows predate approval. A partial removal must not select the legacy path.
+    if (_STABLE_HOLD in jobs or "await_stable_tag" in dispatch_inputs or "await_stable_tag" in call_inputs
+            or any("stable_tag_gate.py" in step.get("run", "") for step in prepare.get("steps", ()))):
+        if not (stable_on_main and stable_mode and sealed and RELEASE_READBACK_JOB in jobs):
+            errors.append("Stable tag approval requires the sealed main workflow and publication readback")
+        _check_stable_hold(jobs, dispatch_inputs, call_inputs, errors)
     expected_api28 = STABLE_PRODUCTION_API28 if stable_mode else PRODUCTION_API28
     if stable_on_main:
         expected_api28 = MAIN_STABLE_PRODUCTION_API28
@@ -608,12 +726,15 @@ def check_workflow(workflow: dict, *, require_apk_admission: bool = False,
                         "publish-image": dependencies["publish-image"] | {"seal-distributions"}}
         _check_distribution_jobs(jobs, authorities.get(VALIDATOR[1]), authorities.get(HARNESS[1]), errors,
                                  stable_mode=stable_mode, split_oci=split_oci, stable_ports=stable_ports,
+                                 gnu_additions=gnu_additions,
                                  gnu_ports=any(key in call_inputs for key in _GNU_PORT_MEDIA)
                                  or any(name in jobs for name in _GNU_PORT_WORKFLOWS))
     if RELEASE_READBACK_JOB in jobs:
         checkouts = {**checkouts, RELEASE_READBACK_JOB: checkouts["publish-native"]}
         dependencies = {**dependencies, "publish-image": dependencies["publish-image"] | {RELEASE_READBACK_JOB}}
     pin_names = {pin for roles in checkouts.values() for _, pin in roles.values()}
+    if gnu_additions:
+        pin_names.update(f"EMULEBB_STABLE_GNU_{cpu.upper()}" for cpu in _STABLE_GNU_ADDITIONS)
     for path in ASSEMBLY_CONDITIONS:
         if path not in assembly:
             continue

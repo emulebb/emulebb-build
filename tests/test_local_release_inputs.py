@@ -16,7 +16,7 @@ def test_local_release_drivers_wait_for_the_producer_and_propagate_failure(tmp_p
     source = "a" * 40
     rust, output = tmp_path / "rust", tmp_path / "output"
     rust.mkdir()
-    (rust / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.98.1"\n')
+    (rust / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.101.0"\n')
     inputs = {"pins": dict.fromkeys(local.PIN_REPOS, "b" * 40), "openapiSha256": "c" * 64}
     monkeypatch.setattr(local, "_git", lambda repo, action, *_: source.encode() if action == "rev-parse" else b"")
     monkeypatch.setattr(local, "_checkout", lambda *args, **options: None)
@@ -65,11 +65,12 @@ def coordinated_callers():
         "optional-scoop": "release-scoop",
         "ibm-z-guest": "rust-ibm-z-diagnostic",
         "loongarch-guest": "rust-loongarch-install",
+        **{f"gnu-{cpu}-guest": "rust-gnu-port-guest" for cpu in ("armv7", "riscv64", "ppc64le", "i686")},
         "bsd-packages": "rust-bsd-stable-candidates",
     }
     for job, workflow in workflows.items():
         inputs = {"builder_ref": builder, "harness_ref": "${{ needs.prepare.outputs.harness_ref }}"}
-        if job in {"ibm-z-guest", "loongarch-guest", "bsd-packages"}:
+        if job.endswith("-guest") or job == "bsd-packages":
             inputs = {"builder_sha": builder, "harness_sha": harness}
         jobs[job] = {"uses": f"emulebb/emulebb-build/.github/workflows/{workflow}.yml@{builder}", "with": inputs}
     steps = [{"uses": "actions/checkout@" + "d" * 40, "with": {"path": role, "repository": repo, "ref": sha}}
@@ -87,6 +88,8 @@ def coordinated_callers():
     ("oci", "EMULEBB_OCI_BUILD_REF"),
     ("native-image", "EMULEBB_LINUX_PREPARED_IMAGE"),
     ("missing-slot", "loongarch-guest.with.harness_sha"),
+    ("missing-gnu", "gnu-armv7-guest.uses"),
+    ("gnu-harness", "gnu-riscv64-guest.with.harness_sha"),
     ("missing-fedora-slot", "release-fedora.yml retained-diagnostic harness checkout"),
 ])
 def test_coordinated_provider_gate_rejects_omissions(coordinated_callers, fault, message):
@@ -104,6 +107,10 @@ def test_coordinated_provider_gate_rejects_omissions(coordinated_callers, fault,
         release["env"]["EMULEBB_LINUX_PREPARED_IMAGE"] = expected[2].replace("c" * 64, "d" * 64)
     elif fault == "missing-slot":
         del release["jobs"]["loongarch-guest"]["with"]["harness_sha"]
+    elif fault == "missing-gnu":
+        del release["jobs"]["gnu-armv7-guest"]
+    elif fault == "gnu-harness":
+        release["jobs"]["gnu-riscv64-guest"]["with"]["harness_sha"] = "d" * 40
     else:
         fedora["retained-diagnostic"]["steps"] = fedora["retained-diagnostic"]["steps"][:1]
     with pytest.raises(RuntimeError, match=message):
@@ -148,6 +155,51 @@ def test_coordinated_refresh_binds_expected_intent_and_both_caller_blobs(tmp_pat
         local.verify_receipt(tmp_path, tmp_path, sha, split, None, coordinated_refresh=expected)
 
 
+def test_rest_preflight_uses_outgoing_pins_and_rejects_digest_or_metadata_drift(tmp_path, monkeypatch):
+    import hashlib
+
+    rust, harness, tooling = "1" * 40, "2" * 40, "3" * 40
+    contract = b"openapi: 3.1.0\n"
+    digest = hashlib.sha256(contract).hexdigest()
+    manifest = {"inputs": {"emulebb-tooling": tooling, "emulebb-build-tests": harness},
+                "openapi_sha256": digest}
+
+    def git(repo, *args):
+        return {
+            ("emulebb-rust", "show", f"{rust}:tools/ci-toolchain.json"): json.dumps(manifest).encode(),
+            ("emulebb-build-tests", "cat-file", "-t", harness): b"commit",
+            ("emulebb-tooling", "cat-file", "-t", tooling): b"commit",
+            ("emulebb-tooling", "show", f"{tooling}:{local.OPENAPI}"): contract,
+        }[repo.name, *args]
+
+    def checkout(repo, revision, destination):
+        if repo.name == "emulebb-rust":
+            assert revision == rust
+            destination.mkdir()
+            return
+        assert revision == harness
+        checker = destination / "scripts/check-rust-openapi-routes.py"
+        checker.parent.mkdir(parents=True)
+        checker.write_text("import sys\nfrom pathlib import Path\n"
+                           f"assert Path(sys.argv[sys.argv.index('--openapi')+1]).read_bytes() == {contract!r}\n"
+                           f"print({json.dumps(report)!r})\n", encoding="utf-8")
+
+    monkeypatch.setattr(local, "_git", git)
+    monkeypatch.setattr(local, "_checkout", checkout)
+    report = {"missingPaths": []}
+    assert local.check_rest_inputs(tmp_path, tmp_path, rust)["openapiSha256"] == digest
+    report["missingPaths"].append("/bans")
+    with pytest.raises(RuntimeError, match="missingPaths.*bans"):
+        local.check_rest_inputs(tmp_path, tmp_path, rust)
+    manifest["openapi_sha256"] = "a" * 64
+    with pytest.raises(RuntimeError, match=digest):
+        local.check_rest_inputs(tmp_path, tmp_path, rust)
+    manifest["inputs"]["emulebb-tooling"] = "main"
+    with pytest.raises(RuntimeError, match="full emulebb-tooling"):
+        local.check_rest_inputs(tmp_path, tmp_path, rust)
+    assert not list((tmp_path / "tmp").iterdir())
+
+
 def test_openapi_preflight_preserves_the_proposed_rust_source_layout(tmp_path, monkeypatch):
     rust_sha, harness_sha = "a" * 40, "b" * 40
 
@@ -184,6 +236,9 @@ def test_openapi_preflight_preserves_the_proposed_rust_source_layout(tmp_path, m
     ("wrong approval", "differs from the approved PR head"),
     ("missing evidence", "requires local evidence"),
     ("too many commits", "101 proposal commits"),
+    ("empty target", "0 proposal commits"),
+    ("empty companion", None),
+    ("moved during verification", "changed during PR verification"),
     ("moved after verification", "changed during PR verification"),
 ])
 def test_release_pr_creation_is_guarded_even_for_drafts(tmp_path, monkeypatch, defect, message):
@@ -198,23 +253,29 @@ def test_release_pr_creation_is_guarded_even_for_drafts(tmp_path, monkeypatch, d
     expected_url = "https://github.com/emulebb/emulebb-build/pull/123"
     writes = []
 
-    def git(_, command, *args):
+    def git(repo, command, *args):
         if command == "rev-parse":
             assert args == ("HEAD",)
             return (rust_sha if defect == "wrong approval" else approved_head).encode()
         assert command == "rev-list" and args[0] == "--count"
-        return b"101" if defect == "too many commits" else b"12"
+        assert args[1] == f"{base}..{sources[repo.name]['headSha']}"
+        if repo.name == repository:
+            return b"0" if defect == "empty target" else b"100"
+        return {"too many commits": b"101", "empty companion": b"0"}.get(defect, b"12")
 
     def verify(*args, **kwargs):
+        assert defect not in {"too many commits", "empty target", "wrong approval"}
         assert args[2:4] == (rust_sha, receipt)
         assert kwargs == {"for_pr": True, "proposals": proposals}
         if defect == "missing evidence":
             raise RuntimeError("PR intake still requires local evidence")
+        if defect == "moved during verification":
+            return {"proposals": {repository: sources[repository]}}
         return {"proposals": sources}
 
     def remote(checkouts, sha, *, verify_remote):
-        assert checkouts == proposals and sha == rust_sha and verify_remote
-        return {} if defect == "moved after verification" else sources
+        assert checkouts == proposals and sha == rust_sha
+        return {} if verify_remote and defect == "moved after verification" else sources
 
     def run(command, **kwargs):
         writes.append(command)
@@ -296,6 +357,8 @@ def _project_test_downloads(versions, *, legacy=False):
         stem = f"emulebb-rust-v{version}"
         names = ["test.zip", f"{stem}-android-universal.apk", f"{stem}-android-arm64-v8a.tar.zst",
                  f"{stem}-android-x86_64.tar.zst", "SHA256SUMS"]
+        if not legacy:
+            names.extend(f"{stem}-android-{abi}.apk" for abi in ("arm64-v8a", "armeabi-v7a", "x86_64"))
         if not legacy or channel == "stable":
             names.append(f"RELEASE-{version}-CHANGELOG.md")
         data[channel] = {"names": names, "layout": {"windows-x64": ["test.zip"]}, "nativeBsdPackages": {}}
@@ -327,6 +390,7 @@ def release_download_guidance(data, layout, name):
 @pytest.mark.parametrize(("legacy", "fault", "error"), [
     (False, None, None),
     (False, "package", "omitted the exact package link"),
+    (False, "standalone", "omitted the exact package link"),
     (False, "wrong-release", "omitted the exact package link"),
     (False, "changelog", "omitted the exact changelog link"),
     (False, "validator-changelog", "omitted the exact changelog link"),
@@ -353,6 +417,8 @@ def test_download_renderer_checks_exact_public_links_and_previous_renderers(monk
             if name.endswith("-CHANGELOG.md") and (legacy or fault == "changelog"):
                 continue
             if name == "test.zip" and fault == "package":
+                continue
+            if name.endswith("-android-armeabi-v7a.apk") and fault == "standalone":
                 continue
             release = base + "-wrong" if name == "test.zip" and fault == "wrong-release" else base
             lines.append(f"[{name}]({release}/{name})")
@@ -496,6 +562,52 @@ def test_release_plan_covers_shared_packaged_inputs(tmp_path, monkeypatch, path,
     assert set(local.plan_release_checks(tmp_path, "a" * 40)["requiredEvidence"]) == {"inputs"} | required
 
 
+@pytest.mark.parametrize("paths", [[], ["README.md", "docs/guide.md"]])
+def test_provider_without_code_changes_needs_no_proposal_pin(tmp_path, monkeypatch, paths):
+    sha = "a" * 40
+    batch = {"emulebb-build": {"headSha": "b" * 40, "changedPaths": paths}}
+    monkeypatch.setattr(local, "_selected_sources", lambda *args, **kwargs: batch)
+    monkeypatch.setattr(local, "_paths_between", lambda *args: [])
+
+    def git(repo, command, *args):
+        assert command == "rev-parse"
+        return sha.encode()
+
+    monkeypatch.setattr(local, "_git", git)
+    plan = local.plan_release_checks(tmp_path, sha, proposals={"emulebb-build": tmp_path})
+    assert plan["requiredEvidence"] == ["inputs"]
+
+
+def test_provider_selection_fails_before_receipt_and_accepts_split_roles(tmp_path, monkeypatch):
+    sha, builder, harness, old = (digit * 40 for digit in "abcd")
+    proposals = {name: tmp_path / name for name in ("emulebb-build", "emulebb-build-tests")}
+    batch = {name: {"headSha": head, "changedPaths": ["script.py"]}
+             for name, head in zip(proposals, (builder, harness), strict=True)}
+    pins = {"EMULEBB_BUILD_REF": old, "EMULEBB_BUILD_TESTS_REF": old}
+
+    def git(repo, command, *args):
+        if command == "rev-parse":
+            return sha.encode()
+        assert command == "show" and args == (f"{sha}:.github/workflows/release.yml",)
+        return yaml.safe_dump({"env": pins}).encode()
+
+    monkeypatch.setattr(local, "_git", git)
+    monkeypatch.setattr(local, "_selected_sources", lambda *args, **kwargs: batch)
+    monkeypatch.setattr(local, "_paths_between", lambda *args: [])
+    monkeypatch.setattr(local, "_check_inputs", lambda *args: pytest.fail("started input qualification"))
+    for check, args in ((local.plan_release_checks, (tmp_path,)), (local.check_inputs, (tmp_path, tmp_path))):
+        with pytest.raises(RuntimeError, match="absent from the release input pins") as error:
+            check(*args, sha, proposals=proposals)
+        message = str(error.value)
+        assert f"emulebb-build: expected {builder}" in message and f"EMULEBB_BUILD_REF={old}" in message
+        assert f"emulebb-build-tests: expected {harness}" in message and f"EMULEBB_BUILD_TESTS_REF={old}" in message
+        assert "EMULEBB_RELEASE_VALIDATOR_REF=<missing>" in message
+        assert not (tmp_path / "reports").exists()
+    pins.update(EMULEBB_RELEASE_VALIDATOR_REF=builder, EMULEBB_APK_BUILD_TESTS_REF=harness)
+    plan = local.plan_release_checks(tmp_path, sha, proposals=proposals)
+    assert set(plan["requiredEvidence"]) == {"inputs"} | COMPLETE_RELEASE
+
+
 def test_pr_intake_requires_the_same_pushed_batch_and_remote_base(tmp_path, monkeypatch):
     rust_sha, base_sha, harness_sha = (digit * 40 for digit in "abc")
     branch = "refs/heads/chore/release-gate"
@@ -514,6 +626,8 @@ def test_pr_intake_requires_the_same_pushed_batch_and_remote_base(tmp_path, monk
             return (heads[repo] if args == ("HEAD",) else base_sha).encode()
         if command == "diff":
             return b"scripts/smoke-rust-release-package.py\0" if repo == harness else b"README.md\0"
+        if command == "show":
+            return yaml.safe_dump({"env": pins}).encode()
         if command == "ls-remote":
             remote_base, remote_head = remote[repo]
             return f"{remote_base}\trefs/heads/main\n{remote_head}\t{branch}\n".encode()
@@ -521,15 +635,11 @@ def test_pr_intake_requires_the_same_pushed_batch_and_remote_base(tmp_path, monk
         return b""
 
     monkeypatch.setattr(local, "_git", git)
-    pins = {"EMULEBB_BUILD_TESTS_REF": "d" * 40}
+    pins = {"EMULEBB_BUILD_TESTS_REF": harness_sha, "EMULEBB_APK_BUILD_TESTS_REF": "d" * 40}
     monkeypatch.setattr(local, "_check_inputs", lambda *args: {"pins": pins})
     plan = local.plan_release_checks(tmp_path, rust_sha, proposals=proposals)
     assert set(plan["requiredEvidence"]) == {"inputs"} | COMPLETE_RELEASE
     assert plan["proposals"][harness.name]["headSha"] == harness_sha
-    unpinned = local.check_inputs(tmp_path, tmp_path, rust_sha, proposals=proposals)
-    with pytest.raises(RuntimeError, match="selected proposal revision is absent from the release input pins"):
-        local.verify_receipt(tmp_path, tmp_path, rust_sha, unpinned, None, for_pr=True, proposals=proposals)
-    pins["EMULEBB_BUILD_TESTS_REF"] = harness_sha
     receipt = local.check_inputs(tmp_path, tmp_path, rust_sha, proposals=proposals)
     assert local.verify_receipt(tmp_path, tmp_path, rust_sha, receipt, None, for_pr=True, proposals=proposals) == plan
     remote[harness] = ("d" * 40, harness_sha)

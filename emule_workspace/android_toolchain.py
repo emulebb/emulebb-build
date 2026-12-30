@@ -187,6 +187,27 @@ def _upgrade_delivery_timeout(phase: str, transfer: object) -> dict:
     return {"phase": transfer["phase"], "code": transfer["code"], "completion": completion}
 
 
+def _safe_notification_visibility(value: object) -> dict[str, str]:
+    """Keep only closed visibility facts, excluding raw window and hierarchy data."""
+    if not isinstance(value, dict):
+        return {}
+    allowed = {
+        "guard": {"wait-stopped", "navigate-start", "before-start", "recheck-start", "wait-running"},
+        "source": {"window-policy", "system-ui", "hierarchy"},
+        "hierarchyOwner": {"owned", "mixed", "other", "empty"},
+        "policySignal": {"mShowingLockscreen", "mKeyguardShowing", "showingAndNotOccluded", "multiple",
+                         "mIsShowing", "mInputRestricted", "monitor-unavailable"},
+        "wakefulness": {"Awake", "Asleep", "Dreaming", "Dozing"},
+        "isPowered": {"true", "false"},
+        "stayOn": {"true", "false"},
+        "windowFocus": {"owned", "other", "absent", "unavailable"},
+        "keyguard": {"showing", "hidden", "unavailable"},
+        "resumed": {"owned", "other", "unavailable"},
+    }
+    return {key: value[key] for key, choices in allowed.items()
+            if isinstance(value.get(key), str) and value[key] in choices}
+
+
 def _safe_visibility_recovery(value: object) -> dict:
     """Project the bounded fresh-activity recovery without retaining raw UI data."""
     if not isinstance(value, dict):
@@ -274,6 +295,8 @@ def author_apk_guest_inputs(layout, *, images: tuple[str, ...] = ()) -> Path:
     _workspace, output = resolve_required_workspace_roots()
     if layout.output_root.resolve() != output:
         raise RuntimeError("Android guest authoring requires the inherited output root")
+    from .pinned_cache import input_directory
+    inputs = input_directory(output)
     declaration = json.loads(APK_GUEST_AUTHORING.read_text(encoding="utf-8"))
     if len(set(images)) != len(images) or any("system-image-" + image not in declaration["assets"] for image in images):
         raise ValueError("Select unique authorable APK guest images")
@@ -283,9 +306,9 @@ def author_apk_guest_inputs(layout, *, images: tuple[str, ...] = ()) -> Path:
     for role, item in declaration["assets"].items():
         if images and role not in {"system-image-" + image for image in images}:
             continue
-        folder = output / "cache/android-emulator-authoring" / item["sha1"]
-        if not folder.resolve().is_relative_to(output):
-            raise RuntimeError("Android guest authoring cache must remain under output")
+        folder = inputs / "android-emulator-authoring" / item["sha1"]
+        if not folder.resolve().is_relative_to(inputs):
+            raise RuntimeError("Android guest authoring cache must remain under its cache root")
         folder.mkdir(parents=True, exist_ok=True)
         index = folder / "pin.json"
         temporary = None
@@ -296,8 +319,8 @@ def author_apk_guest_inputs(layout, *, images: tuple[str, ...] = ()) -> Path:
                 prior = json.loads(index.read_text(encoding="utf-8"))
                 if not isinstance(prior.get("sha256"), str) or re.fullmatch(r"[0-9a-f]{64}", prior["sha256"]) is None:
                     raise RuntimeError("Android authoring index requires a SHA-256 cache identity")
-                source = output / "cache/android-emulator-inputs" / prior["sha256"] / urlsplit(item["url"]).path.rsplit("/", 1)[-1]
-                if source.is_symlink() or not source.resolve().is_relative_to(output):
+                source = inputs / "android-emulator-inputs" / prior["sha256"] / urlsplit(item["url"]).path.rsplit("/", 1)[-1]
+                if source.is_symlink() or not source.resolve().is_relative_to(inputs):
                     raise RuntimeError("Android authoring requires an owned regular cached archive")
                 stream = source.open("rb")
             else:
@@ -329,8 +352,8 @@ def author_apk_guest_inputs(layout, *, images: tuple[str, ...] = ()) -> Path:
             package_revision = _guest_package_revision(archive, api=api)
             record = {"version": item["version"], "url": item["url"], "sha256": archive_digest.hexdigest(),
                       "kind": "zip", "packageRevision": package_revision}
-            cache = output / "cache/android-emulator-inputs" / record["sha256"] / urlsplit(item["url"]).path.rsplit("/", 1)[-1]
-            if cache.is_symlink() or not cache.resolve().is_relative_to(output):
+            cache = inputs / "android-emulator-inputs" / record["sha256"] / urlsplit(item["url"]).path.rsplit("/", 1)[-1]
+            if cache.is_symlink() or not cache.resolve().is_relative_to(inputs):
                 raise RuntimeError("Android authored archive requires an owned cache path")
             if temporary is not None:
                 cache.parent.mkdir(parents=True, exist_ok=True)
@@ -356,6 +379,8 @@ def author_apk_guest_inputs(layout, *, images: tuple[str, ...] = ()) -> Path:
 def fetch_tool_inputs(*, external_output: Path | None = None) -> Path:
     """Cache exact archives and record verified bytes without running SDK tools."""
     if external_output is not None:
+        from .pinned_cache import require_standalone
+        require_standalone()
         # WHY: Catalog buildservers have a scratch volume without a managed
         # workspace. Keep the same verified cache without editing host state.
         external_output = external_output.expanduser().resolve(strict=True)
@@ -379,9 +404,15 @@ def _fetch_inputs(inputs: dict, cache_name: str, schema: str, output: Path | Non
     from .config import resolve_required_workspace_roots
 
     if output is None:
+        from .pinned_cache import input_directory
         _workspace, output = resolve_required_workspace_roots()
-    cache = output / "cache" / cache_name
-    if not cache.resolve().is_relative_to(output):
+        parent = input_directory(output)
+    else:
+        parent = output / "cache"
+    cache = parent / cache_name
+    cold = parent != output / "cache"
+    boundary = parent if cold else output
+    if not cache.resolve().is_relative_to(boundary):
         raise RuntimeError("Android tool cache must remain within the selected output root")
     records = {}
     for role, item in sorted(inputs["assets"].items()):
@@ -399,11 +430,13 @@ def _fetch_inputs(inputs: dict, cache_name: str, schema: str, output: Path | Non
         # it is never an SDK installation or release-provenance claim.
         if not target.is_file() or sha256(target) != item["sha256"]:
             raise RuntimeError(f"Android input checksum mismatch: {role}")
-        records[role] = {**item, "path": target.relative_to(output).as_posix(), "size": target.stat().st_size}
+        records[role] = {**item, "path": target.relative_to(boundary).as_posix(), "size": target.stat().st_size}
     receipt = cache / "verified-inputs.json"
     if receipt.is_symlink():
         raise RuntimeError("Android input receipt cannot replace a symlink")
     value = {"schema": schema, "host": inputs["host"], "assets": records}
+    if cold:
+        value.update(schema=schema.removesuffix("/1") + "/2", root="EMULEBB_COLD_CACHE_ROOT")
     temporary = None
     try:
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=cache, delete=False) as stream:
@@ -426,7 +459,8 @@ def prepare_apk_toolchain(layout, *, wsl_distro: str = "Ubuntu", x86_diagnostic:
     from .linux_containers import LinuxDocker, _builder_user, run_owned_container
     prepare_toolchain(layout, wsl_distro=wsl_distro, hosted=hosted)
     root = Path(__file__).resolve().parents[1]
-    cache = layout.output_root.resolve() / "cache/android-tool-inputs"
+    from .pinned_cache import input_directory
+    cache = input_directory(layout.output_root.resolve()) / "android-tool-inputs"
     report = layout.output_root.resolve() / "reports/android-apk-toolchain" / uuid4().hex / "toolchain-probe.json"
     report.parent.mkdir(parents=True)
     log = report.with_suffix(".log")
@@ -673,6 +707,33 @@ def _kvm_group(docker) -> str:
     return group
 
 
+def _emulator_exit_diagnostic(directory: Path) -> str | None:
+    """Classify common pre-boot failures without retaining any private bytes."""
+    path = directory / "guest/emulator.log"
+    try:
+        if (path.is_symlink() or path.parent.is_symlink() or not path.is_file()
+                or not path.resolve().is_relative_to(directory.resolve()) or path.stat().st_nlink != 1):
+            return None
+        with path.open("rb") as stream:
+            # The emulator is stopped. Limit inspection to the tail of its final segment.
+            stream.seek(max(stream.seek(0, 2) - 65536, 0))
+            tail = stream.read(65536).lower()
+    except (OSError, ValueError):
+        return None
+    signatures = {
+        "insufficient-storage": (b"not enough disk space", b"no space left on device",
+                                 b"insufficient disk space", b"not enough space"),
+        "insufficient-memory": (b"cannot allocate memory", b"out of memory"),
+        "kvm-unavailable": (b"could not access kvm", b"failed to initialize kvm",
+                            b"kvm is not installed", b"kvm permission denied"),
+        "system-image": (b"broken avd system path", b"cannot find system image",
+                         b"missing emulator engine program"),
+        "missing-library": (b"error while loading shared libraries",),
+    }
+    return next((name for name, patterns in signatures.items() if any(token in tail for token in patterns)),
+                "unclassified")
+
+
 def _guest_failure_details(directory: Path, *, apk_case_names: frozenset[str] = frozenset(),
                            apk_failure_stages: frozenset[str] = frozenset(),
                            apk_failure_codes: frozenset[str] = frozenset(),
@@ -835,6 +896,10 @@ def _guest_failure_details(directory: Path, *, apk_case_names: frozenset[str] = 
     code = guest.get("emulatorExitCode")
     if type(code) is int and -255 <= code <= 255:
         value["emulatorExitCode"] = code
+        if value["phase"] == "guest-boot" and value.get("reason") == "emulator-exited-before-boot":
+            diagnostic = _emulator_exit_diagnostic(directory)
+            if diagnostic is not None:
+                value["emulatorDiagnostic"] = diagnostic
     if apk_case_names and (value["phase"] == "apk-lifecycle" or value["phase"].startswith("apk-upgrade-")):
         # WHY: exercise() retains its receipt even when it raises, before the
         # outer guest can assign its successful result. Publish only contract
@@ -862,6 +927,10 @@ def _guest_failure_details(directory: Path, *, apk_case_names: frozenset[str] = 
                     and failure["stage"] in apk_failure_stages and isinstance(failure.get("code"), str)
                     and failure["code"] in apk_failure_codes):
                 safe_failure = {key: failure[key] for key in ("stage", "code")}
+                if failure["stage"] == "notification-denial" and failure["code"] in {"device-locked", "app-not-visible"}:
+                    visibility = _safe_notification_visibility(failure.get("notificationVisibility"))
+                    if visibility:
+                        safe_failure["notificationVisibility"] = visibility
                 network = failure.get("networkWait")
                 if isinstance(network, dict):
                     safe_network = {}
@@ -895,7 +964,8 @@ def _guest_failure_details(directory: Path, *, apk_case_names: frozenset[str] = 
                 browser = failure.get("fileLinkBrowser")
                 if (failure["stage"] == "file-link-webui-confirmation" and isinstance(browser, dict)
                         and isinstance(browser.get("phase"), str) and browser["phase"] in {
-                            "identity", "browser-launch", "browser-context", "baseline", "sign-in", "cancel",
+                            "identity", "browser-launch", "browser-context", "baseline", "handoff-navigation",
+                            "sign-in", "api-key-input", "connect-submit", "link-prefill", "cancel",
                             "confirm", "verify-persistence", "repeat-navigation", "cleanup",
                         }):
                     safe_failure["fileLinkBrowser"] = {"phase": browser["phase"]}
@@ -1100,8 +1170,8 @@ def probe_emulator_guest(layout, *, image: str, wsl_distro: str = "Ubuntu", tls_
         from .android_validation import validate_android
         from .release import _sha256
 
-        # Both pinned tool images, the native target and one fresh AVD coexist.
-        # Refuse low capacity rather than deleting unrelated runner/host data.
+        # Budget for both pinned images, compilation and one fresh AVD.
+        # Hosted TLS runs release their private Cargo tree before boot.
         capacity = {"freeBytes": shutil.disk_usage(output).free, "requiredFreeBytes": 20 * 1024**3}
         if capacity["freeBytes"] < capacity["requiredFreeBytes"]:
             raise RuntimeError("Android TLS runtime requires at least 20 GiB free before compiling and booting")
@@ -1176,7 +1246,8 @@ def probe_emulator_guest(layout, *, image: str, wsl_distro: str = "Ubuntu", tls_
              "imageId": image_id, "selectedGuest": image,
              **(origin if local_apk_payload is not None else _emulebb_rust_artifact_origin())}
     if tls_startup:
-        value["tls"] = {"status": "failed", "payloadManifestSha256": payload_identity, "capacityBefore": capacity}
+        value["tls"] = {"status": "failed", "payloadManifestSha256": payload_identity, "capacityBefore": capacity,
+                        "freeBytesBeforeBoot": shutil.disk_usage(directory).free}
     apk_case_names = frozenset()
     apk_failure_stages, apk_failure_codes, apk_navigation_controls = frozenset(), frozenset(), frozenset()
     apk_post_failure_error_categories = frozenset()
@@ -1399,7 +1470,8 @@ def probe_emulator_guest(layout, *, image: str, wsl_distro: str = "Ubuntu", tls_
                     or any(startup["shutdown"].get(key) is not True for key in ("identityVerified", "graceful", "forwardRemoved"))
                     or any(startup.get(key) != "not-run" for key in ("webuiReadiness", "apkQualification", "physicalDeviceQualification"))):
                 raise RuntimeError("Android guest did not prove fresh-profile authenticated production REST and graceful shutdown")
-            value["tls"] = {**execution, "payloadManifestSha256": payload_identity, "capacityBefore": capacity}
+            value["tls"] = {**execution, "payloadManifestSha256": payload_identity, "capacityBefore": capacity,
+                            "freeBytesBeforeBoot": value["tls"]["freeBytesBeforeBoot"]}
         # Publish an allowlisted result only; private AVDs and emulator logs can
         # contain local authentication material and must never be uploaded.
         value.update(status="passed", guest=expected, kvm=True)

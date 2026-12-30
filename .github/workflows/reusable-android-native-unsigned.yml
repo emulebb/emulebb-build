@@ -155,7 +155,7 @@ jobs:
           NPM_VERSION: ${{ steps.source.outputs.npm }}
         run: |
           set -euo pipefail
-          python -m pip install click==8.5.1 pydantic==2.14.4
+          python -m pip install click==8.5.1 pydantic==2.14.4 psutil==7.2.2
           npm install --global "npm@$NPM_VERSION"
       - name: Fetch the pinned native build tools
         if: matrix.producer == 'native'

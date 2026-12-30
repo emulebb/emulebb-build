@@ -1,18 +1,45 @@
 """Android target checks must verify ABI and loader compatibility truthfully."""
 from __future__ import annotations
 
-import os
-import struct
 import hashlib
 import json
+import os
 import shlex
+import struct
 from dataclasses import replace
 from io import BytesIO
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from emule_workspace import android_validation as android
+
+
+@pytest.mark.parametrize("manifest", [None, "[toolchain]", "broken =", 'toolchain = "stable"'])
+def test_android_requires_a_toolchain_channel(tmp_path, manifest):
+    if manifest is not None:
+        (tmp_path / "rust-toolchain.toml").write_text(manifest, encoding="utf-8")
+    with pytest.raises(ValueError, match="readable Rust toolchain channel"):
+        android.require_rust_toolchain(tmp_path)
+
+
+def test_android_tls_rejects_stale_source_before_preparing_tools(tmp_path, monkeypatch):
+    from emule_workspace import release
+
+    layout = SimpleNamespace(output_root=tmp_path, emulebb_rust_repo_root=tmp_path)
+    (tmp_path / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.98.1"\n', encoding="utf-8")
+    monkeypatch.setattr(android, "resolve_required_workspace_roots", lambda: (tmp_path, tmp_path))
+    monkeypatch.setattr(android, "resolve_required_cargo_target_dir", lambda *_: tmp_path)
+    monkeypatch.setattr(release, "_emulebb_rust_package_provenance", lambda *_: {})
+    monkeypatch.setattr(android, "prepare_toolchain", lambda *args, **kwargs: pytest.fail("unexpected tool setup"))
+    with pytest.raises(ValueError, match=r"requires Rust .*source selects '1\.98\.1'"):
+        android.validate_android(layout, abis=("x86_64",), tls_payload=True)
+
+
+def test_android_validator_uses_the_reviewed_image_channel():
+    dockerfile = Path(android.__file__).parent / "release_assets/android/Dockerfile"
+    assert f"ENV RUSTUP_TOOLCHAIN={android.ANDROID_RUST_CHANNEL}" in dockerfile.read_text(encoding="utf-8").splitlines()
 
 
 def elf(tmp_path, *, machine=183, alignment=16384, interpreter=b"/system/bin/linker64\0", shared=False):
@@ -283,7 +310,9 @@ def test_checks_remain_locked_offline_and_include_canonical_target_lints(tmp_pat
 
 @pytest.mark.parametrize("fail", [False, True])
 @pytest.mark.parametrize("is_hosted", [False, True])
-def test_prefetch_covers_host_dependencies_and_failures_never_report_success(tmp_path, monkeypatch, fail, is_hosted):
+@pytest.mark.parametrize("tls_payload", [False, True])
+def test_prefetch_covers_host_dependencies_and_failures_never_report_success(
+        tmp_path, monkeypatch, fail, is_hosted, tls_payload):
     guarded = []
     monkeypatch.setattr("emule_workspace.rust_source_cache.ensure_rust_source_cache",
                         lambda layout, **kwargs: guarded.append(kwargs))
@@ -292,6 +321,10 @@ def test_prefetch_covers_host_dependencies_and_failures_never_report_success(tmp
     output = tmp_path / "output"
     output.mkdir()
     layout = SimpleNamespace(output_root=output, emulebb_rust_repo_root=tmp_path / "rust")
+    layout.emulebb_rust_repo_root.mkdir()
+    (layout.emulebb_rust_repo_root / "rust-toolchain.toml").write_text(
+        f'[toolchain]\nchannel = "{android.ANDROID_RUST_CHANNEL}"\n', encoding="utf-8",
+    )
     provenance = {"source": {"emulebbRust": {"commit": "a" * 40}},
                   "origin": "github-actions" if is_hosted else "local-development"}
     monkeypatch.setattr(release, "_emulebb_rust_package_provenance", lambda *args: provenance)
@@ -306,7 +339,16 @@ def test_prefetch_covers_host_dependencies_and_failures_never_report_success(tmp
         return output / "toolchain.json"
     monkeypatch.setattr(android, "prepare_toolchain", prepare_toolchain)
     monkeypatch.setattr(android, "_builder_user", lambda *args: "1000:1000")
-    monkeypatch.setattr(android, "validation_plan", lambda *args: [])
+    provenance["workflow"] = None
+    plan = [("workspace-test-link", ["test", "--no-run"])] if tls_payload else []
+    monkeypatch.setattr(android, "validation_plan", lambda *args: plan)
+    monkeypatch.setattr(android, "_tls_test_executables", lambda _, output, target: {
+        "core": target / "synthetic-core", "daemon": target / "synthetic-daemon",
+    })
+    monkeypatch.setattr(android, "_runtime_dependencies", lambda *args: {"bundled": []})
+    sentinel = output / "tmp" / "other-job"
+    sentinel.parent.mkdir()
+    sentinel.write_bytes(b"keep")
     def audited_fixture(path, *args):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b"Synthetic compiled fixture")
@@ -330,19 +372,29 @@ def test_prefetch_covers_host_dependencies_and_failures_never_report_success(tmp
     monkeypatch.setattr(android, "run_owned_container", execute)
     if fail:
         with pytest.raises(RuntimeError, match="prefetch failed"):
-            android.validate_android(layout, use_ci_image_mirrors=is_hosted)
+            android.validate_android(layout, abis=("x86_64",), tls_payload=tls_payload, use_ci_image_mirrors=is_hosted)
     else:
-        android.validate_android(layout, use_ci_image_mirrors=is_hosted)
+        android.validate_android(layout, abis=("x86_64",), tls_payload=tls_payload, use_ci_image_mirrors=is_hosted)
     assert commands[0][-3:] == ["cargo", "fetch", "--locked"]
     assert "--target" not in commands[0]
     assert len(guarded) == (0 if fail else 1)
     if guarded:
         assert guarded[0]["execution_source"] == "/source"
-        assert guarded[0]["execution_target"].startswith("/output/builds/rust/target-android-")
+        expected = "/output/tmp/android-tls-build-" if is_hosted and tls_payload else "/output/builds/rust/target-android-"
+        assert guarded[0]["execution_target"].startswith(expected)
+    assert sentinel.read_bytes() == b"keep" and list(sentinel.parent.iterdir()) == [sentinel]
+    if is_hosted and tls_payload:
+        assert not (output / "builds").exists() and not (output / "cache").exists()
     report = json.loads(next((output / "reports/rust-android").rglob("validation.json")).read_text())
     assert report["status"] == ("failed" if fail else "passed")
     assert report["runtimeExecution"] == "not-run"
     assert report["checks"][0]["status"] == ("failed" if fail else "passed")
+    if tls_payload and not fail:
+        manifest = next(output.glob("reports/rust-android/*/tls-payload/manifest.json"))
+        runtime = output / report["binaries"]["x86_64"]["path"]
+        assert runtime.read_bytes() == b"Synthetic compiled fixture"
+        assert (runtime == manifest.with_name("emulebb-rust")) == is_hosted
+        assert (manifest.parent / "core-tests").is_file() and (manifest.parent / "daemon-tests").is_file()
 
 
 @pytest.mark.parametrize("channel", ["nightly", "stable"])
@@ -355,6 +407,9 @@ def test_android_release_build_receives_identity_before_fresh_link(tmp_path, mon
     layout = SimpleNamespace(output_root=output, emulebb_rust_repo_root=tmp_path/"rust")
     version = "1.0.0" if channel == "stable" else VERSION
     layout.emulebb_rust_repo_root.mkdir()
+    (layout.emulebb_rust_repo_root / "rust-toolchain.toml").write_text(
+        f'[toolchain]\nchannel = "{android.ANDROID_RUST_CHANNEL}"\n', encoding="utf-8",
+    )
     (layout.emulebb_rust_repo_root / "Cargo.toml").write_text('[workspace.package]\nversion="1.0.0"\n')
     sha = "1"*40
     provenance = {"source": {"emulebbRust": {"commit": sha}}, "origin": "local-development"}
@@ -393,20 +448,47 @@ def test_android_release_build_receives_identity_before_fresh_link(tmp_path, mon
     assert report["version"] == version and report["channel"] == channel and report["status"] == "passed"
 
 
-@pytest.mark.parametrize("bad", [None, "missing", "duplicate", "outside", "wrong-source", "non-test", "wrong-kind"])
-def test_tls_payload_selection_requires_actual_owned_library_artifacts(tmp_path, bad):
+@pytest.mark.parametrize("layout", ["deps", "build"])
+@pytest.mark.parametrize("bad", [
+    None, "missing", "duplicate", "outside", "wrong-source", "non-test", "wrong-kind", "wrong-package",
+    "wrong-target", "wrong-name", "unreported", "wrong-manifest", "bad-hash", "redirected", "absent",
+])
+def test_tls_payload_selection_requires_actual_owned_library_artifacts(tmp_path, layout, bad):
     output = tmp_path / "output"
     target = output / "target"
     messages = []
     for role in ("core", "daemon"):
-        binary = target / "x86_64-linux-android/debug/deps" / (role + "-hash")
-        binary.parent.mkdir(parents=True, exist_ok=True)
-        binary.write_bytes(b"synthetic executable")
+        # Cargo 1.101 on the Android TLS runner emitted these two unit hashes.
+        unit = {"core": "91f9a9755082a73d", "daemon": "42c66ad5d6f8733f"}[role]
+        triple = "aarch64-linux-android" if bad == "wrong-target" and role == "core" else "x86_64-linux-android"
+        debug = target / triple / "debug"
+        package = "emulebb-other" if bad == "wrong-package" and role == "core" else f"emulebb-{role}"
+        folder = debug / "build" / package / unit / "out" if layout == "build" else debug / "deps"
+        if bad == "wrong-package" and role == "core" and layout == "deps":
+            folder /= package
+        name = "unrelated" if bad == "wrong-name" and role == "core" else f"emulebb_{role}"
+        if bad == "bad-hash" and role == "core":
+            unit = "0000000000000000" if layout == "build" else "bad-hash"
+        binary = folder / f"{name}-{unit}"
+        folder.mkdir(parents=True, exist_ok=True)
+        if role == "core" and bad == "redirected":
+            other = tmp_path / "unowned"
+            other.write_bytes(b"synthetic executable")
+            try:
+                binary.symlink_to(other)
+            except OSError:
+                pytest.skip("creating symbolic links requires OS permission")
+        elif role != "core" or bad != "absent":
+            binary.write_bytes(b"synthetic executable")
         item = {"reason": "compiler-artifact", "profile": {"test": True},
                 "target": {"name": "emulebb_" + role, "kind": ["lib"],
                            "src_path": f"/source/crates/emulebb-{role}/src/lib.rs"},
+                "manifest_path": f"/source/crates/emulebb-{role}/Cargo.toml",
                 "executable": "/output/" + binary.relative_to(output).as_posix()}
+        item["filenames"] = [item["executable"]]
         if role == "core":
+            if bad == "unreported": item["filenames"] = []
+            if bad == "wrong-manifest": item["manifest_path"] = "/source/crates/other/Cargo.toml"
             if bad == "outside": item["executable"] = "/output/../operator-file"
             if bad == "wrong-source": item["target"]["src_path"] = "/other/src/lib.rs"
             if bad == "non-test": item["profile"]["test"] = False

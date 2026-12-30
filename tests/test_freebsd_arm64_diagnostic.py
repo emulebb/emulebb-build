@@ -309,12 +309,13 @@ def test_manual_freebsd_dispatch_is_exclusive_and_admits_the_returned_package():
                  "freebsd-upgrade-baseline", "freebsd-arm64-diagnostic"):
         assert "github.ref_type == 'branch' && github.ref != 'refs/heads/main'" in wrapper["jobs"][name]["if"]
         assert "github.ref_name != github.event.repository.default_branch" in wrapper["jobs"][name]["if"]
-    assert "gnu-package-admission" in wrapper["jobs"]["gnu-runtime"]["needs"]
-    assert "gnu-package-admission" in wrapper["jobs"]["verify-gnu-runtime"]["needs"]
+    assert wrapper["jobs"]["gnu-package"]["needs"] == wrapper["jobs"]["gnu-runtime"]["needs"] == "gnu-package-admission"
+    gnu = yaml.safe_load((workflows / "rust-gnu-port-guest.yml").read_bytes())["jobs"]
+    assert gnu["guest"]["needs"] == "package" and gnu["verify"]["needs"] == ["package", "guest"]
     for name, other in wrapper["jobs"].items():
         # GNU package admission rejects mixed inputs before its build and replay jobs.
         if name in {"freebsd-arm64-diagnostic", "freebsd-upgrade-baseline", "openbsd-install", "bsd-source-admission",
-                    "gnu-package-admission", "gnu-package", "gnu-runtime", "verify-gnu-runtime"}:
+                    "gnu-package-admission", "gnu-package", "gnu-runtime"}:
             continue
         if name not in {"netbsd-toolchain", "dragonfly-toolchain", "bsd-native-upgrade"}:
             assert "inputs.freebsd_arm64_source_sha == ''" in other["if"]

@@ -6,19 +6,24 @@ Runtime qualification belongs to the Android package/emulator harness.
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 import re
 import shlex
 import shutil
 import struct
+from tempfile import TemporaryDirectory
+import tomllib
 from uuid import uuid4
 
 from .android_inputs import tool_inputs
 from .android_toolchain import prepare_toolchain
 from .config import resolve_required_cargo_target_dir, resolve_required_workspace_roots
 from .linux_containers import LinuxDocker, _builder_user, linux_quality_plan, run_owned_container
+from .release_support import _safe_path
+from .rust_artifacts import matches_test_executable
 
 TARGETS = {"arm64-v8a": ("aarch64-linux-android", 183), "x86_64": ("x86_64-linux-android", 62)}
 ARMV7_ABI = "armeabi-v7a"
@@ -30,6 +35,7 @@ X86_RUST_TARGET = "i686-linux-android"
 TARGETS_32 = {ARMV7_ABI: (ARMV7_RUST_TARGET, 40), X86_ABI: (X86_RUST_TARGET, 3)}
 ELF_TARGETS = {**TARGETS, **TARGETS_32}
 PAGE_SIZE_32 = 4096
+ANDROID_RUST_CHANNEL = "1.101.0"
 MIN_API = 28
 PAGE_SIZE = 16384
 SYSTEM_LIBRARIES = frozenset({"libc.so", "libm.so", "libdl.so", "liblog.so", "libandroid.so", "libz.so"})
@@ -254,6 +260,7 @@ def validation_plan(rust: Path, abi: str) -> list[tuple[str, list[str]]]:
 def _tls_test_executables(messages: str, output: Path, target_dir: Path) -> dict[str, Path]:
     """Select the two exact library test artifacts, never a guessed target glob."""
     selected = {}
+    debug = PurePosixPath("/output", *target_dir.relative_to(output).parts, TARGETS["x86_64"][0], "debug")
     for line in messages.splitlines():
         item = json.loads(line)
         if item.get("reason") != "compiler-artifact" or not item.get("profile", {}).get("test"):
@@ -266,10 +273,14 @@ def _tls_test_executables(messages: str, output: Path, target_dir: Path) -> dict
             executable = item.get("executable")
             if not isinstance(executable, str) or not executable.startswith("/output/") or role in selected:
                 raise RuntimeError("Android TLS proof requires exactly one executable per library")
-            path = output / executable.removeprefix("/output/")
-            if (path.is_symlink() or not path.is_file()
-                    or not path.resolve().is_relative_to((target_dir / TARGETS["x86_64"][0] / "debug/deps").resolve())):
+            package = f"emulebb-{role}"
+            if (item.get("manifest_path") != f"/source/crates/{package}/Cargo.toml"
+                    or item.get("filenames") != [executable]
+                    or not matches_test_executable(executable, debug, package=package, target=target["name"])):
                 raise RuntimeError("Android TLS test artifact escaped its owned x86_64 target")
+            path = _safe_path(output, output / executable.removeprefix("/output/"))
+            if not path.is_file():
+                raise RuntimeError("Android TLS test executable was not produced")
             selected[role] = path
     if set(selected) != {"core", "daemon"}:
         raise RuntimeError("Android TLS proof is missing a required library test executable")
@@ -325,6 +336,35 @@ def _export_tls_payload(docker, base: list[str], image: str, output: Path, direc
     return {"path": manifest.relative_to(output).as_posix(), "sha256": release._sha256(manifest)}
 
 
+def require_rust_toolchain(source: Path) -> None:
+    """Reject a stale client pin before fetching the NDK or compiling a single crate."""
+    manifest = source / "rust-toolchain.toml"
+    try:
+        config = tomllib.loads(manifest.read_text(encoding="utf-8"))
+        channel = config["toolchain"]["channel"]
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise ValueError("Android validation requires a readable Rust toolchain channel") from exc
+    if channel != ANDROID_RUST_CHANNEL:
+        raise ValueError(
+            f"Android validation requires Rust {ANDROID_RUST_CHANNEL}, source selects {channel!r}. "
+            "Update the reviewed Rust source pin and Android toolchain together."
+        )
+
+
+@contextmanager
+def _compile_root(output: Path, *, hosted: bool, tls_payload: bool) -> Iterator[Path]:
+    """Retain ordinary Cargo caches, isolating only the one-shot hosted TLS build."""
+    if not (hosted and tls_payload):
+        yield output
+        return
+    # WHY: the guest needs a fresh 12 GiB data partition after compilation.
+    # Reclaim only our own throwaway targets and registry, never a shared cache.
+    parent = _safe_path(output, output / "tmp")
+    parent.mkdir(exist_ok=True)
+    with TemporaryDirectory(prefix="android-tls-build-", dir=parent) as directory:
+        yield Path(directory)
+
+
 def validate_android(layout, *, abis: tuple[str, ...] = ("arm64-v8a", "x86_64"), wsl_distro: str = "Ubuntu",
                      release_version: str | None = None, channel: str = "development",
                      expected_source_sha: str | None = None, tls_payload: bool = False,
@@ -342,6 +382,7 @@ def validate_android(layout, *, abis: tuple[str, ...] = ("arm64-v8a", "x86_64"),
         raise RuntimeError("Android validation requires the inherited output root")
     rust = layout.emulebb_rust_repo_root
     provenance = release._emulebb_rust_package_provenance(layout, rust)
+    require_rust_toolchain(rust)
     version = release_version or release._emulebb_rust_workspace_version(rust)
     if channel not in {"development", "nightly", "stable"} or not release._is_release_version(version):
         raise ValueError("Android compilation requires a valid explicit distribution identity")
@@ -365,15 +406,17 @@ def validate_android(layout, *, abis: tuple[str, ...] = ("arm64-v8a", "x86_64"),
              "runtimeExecution": "not-run", "version": version, "channel": channel,
              "checks": [], "elf": {}, "binaries": {}, "runtimeDependencies": {}}
     try:
-        with LinuxDocker(wsl_distro) as docker:
+        hosted = provenance["origin"] == "github-actions"
+        with (_compile_root(output, hosted=hosted, tls_payload=tls_payload) as build_root,
+              LinuxDocker(wsl_distro) as docker):
             user = _builder_user(docker)
             uid, gid = user.split(":")
             if uid == "0":
                 raise RuntimeError("Android compilation requires a non-root Linux/WSL operator")
             owner = f"uid-{uid}-gid-{gid}"
-            home = output / "cache/rust-android-home" / owner
-            cargo_home = output / "cache/cargo-android" / owner
-            target_dir = output / "builds/rust" / ("target-android-" + owner)
+            home = build_root / "cache/rust-android-home" / owner
+            cargo_home = build_root / "cache/cargo-android" / owner
+            target_dir = build_root / "builds/rust" / ("target-android-" + owner)
             for path in (home, cargo_home, target_dir):
                 if not path.resolve().is_relative_to(output):
                     raise RuntimeError("Android build paths must remain inside the operator output root")
@@ -384,13 +427,13 @@ def validate_android(layout, *, abis: tuple[str, ...] = ("arm64-v8a", "x86_64"),
                       "--mount", f"type=bind,source={docker.path(miniupnp)},target=/native/miniupnp,readonly",
                       "--mount", f"type=bind,source={docker.path(pcpnatpmp)},target=/native/pcpnatpmp,readonly"]
             from .rust_source_cache import container_cargo_jobs, ensure_rust_source_cache
-            cargo_jobs = container_cargo_jobs()
+            cargo_jobs = container_cargo_jobs(docker=docker)
             print(f"Cargo jobs (Android): {cargo_jobs}", flush=True)
             child = {"HOME": "/output/" + home.relative_to(output).as_posix(),
                      "CARGO_HOME": "/output/" + cargo_home.relative_to(output).as_posix(),
                      "CARGO_TARGET_DIR": "/output/" + target_dir.relative_to(output).as_posix(),
                      "MINIUPNP_ROOT": "/native/miniupnp", "PCPNATPMP_ROOT": "/native/pcpnatpmp",
-                     "CARGO_BUILD_JOBS": str(cargo_jobs), "RUSTUP_TOOLCHAIN": "1.98.1",
+                     "CARGO_BUILD_JOBS": str(cargo_jobs), "RUSTUP_TOOLCHAIN": ANDROID_RUST_CHANNEL,
                      "EMULEBB_SOURCE_REVISION": provenance["source"]["emulebbRust"]["commit"],
                      "EMULEBB_RELEASE_VERSION": version,
                      "EMULEBB_RELEASE_CHANNEL": channel}
@@ -463,6 +506,10 @@ def validate_android(layout, *, abis: tuple[str, ...] = ("arm64-v8a", "x86_64"),
                     value["tlsPayload"] = _export_tls_payload(
                         docker, base, image, output, report.parent, provenance, {**artifacts, "runtime": binary},
                         version=version, channel=channel)
+                    if hosted:
+                        # Retain the validated runtime path after releasing the compiler directory.
+                        retained = output / value["tlsPayload"]["path"]
+                        value["binaries"][abi]["path"] = retained.with_name("emulebb-rust").relative_to(output).as_posix()
         release._assert_emulebb_rust_package_provenance(layout, rust, provenance)
         value["status"] = "passed"
     except BaseException as error:

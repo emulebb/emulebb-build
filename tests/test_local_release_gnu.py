@@ -20,6 +20,8 @@ def test_local_gnu_smoke_isolates_inputs_and_retains_only_verified_lifecycle(tmp
                          "MINIUPNP_REF", "PCPNATPMP_REF"), "b" * 40)
 
     class Docker:
+        prefix = []
+
         def __enter__(self):
             return self
 

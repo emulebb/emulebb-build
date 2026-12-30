@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import subprocess
+import tarfile
 from dataclasses import replace
 from pathlib import Path
 
@@ -67,6 +68,50 @@ def test_build_amule_msys2_command_enters_repo_and_runs_windows_recipe(tmp_path:
     assert build.windows_path_to_msys(repo) in command
 
 
+@pytest.mark.parametrize(("version", "revision"), [
+    ("4.3", "e9b88125dc21393b3fd8d68e98083bdfb89778a8"),
+    ("4.4", "8a37c0476b0399002f45c371bfafaea1c3176838"),
+    ("4.40", None),
+])
+def test_amule_notices_only_supplement_known_packages_in_the_build_tree(tmp_path, monkeypatch, version, revision):
+    layout = make_layout(tmp_path)
+    msys = tmp_path / "msys"
+    wx = msys / "clang64/share/licenses/wxWidgets3.3"
+    wx.mkdir(parents=True)
+    (wx / "licence.txt").write_text("installed")
+    licenses = build.amule_build_source_root(layout) / "packaging/licenses"
+    licenses.mkdir(parents=True)
+    database = msys / "var/lib/pacman/local"
+    calls = []
+
+    def notice(url, cached, digest):
+        assert cached.is_relative_to(layout.output_cache_root)
+        calls.append((url, digest))
+        cached.parent.mkdir(parents=True, exist_ok=True)
+        cached.write_text("verified")
+
+    monkeypatch.setattr(build, "download_verified", notice)
+    for package in ("libx264-0.165.r3222.b35605a", f"x265-{version}"):
+        entry = database / f"mingw-w64-clang-x86_64-{package}-1"
+        entry.mkdir(parents=True)
+        (entry / "desc").touch()
+    (licenses / "libx264").mkdir()
+    (licenses / "libx264/COPYING").write_text("upstream")
+    build.prepare_amule_license_fallbacks(layout, msys)
+    if revision:
+        assert calls == [(
+            f"https://raw.githubusercontent.com/Multicorewareinc/x265/{revision}/COPYING",
+            "d8afb1bcc7a2cfc603683b168d6987ef0a48e59e0da3693bf55c5d33b67e2b49",
+        )]
+        assert (licenses / "x265/COPYING").read_text() == "verified"
+    else:
+        assert not calls
+        assert not (licenses / "x265").exists()
+    assert (licenses / "wxwidgets3.3-msw-libs/licence.txt").read_text() == "installed"
+    assert (licenses / "libx264/COPYING").read_text() == "upstream"
+    assert not (layout.amule_repo_root / "packaging/licenses").exists()
+
+
 def test_verify_amule_experimental_build_requires_effective_compile_definitions(tmp_path: Path) -> None:
     build_root = tmp_path / "build-windows-x64"
     build_root.mkdir()
@@ -86,6 +131,17 @@ def test_verify_amule_experimental_build_requires_effective_compile_definitions(
         build.verify_amule_experimental_build(tmp_path)
     commands.write_text('[{"command":"clang++ -DENABLE_KAD_NODE_PROTECTION -c test.cpp"}]\n', encoding="utf-8")
     assert build.verify_amule_experimental_build(tmp_path)["ENABLE_KAD_NODE_PROTECTION"] == "ON"
+
+    options = tmp_path / "cmake/options.cmake"
+    empty = "set (AMULE_EXPERIMENTAL_OPTIONS)\n"
+    options.write_text(empty, encoding="utf-8")
+    verified = build.verify_amule_experimental_build(tmp_path)
+    assert verified["ENABLE_ALL_EXPERIMENTAL"] == "ON"
+    assert "ENABLE_KAD_NODE_PROTECTION" not in verified
+    for invalid in ("", empty * 2, "set (AMULE_EXPERIMENTAL_OPTIONS_OTHER)"):
+        options.write_text(invalid, encoding="utf-8")
+        with pytest.raises(RuntimeError, match="Cannot identify"):
+            build.verify_amule_experimental_build(tmp_path)
 
 
 @pytest.mark.parametrize("matches", [True, False])
@@ -111,6 +167,123 @@ def test_fetch_current_amule_revision_tracks_the_advertised_default_branch(
     assert not calls
 
 
+def test_linux_amule_archive_keeps_pinned_script_bytes_under_windows_git(tmp_path):
+    repo = tmp_path / "upstream"
+    repo.mkdir()
+    git = build.git_output
+    git(repo, "init")
+    git(repo, "config", "core.autocrlf", "true")
+    git(repo, "config", "core.eol", "crlf")
+    script = repo / "collect-licenses.sh"
+    data = b"#!/bin/sh\necho notice\n"
+    script.write_bytes(data.replace(b"\n", b"\r\n"))
+    git(repo, "add", "--chmod=+x", script.name)
+    git(repo, "-c", "user.email=fixture@example.org", "-c", "user.name=Fixture",
+        "-c", "commit.gpgsign=false", "commit", "-m", "fixture")
+    revision = git(repo, "rev-parse", "HEAD").strip()
+    script.write_bytes(b"not from the selected commit")
+    target = tmp_path / "source.tar"
+    build._archive_amule_linux(repo, revision, target)
+    with tarfile.open(target, "r:") as files:
+        assert files.getmember(script.name).mode & 0o111
+        assert files.extractfile(script.name).read() == data
+    assert git(repo, "config", "core.autocrlf").strip() == "true"
+    assert script.read_bytes() == b"not from the selected commit"
+
+
+def test_linux_amule_pins_follow_static_build_not_the_legacy_library():
+    wrapper = '\nbuild_static() {\n --build-arg "ALPINE_STATIC_BASE=${ALPINE_STATIC_BASE}"\n' \
+              ' --build-arg "NGTCP2_TARBALL_URL=${NGTCP2_LATEST_TARBALL_URL}"\n' \
+              ' --build-arg "NGTCP2_SHA256=${NGTCP2_LATEST_SHA256}"\n}'
+    versions = ("ALPINE_STATIC_BASE=3.25\nNGTCP2_VERSION=1.9.1\nNGTCP2_LATEST_VERSION=1.27.0\n"
+                "NGTCP2_LATEST_TARBALL_URL=https://example.invalid/v${NGTCP2_LATEST_VERSION}/src\n"
+                "NGTCP2_LATEST_SHA256=" + "c" * 64)
+    recipe = "ARG ALPINE_STATIC_BASE\nARG NGTCP2_TARBALL_URL\nARG NGTCP2_SHA256\n"
+    assert build._amule_static_inputs(versions, wrapper, recipe) == {
+        "ALPINE_STATIC_BASE": "3.25", "NGTCP2_TARBALL_URL": "https://example.invalid/v1.27.0/src",
+        "NGTCP2_SHA256": "c" * 64,
+    }
+    for bad in (versions[:-1], versions.replace("https://", "http://"), versions.replace("LATEST_VERSION=", "ABSENT=")):
+        with pytest.raises(RuntimeError, match="static"):
+            build._amule_static_inputs(bad, wrapper, recipe)
+    with pytest.raises(RuntimeError, match="pins"):
+        build._amule_static_inputs(versions, wrapper, recipe + "ARG ANOTHER_PIN\n")
+
+
+@pytest.mark.parametrize(("only", "off"), [("utp", "QUIC"), ("quic", "UTP")])
+def test_linux_transport_build_only_disables_the_other_supported_option(tmp_path, only, off):
+    dockerfile = tmp_path / "Dockerfile"
+    upstream = "FROM alpine\nRUN cmake \\\n" + "".join(
+        f"    -DENABLE_{name}=ON \\\n" for name in ("UTP", "QUIC", "NAT_TRAVERSAL")
+    ) + "    -DCMAKE_BUILD_TYPE=Release\n"
+    archive = tmp_path / "official.tar"
+
+    def pack(content):
+        dockerfile.write_bytes(content.encode())
+        with tarfile.open(archive, "w:") as files:
+            files.add(dockerfile, arcname="packaging/linux/static/Dockerfile")
+            files.add(dockerfile, arcname="src/test.cpp")
+
+    pack(upstream)
+    name = build._amule_transport_recipe(archive, only)
+    with tarfile.open(archive, "r:") as files:
+        assert files.extractfile("packaging/linux/static/Dockerfile").read() == upstream.encode()
+        assert files.extractfile("src/test.cpp").read() == upstream.encode()
+        assert files.extractfile(name).read() == upstream.replace(f"{off}=ON", f"{off}=OFF").encode()
+    with pytest.raises(RuntimeError, match="input"):
+        build._amule_transport_recipe(archive, only)
+    with pytest.raises(ValueError, match="transport"):
+        build._amule_transport_recipe(archive, "../")
+    for changed in (upstream.replace("UTP=ON", "UTP=OFF"), upstream + "-DENABLE_QUIC=ON",
+                    upstream.replace("NAT_TRAVERSAL=ON", "NAT_TRAVERSAL=NO")):
+        pack(changed)
+        with pytest.raises(RuntimeError, match="transport options"):
+            build._amule_transport_recipe(archive, only)
+
+
+def test_linux_amule_pair_is_separate_and_requires_both_current_elfs(tmp_path):
+    layout = make_layout(tmp_path)
+    revision = "1" * 40
+    export = tmp_path / "export"
+    export.mkdir()
+    for name in ("amuled", "amulecmd"):
+        (export / name).write_bytes(b"\x7fELF\x02\x01" + bytes(12) + b"\x3e\x00" + name.encode())
+    build._stage_amule_linux(layout, revision, export)
+    assert build.amule_stage_matches(layout, revision, linux=True)
+    assert not build.amule_stage_matches(layout, revision)
+    assert not build.amule_stage_matches(layout, "0" * 40, linux=True)
+    stage = layout.output_tools_root / "amule-linux/bin"
+    for name in ("amuled", "amulecmd"):
+        (stage / name).write_bytes(b"other")
+        assert not build.amule_stage_matches(layout, revision, linux=True)
+        build._stage_amule_linux(layout, revision, export)
+    assert not build.amule_stage_matches(layout, revision, linux=True, only="quic")
+    build._stage_amule_linux(layout, revision, export, only="quic")
+    assert build.amule_stage_matches(layout, revision, linux=True, only="quic")
+    assert not build.amule_stage_matches(layout, revision, linux=True, only="utp")
+    assert build.amule_stage_matches(layout, revision, linux=True)
+    alternate = build._amule_linux_bin(layout, "quic") / "amule-build.json"
+    alternate.write_bytes((stage / "amule-build.json").read_bytes())
+    assert not build.amule_stage_matches(layout, revision, linux=True, only="quic")
+    with pytest.raises(ValueError, match="Linux"):
+        build.amule_stage_matches(layout, revision, only="quic")
+    (export / "amulecmd").write_bytes(b"MZ")
+    with pytest.raises(RuntimeError, match="x86-64"):
+        build._stage_amule_linux(layout, revision, export)
+    assert build.amule_stage_matches(layout, revision, linux=True)
+
+
+@pytest.mark.parametrize("os_name", ["windows", "linux"])
+def test_amule_client_uses_the_requested_stage_only(tmp_path, monkeypatch, os_name):
+    layout = make_layout(tmp_path, monkeypatch)
+    options = WorkspaceOptions(workspace_root=layout.emule_workspace_root, platform="x64")
+    calls = []
+    monkeypatch.setattr(build, "build_amule_client", lambda _, *, clean: calls.append(("windows", clean)))
+    monkeypatch.setattr(build, "build_amule_linux", lambda _, *, clean: calls.append(("linux", clean)))
+    build.build_clients(layout, options, BuildClientsOptions(clients=("amule",), target_os=os_name, clean=False))
+    assert calls == [(os_name, False)]
+
+
 def test_stage_amule_runtime_receipt_matches_built_executables(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     layout = make_layout(tmp_path)
     source_root = build.amule_build_source_root(layout)
@@ -133,6 +306,8 @@ def test_stage_amule_runtime_receipt_matches_built_executables(tmp_path: Path, m
     build.stage_amule_runtime(layout, source_root=source_root, revision=revision)
 
     stage = layout.output_tools_root / "amule" / "bin"
+    assert build.amule_stage_matches(layout, revision)
+    assert not build.amule_stage_matches(layout, "b" * 40)
     assert json.loads((stage / "amule-build.json").read_text(encoding="utf-8")) == {
         "schema": "emulebb.amule-build/1",
         "source_url": "https://github.com/amule-org/amule.git",
@@ -143,6 +318,8 @@ def test_stage_amule_runtime_receipt_matches_built_executables(tmp_path: Path, m
             for executable in (daemon, control, gui)
         },
     }
+    (stage / "amulecmd.exe").write_bytes(b"changed")
+    assert not build.amule_stage_matches(layout, revision)
 
 
 def test_amule_build_source_root_is_output_owned(tmp_path: Path) -> None:
@@ -152,6 +329,17 @@ def test_amule_build_source_root_is_output_owned(tmp_path: Path) -> None:
 
     assert source_root.is_relative_to(layout.output_root)
     assert not source_root.is_relative_to(layout.amule_repo_root)
+
+
+def test_amule_cleanup_preserves_unregistered_output(tmp_path):
+    layout = make_layout(tmp_path)
+    source = build.amule_build_source_root(layout)
+    source.mkdir(parents=True)
+    marker = source / "operator-data"
+    marker.touch()
+    with pytest.raises(RuntimeError, match="Could not retire"):
+        build.remove_amule_build_worktree(layout)
+    assert marker.exists()
 
 
 def test_amule_build_worktree_is_removed_after_use(tmp_path: Path) -> None:
@@ -511,8 +699,19 @@ def test_stage_emulebb_rust_linux_runtime_uses_extensionless_binary(tmp_path: Pa
 def test_build_emulebb_rust_linux_client_uses_native_wsl_cargo(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr("emule_workspace.rust_source_cache.ensure_rust_source_cache", lambda *args, **kwargs: None)
     layout = make_layout(tmp_path, monkeypatch)
+    override = tmp_path / "native pcp"
+    monkeypatch.delenv("MINIUPNP_ROOT", raising=False)
+    monkeypatch.setenv("PCPNATPMP_ROOT", str(override))
+
+    def check_cache(selected, *, runner, native_roots, execution_identity, **kwargs):
+        assert selected is layout
+        assert native_roots == ((layout.emule_workspace_root / "repos/third_party/emulebb-miniupnp").resolve(),
+                                override.resolve())
+        assert execution_identity == {"miniupnp": "/mnt/c/emulebb-miniupnp", "pcpnatpmp": "/mnt/c/native pcp"}
+        assert runner(["fetch", "--locked"]) == ""
+
+    monkeypatch.setattr("emule_workspace.rust_source_cache.ensure_rust_source_cache", check_cache)
     repo_root = layout.emulebb_rust_repo_root
     assert repo_root is not None
     write_webui_sources(repo_root)
@@ -520,8 +719,10 @@ def test_build_emulebb_rust_linux_client_uses_native_wsl_cargo(
     npm.write_bytes(b"")
     commands: list[list[str]] = []
 
-    def fake_run(command, *, cwd, stdout, stderr, text, check, env):
+    def fake_run(command, *, text, check, env, **kwargs):
         commands.append(list(command))
+        if kwargs.get("capture_output"):
+            return subprocess.CompletedProcess(command, 0, stdout="")
         if command[0] == "wsl.exe":
             built = layout.output_rust_target_root.parent / "target-wsl" / "x86_64-unknown-linux-gnu" / "release"
             built.mkdir(parents=True)
@@ -544,7 +745,11 @@ def test_build_emulebb_rust_linux_client_uses_native_wsl_cargo(
 
     build.build_emulebb_rust_client(session, clean=True, target_os="linux")
 
-    command = commands[0]
+    cache, command = commands[:2]
+    assert cache[-1].endswith("cargo fetch --locked")
+    for invocation in (cache, command):
+        assert "export MINIUPNP_ROOT=/mnt/c/emulebb-miniupnp && " in invocation[-1]
+        assert "export PCPNATPMP_ROOT='/mnt/c/native pcp' && " in invocation[-1]
     assert command[0:4] == ["wsl.exe", "--", "bash", "-lc"]
     assert "cargo.exe" not in command
     assert "export CARGO_TARGET_DIR=/mnt/c/target-wsl" in command[-1]
@@ -697,8 +902,7 @@ def test_upstream_ed2k_build_exports_only_the_selected_revision(
     git_output(managed, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
                "-c", "commit.gpgsign=false", "commit", "-m", "Upstream fixture")
     upstream = git_output(managed, "rev-parse", "HEAD").strip()
-    git_output(managed, "update-ref", "refs/remotes/upstream/master", upstream)
-    git_output(managed, "remote", "add", "upstream", "https://example.invalid/ed2k-server")
+    monkeypatch.setattr(build, "resolve_current_ed2k_server", lambda _layout: upstream)
     cargo.write_text("managed overlay", encoding="utf-8")
 
     def read_git(repo, *args):

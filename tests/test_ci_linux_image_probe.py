@@ -9,7 +9,14 @@ import xml.etree.ElementTree as ET
 
 import pytest
 
-from emule_workspace import ci_linux_image_probe
+from emule_workspace import ci_linux_image_probe, locks
+
+
+def test_probe_checks_the_actual_package_lock_owner(monkeypatch):
+    ci_linux_image_probe.check_lock_owner()
+    monkeypatch.setattr(locks, "owner_alive", lambda pid, birth: None)
+    with pytest.raises(RuntimeError, match="workspace lock owner"):
+        ci_linux_image_probe.check_lock_owner()
 
 
 @pytest.mark.parametrize("failure", [None, "desktop-file-validate", "appstreamcli"])

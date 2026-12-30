@@ -4,7 +4,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shutil
 from tempfile import NamedTemporaryFile, TemporaryDirectory
@@ -58,12 +58,20 @@ _SCOOP_NATIVE_CHECKS = ("install", "external-profile", "daemon-start", "authenti
 _WINDOWS_X86_LANE = "windows-x86"
 _WINDOWS_X86_CHECKS = ("native-windows-10-x86", "authenticated-rest", "packaged-webui",
                        "verified-transfer", "persistent-restart", "verified-parallel-transfers", "clean-shutdown")
-_GNU_NIGHTLY_PORTS = {
+_STABLE_GNU_TARGETS = {
+    "armv7": "armv7-unknown-linux-gnueabihf",
+    "riscv64": "riscv64gc-unknown-linux-gnu",
+    "ppc64le": "powerpc64le-unknown-linux-gnu",
+    "i686": "i686-unknown-linux-gnu",
+}
+GNU_PORTS = {
+    **{f"gnu-{cpu}": (cpu, target, f"emulebb.rust.{cpu}-guest-verification/1")
+       for cpu, target in _STABLE_GNU_TARGETS.items()},
     "gnu-s390x": ("s390x", "s390x-unknown-linux-gnu", "emulebb.rust.ibm-z-guest-verification/1"),
     "gnu-loong64": ("loong64", "loongarch64-unknown-linux-gnu", "emulebb.rust.loongarch-guest-verification/1"),
 }
-_GNU_NIGHTLY_CHECKS = ("full-system-guest", "native-gnu-abi", "authenticated-rest", "packaged-webui",
-                       "verified-transfer", "persistent-restart", "verified-parallel-transfers", "clean-shutdown")
+_GNU_CHECKS = ("full-system-guest", "native-gnu-abi", "authenticated-rest", "packaged-webui",
+               "verified-transfer", "persistent-restart", "verified-parallel-transfers", "clean-shutdown")
 OPTIONAL_DISTRIBUTION_CHECKS = {
     "fedora": _FEDORA_CHECKS,
     **dict.fromkeys(_FEDORA_LANES, _FEDORA_CHECKS),
@@ -74,7 +82,7 @@ OPTIONAL_DISTRIBUTION_CHECKS = {
                 "tunnel-isolation", "tunnel-recovery", "real-provider"),
     "scoop": ("install", "external-profile", "daemon-start", "update", "rollback", "remove-preserves-profile"),
     _WINDOWS_X86_LANE: _WINDOWS_X86_CHECKS,
-    **dict.fromkeys(_GNU_NIGHTLY_PORTS, _GNU_NIGHTLY_CHECKS),
+    **dict.fromkeys(GNU_PORTS, _GNU_CHECKS),
     "openwrt": ("exact-firmware", "apk-install", "authenticated-webui", "lan-peers", "reboot", "remove-preserves-profile"),
     "openwrt-arm64": ("exact-firmware", "apk-install", "authenticated-webui", "lan-peers", "reboot", "remove-preserves-profile"),
     "macos-universal2": ("native-slice", "installed-app", "authenticated-webui", "clean-shutdown"),
@@ -318,8 +326,10 @@ def public_names(context: CandidateContext, *, sealed: dict | None = None) -> se
         for abi in TARGETS:
             names.update(android_package.names(context.version, abi).values())
     if context.apk_sources is not None:
-        from .android_apk import public_names as apk_names
+        from .android_apk import public_names as apk_names, standalone_names
         names.update(apk_names(context.version).values())
+        if context.apk_universal_api28:
+            names.update(standalone_names(context.version).values())
     if context.channel == "stable":
         from .native_nas_candidate import native_nas_names
         from .portable_upgrade_candidate import UPGRADE_REPORTS
@@ -565,8 +575,8 @@ def _distribution_files(context: CandidateContext, lane: str) -> tuple[str, dict
         asset = f"{stem}-windows-x86.zip"
         inputs = {"x86": (asset, asset)}
         sidecars = {asset + ".manifest.json", package_sbom(asset), _distribution_smoke_name(context, lane, "x86")}
-    elif lane in _GNU_NIGHTLY_PORTS:
-        cpu, _, _ = _GNU_NIGHTLY_PORTS[lane]
+    elif lane in GNU_PORTS:
+        cpu, _, _ = GNU_PORTS[lane]
         asset = f"{stem}-linux-{cpu}-gnu.tar.zst"
         inputs = {cpu: (asset, asset)}
         sidecars = {asset + ".manifest.json", package_sbom(asset), _distribution_smoke_name(context, lane, cpu)}
@@ -881,6 +891,8 @@ def _verify_new_distribution(root: Path, core: Path, context: CandidateContext,
             "unauthenticatedStatus": 401, "gracefulShutdown": True,
             "installedApp": True, "executedSlice": "x86_64" if arch == "x64" else "arm64",
         }, proof_name)
+        if context.channel == "stable":
+            _stable_desktop_runtime(proof, results[0], f"macos-{arch}", proof_name, universal=True)
     else:
         release, firmware_digest = _OPENWRT_FIRMWARE[arch]
         _fields(manifest, {"schema": "emulebb.rust.openwrt-package/1", "architecture": arch,
@@ -911,7 +923,7 @@ def _distribution_evidence(root: Path, core: Path, context: CandidateContext, la
     if lane == _WINDOWS_X86_LANE:
         return _windows_x86_distribution_evidence(
             root, context, data, receipt, files, base_manifest_sha256=base_manifest_sha256)
-    if lane in _GNU_NIGHTLY_PORTS:
+    if lane in GNU_PORTS:
         records, platforms = _gnu_port_bundle(root, context, lane, files)
         digest = data.get("baseCandidateManifestSha256")
         if (not isinstance(digest, str) or HASH.fullmatch(digest) is None
@@ -1056,7 +1068,7 @@ def admit_optional_distributions(release_dir: Path, proof_dir: Path, context: Ca
         for lane in OPTIONAL_DISTRIBUTION_CHECKS:
             same_run_catalog = lane in _SAME_RUN_CATALOGS and base_manifest_sha256 is not None
             prefix = "emulebb-rust-qualified-" if lane in _FEDORA_LANES else (
-                DISTRIBUTION_ARTIFACT_PREFIX if lane in _NEW_DISTRIBUTIONS or lane in _GNU_NIGHTLY_PORTS or lane == _WINDOWS_X86_LANE
+                DISTRIBUTION_ARTIFACT_PREFIX if lane in _NEW_DISTRIBUTIONS or lane in GNU_PORTS or lane == _WINDOWS_X86_LANE
                 or same_run_catalog else ""
             )
             incoming = proof_dir / (prefix + lane)
@@ -1069,7 +1081,7 @@ def admit_optional_distributions(release_dir: Path, proof_dir: Path, context: Ca
                 receipt, _, _ = _distribution_files(context, lane)
                 if (lane == "fedora" or lane in _FEDORA_LANES) and not (incoming / receipt).exists():
                     write_fedora_distribution_receipt(incoming, release_dir, context, lane=lane)
-                if (lane in _NEW_DISTRIBUTIONS or lane in _GNU_NIGHTLY_PORTS or lane in {"compose", "gluetun", _WINDOWS_X86_LANE}
+                if (lane in _NEW_DISTRIBUTIONS or lane in GNU_PORTS or lane in {"compose", "gluetun", _WINDOWS_X86_LANE}
                         ) and base_manifest_sha256 is None:
                     raise RuntimeError("A separately verified base candidate digest is required")
                 _, names = _distribution_evidence(incoming, release_dir, context, lane,
@@ -1234,6 +1246,88 @@ def _validate_smoke_result(root: Path, result: dict, name: str, platform: str,
     _transfer(result.get("localDownload"), f"{name} {asset}")
 
 
+def _stable_desktop_runtime(report: dict, result: dict, platform: str, name: str, *, universal: bool = False) -> None:
+    """Bind final desktop evidence to the native OS and every shipped executable slice."""
+    imports = result.get("runtimeImports")
+    if platform.startswith("windows-"):
+        machine = {"windows-x86": 0x014C, "windows-x64": 0x8664, "windows-arm64": 0xAA64}[platform]
+        host = _object(report.get("windowsHost"), f"{name} Windows host")
+        _fields(host, {"nativeMachine": machine}, f"{name} Windows host")
+        _positive(host.get("build"), f"{name} Windows build")
+        if (not isinstance(imports, list) or not imports
+                or any(not isinstance(dll, str) or not re.fullmatch(r"[a-z0-9_.-]+\.dll", dll) for dll in imports)
+                or sorted(set(imports)) != imports):
+            raise RuntimeError(f"{name} requires the Windows runtime imports")
+    elif platform.startswith("macos-"):
+        cpu = {"macos-x64": "x86_64", "macos-arm64": "arm64"}[platform]
+        slices = ["arm64", "x86_64"] if universal else [cpu]
+        _fields(result, {"installedApp": True, "executedSlice": cpu, "machOSlices": slices}, f"{name} installed app")
+        version = result.get("macOSVersion")
+        if not isinstance(version, str) or not re.fullmatch(r"[0-9]+(?:\.[0-9]+){1,2}", version):
+            raise RuntimeError(f"{name} requires the macOS version")
+        if not isinstance(imports, dict) or set(imports) != set(slices):
+            raise RuntimeError(f"{name} requires the runtime imports of every Mach-O slice")
+        for arch, libraries in imports.items():
+            if (not isinstance(libraries, list) or not libraries
+                    or any(not isinstance(path, str) or ".." in PurePosixPath(path).parts
+                           or not path.startswith(("/usr/lib/", "/System/Library/")) for path in libraries)
+                    or sorted(set(libraries)) != libraries):
+                raise RuntimeError(f"{name} requires macOS system libraries for {arch}")
+
+
+_DEB_IMAGES = {
+    "debian": "debian@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0",
+    "ubuntu": "ubuntu@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b",
+}
+
+
+def _stable_linux_runtime(result: dict, metadata: dict, platform: str, name: str) -> None:
+    """Check the shipped launcher and both native package installations independently of the producer."""
+    x64 = platform == "linux-x64"
+    if result["asset"].endswith(".AppImage"):
+        label = f"{name} AppImage"
+        _fields(result, {"appImageEntryPoint": "AppRun"}, label)
+        elf = _object(result.get("daemonElf"), label)
+        _fields(elf, {
+            "elfBits": 64, "elfMachine": 62 if x64 else 183,
+            "interpreter": "/lib64/ld-linux-x86-64.so.2" if x64 else "/lib/ld-linux-aarch64.so.1",
+        }, label)
+        libraries = elf.get("dynamicLibraries")
+        if (not isinstance(libraries, list) or "libc.so.6" not in libraries
+                or any(not isinstance(lib, str) or not re.fullmatch(r"[A-Za-z0-9_.+-]+", lib) for lib in libraries)):
+            raise RuntimeError(f"{label} requires GNU libc and library names without paths")
+        return
+    if not result["asset"].endswith(".deb"):
+        raise RuntimeError(f"{name} has an unknown GNU Linux package")
+    guests = _object(result.get("installedDeb"), f"{name} DEB installations")
+    if guests.keys() != _DEB_IMAGES.keys():
+        raise RuntimeError(f"{name} requires both Debian and Ubuntu DEB installations")
+    dependencies = metadata.get("runtimeDependencies")
+    if not isinstance(dependencies, str) or not dependencies.strip() or dependencies.splitlines() != [dependencies]:
+        raise RuntimeError(f"{name} requires the DEB Depends field")
+    identity = {key: result[key] for key in (
+        "asset", "assetSha256", "packageManifestSha256", "sbomSha256", "sourceSha", "status", "appVersion",
+        "appBuild", "appPlatform", "appChannel", "appSourceRevision", "profile", "restStatus", "gracefulShutdown",
+    )}
+    for distro, image in _DEB_IMAGES.items():
+        label = f"{name} {distro} installed DEB"
+        guest = _object(guests[distro], label)
+        _fields(guest, {"image": image}, label)
+        child = _object(guest.get("result"), label)
+        _fields(child, {**identity, "packageManager": "apt-get", "unauthenticatedStatus": 401,
+                        "uninstallPreservedProfiles": 1}, label)
+        _positive(child.get("webuiAssets"), f"{label} WebUI assets")
+        audit = _object(child.get("installedPackageAudit"), label)
+        _fields(audit, {
+            "distribution": distro, "cpu": "x86_64" if x64 else "aarch64",
+            "packageArchitecture": "amd64" if x64 else "arm64", "runtimeDependencies": dependencies,
+        }, label)
+        _positive(audit.get("installedFileCount"), f"{label} installed file count")
+        for key in ("distributionVersion", "kernel"):
+            if not isinstance(audit.get(key), str) or not audit[key].strip():
+                raise RuntimeError(f"{label} requires {key}")
+
+
 def _package_smoke(root: Path, context: CandidateContext, packages: dict[str, dict]) -> list[dict]:
     evidence = []
     for platform, assets in package_layout(context).items():
@@ -1250,6 +1344,9 @@ def _package_smoke(root: Path, context: CandidateContext, packages: dict[str, di
             if context.channel == "stable":
                 _fields(result, {"appChannel": context.channel, "appSourceRevision": context.source["emulebbRust"]},
                         f"{name} runtime channel and source revision")
+                _stable_desktop_runtime(report, result, platform, name)
+                if platform in {"linux-x64", "linux-arm64"}:
+                    _stable_linux_runtime(result, metadata, platform, name)
         evidence.append({"platform": platform, "report": name, "sha256": _sha256(root / name),
                          "assets": sorted(assets), "workflow": report["workflow"]})
     return evidence
@@ -1351,6 +1448,8 @@ def verify_windows_x86_package(root: Path, smoke: Path, *, version: str, source:
         raise RuntimeError("Windows x86 proof requires a native Windows 10 client build")
     _fields(host, expected_host, "Native Windows 10 x86 client")
     _validate_smoke_result(root, result, smoke.name, platform, version, source["emulebbRust"], metadata)
+    if channel == "stable":
+        _stable_desktop_runtime(report, result, platform, smoke.name)
     _verify_parallel_package_lifecycle(result, "Windows x86 parallel lifecycle")
     return {
         "asset": asset, "sha256": package_sha256, "packageManifestSha256": manifest_sha256,
@@ -1433,7 +1532,7 @@ def write_qualified_windows_x86(destination: Path, core: Path, package: Path, sm
 
 
 def _gnu_port_bundle(root: Path, context: CandidateContext, lane: str, files: set[str]) -> tuple[list[dict], dict]:
-    cpu, target, proof_schema = _GNU_NIGHTLY_PORTS[lane]
+    cpu, target, proof_schema = GNU_PORTS[lane]
     producer = context.release_validator_build_sha
     if context.channel not in {"nightly", "stable"} or context.platform_profile != "full" or producer is None:
         raise RuntimeError("GNU ports require a full Nightly or Stable release and the exact validator Builder pin")
@@ -1456,12 +1555,25 @@ def _gnu_port_bundle(root: Path, context: CandidateContext, lane: str, files: se
         "packageSha256": metadata["sha256"], "manifestSha256": _sha256(manifest),
         "sbomSha256": metadata["sbomSha256"], "publicationEligible": False,
     }, proof_name)
-    for name in ("serialSha256", "guestArchiveSha256", "baseSha256"):
+    digests = ["serialSha256", "guestArchiveSha256", "baseSha256"]
+    if cpu in _STABLE_GNU_TARGETS:
+        # WHY: The same guest runs on Builder diagnostics. Only a fresh Rust Stable
+        # package and readback can authorize these additions to the sealed inventory.
+        if (context.channel != "stable" or producer_workflow["repository"] != "emulebb/emulebb-rust"
+                or producer_workflow["workflowSha"] != key["emulebbRust"]):
+            raise RuntimeError(f"{lane} requires the exact Rust Stable workflow and source")
+        _fields(metadata, {"buildExecution": "cross", "baseVersion": context.version}, asset)
+        _fields(proof, {"version": context.version, "channel": context.channel,
+                        "cargoLockSha256": metadata.get("cargoLockSha256")}, proof_name)
+        digests.extend(("cargoLockSha256", "openApiSha256", "rootfsLockSha256"))
+        if cpu != "armv7":
+            digests.extend(("storageProofSha256", "storageSerialSha256", "firmwareSha256"))
+    for name in digests:
         value = proof.get(name)
         if not isinstance(value, str) or HASH.fullmatch(value) is None:
             raise RuntimeError(f"{proof_name} requires a verified {name}")
     platforms = {cpu: {"status": "passed", "inputDigest": metadata["sha256"], "assetSha256": metadata["sha256"],
-                       "checks": list(_GNU_NIGHTLY_CHECKS), "runtimeExecution": "native"}}
+                       "checks": list(_GNU_CHECKS), "runtimeExecution": "native"}}
     return _records(root, files), platforms
 
 
@@ -1472,7 +1584,7 @@ def write_qualified_gnu_port(destination: Path, core: Path, package: Path, proof
     base, _ = _base_distribution_context(core, version, source, digest, workflow, channel=channel)
     context = replace(base, release_validator_build_sha=validator_build_sha).checked()
     receipt, _, files = _distribution_files(context, lane)
-    cpu, _, _ = _GNU_NIGHTLY_PORTS[lane]
+    cpu, _, _ = GNU_PORTS[lane]
     proof_name = _distribution_smoke_name(context, lane, cpu)
     if destination.exists() or destination.is_symlink():
         raise RuntimeError("GNU port qualified output must be new")

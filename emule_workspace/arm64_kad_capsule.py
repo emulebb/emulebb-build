@@ -21,6 +21,7 @@ from .linux_containers import (
     validate_elf_audit,
 )
 from .python_runtime import sha256
+from .rust_artifacts import matches_test_executable
 from .rust_source_cache import ensure_rust_source_cache
 from .workstreams import _safe_path
 
@@ -47,7 +48,7 @@ def _native_pins(rust: Path, paths: tuple[Path, Path]) -> dict[str, str]:
 
 
 def _test_executable(log: Path, mapped_target: str) -> PurePosixPath:
-    prefix = PurePosixPath(mapped_target) / TARGET / "debug/deps"
+    debug = PurePosixPath(mapped_target) / TARGET / "debug"
     matches = []
     with log.open(encoding="utf-8") as stream:
         for line in stream:
@@ -61,10 +62,11 @@ def _test_executable(log: Path, mapped_target: str) -> PurePosixPath:
                 continue
             if message.get("manifest_path") != "/source/crates/emulebb-core/Cargo.toml":
                 raise RuntimeError("Cargo selected an unexpected Kad fixture package")
-            artifact = PurePosixPath(message["executable"])
-            if artifact.parent != prefix or re.fullmatch(r"kad_swarm-[0-9a-f]+", artifact.name) is None:
+            executable = message["executable"]
+            if not isinstance(executable, str) or not matches_test_executable(
+                    executable, debug, package="emulebb-core", target="kad_swarm"):
                 raise RuntimeError("Cargo selected an unexpected Kad fixture output path")
-            matches.append(artifact)
+            matches.append(PurePosixPath(executable))
     if len(matches) != 1:
         raise RuntimeError("Cargo must produce exactly one ARM64 Kad fixture executable")
     return matches[0]

@@ -48,6 +48,17 @@ def test_policy_audits_receive_workspace_root_through_environment(
             "EMULEBB_WORKSPACE_OUTPUT_ROOT": output_root,
         }
 
+    expected = [call["command"][-1] for call in calls]
+    calls.clear()
+    layout.build_repo_root = tmp_path / "workspaces/agents/topic/emulebb-build"
+    validation.run_policy_audits(layout)
+    assert len(calls) == 1
+    command = calls[0]["command"]
+    assert command[command.index("--workstream"):] == ["--workstream", "topic", *expected]
+    layout.tests_repo_root = tmp_path / "workspaces/agents/other/emulebb-build-tests"
+    with pytest.raises(RuntimeError, match="different workstreams"):
+        validation.run_policy_audits(layout)
+
 
 def test_validation_reanchors_clean_canonical_app_anchor(
     tmp_path: Path,
@@ -158,7 +169,10 @@ def test_required_workspace_paths_include_topology_managed_repos(
 
 
 def test_validation_artifact_audit_accepts_clean_workspace(tmp_path: Path) -> None:
-    (tmp_path / "repos" / "emulebb-rust").mkdir(parents=True)
+    from emule_workspace.workstreams import _git
+    repo = tmp_path / "repos" / "emulebb-rust"
+    repo.mkdir(parents=True)
+    _git(repo, "init")
     layout = SimpleNamespace(emule_workspace_root=tmp_path)
 
     validation.assert_no_workspace_generated_artifacts(layout)

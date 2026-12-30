@@ -14,11 +14,29 @@ def _repo_root() -> Path:
     return Path(__file__).resolve().parents[1]
 
 
+def test_portable_workflow_installs_include_all_builder_runtime_dependencies():
+    import tomllib
+
+    project = tomllib.loads((_repo_root() / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    required = set(project["dependencies"])
+    assert {"click", "pydantic", "psutil"} <= {pin.partition("==")[0] for pin in required}
+    checked = set()
+    for path in (_repo_root() / ".github/workflows").glob("*.yml"):
+        for line in path.read_text(encoding="utf-8").splitlines():
+            # Some jobs intentionally use the CLI without installing the dev extras.
+            if "pip install" not in line or not ("click==" in line or "pydantic==" in line):
+                continue
+            missing = required.difference(line.split())
+            assert not missing, f"{path.name} lacks Builder runtime pins {sorted(missing)}"
+            checked.add(path.name)
+    assert {"baseline.yml", "ci-linux-images.yml", "rust-gnu-port-diagnostic-package.yml"} <= checked
+
+
 @pytest.mark.parametrize("workflow_name", [
     "android-debug-apk-smoke", "android-guest", "android-unsigned-apk-reproduction",
     "baseline", "ci-linux-images", "release-scoop", "reusable-android-native-unsigned",
     "rust-distribution-candidates", "rust-distribution-qualification", "rust-gnu-port-diagnostic-package",
-    "rust-ibm-z-diagnostic", "rust-loongarch-install", "rust-loongarch-media-intake",
+    "rust-gnu-port-guest", "rust-ibm-z-diagnostic", "rust-loongarch-install", "rust-loongarch-media-intake",
     "rust-nas-candidate", "rust-phase2-catalog-smoke", "rust-netbsd-toolchain",
     "rust-dragonfly-toolchain", "rust-freebsd-arm64-diagnostic",
 ])
@@ -82,10 +100,10 @@ def test_android_tls_runtime_is_additional_pinned_source_bound_guest_proof():
                  if step.get("uses", "").startswith("actions/checkout@") and "repository" in step["with"]}
     assert {name: value["ref"] for name, value in checkouts.items()} == {
         "emulebb/emulebb-rust": "${{ steps.rust-source.outputs.rust_sha }}",
-        "emulebb/emulebb-tooling": "26abd1eab97b28977f2d55adba17e6ba28821498",
-        "emulebb/emulebb-build-tests": "14dc63021d70b7044c09716808c15917e3b59201",
+        "emulebb/emulebb-tooling": "aebbc3742ecf2739f0b1f9b51effeb4a9a632201",
+        "emulebb/emulebb-build-tests": "fb602b51b03b5a9bbf520e42085846b9a6788418",
         "emulebb/emulebb-miniupnp": "4e7a10948004ca2085ac8103e14fc77edb898b4c",
-        "emulebb/emulebb-libpcpnatpmp": "a6e787f837e507336a8774522c33b54264ef4a4b",
+        "emulebb/emulebb-libpcpnatpmp": "2fdee725946eb4e1fba1ef2a2a13b3f7d811d0e8",
     }
     for step in job["steps"]:
         if "uses" in step:
@@ -112,10 +130,12 @@ def test_android_tls_runtime_is_additional_pinned_source_bound_guest_proof():
         assert trusted["shell"] == "bash" and "${{" not in trusted["run"]
         assert "if" not in trusted and not trusted.get("continue-on-error")
     events = workflow.get("on", workflow.get(True))  # PyYAML's YAML 1.1 bool spelling.
+    for event in ("push", "pull_request"):
+        assert "emule_workspace/rust_artifacts.py" in events[event]["paths"]
     inputs = events["workflow_dispatch"]["inputs"]
     assert set(inputs) == {"rust_ref"}
     assert inputs["rust_ref"]["type"] == "string" and inputs["rust_ref"]["required"] is True
-    baseline = "23e685b87bb76db21489c9b1cc725dd0da4241c1"
+    baseline = "1fc16bd2e37240dafd013b7aff66b838148c183e"
     assert "default" not in inputs["rust_ref"]
     assert f"rust_sha='{baseline}'" in select["run"]
     assert select["env"] == {
@@ -191,7 +211,7 @@ def test_android_tls_automatic_selector_ignores_manual_data(tmp_path, event):
     result = _run_tls_script(select["run"], tmp_path, SOURCE_EVENT=event,
                              REQUESTED_RUST_SHA="$(touch injected)", GITHUB_OUTPUT=output.as_posix(), mock_remote="untrusted")
     assert result.returncode == 0, result.stderr
-    assert output.read_text() == "rust_sha=23e685b87bb76db21489c9b1cc725dd0da4241c1\n"
+    assert output.read_text() == "rust_sha=1fc16bd2e37240dafd013b7aff66b838148c183e\n"
     assert not (tmp_path / "injected").exists()
     assert not (tmp_path / "git-called").exists()
 
@@ -319,7 +339,7 @@ def test_reusable_workspace_command_owns_materialized_ci_setup() -> None:
     assert '"root=$outputRoot" | Add-Content -LiteralPath $env:GITHUB_OUTPUT' in text
     assert "steps.workspace-output.outputs.root, inputs.input_artifact_output_path" in text
     assert (
-        "python -m pip install \"click>=8.1\" \"pydantic>=2.0\" \"jinja2>=3\" "
+        "python -m pip install \"click>=8.1\" \"pydantic>=2.0\" \"psutil==7.2.2\" \"jinja2>=3\" "
         "\"jsonschema>=4\" \"PyYAML>=6\" \"pywin32\" \"pywinauto\""
     ) in text
     assert "Reset-RepoRef" in text
@@ -357,6 +377,19 @@ def test_build_baseline_uses_supported_reusable_inputs() -> None:
     assert "extra_commands:" in text
     assert "python -m pip install -e .[dev]" in text
     assert "python -m pytest tests/test_ci_workflows.py" in text
+    windows = baseline["with"]["extra_commands"]
+    linux = yaml.safe_load(text)["jobs"]["lifecycle-linux"]
+    # A reusable workflow does not inherit the caller’s environment.
+    assert "$env:PYTHONDONTWRITEBYTECODE = '1'" in windows
+    assert "$env:PYTEST_ADDOPTS = '-p no:cacheprovider'" in windows
+    assert linux["env"]["PYTHONDONTWRITEBYTECODE"] == "1"
+    for suite in ("tests/test_cleanup.py", "tests/test_bytecode_cleanup.py", "tests/test_artifact_audit.py",
+                  "tests/test_android_validation.py", "tests/test_android_guest.py", "tests/test_android_signed_smoke.py",
+                  "tests/test_rust_source_cache.py::test_hosted_android_tls_compile_root_uses_the_real_cache_fence",
+                  "test_release.py", "test_rust_images.py", "test_builder_unit.py", "test_artifact_receipts.py"):
+        assert suite in baseline["with"]["extra_commands"].split()
+        assert any(suite in step.get("run", "").split()
+                   for step in yaml.safe_load(text)["jobs"]["lifecycle-linux"]["steps"])
     assert {"tests/test_layout.py", "tests/test_materialize.py", "tests/test_public_presence_checks.py"} <= set(text.split())
 
 
@@ -382,6 +415,13 @@ def test_linux_lifecycle_proof_cannot_skip_os_process_tests_or_drift_dependency_
         if step.get("uses", "").startswith("actions/setup-python@"):
             assert step["with"]["python-version-file"] == ".python-version"
     commands = [shlex.split(step["run"]) for step in steps if "run" in step]
+    contract = next(command for command in commands if "tests/test_release_workflow_contract.py" in command)
+    assert {"tests/test_port_workflow_transfers.py", "tests/test_armv7_guest_evidence.py"} <= set(contract)
+    assert "-B" in contract and "no:cacheprovider" in contract
+    assert contract[contract.index("--basetemp") + 1].startswith("${{ runner.temp }}/")
+    assert not {"-k", "-m", "--deselect", "--ignore", "||"} & set(contract[4:])
+    tools = shlex.split("command -v bash && command -v jq")
+    assert commands.index(tools) < commands.index(contract)
     test = next(command for command in commands if "pytest" in command)
     assert {"tests/test_workstreams.py", "tests/test_locks.py", "tests/test_cli.py", "tests/test_public_presence_checks.py"} <= set(test)
     assert not {"-k", "-m", "--deselect", "--ignore", "||"} & set(test[4:])

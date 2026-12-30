@@ -9,6 +9,22 @@ import pytest
 from emule_workspace import local_prepared_image as local
 
 
+@pytest.mark.parametrize(("prefix", "expected_timeout"), [
+    ([], 30),
+    (["wsl.exe", "-d", "Ubuntu", "--"], 120),
+])
+def test_server_read_allows_wsl_startup_without_replaying_commands(prefix, expected_timeout):
+    calls = []
+
+    def version(*args, **kwargs):
+        calls.append((args, kwargs))
+        return SimpleNamespace(stdout="amd64\n")
+
+    docker = SimpleNamespace(prefix=prefix, run=version)
+    assert local.docker_server_field(docker) == "amd64"
+    assert calls == [(("version", "--format", "{{.Server.Arch}}"), {"capture": True, "timeout": expected_timeout})]
+
+
 @pytest.mark.parametrize("fault", [None, "wrong-cpu", "wrong-image", "failed-probe"])
 def test_local_prepared_image_uses_the_real_recipe_and_exact_loaded_id(tmp_path, monkeypatch, fault):
     checkout = tmp_path / "builder"
@@ -30,6 +46,8 @@ def test_local_prepared_image_uses_the_real_recipe_and_exact_loaded_id(tmp_path,
         return path
 
     class Docker:
+        prefix = []
+
         def __enter__(self):
             return self
 
@@ -82,6 +100,8 @@ def test_local_prepared_image_uses_the_real_recipe_and_exact_loaded_id(tmp_path,
         with pytest.raises(RuntimeError):
             local.build_local_prepared_image(output, checkout, source)
         assert not list(output.rglob("image.json"))
+        if fault == "wrong-cpu":
+            assert not (output / "reports/local-prepared-image").exists()
     else:
         path = local.build_local_prepared_image(output, checkout, source)
         receipt = json.loads(path.read_bytes())

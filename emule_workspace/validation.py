@@ -96,7 +96,8 @@ def assert_root_agents_file(layout: WorkspaceLayout) -> None:
     actual = agents_path.read_text(encoding="ascii").strip()
     expected = ROOT_AGENTS_CONTENT.strip()
     if actual != expected:
-        raise RuntimeError(f"Workspace root AGENTS.md drifted from Python-owned content: {agents_path}. Run sync.")
+        raise RuntimeError(f"Workspace root AGENTS.md drifted from Python-owned content: {agents_path}. "
+                           "Compare the selected Builder template and preserve unexplained edits before sync.")
 
 
 def assert_app_layout(layout: WorkspaceLayout) -> None:
@@ -186,7 +187,7 @@ def assert_no_workspace_generated_artifacts(layout: WorkspaceLayout) -> None:
     findings = audit_workspace_artifacts(layout)
     print_artifact_audit(layout, findings)
     if findings:
-        raise RuntimeError("Generated artifacts found under repos or workspaces. Move them under EMULEBB_WORKSPACE_OUTPUT_ROOT.")
+        raise RuntimeError("Review workspace findings. Generated output belongs under EMULEBB_WORKSPACE_OUTPUT_ROOT.")
 
 
 def ensure_canonical_app_anchor(layout: WorkspaceLayout) -> None:
@@ -231,6 +232,21 @@ def run_policy_audits(layout: WorkspaceLayout) -> None:
     if not audit_path.is_file():
         raise RuntimeError(f"Missing required policy audit: {audit_path}")
     python = get_python_invocation()
+    from .workstreams import REPOSITORY_FIELDS
+    boundary = layout.emule_workspace_root / "workspaces/agents"
+    ids = {path.parent.name for field in REPOSITORY_FIELDS.values()
+           if (path := getattr(layout, field, None)) is not None and path.parent.parent == boundary}
+    if ids:
+        if len(ids) != 1:
+            raise RuntimeError("Policy audits cannot combine different workstreams")
+        # Revalidate the registration once in Tooling for the whole audit batch.
+        run_native(
+            python.command([audit_path, "--workstream", ids.pop(), *(name for _, name in audit_names)]),
+            label="registered workstream policy audits",
+            cwd=layout.emule_workspace_root,
+            env=layout.subprocess_environment(),
+        )
+        return
     for label, audit_name in audit_names:
         run_native(
             python.command([audit_path, audit_name]),
@@ -253,18 +269,22 @@ def validate_workspace(
     layout.require_mfc_harness()
     env_check(layout)
     assert_required_workspace_paths(layout)
+    from .storage_plan import validate_placement
+    validate_placement(layout)
     assert_generated_workspace_manifest(layout)
     assert_generated_repo_role_manifest(layout)
     assert_root_agents_file(layout)
+    assert_no_workspace_generated_artifacts(layout)
     assert_app_layout(layout)
     assert_compare_targets(layout)
     assert_workspace_hooks_installed(layout)
     ensure_canonical_app_anchor(layout)
     run_policy_audits(layout)
     assert_required_test_helpers(layout)
-    assert_no_workspace_generated_artifacts(layout)
     if include_product_family:
         validate_product_family_repos(layout, tier=product_family_tier)
+    # A child audit can import checkout-local helpers after the initial scan.
+    assert_no_workspace_generated_artifacts(layout)
     print("Workspace validation passed.")
 
 

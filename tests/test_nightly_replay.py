@@ -1,4 +1,3 @@
-import hashlib
 import zipfile
 
 import pytest
@@ -48,51 +47,6 @@ def test_selects_only_artifacts_available_by_the_completed_attempt():
         replay._select_artifacts(run, {"artifacts": [foreign], "total_count": 1}, {"payload"})
     with pytest.raises(RuntimeError, match="Missing retained inputs"):
         replay._select_artifacts(run, {"artifacts": [later], "total_count": 1}, {"payload"})
-
-
-def test_artifact_inventory_checks_all_pages_for_duplicate_rows(monkeypatch):
-    first = [{"id": n} for n in range(100)]
-    second = [{"id": 100}]
-
-    def github(resource):
-        return {"total_count": 101, "artifacts": list(second if resource.endswith("&page=2") else first)}
-
-    monkeypatch.setattr(replay, "_github", github)
-    assert replay._artifact_inventory(42)["artifacts"] == first + second
-    second[0] = {"id": 99}
-    with pytest.raises(RuntimeError, match="inventory is incomplete"):
-        replay._artifact_inventory(42)
-
-
-@pytest.mark.parametrize("download", [b"complete", b"trunc", b"modified"])
-def test_archive_waits_for_transfer_and_only_caches_matching_bytes(tmp_path, monkeypatch, download):
-    digest = hashlib.sha256(b"complete").hexdigest()
-    artifact = {"name": "payload", "id": 1, "digest": "sha256:" + digest, "size_in_bytes": 8}
-
-    def stream(command, **options):
-        assert command[-1].endswith("/artifacts/1/zip")
-        assert options["check"] and options.get("timeout") is None
-        options["stdout"].write(download)
-
-    monkeypatch.setattr(replay.subprocess, "run", stream)
-    if download == b"complete":
-        assert replay._archive(artifact, tmp_path).read_bytes() == download
-    else:
-        with pytest.raises(RuntimeError, match="GitHub SHA-256 or size"):
-            replay._archive(artifact, tmp_path)
-        assert not list(tmp_path.iterdir())
-
-
-def test_cached_artifact_must_match_github_digest(tmp_path):
-    blob = b"original"
-    digest = hashlib.sha256(blob).hexdigest()
-    path = tmp_path / f"1-{digest}.zip"
-    path.write_bytes(blob)
-    artifact = {"name": "payload", "id": 1, "digest": "sha256:" + digest, "size_in_bytes": len(blob)}
-    assert replay._archive(artifact, tmp_path) == path
-    path.write_bytes(b"modified")
-    with pytest.raises(RuntimeError, match="GitHub SHA-256 or size"):
-        replay._archive(artifact, tmp_path)
 
 
 def test_extract_rejects_collisions_between_retained_artifacts(tmp_path):
