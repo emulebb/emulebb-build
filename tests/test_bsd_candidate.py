@@ -15,6 +15,7 @@ def sealed_bsd(tmp_path, request):
     context = CandidateContext(
         getattr(request, "param", "0.1.2"), "stable", {name: "a" * 40 for name in SOURCE_NAMES},
         {"repository": "emulebb/emulebb-rust", "runId": "7", "runAttempt": "1", "workflowSha": "a" * 40},
+        profile_target_schema=155,
     )
     packages = {}
     for lane, (version, _, target, suffix) in native_bsd_release_lanes(context.version).items():
@@ -33,6 +34,8 @@ def sealed_bsd(tmp_path, request):
                               "producerSha256", "serialSha256", "guestProofSha256", "guestExitSha256",
                               "bootMediaSha256", "runtimeSha256", "upgradeSha256",
                           )}}
+        if context.version not in {"0.1.0", "0.1.1"} and lane in {"freebsd-x64", *_UPGRADE_BASELINES}:
+            packages[lane]["profileTargetSchema"] = context.profile_target_schema
         if lane == "openbsd-arm64":
             packages[lane].update(kernel="GENERIC.MP", onlineCpus=3)
     receipt = tmp_path / f"{context.stem}-native-bsd.json"
@@ -43,6 +46,31 @@ def sealed_bsd(tmp_path, request):
         data["deferred"] = deferred
     receipt.write_text(json.dumps(data), encoding="utf-8")
     return context, receipt, data
+
+
+@pytest.mark.parametrize("lane", ["freebsd-x64", *_UPGRADE_BASELINES])
+@pytest.mark.parametrize("target", [None, 154, 156, "155", 155.0, True])
+def test_bsd_seal_requires_the_exact_upgrade_target(sealed_bsd, lane, target):
+    context, receipt, data = sealed_bsd
+    proof = data["packages"][lane]
+    if target is None:
+        del proof["profileTargetSchema"]
+    else:
+        proof["profileTargetSchema"] = target
+    receipt.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(RuntimeError, match=f"{lane} profile target"):
+        verify_native_bsd(receipt.parent, context, required=True)
+
+
+@pytest.mark.parametrize("lane", ["freebsd-x64", *_UPGRADE_BASELINES])
+def test_upgrade_admission_compares_the_verified_target_with_source(sealed_bsd, monkeypatch, lane):
+    context, _, _ = sealed_bsd
+    outcomes = iter([154, 155])
+    monkeypatch.setattr(bsd_candidate, "verify_profile_upgrade", lambda *a, **kw: next(outcomes))
+    witness = {"baseline": {"assetSha256": "b" * 64}}
+    with pytest.raises(RuntimeError, match=f"{lane} profile target"):
+        bsd_candidate._verify_native_upgrade(witness, lane, context)
+    assert bsd_candidate._verify_native_upgrade(witness, lane, context) == 155
 
 
 @pytest.mark.parametrize("sealed_bsd", ["0.1.1", "0.1.2"], indirect=True)
