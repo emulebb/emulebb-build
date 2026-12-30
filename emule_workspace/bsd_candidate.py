@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 
 from .image_security import _material_commits
 from .portable_upgrade_candidate import verify_profile_upgrade
-from .release_candidate import CandidateContext, _fields, _hosted, _inventory, _object, _read, _record, _regular_artifact, _same, _sha256
+from .release_candidate import CandidateContext, _fields, _hosted, _inventory, _object, _positive, _read, _record, _regular_artifact, _same, _sha256
 from .release_support import HASH, _emulebb_rust_artifact_origin, _safe_path, _write_sha256sums
 
 
@@ -56,6 +56,27 @@ def _digest(value: object, label: str) -> str:
     return value
 
 
+def _check_profile_target(lane: str, observed: object, context: CandidateContext) -> int:
+    label = f"{lane} profile target"
+    expected = _positive(context.profile_target_schema, label)
+    _same(observed, expected, label)
+    return expected
+
+
+def _verify_native_upgrade(witness: dict, lane: str, context: CandidateContext) -> int:
+    earlier = _object(witness.get("baseline"), lane)
+    if lane == "freebsd-x64":
+        source = "808e0c0191e73ca32bcb9abedbdd37c747152968"
+        version = "0.1.0-beta.2.nightly.20261210.g808e0c01"
+    else:
+        source, version = _UPGRADE_BASELINES[lane]
+    target = verify_profile_upgrade(
+        witness, lane, baseline_source=source, baseline_version=version,
+        baseline_digest=_digest(earlier.get("assetSha256"), "earlier native BSD package"),
+    )
+    return _check_profile_target(lane, target, context)
+
+
 def _freebsd_guest(root: Path, lane: str, context: CandidateContext, manifest: dict, cpu: str) -> dict:
     replay = root / "replay"
     guest_path = _regular_artifact(replay, "guest-packaging.json")
@@ -83,19 +104,15 @@ def _freebsd_guest(root: Path, lane: str, context: CandidateContext, manifest: d
     cold = _read(cold_path)
     _fields(cold, {"target": f"{lane}-native", "baseUnchanged": True, "shutdownMarker": True,
                    "timeout": False, "guestExit": 0, "qemuExit": 0}, lane)
+    evidence = {"osVersion": package["osVersion"], "serialSha256": _digest(cold.get("serialSha256"), "guest serial"),
+                "guestProofSha256": _sha256(smoke_path), "guestExitSha256": _sha256(cold_path)}
     if lane == "freebsd-x64":
         upgrade = _object(smoke.get("nativeUpgrade"), f"{lane} upgrade")
         _fields(upgrade, {**identity, "status": "passed", "schema": "emulebb.freebsd.native-profile-upgrade/1",
                           "candidatePackageSha256": manifest["sha256"], "packageManager": "pkg"}, lane)
         witness = _object(upgrade.get("upgrade"), lane)
-        earlier = _object(witness.get("baseline"), lane)
-        verify_profile_upgrade(
-            witness, lane, baseline_source="808e0c0191e73ca32bcb9abedbdd37c747152968",
-            baseline_version="0.1.0-beta.2.nightly.20261210.g808e0c01",
-            baseline_digest=_digest(earlier.get("assetSha256"), "earlier native FreeBSD package"),
-        )
-    return {"osVersion": package["osVersion"], "serialSha256": _digest(cold.get("serialSha256"), "guest serial"),
-            "guestProofSha256": _sha256(smoke_path), "guestExitSha256": _sha256(cold_path)}
+        evidence["profileTargetSchema"] = _verify_native_upgrade(witness, lane, context)
+    return evidence
 
 
 def _verify_openbsd_arm64_profile(evidence: dict) -> None:
@@ -150,11 +167,7 @@ def _source_built_guest(root: Path, family: str, lane: str, context: CandidateCo
                           "status": "passed", "sourceSha": context.source["emulebbRust"],
                           "candidatePackageSha256": manifest["sha256"]}, lane)
         witness = _object(upgrade.get("upgrade"), lane)
-        earlier = _object(witness.get("baseline"), lane)
-        baseline_source, baseline_version = _UPGRADE_BASELINES[lane]
-        verify_profile_upgrade(witness, lane, baseline_source=baseline_source,
-                               baseline_version=baseline_version,
-                               baseline_digest=_digest(earlier.get("assetSha256"), "earlier native BSD package"))
+        evidence["profileTargetSchema"] = _verify_native_upgrade(witness, lane, context)
         evidence["upgradeSha256"] = upgrade_digest
     return evidence
 
@@ -254,6 +267,10 @@ def verify_native_bsd(root: Path, context: CandidateContext, *, required: bool =
             _verify_openbsd_arm64_profile(row)
         if lane in _UPGRADE_BASELINES:
             _digest(row.get("upgradeSha256"), f"{lane} upgrade")
+        if lane == "freebsd-x64" or lane in _UPGRADE_BASELINES:
+            # The first two published seals predate the per-package target.
+            if context.version not in {"0.1.0", "0.1.1"} or "profileTargetSchema" in row:
+                _check_profile_target(lane, row.get("profileTargetSchema"), context)
         package_name = f"{context.stem}-{lane}.{suffix}"
         manifest_name = package_name + ".manifest.json"
         for name, kind in ((package_name, "asset"), (manifest_name, "manifest")):

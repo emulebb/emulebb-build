@@ -1549,6 +1549,11 @@ def invoke_rust_windows_vpn(layout: WorkspaceLayout, *, inputs: Path, transition
     )
 
 
+def invoke_rust_upload_wait_recovery(layout: WorkspaceLayout) -> None:
+    """Run the single-slot loopback test with the registered daemon and Harness."""
+    _invoke_registered_rust_network(layout, "rust-upload-wait-recovery.py", "Rust upload wait recovery")
+
+
 def invoke_rust_nat_lease(layout: WorkspaceLayout, *, gluetun_control: bool = False) -> None:
     """Run the isolated lease campaign on the selected staged daemon."""
     flags = ("--gluetun-control",) if gluetun_control else ()

@@ -1668,6 +1668,7 @@ def test_package_campaign_uses_selected_sources_and_existing_lock(tmp_path, monk
 
 
 @pytest.mark.parametrize("command, gluetun", [("rust-rest-openapi", False), ("rust-profile-imports", False),
+                                               ("rust-upload-wait-recovery", False),
                                                ("rust-windows-vpn", False),
                                                ("rust-nat-lease", False), ("rust-nat-lease", True)])
 def test_rust_campaign_uses_selected_sources_and_existing_lock(tmp_path, monkeypatch, command, gluetun):

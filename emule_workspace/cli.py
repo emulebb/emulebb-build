@@ -84,6 +84,7 @@ from .test_runs import (
     invoke_rust_native_peer_browse,
     invoke_rust_network_proof,
     invoke_rust_nat_lease,
+    invoke_rust_upload_wait_recovery,
     invoke_rust_rest_openapi,
     invoke_rust_profile_imports,
     invoke_rust_windows_vpn,
@@ -2618,6 +2619,14 @@ def test_rust_profile_imports(*, workspace_options: WorkspaceOptions, layout) ->
 def test_rust_rest_openapi(*, workspace_options: WorkspaceOptions, layout) -> None:
     """Gate the selected staged daemon through the persisted REST harness."""
     _locked("test rust-rest-openapi", lambda **kwargs: invoke_rust_rest_openapi(
+        kwargs["layout"]))(workspace_options=workspace_options, layout=layout)
+
+
+@test.command("rust-upload-wait-recovery")
+@_common_options
+def test_rust_upload_wait_recovery(*, workspace_options: WorkspaceOptions, layout) -> None:
+    """Verify upload wait recovery after abrupt and graceful daemon exits."""
+    _locked("test rust-upload-wait-recovery", lambda **kwargs: invoke_rust_upload_wait_recovery(
         kwargs["layout"]))(workspace_options=workspace_options, layout=layout)
 
 
