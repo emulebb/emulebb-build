@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
+import math
 import os
 import platform
 from pathlib import Path
@@ -482,7 +483,7 @@ def invoke_live_e2e_suite(layout: WorkspaceLayout, options: WorkspaceOptions, li
     )
     dual_input_suites = {
         "multi-client-p2p-matrix", "native-ed2k-file-metadata",
-        "native-ed2k-secure-ident-amule", "native-ed2k-queued-grant-amule",
+        "native-ed2k-secure-ident-amule", "native-ed2k-queued-grant-amule", "native-ed2k-late-file-amule",
     }
     needs_both_inputs = bool(
         dual_input_suites.intersection(live_options.suites)
@@ -494,6 +495,7 @@ def invoke_live_e2e_suite(layout: WorkspaceLayout, options: WorkspaceOptions, li
     if run_lan:
         needs_local_server = packet_suites or {
             "native-ed2k-queued-grant-stock", "native-ed2k-secure-ident-stock", "native-ed2k-sx2-clock-stock",
+            "native-ed2k-late-file-stock",
         }.intersection(live_options.suites)
         native_suite = (
             any(suite.startswith("native-") for suite in live_options.suites)
@@ -1376,10 +1378,45 @@ def invoke_builder_unit_tests(layout: WorkspaceLayout, *, paths: tuple[str, ...]
             print(f"Builder unit {value['status']}; evidence: {report}", flush=True)
 
 
+def _rust_validation_sources(layout: WorkspaceLayout) -> dict[str, Path]:
+    """Select the same four source roots for locked Rust qualification."""
+    from .workstreams import _safe_path
+
+    if layout.emulebb_rust_repo_root is None:
+        raise RuntimeError("Rust validation requires selected Rust sources")
+    root = layout.emule_workspace_root.resolve()
+    sources = {"emulebb-build": layout.build_repo_root, "emulebb-rust": layout.emulebb_rust_repo_root,
+               "emulebb-build-tests": layout.tests_repo_root, "emulebb-tooling": layout.tooling_repo_root}
+    return {name: _safe_path(root, path) for name, path in sources.items()}
+
+
+def invoke_rust_clippy(layout: WorkspaceLayout) -> None:
+    """Run CI's all-target lint gate locally without staging a binary or starting a matrix."""
+    from .build_capacity import limit_native_jobs
+    from .local_checks import _source_snapshot
+    from .workstreams import _safe_path
+
+    sources = _rust_validation_sources(layout)
+    rust = sources["emulebb-rust"]
+    gate = _safe_path(rust, rust / "tools/rust_quality_gate.py")
+    if not gate.is_file():
+        raise RuntimeError("The selected Rust quality gate is missing")
+    before = _source_snapshot(sources, clean=True)
+    environment = dict(_workspace_env(layout))
+    limit_native_jobs(environment)
+    ensure_rust_source_cache(layout, prefetch=True)
+    run_native(get_python_invocation().command(["-B", gate, "clippy"]), cwd=rust,
+               label="Rust workspace Clippy", env=environment)
+    if _source_snapshot(sources, clean=True) != before:
+        raise RuntimeError("Selected sources changed during Rust Clippy")
+
+
 def invoke_rust_shared_library_io(layout: WorkspaceLayout, options: WorkspaceOptions, *, action: str,
                                   allow_non_ssd: bool = False,
-                                  timeout_seconds: float = 7200.0,
-                                  poll_seconds: float = 2.0,
+                                  timeout_seconds: float | None = None,
+                                  poll_seconds: float | None = None,
+                                  kad_observe_seconds: int | None = None,
+                                  kad_sample_seed: int | None = None,
                                   watcher_replay_from: str | None = None,
                                   resume_run_id: str | None = None,
                                   verify_warm_reuse: bool = False) -> None:
@@ -1388,10 +1425,28 @@ def invoke_rust_shared_library_io(layout: WorkspaceLayout, options: WorkspaceOpt
     from .local_checks import _source_snapshot
     from .workstreams import _safe_path, resolve_workstream
 
-    if action not in {"describe", "prepare", "run", "mixed-transfer", "offerfiles-scale"}:
+    if action not in {"describe", "prepare", "run", "mixed-transfer", "offerfiles-scale", "lan-startup"}:
         raise ValueError("Invalid shared-library campaign action")
-    if timeout_seconds <= 0 or poll_seconds <= 0:
-        raise ValueError("Shared-library timeouts must be positive")
+    lan_startup = action == "lan-startup"
+    if not lan_startup and (kad_observe_seconds is not None or kad_sample_seed is not None):
+        raise ValueError("--kad-observe-seconds and --kad-sample-seed require lan-startup")
+    if lan_startup:
+        kad_observe_seconds = 0 if kad_observe_seconds is None else kad_observe_seconds
+        kad_sample_seed = 720 if kad_sample_seed is None else kad_sample_seed
+        if type(kad_observe_seconds) is not int or (
+            kad_observe_seconds != 0 and not 300 <= kad_observe_seconds <= 604800
+        ):
+            raise ValueError("--kad-observe-seconds must be 0 or between 300 and 604800")
+        if type(kad_sample_seed) is not int or not 0 <= kad_sample_seed < 2**32:
+            raise ValueError("--kad-sample-seed must be an unsigned 32-bit integer")
+    # WHY: the short LAN overlap window precedes a separate observation period.
+    # Reusing the offline scan defaults can miss overlap or hide a startup failure for hours.
+    if timeout_seconds is None:
+        timeout_seconds = 300.0 if lan_startup else 7200.0
+    if poll_seconds is None:
+        poll_seconds = 1.0 if lan_startup else 2.0
+    if not all(math.isfinite(value) and value > 0 for value in (timeout_seconds, poll_seconds)):
+        raise ValueError("Shared-library timeouts must be positive and finite")
     if action in {"describe", "mixed-transfer"} and allow_non_ssd:
         raise ValueError(f"{action} does not override fixture storage admission")
     if verify_warm_reuse and (action != "run" or watcher_replay_from is not None):
@@ -1405,9 +1460,7 @@ def invoke_rust_shared_library_io(layout: WorkspaceLayout, options: WorkspaceOpt
     if layout.emulebb_rust_repo_root is None:
         raise RuntimeError("Shared-library campaign requires selected Rust sources")
     root, output = layout.emule_workspace_root.resolve(), layout.output_root.resolve()
-    sources = {"emulebb-build": layout.build_repo_root, "emulebb-rust": layout.emulebb_rust_repo_root,
-               "emulebb-build-tests": layout.tests_repo_root, "emulebb-tooling": layout.tooling_repo_root}
-    sources = {name: _safe_path(root, path) for name, path in sources.items()}
+    sources = _rust_validation_sources(layout)
     rust, harness = sources["emulebb-rust"], sources["emulebb-build-tests"]
     registration = resolve_workstream(root, output, repo=rust)
     script = _safe_path(harness, harness / "scripts/rust-shared-library-io.py")
@@ -1421,10 +1474,11 @@ def invoke_rust_shared_library_io(layout: WorkspaceLayout, options: WorkspaceOpt
     if allow_non_ssd:
         arguments.append("--allow-non-ssd")
     environment = _workspace_env(layout)
-    if action == "offerfiles-scale":
+    if action in {"offerfiles-scale", "lan-startup"}:
         address = str(environment.get(X_LOCAL_IP_ENV) or os.environ.get(X_LOCAL_IP_ENV, "")).strip()
         if not address:
-            raise RuntimeError(f"OFFERFILES scale requires inherited {X_LOCAL_IP_ENV}.")
+            campaign = "LAN startup" if lan_startup else "OFFERFILES scale"
+            raise RuntimeError(f"{campaign} requires inherited {X_LOCAL_IP_ENV}.")
         validate_lan_ip(address)
         # Keep staging under our existing lock. The Harness rechecks the receipt
         # and current upstream tip before it starts the independent server.
@@ -1432,12 +1486,16 @@ def invoke_rust_shared_library_io(layout: WorkspaceLayout, options: WorkspaceOpt
         arguments.extend(["--lan-bind-addr", address, "--ed2k-server-exe", server])
         if resume_run_id is not None:
             arguments.extend(["--resume-run-id", resume_run_id])
-    if action in {"run", "offerfiles-scale"}:
+    if action in {"run", "offerfiles-scale", "lan-startup"}:
         arguments.extend(["--timeout-seconds", str(timeout_seconds), "--poll-seconds", str(poll_seconds)])
         if watcher_replay_from is not None:
             arguments.extend(["--watcher-replay-from", watcher_replay_from])
     receipt = {"schema": "emulebb.shared-library-campaign-source/1", "action": action,
                "sources": before, "status": "failed"}
+    if lan_startup:
+        arguments.extend(["--kad-observe-seconds", str(kad_observe_seconds), "--kad-sample-seed", str(kad_sample_seed)])
+        receipt.update(kadObserveSeconds=kad_observe_seconds, kadSampleSeed=kad_sample_seed,
+                       timeoutSeconds=timeout_seconds, pollSeconds=poll_seconds)
     if resume_run_id is not None:
         receipt["resumeRunId"] = resume_run_id
     if verify_warm_reuse:
@@ -1600,9 +1658,7 @@ def invoke_rust_armv7_resource(
     workspace, output = layout.emule_workspace_root.resolve(), layout.output_root.resolve()
     if layout.emulebb_rust_repo_root is None or os.environ.get("GITHUB_ACTIONS") == "true":
         raise RuntimeError("Use a local Rust workstream for the ARMv7 resource test")
-    sources = {"emulebb-build": layout.build_repo_root, "emulebb-rust": layout.emulebb_rust_repo_root,
-               "emulebb-build-tests": layout.tests_repo_root, "emulebb-tooling": layout.tooling_repo_root}
-    sources = {name: _safe_path(workspace, path) for name, path in sources.items()}
+    sources = _rust_validation_sources(layout)
     rust, harness = sources["emulebb-rust"], sources["emulebb-build-tests"]
     if resolve_workstream(workspace, output, repo=rust) is None:
         raise RuntimeError("This resource campaign requires a registered Rust workstream")
@@ -1658,9 +1714,7 @@ def invoke_rust_release_package(
     workspace, output = layout.emule_workspace_root.resolve(), layout.output_root.resolve()
     if layout.emulebb_rust_repo_root is None:
         raise RuntimeError("test rust-release-package requires selected Rust sources")
-    sources = {"emulebb-build": layout.build_repo_root, "emulebb-rust": layout.emulebb_rust_repo_root,
-               "emulebb-build-tests": layout.tests_repo_root, "emulebb-tooling": layout.tooling_repo_root}
-    sources = {name: _safe_path(workspace, path) for name, path in sources.items()}
+    sources = _rust_validation_sources(layout)
     rust, harness = sources["emulebb-rust"], sources["emulebb-build-tests"]
     registration = resolve_workstream(workspace, output, repo=rust)
     script = _safe_path(harness, harness / "scripts/smoke-rust-release-package.py")
@@ -1754,6 +1808,7 @@ def invoke_rust_unit_tests(
     refresh_workspace_lock: bool = False,
     features: tuple[str, ...] = (), test_filter: str | None = None, nocapture: bool = False,
     affected_since: str | None = None, test_target: str | tuple[str, ...] | None = None, ignored_only: bool = False,
+    release: bool = False,
 ) -> None:
     """Run Rust tests with per-run scratch, preserving it only for diagnosis."""
     from uuid import uuid4
@@ -1819,6 +1874,8 @@ def invoke_rust_unit_tests(
             )
         if selected_packages != ():
             args = ["cargo", "test", "--locked"]
+            if release:
+                args.append("--release")
             if library_only:
                 args.append("--lib")
                 print("Running library unit tests for developer feedback.", flush=True)

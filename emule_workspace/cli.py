@@ -85,6 +85,7 @@ from .test_runs import (
     invoke_rust_network_proof,
     invoke_rust_nat_lease,
     invoke_rust_upload_wait_recovery,
+    invoke_rust_clippy,
     invoke_rust_rest_openapi,
     invoke_rust_profile_imports,
     invoke_rust_windows_vpn,
@@ -2575,22 +2576,33 @@ def test_public_presence(*, repository: str, workspace_options: WorkspaceOptions
 
 
 @test.command("rust-shared-library-io")
-@click.argument("action", type=click.Choice(["describe", "prepare", "run", "mixed-transfer", "offerfiles-scale"]))
+@click.argument("action", type=click.Choice([
+    "describe", "prepare", "run", "mixed-transfer", "offerfiles-scale", "lan-startup",
+]))
 @click.option("--allow-non-ssd", is_flag=True, help="Explicitly admit a non-SSD synthetic fixture target.")
-@click.option("--timeout-seconds", type=click.FloatRange(min=0, min_open=True), default=7200.0)
-@click.option("--poll-seconds", type=click.FloatRange(min=0, min_open=True), default=2.0)
+@click.option("--timeout-seconds", type=click.FloatRange(min=0, min_open=True),
+              help="Startup timeout in seconds. Defaults to 300 for lan-startup and 7200 for other campaigns.")
+@click.option("--poll-seconds", type=click.FloatRange(min=0, min_open=True),
+              help="Polling interval. Defaults to 1 second for lan-startup and 2 seconds otherwise.")
+@click.option("--kad-observe-seconds", type=click.IntRange(0, 604800),
+              help="For lan-startup, observe independent Kad queries for 300 to 604800 seconds after overlap. "
+                   "Zero disables observation (default).")
+@click.option("--kad-sample-seed", type=click.IntRange(0, 2**32 - 1),
+              help="Unsigned sample seed for lan-startup (default 720).")
 @click.option("--verify-warm-reuse", is_flag=True, help="Require an extra reload proving catalog reuse and bounded staging.")
 @click.option("--watcher-replay-from", help="Owned verified baseline run ID; excludes initial hashing qualification.")
 @click.option("--resume-run-id", help="Reuse the accepted offline scan for an owned OFFERFILES scale run.")
 @_common_options
 def test_rust_shared_library_io(*, action, allow_non_ssd, timeout_seconds, poll_seconds, watcher_replay_from,
-                                resume_run_id, verify_warm_reuse, workspace_options, layout) -> None:
-    """Qualify the owned synthetic library, transfers or negotiated server publication."""
+                                resume_run_id, verify_warm_reuse, kad_observe_seconds, kad_sample_seed,
+                                workspace_options, layout) -> None:
+    """Qualify the synthetic library, transfers, LAN discovery or negotiated server publication."""
     _locked("test rust-shared-library-io", lambda **kwargs: invoke_rust_shared_library_io(
         kwargs["layout"], kwargs["workspace_options"], action=action, allow_non_ssd=allow_non_ssd,
         timeout_seconds=timeout_seconds, poll_seconds=poll_seconds,
         watcher_replay_from=watcher_replay_from, resume_run_id=resume_run_id,
-        verify_warm_reuse=verify_warm_reuse,
+        verify_warm_reuse=verify_warm_reuse, kad_observe_seconds=kad_observe_seconds,
+        kad_sample_seed=kad_sample_seed,
     ))(workspace_options=workspace_options, layout=layout)
 
 
@@ -2613,6 +2625,14 @@ def test_rust_linux_quality_diagnostics(*, libc: str, architecture: str,
 def test_rust_profile_imports(*, workspace_options: WorkspaceOptions, layout) -> None:
     """Check every Windows profile import against the registered staged client."""
     _locked("test rust-profile-imports", lambda **kwargs: invoke_rust_profile_imports(
+        kwargs["layout"]))(workspace_options=workspace_options, layout=layout)
+
+
+@test.command("rust-clippy")
+@_common_options
+def test_rust_clippy(*, workspace_options: WorkspaceOptions, layout) -> None:
+    """Run the selected Rust CI lint gate against all workspace targets."""
+    _locked("test rust-clippy", lambda **kwargs: invoke_rust_clippy(
         kwargs["layout"]))(workspace_options=workspace_options, layout=layout)
 
 
@@ -2683,6 +2703,7 @@ def test_rust_release_package(*, release_dir, release_version, target_os, linux_
 @click.option("--package", "packages", multiple=True,
               help="Limit to selected Rust workspace packages. Repeat to test them together.")
 @click.option("--lib", "library_only", is_flag=True, help="Run only library unit tests for fast developer feedback.")
+@click.option("--release", is_flag=True, help="Run tests in the optimized Cargo release profile for measurement.")
 @click.option("--test-target", multiple=True, metavar="NAME",
               help="Repeat to build and run several exact integration targets together for one --package.")
 @click.option("--affected-since", metavar="REF",
@@ -2695,7 +2716,7 @@ def test_rust_release_package(*, release_dir, release_version, target_os, linux_
 @click.option("--nocapture", is_flag=True, help="Show Rust test output during diagnostics.")
 @click.option("--refresh-workspace-lock", is_flag=True,
               help="Authoring only: resolve workspace lock changes, including new dependencies, before locked tests.")
-def test_rust_unit(*, packages: tuple[str, ...], library_only: bool, test_target: tuple[str, ...],
+def test_rust_unit(*, packages: tuple[str, ...], library_only: bool, release: bool, test_target: tuple[str, ...],
                    affected_since: str | None, refresh_workspace_lock: bool,
                    features: tuple[str, ...], test_filter: str | None, nocapture: bool, ignored_only: bool,
                    workspace_options: WorkspaceOptions, layout) -> None:
@@ -2713,7 +2734,7 @@ def test_rust_unit(*, packages: tuple[str, ...], library_only: bool, test_target
         lambda **kwargs: invoke_rust_unit_tests(
             kwargs["layout"], packages=packages, library_only=library_only, test_target=test_target or None,
             refresh_workspace_lock=refresh_workspace_lock, features=features, test_filter=test_filter, nocapture=nocapture,
-            affected_since=affected_since, ignored_only=ignored_only,
+            affected_since=affected_since, ignored_only=ignored_only, release=release,
         ),
     )(workspace_options=workspace_options, layout=layout)
 

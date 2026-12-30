@@ -72,12 +72,19 @@ the annexes triggered by the task. Do not sweep the workspace or load unrelated
 MFC, live, release, or fork policy.
 
 eMuleBB Rust is the universal eMule daemon. One headless eD2K/Kad client
-serves the embedded WebUI and authenticated REST API. Stock eMule v0.72a
-defines stock wire behavior. Follow official aMule for interoperability
-and shared extensions. Track the upstream Rust `ed2k-server` for controlled
-eD2K tests. Use njMule and Ember as additional code references without
-requiring interoperability. Keep reference sources unmodified. For protocol
-work read `docs/products/emulebb-rust/reference/PROTOCOL-POLICY.md`.
+serves the embedded WebUI and authenticated REST API. Follow Transmission's
+daemon model for eD2K and Kad. Favor unattended reliability, low overhead
+and broad hardware and platform support. Keep the WebUI an operations console.
+Evolve REST and WebUI together. Upgrade saved profiles automatically and
+keep bootstrap TOML unchanged.
+
+Stock eMule v0.72a defines stock wire behavior. Follow official aMule as
+the reference client for interoperability and shared extensions. Use the
+upstream Rust `ed2k-server` for controlled eD2K tests. Consult njMule,
+Ember P2P and eMule Qt for ideas without requiring interoperability. Review
+the latest commits and issues of all five maintained projects. Keep reference
+sources unmodified. For protocol work read
+`docs/products/emulebb-rust/reference/PROTOCOL-POLICY.md`.
 
 Use the registered checkout for assigned work and its Builder companion
 when present. Read routed annexes from the registered Tooling checkout

@@ -163,6 +163,7 @@ def test_rust_unit_package_flags_select_one_locked_run(tmp_path, monkeypatch, pa
     assert calls == [(layout, {
         "packages": packages, "library_only": True, "test_target": None, "test_filter": "route_fixture",
         "affected_since": None, "refresh_workspace_lock": False, "features": (), "nocapture": False, "ignored_only": False,
+        "release": False,
     })]
 
     if packages:
@@ -242,9 +243,10 @@ def test_rust_unit_ignored_requires_named_target_and_exact_filter_before_lock(tm
     assert result.exit_code == 0, result.output
     assert locks == ["test rust-unit"]
     assert calls[0]["ignored_only"] is True and calls[0]["test_filter"] == filter_name[-1]
-    result = runner.invoke(cli.main, lib + ["--package", "emulebb-ed2k"])
+    result = runner.invoke(cli.main, lib + ["--package", "emulebb-ed2k", "--release"])
     assert result.exit_code == 0, result.output
     assert calls[1]["library_only"] and calls[1]["ignored_only"] and calls[1]["test_target"] is None
+    assert calls[1]["release"] is True
 
 
 def test_local_check_stage_dispatch_keeps_fast_hooks_outside_heavy_lock(tmp_path, monkeypatch):
@@ -1595,6 +1597,7 @@ def test_rest_campaign_help_uses_the_fixed_persisted_runner():
 @pytest.mark.parametrize("action,replay,verify", [
     ("describe", None, False), ("prepare", None, False), ("run", None, False),
     ("run", "verified-run", False), ("offerfiles-scale", None, False), ("run", None, True),
+    ("lan-startup", None, False),
 ])
 def test_shared_library_campaign_selects_workstream_under_existing_lock(tmp_path, monkeypatch, action, replay, verify):
     from types import SimpleNamespace
@@ -1614,6 +1617,10 @@ def test_shared_library_campaign_selects_workstream_under_existing_lock(tmp_path
         monkeypatch.setattr(cli, "invoke_rust_shared_library_io",
                             lambda layout, options, **kwargs: events.append((layout, options.workspace_root, kwargs)))
         arguments = ["test", "rust-shared-library-io", action, "--workstream", "alpha"]
+        lan = action == "lan-startup"
+        if lan:
+            arguments += ["--kad-observe-seconds", "300", "--kad-sample-seed", "0",
+                          "--timeout-seconds", "180", "--poll-seconds", "0.5"]
         if verify:
             arguments.append("--verify-warm-reuse")
         resume = "20261224T004412Z-13248" if action == "offerfiles-scale" else None
@@ -1625,13 +1632,23 @@ def test_shared_library_campaign_selects_workstream_under_existing_lock(tmp_path
         if acquired:
             assert result.exit_code == 0, result.output
             assert events == ["acquire", (selected, root, {
-                "action": action, "allow_non_ssd": False, "timeout_seconds": 7200.0,
-                "poll_seconds": 2.0, "watcher_replay_from": replay, "resume_run_id": resume,
-                "verify_warm_reuse": verify,
+                "action": action, "allow_non_ssd": False, "timeout_seconds": 180.0 if lan else None,
+                "poll_seconds": 0.5 if lan else None, "watcher_replay_from": replay, "resume_run_id": resume,
+                "verify_warm_reuse": verify, "kad_observe_seconds": 300 if lan else None,
+                "kad_sample_seed": 0 if lan else None,
             }), "release"]
         else:
             assert result.exit_code != 0 and "Workspace busy" in result.output
             assert events == ["acquire"]
+
+
+@pytest.mark.parametrize("flag,value", [
+    ("--kad-observe-seconds", "604801"), ("--kad-observe-seconds", "-1"),
+    ("--kad-sample-seed", "-1"), ("--kad-sample-seed", "4294967296"),
+])
+def test_shared_library_cli_rejects_invalid_kad_bounds(flag, value):
+    result = CliRunner().invoke(cli.main, ["test", "rust-shared-library-io", "lan-startup", flag, value])
+    assert result.exit_code != 0 and "Invalid value" in result.output and flag in result.output
 
 
 @pytest.mark.parametrize("action", ["media-run", "cleanup"])
@@ -1671,7 +1688,8 @@ def test_package_campaign_uses_selected_sources_and_existing_lock(tmp_path, monk
             assert events == ["acquire"]
 
 
-@pytest.mark.parametrize("command, gluetun", [("rust-rest-openapi", False), ("rust-profile-imports", False),
+@pytest.mark.parametrize("command, gluetun", [("rust-clippy", False), ("rust-rest-openapi", False),
+                                               ("rust-profile-imports", False),
                                                ("rust-upload-wait-recovery", False),
                                                ("rust-windows-vpn", False),
                                                ("rust-nat-lease", False), ("rust-nat-lease", True)])
