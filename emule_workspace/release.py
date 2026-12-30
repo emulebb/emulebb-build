@@ -569,6 +569,38 @@ def _create_emulebb_rust_linux_packages(
         print(f"eMuleBB Rust SBOM: {sbom_path}")
 
 
+def _desktop_profile_arguments(*, macos: bool) -> str:
+    """Select the documented launcher profile independently of the shell cwd."""
+    # WHY: installations may be read-only. Never turn a relative environment
+    # setting into a different implicit identity for each working directory.
+    if macos:
+        selection = (
+            '  case "$HOME" in\n'
+            '    /*) config_home="$HOME/Library/Application Support" ;;\n'
+            '    *) echo "An absolute HOME or --profile is required" >&2; exit 2 ;;\n'
+            '  esac\n'
+        )
+    else:
+        selection = (
+            '  case "$XDG_CONFIG_HOME" in\n'
+            '    /*) config_home="$XDG_CONFIG_HOME" ;;\n'
+            '    *)\n'
+            '      if [ -n "$XDG_CONFIG_HOME" ]; then echo "Ignoring relative XDG_CONFIG_HOME" >&2; fi\n'
+            '      case "$HOME" in\n'
+            '        /*) config_home="$HOME/.config" ;;\n'
+            '        *) echo "An absolute XDG_CONFIG_HOME, HOME or --profile is required" >&2; exit 2 ;;\n'
+            '      esac ;;\n'
+            '  esac\n'
+        )
+    return (
+        'profile_set=0\nfor arg in "$@"; do\n'
+        '  case "$arg" in --profile|--profile=*) profile_set=1;; esac\ndone\n'
+        'if [ "$profile_set" = 0 ]; then\n'
+        + selection
+        + '  set -- --profile "$config_home/emulebb-rust" "$@"\nfi\n'
+    )
+
+
 def _create_emulebb_rust_macos_package(
     layout: WorkspaceLayout,
     workspace_options: WorkspaceOptions,
@@ -624,21 +656,19 @@ def _create_emulebb_rust_macos_package(
     )
     (macos_root / "launch").write_text(
         '#!/bin/sh\nHERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)\n'
-        '# WHY: app installations may be read-only; select an explicit writable profile, keeping the daemon default unchanged.\n'
-        'profile_set=0\nfor arg in "$@"; do\n'
-        '  case "$arg" in --profile|--profile=*|-p|-p?*) profile_set=1;; esac\ndone\n'
-        'if [ "$profile_set" = 0 ]; then\n'
-        '  set -- --profile "${HOME:?HOME is required by the app launcher}/Library/Application Support/emulebb-rust" "$@"\nfi\n'
-        '"$HERE/emulebb-rust" "$@" &\nPID=$!\n'
+        + _desktop_profile_arguments(macos=True)
+        + '"$HERE/emulebb-rust" "$@" &\nPID=$!\n'
         'trap \'kill -TERM "$PID" 2>/dev/null || true\' INT TERM HUP\n'
-        '(for i in 1 2 3 4 5 6 7 8 9 10; do\n'
-        '  kill -0 "$PID" 2>/dev/null || exit 0\n'
-        '  if /usr/bin/curl --silent --max-time 1 --output /dev/null http://127.0.0.1:20017/; then\n'
-        '    /usr/bin/open http://127.0.0.1:20017/\n'
-        '    exit 0\n'
-        '  fi\n'
-        '  sleep 1\n'
-        'done) &\n'
+        'if command -v open >/dev/null 2>&1; then\n'
+        '  (for i in 1 2 3 4 5 6 7 8 9 10; do\n'
+        '    kill -0 "$PID" 2>/dev/null || exit 0\n'
+        '    if /usr/bin/curl --silent --max-time 1 --output /dev/null http://127.0.0.1:20017/; then\n'
+        '      /usr/bin/open http://127.0.0.1:20017/\n'
+        '      exit 0\n'
+        '    fi\n'
+        '    sleep 1\n'
+        '  done) &\n'
+        'fi\n'
         'wait "$PID"\n',
         encoding="utf-8",
         newline="\n",
@@ -797,7 +827,7 @@ def _stage_emulebb_rust_linux_tree(
         "The command-line daemon defaults to its executable directory; installed CLI users must pass a writable `--profile <profile-dir>`. "
         "The daemon serves the packaged WebUI beside its binary. "
         "Open http://127.0.0.1:20017/ and enter change_me_123change_me_123change_me_123. "
-        "The desktop launcher explicitly selects $XDG_CONFIG_HOME/emulebb-rust (or ~/.config/emulebb-rust), unless --profile is supplied. "
+        "The desktop launcher uses the emulebb-rust directory under an absolute $XDG_CONFIG_HOME or ~/.config. Pass --profile to override it. "
         "Replace the shared starter key before exposing the API outside this computer.\n",
         encoding="utf-8",
         newline="\n",
@@ -821,13 +851,8 @@ def _stage_emulebb_rust_linux_tree(
         shutil.copy2(rust_root / "resources" / "icons" / f"donkey-{size}.png", icon_root / "emulebb-rust.png")
     (lib_root / "launch").write_text(
         '#!/bin/sh\nBIN="$1"\nshift\n'
-        '# WHY: desktop installations may be read-only; select an explicit writable profile, keeping the daemon default unchanged.\n'
-        'profile_set=0\nfor arg in "$@"; do\n'
-        '  case "$arg" in --profile|--profile=*|-p|-p?*) profile_set=1;; esac\ndone\n'
-        'if [ "$profile_set" = 0 ]; then\n'
-        '  config_home=${XDG_CONFIG_HOME:-${HOME:?HOME is required by the desktop launcher}/.config}\n'
-        '  set -- --profile "$config_home/emulebb-rust" "$@"\nfi\n'
-        '"$BIN" "$@" &\nPID=$!\n'
+        + _desktop_profile_arguments(macos=False)
+        + '"$BIN" "$@" &\nPID=$!\n'
         'trap \'kill -TERM "$PID" 2>/dev/null || true\' INT TERM HUP\n'
         'if command -v xdg-open >/dev/null 2>&1; then\n'
         '  (for i in 1 2 3 4 5 6 7 8 9 10; do\n'

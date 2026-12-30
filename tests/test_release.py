@@ -20,6 +20,32 @@ from emule_workspace.config import EmulebbRustPackageOptions, WorkspaceOptions
 from emule_workspace.layout import AppVariant, TestTargets as WorkspaceTestTargets, WorkspaceLayout
 
 
+@pytest.mark.skipif(not Path("/bin/sh").is_file(), reason="POSIX launcher shell")
+@pytest.mark.parametrize("macos", [False, True])
+def test_desktop_profile_arguments_preserve_explicit_choice_and_require_absolute_defaults(macos, tmp_path):
+    script = release._desktop_profile_arguments(macos=macos) + 'printf "%s\\n" "$@"\n'
+
+    def resolve(*args, **env):
+        return subprocess.run(["/bin/sh", "-c", script, "launch", *args], cwd=tmp_path,
+                              capture_output=True, text=True, env=env, timeout=5, check=False)
+
+    for args in (["--profile", "two words"], ["--profile=relative"]):
+        result = resolve(*args, "settings", "get")
+        assert result.returncode == 0 and result.stdout.splitlines() == [*args, "settings", "get"]
+    for env in ({}, {"HOME": "relative", "XDG_CONFIG_HOME": "other"}):
+        result = resolve(**env)
+        assert result.returncode == 2 and not result.stdout
+    suffix = "Library/Application Support" if macos else ".config"
+    expected = ["--profile", f"/my home/{suffix}/emulebb-rust"]
+    assert resolve(HOME="/my home").stdout.splitlines() == expected
+    assert resolve(HOME="/my home", XDG_CONFIG_HOME="relative").stdout.splitlines() == expected
+    xdg = resolve(XDG_CONFIG_HOME="/my config")
+    if macos:
+        assert xdg.returncode == 2
+    else:
+        assert xdg.stdout.splitlines() == ["--profile", "/my config/emulebb-rust"]
+
+
 def test_portable_bundle_contains_ready_bootstrap_with_private_archive_mode(tmp_path):
     rust, stage = tmp_path / "rust", tmp_path / "staging/emulebb-rust"
     rust.mkdir()
