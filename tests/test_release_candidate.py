@@ -83,6 +83,7 @@ def evidence(tmp_path, image_runtime_fields, request):
                     "testCompilation": "workspace", "testExecution": "workspace", "testProfile": "test",
                     "elfAudit": "Machine: AArch64" if arch == "aarch64" else "Machine: Advanced Micro Devices X86-64",
                 })
+                metadata["initializerElfAudit"] = metadata["elfAudit"]
             save(name + ".manifest.json", metadata)
             packages[name] = metadata
             partial = {"state": "stopped", "intent": "stopped", "partsTotal": 2, "verifiedPartIndices": [0],
@@ -808,13 +809,17 @@ def test_stable_native_smoke_requires_exact_runtime_identity(evidence, monkeypat
 
 
 @pytest.mark.parametrize("arch", ["x64", "arm64"])
-@pytest.mark.parametrize("fault", [
-    None, "missing-guest", "wrong-guest", "extra-guest", "image", "package", "cpu", "package-arch",
-    "dependencies", "files", "webui", "shutdown", "preservation", "entry", "loader", "elf", "libraries",
+@pytest.mark.parametrize(("version", "fault"), [
+    ("0.1.0", None), ("0.1.1", None),
+    *(("0.1.2", fault) for fault in (
+        None, "missing-guest", "wrong-guest", "extra-guest", "image", "package", "cpu", "package-arch",
+        "dependencies", "files", "webui", "shutdown", "preservation", "entry", "loader", "elf", "libraries",
+        "missing-ca", "optional-ca", "missing-trust", "empty-trust", "boolean-trust",
+    )),
 ])
-def test_stable_gnu_linux_requires_installed_debs_and_native_apprun(evidence, monkeypatch, arch, fault):
+def test_stable_gnu_linux_requires_installed_debs_and_native_apprun(evidence, monkeypatch, arch, version, fault):
     platform = f"linux-{arch}"
-    stable = replace(evidence["context"], version="1.0.0", channel="stable")
+    stable = replace(evidence["context"], version=version, channel="stable")
     report = evidence["read"](f"{STEM}-package-smoke-{platform}.json")
     packages = {}
     for item in report["results"]:
@@ -823,6 +828,8 @@ def test_stable_gnu_linux_requires_installed_debs_and_native_apprun(evidence, mo
     deb, = [item for item in report["results"] if item["asset"].endswith(".deb")]
     app, = [item for item in report["results"] if item["asset"].endswith(".AppImage")]
     dependencies = "libc6 (>= 2.35), libgcc-s1"
+    if version == "0.1.2" and fault != "missing-ca":
+        dependencies += ", ca-certificates | fallback" if fault == "optional-ca" else ", ca-certificates"
     packages[deb["asset"]]["runtimeDependencies"] = dependencies
     pins = {
         "debian": "debian@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0",
@@ -834,6 +841,8 @@ def test_stable_gnu_linux_requires_installed_debs_and_native_apprun(evidence, mo
                  "cpu": "x86_64" if arch == "x64" else "aarch64",
                  "packageArchitecture": "amd64" if arch == "x64" else "arm64",
                  "runtimeDependencies": dependencies, "installedFileCount": 4}
+        if version == "0.1.2":
+            audit["trustedCACertificates"] = 124
         child = {**deb, "packageManager": "apt-get", "unauthenticatedStatus": 401,
                  "uninstallPreservedProfiles": 1, "installedPackageAudit": audit}
         guests[distribution] = {"image": image, "result": child}
@@ -849,6 +858,7 @@ def test_stable_gnu_linux_requires_installed_debs_and_native_apprun(evidence, mo
         "image": (guests["ubuntu"], "image", "ubuntu:latest"), "package": (child, "assetSha256", "0" * 64),
         "cpu": (audit, "cpu", "i686"), "package-arch": (audit, "packageArchitecture", "i386"),
         "dependencies": (audit, "runtimeDependencies", "libc6"), "files": (audit, "installedFileCount", True),
+        "empty-trust": (audit, "trustedCACertificates", 0), "boolean-trust": (audit, "trustedCACertificates", True),
         "webui": (child, "webuiAssets", 0), "shutdown": (child, "gracefulShutdown", 1),
         "preservation": (child, "uninstallPreservedProfiles", 0), "entry": (app, "appImageEntryPoint", "daemon"),
         "loader": (elf, "interpreter", "/tmp/ld.so"), "elf": (elf, "elfMachine", 3),
@@ -856,7 +866,9 @@ def test_stable_gnu_linux_requires_installed_debs_and_native_apprun(evidence, mo
     }
     if fault == "missing-guest":
         del guests["debian"]
-    elif fault:
+    elif fault == "missing-trust":
+        del guests["debian"]["result"]["installedPackageAudit"]["trustedCACertificates"]
+    elif fault in faults:
         target, field, wrong = faults[fault]
         target[field] = wrong
     evidence["save"](f"{stable.stem}-package-smoke-{platform}.json", report)
@@ -1561,6 +1573,28 @@ def test_package_restart_proof_is_strict(evidence, fault):
     evidence["refresh_root"]()
     with pytest.raises(RuntimeError):
         candidate.write_candidate(**args(evidence))
+
+
+@pytest.mark.parametrize("evidence", ["0.1.0", "0.1.1", "0.1.1-nightly.20261222.g11111111", "0.1.2"], indirect=True)
+def test_stable_musl_requires_both_elf_audits_and_preserves_historical_receipts(evidence):
+    context = evidence["context"]
+    root = evidence["release_dir"]
+    name = f"{context.stem}-linux-arm64-musl.tar.zst.manifest.json"
+    metadata = evidence["read"](name)
+    candidate._packages(root, context)
+    del metadata["initializerElfAudit"]
+    evidence["save"](name, metadata)
+    if context.version != "0.1.2":
+        candidate._packages(root, context)
+        return
+    with pytest.raises(RuntimeError, match="initializerElfAudit"):
+        candidate._packages(root, context)
+    for invalid in (False, "Machine: Advanced Micro Devices X86-64", "Machine: AArch64\nINTERP",
+                    "Machine: AArch64\nNEEDED libgcc_s.so.1"):
+        metadata["initializerElfAudit"] = invalid
+        evidence["save"](name, metadata)
+        with pytest.raises(RuntimeError, match="initializerElfAudit|ELF architecture|musl portability"):
+            candidate._packages(root, context)
 
 
 @pytest.mark.parametrize("fault", ["wrong-libc", "cross-build", "limited-tests", "dynamic-elf"])

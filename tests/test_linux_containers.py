@@ -1472,7 +1472,8 @@ def test_static_musl_audit_rejects_interpreter_shared_dependencies_and_wrong_cpu
             validate_elf_audit(audit, libc="musl", architecture="arm64")
 
 
-def test_gnu_deb_uses_verified_linux_payload_and_private_native_modes(tmp_path, monkeypatch):
+@pytest.mark.parametrize("build_arch", ["arm64", "amd64"])
+def test_gnu_deb_uses_verified_linux_payload_and_private_native_modes(tmp_path, monkeypatch, build_arch):
     from emule_workspace import release
 
     output = tmp_path / "out"
@@ -1501,34 +1502,50 @@ def test_gnu_deb_uses_verified_linux_payload_and_private_native_modes(tmp_path, 
     deb = root / f"emulebb-rust-v{version}-linux-arm64.deb"
     deb.write_bytes(b"previous root-owned DEB")
     calls = []
+    dependencies = "libc6 (>= 2.34), libgcc-s1 (>= 3.0)"
     def package(docker, arguments, log, **kwargs):
         assert kwargs["timeout"] is None
         calls.append(arguments)
+        if kwargs.get("capture"):
+            assert log.name == "deb-dependencies.log"
+            return "shlibs:Depends=" + dependencies + "\n"
         assert not deb.exists()
         deb.write_bytes(b"DEB fixture")
     def sbom(**kwargs):
         (kwargs["package_root"] / "SBOM.spdx.json").write_text('{"spdxVersion":"SPDX-2.3"}')
     monkeypatch.setattr("emule_workspace.linux_containers.run_owned_container", package)
     monkeypatch.setattr(release, "_write_emulebb_rust_linux_sbom", sbom)
-    files = _package_gnu_deb(layout, object(), root=root, stage=stage, version=version,
-                             architecture="arm64", build_arch="amd64", builder="cross-builder", user="1000:1000",
+    docker = SimpleNamespace(path=lambda path: "/output/" + path.relative_to(output).as_posix())
+    files = _package_gnu_deb(layout, docker, root=root, stage=stage, version=version,
+                             architecture="arm64", build_arch=build_arch, builder="test-builder",
+                             base="selected-target-image", user="1000:1000",
                              mounts=[], manifest={"sourceDirty": False, "target": "aarch64-unknown-linux-gnu"},
                              log_root=root)
     assert (root / "deb/usr/lib/emulebb-rust/emulebb-rust").read_bytes() == (stage / "emulebb-rust").read_bytes()
     assert (root / "deb/usr/lib/emulebb-rust/emulebb-profile-init").read_bytes() == (stage / "emulebb-profile-init").read_bytes()
     assert set(path.name for path in (root / "deb").iterdir()) == {"usr", "DEBIAN"}
     control = (root / "deb/DEBIAN/control").read_text()
-    assert "Architecture: arm64" in control and "Depends: libc6 (>= 2.36)" in control
-    assert "--tmpfs" in calls[0]
-    assert calls[0][calls[0].index("--user") + 1] == "1000:1000"
-    assert "uid=1000,gid=1000,mode=0700" in calls[0][calls[0].index("--tmpfs") + 1]
-    assert "--root-owner-group" in calls[0][-1] and "chmod 0644" in calls[0][-1]
-    script = calls[0][-1]
+    assert "Architecture: arm64" in control and f"Depends: {dependencies}, ca-certificates" in control
+    resolution, packaging = calls
+    assert resolution[resolution.index("--platform") + 1] == "linux/arm64"
+    assert resolution[resolution.index("--user") + 1] == "1000:1000"
+    assert resolution[resolution.index("--network") + 1] == "none" and "--read-only" in resolution
+    assert resolution[resolution.index("--mount") + 1].endswith("/usr/lib/emulebb-rust,target=/payload,readonly")
+    assert resolution[resolution.index("sh") - 1] == ("test-builder" if build_arch == "arm64" else "selected-target-image")
+    assert resolution[-4:] == ["dpkg-shlibdeps", "-O", "-e/payload/emulebb-rust", "-e/payload/emulebb-profile-init"]
+    assert "dpkg --print-architecture" in resolution[resolution.index("sh") + 2]
+    assert "--tmpfs" in packaging
+    assert packaging[packaging.index("--user") + 1] == "1000:1000"
+    assert "uid=1000,gid=1000,mode=0700" in packaging[packaging.index("--tmpfs") + 1]
+    script = packaging[-1]
+    assert "--root-owner-group" in script and "chmod 0644" in script
+    assert script.index("chmod 0644") < script.index("chmod 0600") < script.index("dpkg-deb --build")
     assert script.index("desktop-file-validate ") < script.index("dpkg-deb --build")
     assert script.index("appstreamcli validate-tree --no-net ") < script.index("dpkg-deb --build")
     assert len(list((root / "deb/usr/share/metainfo").glob("*.xml"))) == 1
     manifest = json.loads(files[1].read_text())
     assert manifest["sha256"] == release._sha256(deb)
+    assert manifest["runtimeDependencies"] == dependencies + ", ca-certificates"
     assert manifest["target"] == "aarch64-unknown-linux-gnu"
     assert manifest["sbomSha256"] == release._sha256(files[2])
 

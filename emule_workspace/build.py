@@ -9,6 +9,7 @@ import re
 import shutil
 import shlex
 import subprocess
+import sys
 import tarfile
 import tempfile
 import time
@@ -1084,6 +1085,7 @@ AMULE_MSYS2_PACKAGE_SNAPSHOT = (
     "mingw-w64-clang-x86_64-clang",
     "mingw-w64-clang-x86_64-cmake",
     "mingw-w64-clang-x86_64-make",
+    "mingw-w64-clang-x86_64-ninja",
     "mingw-w64-clang-x86_64-pkgconf",
     "mingw-w64-clang-x86_64-wxwidgets3.3-msw",
     "mingw-w64-clang-x86_64-boost",
@@ -1099,6 +1101,7 @@ AMULE_MSYS2_PACKAGE_SNAPSHOT = (
 )
 
 AMULE_BUILD_TARGET = "x86_64-pc-windows-gnu"
+AMULE_MEDIA_PROBE = "amule-media-probe.exe"
 AMULE_LINUX_TARGET = "x86_64-unknown-linux-musl"
 AMULE_EXPERIMENTAL_CMAKE_FLAGS = (
     "-DENABLE_ALL_EXPERIMENTAL=ON",
@@ -1184,7 +1187,7 @@ def amule_stage_matches(layout: WorkspaceLayout, revision: str, *, linux: bool =
                 or receipt.get("target") != (AMULE_LINUX_TARGET if linux else AMULE_BUILD_TARGET)
                 or not isinstance(binaries, dict)):
             return False
-        names = ["amuled", "amulecmd"] if linux else ["amuled.exe", "amulecmd.exe"]
+        names = ["amuled", "amulecmd"] if linux else ["amuled.exe", "amulecmd.exe", AMULE_MEDIA_PROBE]
         if not linux and ("amule.exe" in binaries or (root / "amule.exe").exists()):
             names.append("amule.exe")
         return all(binaries.get(name) == _executable_digest(root / name) for name in names)
@@ -1590,6 +1593,27 @@ def verify_amule_experimental_build(source_root: Path) -> dict[str, str]:
     return verified
 
 
+def _build_amule_media_probe(layout: WorkspaceLayout, source: Path, work: Path) -> Path:
+    """Build and smoke-test the official standalone parser with its sandbox enabled."""
+    msys = resolve_msys2_root()
+    tools = msys / "clang64" / "bin"
+    env = msys2_clang64_environment(msys, layout)
+    env.update(TEMP=str(work), TMP=str(work), TMPDIR=str(work), PYTHONDONTWRITEBYTECODE="1")
+
+    def run(*args: str | Path) -> None:
+        subprocess.run(args, cwd=work, env=env, check=True, timeout=300)
+
+    # WHY: The sandboxed child can fail before its parser header (0xc0000135)
+    # loading libc++.dll beside the portable EXE. --version only tests the parent.
+    cmake = tools / "cmake.exe"
+    run(cmake, "-G", "Ninja", "-S", source / "src" / "mediaprobe", "-B", work,
+        "-DCMAKE_BUILD_TYPE=Release", f"-DCMAKE_CXX_COMPILER={tools / 'clang++.exe'}",
+        "-DCMAKE_EXE_LINKER_FLAGS=-static", f"-DPython3_EXECUTABLE={sys.executable}", "-DBUILD_TESTING=ON")
+    run(cmake, "--build", work, "--target", "amule-media-probe", "--parallel", "4")
+    run(tools / "ctest.exe", "--output-on-failure", "--no-tests=error", "-R", "^MediaProbeStartup$")
+    return work / "src" / AMULE_MEDIA_PROBE
+
+
 def stage_amule_runtime(layout: WorkspaceLayout, *, source_root: Path, revision: str,
                         build_flags: dict[str, str] | None = None) -> None:
     """Stages the portable runtime and stamps the executable digests after copying."""
@@ -1597,11 +1621,15 @@ def stage_amule_runtime(layout: WorkspaceLayout, *, source_root: Path, revision:
     _verify_amule_build_source(source_root, revision)
     portable_root = find_amule_portable_root(layout, source_root=source_root)
     target_root = staged_amule_root(layout)
-    remove_tree_if_present(target_root)
-    shutil.copytree(portable_root, target_root)
     bin_root = target_root / "bin"
+    with tempfile.TemporaryDirectory(prefix="amule-media-probe-", dir=layout.output_tmp_root) as work:
+        helper = _build_amule_media_probe(layout, source_root, Path(work))
+        _verify_amule_build_source(source_root, revision)
+        remove_tree_if_present(target_root)
+        shutil.copytree(portable_root, target_root)
+        shutil.copy2(helper, bin_root / AMULE_MEDIA_PROBE)
     binaries = {}
-    for name in ("amuled.exe", "amulecmd.exe", "amule.exe"):
+    for name in ("amuled.exe", "amulecmd.exe", "amule.exe", AMULE_MEDIA_PROBE):
         executable = bin_root / name
         if name == "amule.exe" and not executable.is_file():
             continue
