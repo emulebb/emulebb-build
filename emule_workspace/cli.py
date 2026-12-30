@@ -85,6 +85,7 @@ from .test_runs import (
     invoke_rust_network_proof,
     invoke_rust_nat_lease,
     invoke_rust_upload_wait_recovery,
+    invoke_rust_clippy,
     invoke_rust_rest_openapi,
     invoke_rust_profile_imports,
     invoke_rust_windows_vpn,
@@ -2624,6 +2625,14 @@ def test_rust_linux_quality_diagnostics(*, libc: str, architecture: str,
 def test_rust_profile_imports(*, workspace_options: WorkspaceOptions, layout) -> None:
     """Check every Windows profile import against the registered staged client."""
     _locked("test rust-profile-imports", lambda **kwargs: invoke_rust_profile_imports(
+        kwargs["layout"]))(workspace_options=workspace_options, layout=layout)
+
+
+@test.command("rust-clippy")
+@_common_options
+def test_rust_clippy(*, workspace_options: WorkspaceOptions, layout) -> None:
+    """Run the selected Rust CI lint gate against all workspace targets."""
+    _locked("test rust-clippy", lambda **kwargs: invoke_rust_clippy(
         kwargs["layout"]))(workspace_options=workspace_options, layout=layout)
 
 

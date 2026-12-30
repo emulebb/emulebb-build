@@ -25,6 +25,42 @@ def selected_layout(tmp_path):
                            tooling_repo_root=tooling), script, contract
 
 
+@pytest.mark.parametrize("drift", [False, True])
+def test_clippy_uses_selected_locked_ci_gate_without_staging_runtime(tmp_path, monkeypatch, drift):
+    from emule_workspace import build_capacity, local_checks
+
+    layout, _, _ = selected_layout(tmp_path)
+    layout.build_repo_root = layout.tests_repo_root.parent / "emulebb-build"
+    layout.build_repo_root.mkdir()
+    gate = layout.emulebb_rust_repo_root / "tools/rust_quality_gate.py"
+    gate.parent.mkdir()
+    gate.write_text("fixture", encoding="utf-8")
+    events = []
+
+    def snapshot(sources, *, clean):
+        assert clean and sources == {"emulebb-build": layout.build_repo_root, "emulebb-tooling": layout.tooling_repo_root,
+                                     "emulebb-rust": layout.emulebb_rust_repo_root, "emulebb-build-tests": layout.tests_repo_root}
+        events.append("snapshot")
+        return {"revision": "changed" if drift and len(events) > 1 else "initial"}
+
+    monkeypatch.setattr(local_checks, "_source_snapshot", snapshot)
+    monkeypatch.setattr(test_runs, "_workspace_env", lambda _: {"delegation": "owner"})
+    monkeypatch.setattr(build_capacity, "limit_native_jobs", lambda env: env.update(CARGO_BUILD_JOBS="2"))
+    monkeypatch.setattr(test_runs, "ensure_rust_source_cache",
+                        lambda selected, *, prefetch: events.append((selected, prefetch)))
+    monkeypatch.setattr(test_runs, "get_python_invocation", lambda: PythonInvocation(Path("selected-python")))
+    monkeypatch.setattr(test_runs, "run_native", lambda command, **opts: events.append((command, opts)))
+    if drift:
+        with pytest.raises(RuntimeError, match="sources changed"):
+            test_runs.invoke_rust_clippy(layout)
+    else:
+        test_runs.invoke_rust_clippy(layout)
+    assert events == ["snapshot", (layout, True),
+                      (["selected-python", "-B", str(gate), "clippy"],
+                       {"cwd": layout.emulebb_rust_repo_root, "label": "Rust workspace Clippy",
+                        "env": {"delegation": "owner", "CARGO_BUILD_JOBS": "2"}}), "snapshot"]
+
+
 @pytest.mark.parametrize("registered", [False, True])
 def test_rest_adapter_preserves_selected_sources_and_environment(tmp_path, monkeypatch, registered):
     layout, script, contract = selected_layout(tmp_path)

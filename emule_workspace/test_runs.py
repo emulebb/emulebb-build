@@ -483,7 +483,7 @@ def invoke_live_e2e_suite(layout: WorkspaceLayout, options: WorkspaceOptions, li
     )
     dual_input_suites = {
         "multi-client-p2p-matrix", "native-ed2k-file-metadata",
-        "native-ed2k-secure-ident-amule", "native-ed2k-queued-grant-amule",
+        "native-ed2k-secure-ident-amule", "native-ed2k-queued-grant-amule", "native-ed2k-late-file-amule",
     }
     needs_both_inputs = bool(
         dual_input_suites.intersection(live_options.suites)
@@ -495,6 +495,7 @@ def invoke_live_e2e_suite(layout: WorkspaceLayout, options: WorkspaceOptions, li
     if run_lan:
         needs_local_server = packet_suites or {
             "native-ed2k-queued-grant-stock", "native-ed2k-secure-ident-stock", "native-ed2k-sx2-clock-stock",
+            "native-ed2k-late-file-stock",
         }.intersection(live_options.suites)
         native_suite = (
             any(suite.startswith("native-") for suite in live_options.suites)
@@ -1377,6 +1378,39 @@ def invoke_builder_unit_tests(layout: WorkspaceLayout, *, paths: tuple[str, ...]
             print(f"Builder unit {value['status']}; evidence: {report}", flush=True)
 
 
+def _rust_validation_sources(layout: WorkspaceLayout) -> dict[str, Path]:
+    """Select the same four source roots for locked Rust qualification."""
+    from .workstreams import _safe_path
+
+    if layout.emulebb_rust_repo_root is None:
+        raise RuntimeError("Rust validation requires selected Rust sources")
+    root = layout.emule_workspace_root.resolve()
+    sources = {"emulebb-build": layout.build_repo_root, "emulebb-rust": layout.emulebb_rust_repo_root,
+               "emulebb-build-tests": layout.tests_repo_root, "emulebb-tooling": layout.tooling_repo_root}
+    return {name: _safe_path(root, path) for name, path in sources.items()}
+
+
+def invoke_rust_clippy(layout: WorkspaceLayout) -> None:
+    """Run CI's all-target lint gate locally without staging a binary or starting a matrix."""
+    from .build_capacity import limit_native_jobs
+    from .local_checks import _source_snapshot
+    from .workstreams import _safe_path
+
+    sources = _rust_validation_sources(layout)
+    rust = sources["emulebb-rust"]
+    gate = _safe_path(rust, rust / "tools/rust_quality_gate.py")
+    if not gate.is_file():
+        raise RuntimeError("The selected Rust quality gate is missing")
+    before = _source_snapshot(sources, clean=True)
+    environment = dict(_workspace_env(layout))
+    limit_native_jobs(environment)
+    ensure_rust_source_cache(layout, prefetch=True)
+    run_native(get_python_invocation().command(["-B", gate, "clippy"]), cwd=rust,
+               label="Rust workspace Clippy", env=environment)
+    if _source_snapshot(sources, clean=True) != before:
+        raise RuntimeError("Selected sources changed during Rust Clippy")
+
+
 def invoke_rust_shared_library_io(layout: WorkspaceLayout, options: WorkspaceOptions, *, action: str,
                                   allow_non_ssd: bool = False,
                                   timeout_seconds: float | None = None,
@@ -1426,9 +1460,7 @@ def invoke_rust_shared_library_io(layout: WorkspaceLayout, options: WorkspaceOpt
     if layout.emulebb_rust_repo_root is None:
         raise RuntimeError("Shared-library campaign requires selected Rust sources")
     root, output = layout.emule_workspace_root.resolve(), layout.output_root.resolve()
-    sources = {"emulebb-build": layout.build_repo_root, "emulebb-rust": layout.emulebb_rust_repo_root,
-               "emulebb-build-tests": layout.tests_repo_root, "emulebb-tooling": layout.tooling_repo_root}
-    sources = {name: _safe_path(root, path) for name, path in sources.items()}
+    sources = _rust_validation_sources(layout)
     rust, harness = sources["emulebb-rust"], sources["emulebb-build-tests"]
     registration = resolve_workstream(root, output, repo=rust)
     script = _safe_path(harness, harness / "scripts/rust-shared-library-io.py")
@@ -1626,9 +1658,7 @@ def invoke_rust_armv7_resource(
     workspace, output = layout.emule_workspace_root.resolve(), layout.output_root.resolve()
     if layout.emulebb_rust_repo_root is None or os.environ.get("GITHUB_ACTIONS") == "true":
         raise RuntimeError("Use a local Rust workstream for the ARMv7 resource test")
-    sources = {"emulebb-build": layout.build_repo_root, "emulebb-rust": layout.emulebb_rust_repo_root,
-               "emulebb-build-tests": layout.tests_repo_root, "emulebb-tooling": layout.tooling_repo_root}
-    sources = {name: _safe_path(workspace, path) for name, path in sources.items()}
+    sources = _rust_validation_sources(layout)
     rust, harness = sources["emulebb-rust"], sources["emulebb-build-tests"]
     if resolve_workstream(workspace, output, repo=rust) is None:
         raise RuntimeError("This resource campaign requires a registered Rust workstream")
@@ -1684,9 +1714,7 @@ def invoke_rust_release_package(
     workspace, output = layout.emule_workspace_root.resolve(), layout.output_root.resolve()
     if layout.emulebb_rust_repo_root is None:
         raise RuntimeError("test rust-release-package requires selected Rust sources")
-    sources = {"emulebb-build": layout.build_repo_root, "emulebb-rust": layout.emulebb_rust_repo_root,
-               "emulebb-build-tests": layout.tests_repo_root, "emulebb-tooling": layout.tooling_repo_root}
-    sources = {name: _safe_path(workspace, path) for name, path in sources.items()}
+    sources = _rust_validation_sources(layout)
     rust, harness = sources["emulebb-rust"], sources["emulebb-build-tests"]
     registration = resolve_workstream(workspace, output, repo=rust)
     script = _safe_path(harness, harness / "scripts/smoke-rust-release-package.py")

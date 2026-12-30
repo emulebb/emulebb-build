@@ -1686,7 +1686,8 @@ def test_package_campaign_uses_selected_sources_and_existing_lock(tmp_path, monk
             assert events == ["acquire"]
 
 
-@pytest.mark.parametrize("command, gluetun", [("rust-rest-openapi", False), ("rust-profile-imports", False),
+@pytest.mark.parametrize("command, gluetun", [("rust-clippy", False), ("rust-rest-openapi", False),
+                                               ("rust-profile-imports", False),
                                                ("rust-upload-wait-recovery", False),
                                                ("rust-windows-vpn", False),
                                                ("rust-nat-lease", False), ("rust-nat-lease", True)])
