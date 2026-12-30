@@ -1178,8 +1178,10 @@ def _library_controller_oom(
 def run_library_resource_campaign(layout, *, archive: Path, library_files: int = 100_000,
                                   wsl_distro: str = "Ubuntu", persistence_policy: str | None = None,
                                   larger_host: bool = False, hosted: bool = False,
-                                  resource_profile: str | None = None) -> Path:
+                                  resource_profile: str | None = None, verify_warm_reuse: bool = False) -> Path:
     """Run an approved physical-library/history tier in its measured native budget."""
+    if verify_warm_reuse and resource_profile is not None:
+        raise ValueError("--verify-warm-reuse requires a full library campaign")
     if library_files not in (50_000, 100_000):
         raise ValueError("library capacity must be 50000 or 100000 files")
     if persistence_policy not in (None, "adaptive", "fixed", "scaled-bytes", "candidate-eight"):
@@ -1219,6 +1221,8 @@ def run_library_resource_campaign(layout, *, archive: Path, library_files: int =
               "sourceRevisions": revisions, "archiveSha256": archive_sha,
               "volume": {"name": volume, "labels": labels, "retained": False},
               "container": {}, "initializationContainer": {}, "inputCheckContainer": {}, "workloadQualified": False}
+    if verify_warm_reuse:
+        report["verifyWarmReuse"] = True
     if resource_profile is not None:
         report.update(profile=resource_profile, gate=resource_profile == "regression-256", architecture=architecture)
     if persistence_policy is not None:
@@ -1294,6 +1298,8 @@ def run_library_resource_campaign(layout, *, archive: Path, library_files: int =
                        "--native-root", native, "--report-root", report_root]
             if resource_profile is None:
                 command.extend(("--library-files", str(library_files)))
+                if verify_warm_reuse:
+                    command.append("--verify-warm-reuse")
             else:
                 command.extend(("--resource-profile", resource_profile))
             if architecture == "arm64":
@@ -1377,7 +1383,7 @@ def run_library_resource_campaign(layout, *, archive: Path, library_files: int =
             elif resource_profile is None:
                 _verify_full_library_campaign(
                     output, reports, report_root, result, report, capacity, library_files,
-                    revisions, archive_sha, persistence_policy,
+                    revisions, archive_sha, persistence_policy, verify_warm_reuse=verify_warm_reuse,
                 )
         for name, source in sources.items():
             if (git_output(source, "rev-parse", "HEAD").strip() != revisions[name]
@@ -1401,6 +1407,7 @@ def run_library_resource_campaign(layout, *, archive: Path, library_files: int =
 def _verify_full_library_campaign(
     output: Path, reports: Path, report_root: str, result: dict, report: dict, capacity: dict,
     library_files: int, revisions: dict, archive_sha: str, persistence_policy: str | None,
+    *, verify_warm_reuse: bool = False,
 ) -> None:
     """Validate the full library campaign with the established acceptance contract."""
     campaign_path = result.get("campaignReport")
@@ -1421,6 +1428,16 @@ def _verify_full_library_campaign(
                    ("fullCampaign", "physicalLibrary", "initialPayloadHashing", "containerLimitsEnforced"))
             or scope.get("downloadHistory") != "metadata-only"):
         raise RuntimeError("Full physical-library/history campaign acceptance was not proved")
+    if verify_warm_reuse:
+        witness = campaign.get("warmReuseWitness", {})
+        progress = witness.get("progress", {})
+        execution = progress.get("reloadExecution", {})
+        if (campaign["acceptance"].get("globalChecks", {}).get("warmCatalogReuse") is not True
+                or witness.get("acceptance", {}).get("ok") is not True
+                or witness.get("completionSource") != "structuredLog"
+                or progress.get("scannedCount") != library_files
+                or execution.get("catalogReused") is not True or execution.get("inventoryStaged") is not True):
+            raise RuntimeError("Warm catalog reuse with bounded staging was not proved")
     if (result.get("status") != "passed" or result.get("sourceSha") != revisions["rust"]
             or result.get("archiveSha256") != archive_sha or result.get("acceptance", {}).get("ok") is not True
             or result.get("qualificationScope", {}).get("containerLimitsEnforced") is not True
@@ -1816,14 +1833,17 @@ def _package_gnu_deb(layout, docker, *, root: Path, stage: Path, version: str, a
     # Cross builds have already admitted ARM64 execution before compiling.
     resolver = builder if architecture == build_arch else base
     payload = docker.path(deb_root / "usr/lib/emulebb-rust")
+    # sh -ec takes one command argument before $0 and its positional parameters.
+    resolve_dependencies = (
+        'test "$(dpkg --print-architecture)" = "$1"\nmkdir debian\nprintf "%s" "$2" > debian/control\n'
+        'shift 2\nexec "$@"'
+    )
     dependency_output = run_owned_container(docker, [
         "--rm", "--platform", f"linux/{architecture}", "--user", user, "--network", "none",
         "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only",
         "--mount", f"type=bind,source={payload},target=/payload,readonly",
         "--tmpfs", "/tmp:rw,nosuid,nodev,noexec,size=32m,mode=1777", "--workdir", "/tmp",
-        resolver, "sh", "-ec",
-        'test "$(dpkg --print-architecture)" = "$1"\nmkdir debian\nprintf "%s" "$2" > debian/control\n'
-        'shift 2\nexec "$@"',
+        resolver, "sh", "-ec", resolve_dependencies,
         "deb-dependencies", architecture, release._DEB_SHLIBS_CONTROL,
         *release._deb_shlibdeps_command("/payload/emulebb-rust", "/payload/emulebb-profile-init"),
     ], log_root / "deb-dependencies.log", timeout=None, capture=True)

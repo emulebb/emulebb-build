@@ -281,10 +281,11 @@ def test_armv7_resource_distinguishes_media_from_workload(tmp_path, monkeypatch,
             prove()
     assert call_count == int(case != "unregistered")
 
-@pytest.mark.parametrize("action,replay", [
-    ("describe", None), ("prepare", None), ("run", None), ("run", "verified-run"), ("offerfiles-scale", None),
+@pytest.mark.parametrize("action,replay,verify", [
+    ("describe", None, False), ("prepare", None, False), ("run", None, False),
+    ("run", "verified-run", False), ("offerfiles-scale", None, False), ("run", None, True),
 ])
-def test_shared_library_adapter_uses_selected_script_and_bounded_source_payload(tmp_path, monkeypatch, action, replay):
+def test_shared_library_adapter_uses_selected_script_and_bounded_source_payload(tmp_path, monkeypatch, action, replay, verify):
     from emule_workspace import local_checks
 
     layout, _, _ = selected_layout(tmp_path)
@@ -315,7 +316,7 @@ def test_shared_library_adapter_uses_selected_script_and_bounded_source_payload(
                         lambda path, *, upstream_tip: verified.append((path, upstream_tip)))
     resume = "20261224T004412Z-13248" if action == "offerfiles-scale" else None
     test_runs.invoke_rust_shared_library_io(layout, options, action=action, watcher_replay_from=replay,
-                                            resume_run_id=resume)
+                                            resume_run_id=resume, verify_warm_reuse=verify)
     expected = ["selected-python", "-B", str(script), "--rust-repo", str(layout.emulebb_rust_repo_root),
                 "--registered-stage", action]
     if action == "offerfiles-scale":
@@ -328,6 +329,8 @@ def test_shared_library_adapter_uses_selected_script_and_bounded_source_payload(
         expected += ["--timeout-seconds", "7200.0", "--poll-seconds", "2.0"]
         if replay is not None:
             expected += ["--watcher-replay-from", replay]
+        if verify:
+            expected.append("--verify-warm-reuse")
     assert calls == [(expected, {"label": "Rust shared-library I/O", "cwd": layout.tests_repo_root,
                                 "env": environment})]
     assert len(sources) == 2
@@ -339,6 +342,14 @@ def test_shared_library_adapter_uses_selected_script_and_bounded_source_payload(
         receipt = json.loads(reports[0].read_text())
         assert receipt["sources"] == snapshot and receipt["status"] == "passed"
         assert receipt.get("resumeRunId") == resume
+        assert receipt.get("verifyWarmReuse") is (True if verify else None)
+
+
+@pytest.mark.parametrize("action,replay", [("prepare", None), ("offerfiles-scale", None), ("run", "verified-run")])
+def test_shared_library_warm_reuse_requires_full_run(action, replay):
+    with pytest.raises(ValueError, match="full library run"):
+        test_runs.invoke_rust_shared_library_io(SimpleNamespace(), SimpleNamespace(), action=action,
+                                               watcher_replay_from=replay, verify_warm_reuse=True)
 
 
 @pytest.mark.parametrize("action,run_id", [

@@ -2579,16 +2579,18 @@ def test_public_presence(*, repository: str, workspace_options: WorkspaceOptions
 @click.option("--allow-non-ssd", is_flag=True, help="Explicitly admit a non-SSD synthetic fixture target.")
 @click.option("--timeout-seconds", type=click.FloatRange(min=0, min_open=True), default=7200.0)
 @click.option("--poll-seconds", type=click.FloatRange(min=0, min_open=True), default=2.0)
+@click.option("--verify-warm-reuse", is_flag=True, help="Require an extra reload proving catalog reuse and bounded staging.")
 @click.option("--watcher-replay-from", help="Owned verified baseline run ID; excludes initial hashing qualification.")
 @click.option("--resume-run-id", help="Reuse the accepted offline scan for an owned OFFERFILES scale run.")
 @_common_options
 def test_rust_shared_library_io(*, action, allow_non_ssd, timeout_seconds, poll_seconds, watcher_replay_from,
-                                resume_run_id, workspace_options, layout) -> None:
+                                resume_run_id, verify_warm_reuse, workspace_options, layout) -> None:
     """Qualify the owned synthetic library, transfers or negotiated server publication."""
     _locked("test rust-shared-library-io", lambda **kwargs: invoke_rust_shared_library_io(
         kwargs["layout"], kwargs["workspace_options"], action=action, allow_non_ssd=allow_non_ssd,
         timeout_seconds=timeout_seconds, poll_seconds=poll_seconds,
         watcher_replay_from=watcher_replay_from, resume_run_id=resume_run_id,
+        verify_warm_reuse=verify_warm_reuse,
     ))(workspace_options=workspace_options, layout=layout)
 
 
@@ -3651,13 +3653,14 @@ def test_rust_armv7_resource(*, workspace_options, layout, **selection) -> None:
 @test.command("rust-library-container")
 @_common_options
 @click.option("--archive", type=click.Path(path_type=Path), required=True)
+@click.option("--verify-warm-reuse", is_flag=True, help="Require an extra reload proving catalog reuse and bounded staging.")
 @click.option("--library-files", type=click.Choice(["50000", "100000"]), help="Default without a profile is 100000.")
 @click.option("--resource-profile", type=click.Choice(["regression-256", "advisory-128"]))
 @click.option("--wsl-distro", default="Ubuntu", show_default=True)
 @click.option("--persistence-policy", type=click.Choice(["adaptive", "fixed", "scaled-bytes", "candidate-eight"]))
 @click.option("--larger-host", is_flag=True, help="Use 4 GiB and eight CPUs for a persistence comparison.")
 def test_rust_library_container(*, archive: Path, library_files: str | None, resource_profile: str | None, wsl_distro: str,
-                               persistence_policy: str | None, larger_host: bool,
+                               persistence_policy: str | None, larger_host: bool, verify_warm_reuse: bool,
                                workspace_options: WorkspaceOptions, layout) -> None:
     """Qualify a full library tier or run a small local resource profile."""
     from .linux_containers import run_library_resource_campaign
@@ -3666,7 +3669,8 @@ def test_rust_library_container(*, archive: Path, library_files: str | None, res
         raise click.ClickException("--resource-profile selects its own capacity and cannot use a persistence override.")
     _locked("test Rust library container", lambda **kwargs: run_library_resource_campaign(
         kwargs["layout"], archive=archive, library_files=int(library_files or "100000"), wsl_distro=wsl_distro,
-        persistence_policy=persistence_policy, larger_host=larger_host, resource_profile=resource_profile))(
+        persistence_policy=persistence_policy, larger_host=larger_host, resource_profile=resource_profile,
+        verify_warm_reuse=verify_warm_reuse))(
             workspace_options=workspace_options, layout=layout)
 
 

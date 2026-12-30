@@ -25,7 +25,8 @@ def test_setup_and_repeat_sync_keep_agent_guidance_current(tmp_path):
 def test_generated_guidance_names_the_daemon_and_protocol_references():
     guidance = " ".join(materialize.ROOT_AGENTS_CONTENT.split())
     for phrase in ("universal eMule daemon", "Stock eMule v0.72a", "official aMule",
-                   "Rust `ed2k-server`", "PROTOCOL-POLICY.md"):
+                   "Rust `ed2k-server`", "njMule and Ember", "without requiring interoperability",
+                   "PROTOCOL-POLICY.md"):
         assert phrase in guidance
 
 
