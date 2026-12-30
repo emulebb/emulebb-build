@@ -169,6 +169,8 @@ def test_registered_network_adapters_use_selected_harness_and_private_vpn_inputs
     script.touch()
     nat_script = layout.tests_repo_root / "scripts/smoke-rust-nat-lease.py"
     nat_script.touch()
+    wait_script = layout.tests_repo_root / "scripts/rust-upload-wait-recovery.py"
+    wait_script.touch()
     inputs = tmp_path / "private.json"
     inputs.touch()
     in_workspace = layout.emule_workspace_root / "private.json"
@@ -188,6 +190,14 @@ def test_registered_network_adapters_use_selected_harness_and_private_vpn_inputs
         "--inputs", str(inputs), "--transition-timeout", "20",
     ], {
         "label": "Rust Windows VPN wire qualification", "cwd": layout.tests_repo_root,
+        "env": {"X_LOCAL_IP": "192.0.2.10"},
+    })]
+    calls.clear()
+    test_runs.invoke_rust_upload_wait_recovery(layout)
+    assert calls == [([
+        "selected-python", "-B", str(wait_script), "--rust-repo", str(layout.emulebb_rust_repo_root),
+    ], {
+        "label": "Rust upload wait recovery", "cwd": layout.tests_repo_root,
         "env": {"X_LOCAL_IP": "192.0.2.10"},
     })]
     calls.clear()
