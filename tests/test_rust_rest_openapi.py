@@ -281,11 +281,17 @@ def test_armv7_resource_distinguishes_media_from_workload(tmp_path, monkeypatch,
             prove()
     assert call_count == int(case != "unregistered")
 
-@pytest.mark.parametrize("action,replay,verify", [
-    ("describe", None, False), ("prepare", None, False), ("run", None, False),
-    ("run", "verified-run", False), ("offerfiles-scale", None, False), ("run", None, True),
+@pytest.mark.parametrize("action,replay,verify,extra", [
+    ("describe", None, False, {}), ("prepare", None, False, {}), ("run", None, False, {}),
+    ("run", "verified-run", False, {}), ("offerfiles-scale", None, False, {}), ("run", None, True, {}),
+    ("lan-startup", None, False, {}),
+    ("lan-startup", None, False, {"kad_observe_seconds": 300, "kad_sample_seed": 0,
+                                  "timeout_seconds": 180.0, "poll_seconds": 0.5}),
+    ("lan-startup", None, False, {"kad_observe_seconds": 604800, "kad_sample_seed": 2**32 - 1}),
 ])
-def test_shared_library_adapter_uses_selected_script_and_bounded_source_payload(tmp_path, monkeypatch, action, replay, verify):
+def test_shared_library_adapter_uses_selected_script_and_bounded_source_payload(
+    tmp_path, monkeypatch, action, replay, verify, extra,
+):
     from emule_workspace import local_checks
 
     layout, _, _ = selected_layout(tmp_path)
@@ -303,6 +309,8 @@ def test_shared_library_adapter_uses_selected_script_and_bounded_source_payload(
     monkeypatch.setattr(local_checks, "_source_snapshot", source_snapshot)
     monkeypatch.setattr(workstreams, "resolve_workstream", lambda *args, **kwargs: {"id": "sample"})
     environment = {"fixture-lock": "held", "X_LOCAL_IP": "192.0.2.10"}
+    checked_addresses = []
+    monkeypatch.setattr(test_runs, "validate_lan_ip", checked_addresses.append)
     monkeypatch.setattr(test_runs, "_workspace_env", lambda *args: environment)
     monkeypatch.setattr(test_runs, "get_python_invocation", lambda: PythonInvocation(Path("selected-python")))
     calls = []
@@ -316,16 +324,23 @@ def test_shared_library_adapter_uses_selected_script_and_bounded_source_payload(
                         lambda path, *, upstream_tip: verified.append((path, upstream_tip)))
     resume = "20261224T004412Z-13248" if action == "offerfiles-scale" else None
     test_runs.invoke_rust_shared_library_io(layout, options, action=action, watcher_replay_from=replay,
-                                            resume_run_id=resume, verify_warm_reuse=verify)
+                                            resume_run_id=resume, verify_warm_reuse=verify, **extra)
     expected = ["selected-python", "-B", str(script), "--rust-repo", str(layout.emulebb_rust_repo_root),
                 "--registered-stage", action]
-    if action == "offerfiles-scale":
+    if action in {"offerfiles-scale", "lan-startup"}:
+        assert checked_addresses == ["192.0.2.10"]
         assert verified == [(server, "e" * 40)]
         expected += ["--lan-bind-addr", "192.0.2.10", "--ed2k-server-exe", str(server)]
-        expected += ["--resume-run-id", resume]
+        if resume is not None:
+            expected += ["--resume-run-id", resume]
     else:
-        assert not verified
-    if action in {"run", "offerfiles-scale"}:
+        assert not checked_addresses and not verified
+    if action == "lan-startup":
+        timeout, poll = extra.get("timeout_seconds", 300.0), extra.get("poll_seconds", 1.0)
+        seconds, seed = extra.get("kad_observe_seconds", 0), extra.get("kad_sample_seed", 720)
+        expected += ["--timeout-seconds", str(timeout), "--poll-seconds", str(poll),
+                     "--kad-observe-seconds", str(seconds), "--kad-sample-seed", str(seed)]
+    elif action in {"run", "offerfiles-scale"}:
         expected += ["--timeout-seconds", "7200.0", "--poll-seconds", "2.0"]
         if replay is not None:
             expected += ["--watcher-replay-from", replay]
@@ -343,6 +358,31 @@ def test_shared_library_adapter_uses_selected_script_and_bounded_source_payload(
         assert receipt["sources"] == snapshot and receipt["status"] == "passed"
         assert receipt.get("resumeRunId") == resume
         assert receipt.get("verifyWarmReuse") is (True if verify else None)
+        if action == "lan-startup":
+            assert receipt["timeoutSeconds"] == timeout and receipt["pollSeconds"] == poll
+            assert receipt["kadObserveSeconds"] == seconds and receipt["kadSampleSeed"] == seed
+        else:
+            assert "kadObserveSeconds" not in receipt and "kadSampleSeed" not in receipt
+
+
+@pytest.mark.parametrize("action,extra,match", [
+    ("run", {"kad_observe_seconds": 0}, "lan-startup"),
+    ("offerfiles-scale", {"kad_sample_seed": 720}, "lan-startup"),
+    ("lan-startup", {"kad_observe_seconds": 299}, "kad-observe-seconds"),
+    ("lan-startup", {"kad_observe_seconds": 604801}, "kad-observe-seconds"),
+    ("lan-startup", {"kad_observe_seconds": 300.5}, "kad-observe-seconds"),
+    ("lan-startup", {"kad_sample_seed": -1}, "kad-sample-seed"),
+    ("lan-startup", {"kad_sample_seed": 2**32}, "kad-sample-seed"),
+    ("lan-startup", {"kad_sample_seed": False}, "kad-sample-seed"),
+    ("lan-startup", {"poll_seconds": float("nan")}, "finite"),
+    ("lan-startup", {"timeout_seconds": float("inf")}, "finite"),
+    ("lan-startup", {"watcher_replay_from": "verified-run"}, "watcher replay"),
+    ("lan-startup", {"resume_run_id": "20261224T004412Z-13248"}, "retained scale"),
+    ("lan-startup", {"verify_warm_reuse": True}, "full library run"),
+])
+def test_shared_library_rejects_incompatible_sampling_before_staging(action, extra, match):
+    with pytest.raises(ValueError, match=match):
+        test_runs.invoke_rust_shared_library_io(SimpleNamespace(), SimpleNamespace(), action=action, **extra)
 
 
 @pytest.mark.parametrize("action,replay", [("prepare", None), ("offerfiles-scale", None), ("run", "verified-run")])
@@ -362,7 +402,22 @@ def test_only_an_owned_scale_identifier_can_select_a_checkpoint(action, run_id):
                                                action=action, resume_run_id=run_id)
 
 
-def test_shared_library_adapter_rejects_source_changes(tmp_path, monkeypatch):
+def test_shared_library_lan_startup_requires_an_inherited_address_before_staging(tmp_path, monkeypatch):
+    from emule_workspace import local_checks
+
+    layout, _, _ = selected_layout(tmp_path)
+    layout.build_repo_root = layout.tests_repo_root.parent / "emulebb-build"
+    (layout.tests_repo_root / "scripts/rust-shared-library-io.py").write_text("fixture", encoding="utf-8")
+    monkeypatch.setattr(local_checks, "_source_snapshot", lambda *args, **kwargs: {})
+    monkeypatch.setattr(workstreams, "resolve_workstream", lambda *args, **kwargs: {"id": "sample"})
+    monkeypatch.setattr(test_runs, "_workspace_env", lambda *args: {"X_LOCAL_IP": " "})
+    monkeypatch.setattr(test_runs, "current_ed2k_server_input", lambda *args: pytest.fail("staged without address"))
+    with pytest.raises(RuntimeError, match="requires inherited X_LOCAL_IP"):
+        test_runs.invoke_rust_shared_library_io(layout, SimpleNamespace(), action="lan-startup")
+
+
+@pytest.mark.parametrize("action", ["run", "lan-startup"])
+def test_shared_library_adapter_rejects_source_changes(tmp_path, monkeypatch, action):
     from emule_workspace import local_checks
 
     layout, _, _ = selected_layout(tmp_path)
@@ -373,6 +428,15 @@ def test_shared_library_adapter_rejects_source_changes(tmp_path, monkeypatch):
     monkeypatch.setattr(workstreams, "resolve_workstream", lambda *args, **kwargs: {"id": "sample"})
     monkeypatch.setattr(test_runs, "_workspace_env", lambda *args: {})
     monkeypatch.setattr(test_runs, "get_python_invocation", lambda: PythonInvocation(Path("selected-python")))
+    if action == "lan-startup":
+        monkeypatch.setattr(test_runs, "_workspace_env", lambda *args: {"X_LOCAL_IP": "192.0.2.10"})
+        monkeypatch.setattr(test_runs, "current_ed2k_server_input", lambda *args: Path("fixture-server"))
     monkeypatch.setattr(test_runs, "run_native", lambda *args, **kwargs: None)
     with pytest.raises(RuntimeError, match="sources changed"):
-        test_runs.invoke_rust_shared_library_io(layout, SimpleNamespace(), action="run")
+        test_runs.invoke_rust_shared_library_io(layout, SimpleNamespace(), action=action)
+    import json
+    receipt, = layout.output_root.rglob("sources.json")
+    evidence = json.loads(receipt.read_text())
+    assert evidence["status"] == "failed" and evidence["sources"] == {"revision": "before"}
+    if action == "lan-startup":
+        assert evidence["kadObserveSeconds"] == 0 and evidence["kadSampleSeed"] == 720
