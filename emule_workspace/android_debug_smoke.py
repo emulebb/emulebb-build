@@ -232,7 +232,7 @@ def boot_and_smoke(harness: Path, *, output: Path, sdk: Path, user_home: Path,
                    source_sha: str | None = None, manifest_sha256: str | None = None,
                    certificate_sha256: str | None = None, image: str = "apk37",
                    universal_tv: bool = False, avd: str | None = None,
-                   schema_149_upgrade: bool = False) -> Path:
+                   schema_149_upgrade: bool = False, abi: str | None = None) -> Path:
     """Verify a retained debug APK on one disposable, loopback-owned ADB session."""
     output = output.resolve()
     if (manifest.is_symlink() or not manifest.resolve().is_relative_to(output)
@@ -254,11 +254,15 @@ def boot_and_smoke(harness: Path, *, output: Path, sdk: Path, user_home: Path,
         raise ValueError("Select the single-ABI Android 9 debug smoke for the schema upgrade fixture")
     tv_dpad = image == "tv36"
     x86_diagnostic = image == "x86-28"
-    abi = "x86" if x86_diagnostic else "x86_64"
+    default_abi = "x86" if x86_diagnostic else "x86_64"
+    if abi is None:
+        abi = default_abi
+    elif abi != default_abi and not (image == "apk30" and universal_tv and abi in {"arm64-v8a", "armeabi-v7a"}):
+        raise ValueError("Select the guest ABI, or use an ARM ABI with --image apk30 --universal-tv")
     if (universal_tv and (image == "apk37" or x86_diagnostic)) or (tv_dpad and not universal_tv):
         raise ValueError("Select the matching development guest and universal TV APK")
     min_sdk = 28 if expected_api < 31 or tv_dpad else 31
-    expected_abis = ["arm64-v8a", "x86_64", "armeabi-v7a"] if universal_tv else [abi]
+    expected_abis = ["arm64-v8a", "x86_64", "armeabi-v7a"] if universal_tv else [default_abi]
     if (metadata.get("debug") is not True or metadata.get("abis") != expected_abis
             or metadata.get("minSdk") != min_sdk
             or not isinstance(source, str) or re.fullmatch(r"[0-9a-f]{40}", source) is None

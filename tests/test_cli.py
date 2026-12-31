@@ -97,6 +97,91 @@ def test_check_sources_exit_and_output(tmp_path, monkeypatch, dirty):
         assert source["revision"] in text.output
 
 
+@pytest.fixture
+def local_android_apk_layout(tmp_path, monkeypatch):
+    layout = SimpleNamespace()
+    monkeypatch.setattr(cli, "resolve_workspace_options", lambda **_: cli.WorkspaceOptions(workspace_root=tmp_path))
+    monkeypatch.setattr(cli, "load_layout", lambda *args, **kwargs: layout)
+    return layout
+
+
+@pytest.mark.parametrize("mode", ["automatic", "debug-explicit", "stable-explicit"])
+def test_local_android_apk_identity_passed_to_packager(tmp_path, monkeypatch, local_android_apk_layout, mode):
+    from datetime import datetime, timezone
+
+    from emule_workspace import android_apk, release
+
+    rust = tmp_path / "selected-rust"
+    rust.mkdir()
+    selected = SimpleNamespace(emulebb_rust_repo_root=rust)
+    explicit = ["--release-version", "0.1.2-nightly.20261101.gbbbbbbbb",
+                "--version-code", "1002", "--expected-source-sha", "b" * 40]
+    expected = ("0.1.2-nightly.20261101.gbbbbbbbb", "b" * 40, 1002)
+    flags = ["--debug", "--tv-development"]
+
+    if mode == "automatic":
+        expected = ("0.1.2-nightly.20261230.gaaaaaaaa", "a" * 40, 20261230)
+    elif mode == "stable-explicit":
+        explicit[1] = "0.1.2"
+        expected = ("0.1.2", "b" * 40, 1002)
+        flags = ["--channel", "stable", "--universal-api28"]
+    if mode != "automatic":
+        flags.extend(explicit)
+
+    def now(zone):
+        assert zone is timezone.utc
+        return datetime(2026, 12, 30, tzinfo=zone)
+
+    def lock(name, operation):
+        assert name == "package-rust-android-apk"
+
+        def run(**kwargs):
+            assert kwargs["layout"] is local_android_apk_layout
+            if mode == "automatic":
+                (rust / "Cargo.toml").write_text('[workspace.package]\nversion = "0.1.2"\n', encoding="utf-8")
+            operation(**{**kwargs, "layout": selected})
+
+        return run
+
+    def git_value(path, *args):
+        assert mode == "automatic"
+        assert path == rust and (rust / "Cargo.toml").is_file()
+        assert args == ("rev-parse", "HEAD")
+        return "a" * 40
+
+    def package_apk(bound, **kwargs):
+        assert bound is selected
+        assert (kwargs["release_version"], kwargs["expected_source_sha"], kwargs["version_code"]) == expected
+        assert kwargs["channel"] == ("stable" if mode == "stable-explicit" else "nightly")
+        assert kwargs["debug"] == kwargs["tv_development"] == (mode != "stable-explicit")
+        return "selected.apk"
+
+    monkeypatch.setattr(cli, "datetime", SimpleNamespace(now=now))
+    monkeypatch.setattr(cli, "_locked", lock)
+    monkeypatch.setattr(release, "_git_value", git_value)
+    monkeypatch.setattr(android_apk, "package_apk", package_apk)
+
+    result = CliRunner().invoke(cli.main, ["package-rust-android-apk", *flags])
+    assert result.exit_code == 0, result.output
+    assert result.output.strip() == "selected.apk"
+
+
+@pytest.mark.parametrize("flags", [
+    [],
+    ["--channel", "stable", "--debug"],
+    ["--debug", "--release-version", "0.1.2"],
+    ["--debug", "--expected-source-sha", "a" * 40],
+    ["--debug", "--version-code", "1002"],
+    ["--debug", "--release-version", "0.1.2", "--version-code", "1002"],
+])
+def test_local_android_apk_requires_complete_explicit_identity(monkeypatch, local_android_apk_layout, flags):
+    monkeypatch.setattr(cli, "_locked", lambda *args: pytest.fail("Unexpected workspace lock"))
+
+    result = CliRunner().invoke(cli.main, ["package-rust-android-apk", *flags])
+    assert result.exit_code == 2, result.output
+    assert "Supply --release-version, --expected-source-sha and --version-code together" in result.output
+
+
 @pytest.mark.parametrize("ci", [False, True], ids=["local", "ci"])
 @pytest.mark.parametrize("override", [None, "", "0.1.0-beta.1", "2.4.6-nightly.20261228.gabcdef12"])
 def test_native_rust_package_uses_locked_checkout_version(tmp_path, monkeypatch, ci, override):
@@ -327,19 +412,26 @@ def test_managed_debug_smoke_rejects_changed_manifest_before_boot(tmp_path):
     assert not report.parent.exists()
 
 
-@pytest.mark.parametrize("image,min_sdk,api,page_size,universal_tv", [
-    ("apk37", 31, 37, 16384, False), ("min", 28, 28, 4096, False), ("min", 28, 28, 4096, True),
-    ("tv36", 28, 36, 4096, True), ("x86-28", 28, 28, 4096, False),
+@pytest.mark.parametrize("image,min_sdk,api,page_size,universal_tv,requested_abi", [
+    ("apk37", 31, 37, 16384, False, None),
+    ("min", 28, 28, 4096, False, None),
+    ("min", 28, 28, 4096, True, None),
+    ("tv36", 28, 36, 4096, True, None),
+    ("x86-28", 28, 28, 4096, False, None),
+    ("apk30", 28, 30, 4096, True, None),
+    ("apk30", 28, 30, 4096, True, "x86_64"),
+    ("apk30", 28, 30, 4096, True, "arm64-v8a"),
+    ("apk30", 28, 30, 4096, True, "armeabi-v7a"),
 ])
 def test_managed_debug_smoke_selects_reviewed_emulator_and_manifest(
-    tmp_path, monkeypatch, image, min_sdk, api, page_size, universal_tv,
+    tmp_path, monkeypatch, image, min_sdk, api, page_size, universal_tv, requested_abi,
 ):
     from contextlib import contextmanager
     import json
     from emule_workspace import android_debug_smoke as smoke
 
     x86_diagnostic = image == "x86-28"
-    abi = "x86" if x86_diagnostic else "x86_64"
+    abi = requested_abi or ("x86" if x86_diagnostic else "x86_64")
     manifest = tmp_path / "apk.manifest.json"
     manifest.write_text(json.dumps({"buildIdentity": {"sourceRevision": "a" * 40},
                                     "signerSha256": "b" * 64, "debug": True, "minSdk": min_sdk,
@@ -383,8 +475,73 @@ def test_managed_debug_smoke_selects_reviewed_emulator_and_manifest(
     monkeypatch.setattr(smoke, "run_path", read_guest_properties)
     assert smoke.boot_and_smoke(tmp_path / "harness", output=tmp_path, sdk=tmp_path / "sdk",
                                 user_home=tmp_path / "user", avd_home=tmp_path / "user/avd",
-                                manifest=manifest, report=report, image=image, universal_tv=universal_tv) == report
+                                manifest=manifest, report=report, image=image, universal_tv=universal_tv,
+                                abi=requested_abi) == report
     assert json.loads(report.with_name("emulator.json").read_bytes()) == facts
+
+
+@pytest.mark.parametrize(("image", "universal_tv", "abis", "message"), [
+    ("apk30", False, ["x86_64"], "use an ARM ABI with"),
+    ("min", True, ["arm64-v8a", "x86_64", "armeabi-v7a"], "use an ARM ABI with"),
+    ("apk30", True, ["arm64-v8a"], "exact retained debug APK"),
+])
+def test_managed_debug_smoke_rejects_unqualified_arm_slice(tmp_path, image, universal_tv, abis, message):
+    from emule_workspace.android_debug_smoke import boot_and_smoke
+
+    manifest = tmp_path / "apk.manifest.json"
+    manifest.write_text(json.dumps({"buildIdentity": {"sourceRevision": "a" * 40},
+                                    "signerSha256": "b" * 64, "debug": True, "minSdk": 28, "abis": abis}),
+                        encoding="utf-8")
+    report = tmp_path / "reports/smoke.json"
+    with pytest.raises(ValueError, match=message):
+        boot_and_smoke(tmp_path / "harness", output=tmp_path, sdk=tmp_path / "sdk",
+                       user_home=tmp_path / "user", avd_home=tmp_path / "user/avd",
+                       manifest=manifest, report=report, image=image, universal_tv=universal_tv, abi="arm64-v8a")
+    assert not report.parent.exists()
+
+
+@pytest.mark.parametrize(("image", "custom_home", "avd"), [
+    (None, False, None), ("apk30", False, None), ("apk30", True, None), ("apk30", False, "custom-avd"),
+])
+def test_local_debug_smoke_selects_api30_home_only_without_override(tmp_path, monkeypatch, image, custom_home, avd):
+    from emule_workspace import android_debug_smoke, android_signed_smoke
+
+    layout = SimpleNamespace(output_root=tmp_path, tests_repo_root=tmp_path / "harness")
+    monkeypatch.setattr(cli, "resolve_workspace_options", lambda **_: cli.WorkspaceOptions(workspace_root=tmp_path))
+    monkeypatch.setattr(cli, "load_layout", lambda *args, **kwargs: layout)
+    monkeypatch.setattr(cli, "_locked", lambda name, operation: operation)
+
+    use_pinned_guest = image == "apk30" and not custom_home and avd is None
+    sdk_home = tmp_path / "tools/android-windows-smoke/user"
+    home = tmp_path / "custom" if custom_home else tmp_path / "pinned-api30" if use_pinned_guest else sdk_home
+    manifest = tmp_path / "apk.manifest.json"
+    manifest.touch()
+    flags = ["test-rust-android-debug-apk", "--manifest", str(manifest)]
+    if image:
+        flags.extend(["--image", image, "--universal-tv", "--abi", "arm64-v8a"])
+    if custom_home:
+        home.mkdir()
+        flags.extend(["--user-home", str(home)])
+    if avd:
+        flags.extend(["--avd", avd])
+
+    def guest_home(output, guest_image):
+        assert use_pinned_guest and output == tmp_path and guest_image == "apk30"
+        return home
+
+    def smoke(harness, **kwargs):
+        assert harness == layout.tests_repo_root
+        assert kwargs["image"] == (image or "apk37")
+        assert kwargs["user_home"] == home and kwargs["avd_home"] == home / "avd" and kwargs["avd"] == avd
+        assert kwargs["universal_tv"] == bool(image)
+        assert kwargs["abi"] == ("arm64-v8a" if image else None)
+        return "smoke.json"
+
+    monkeypatch.setattr(android_signed_smoke, "_guest_home", guest_home)
+    monkeypatch.setattr(android_debug_smoke, "boot_and_smoke", smoke)
+    result = CliRunner().invoke(cli.main, flags)
+    assert result.exit_code == 0, result.output
+    assert result.output.strip() == "smoke.json"
 
 
 @pytest.mark.parametrize("scenario", ["expected-guest", "legacy-auxv", "wrong-api", "outside-avd"])
