@@ -1,6 +1,7 @@
 from pathlib import Path
 
 import pytest
+import yaml
 
 
 WORKFLOWS = Path(__file__).resolve().parents[1] / ".github" / "workflows"
@@ -28,3 +29,23 @@ def test_loongarch_media_and_tools_bound_connection_stalls_and_size():
         assert "--connect-timeout" in download and "--retry 3" in download
         assert "--speed-limit 1 --speed-time 90" in download
         assert '--max-filesize "$3"' in download
+
+
+def test_universal2_consumers_require_an_exact_artifact_before_downloading():
+    """An empty artifact-ids input without a pattern would fetch the whole run."""
+    jobs = yaml.safe_load((WORKFLOWS / "rust-distribution-qualification.yml").read_bytes())["jobs"]
+    identity = "needs.macos-universal2.outputs.artifact_id"
+    digest = "needs.macos-universal2.outputs.sha256"
+    consumers = {
+        name: job["if"] for name, job in jobs.items()
+        if any(step.get("with", {}).get("artifact-ids") == "${{ " + identity + " }}"
+               for step in job.get("steps", []))
+    }
+    guard = identity + " > 0 && " + digest + " != ''"
+    assert consumers == {
+        "macos-universal2-native-smoke": "${{ " + guard + " }}",
+        "macos-universal2-publication": (
+            "${{ !inputs.macos_only && !inputs.arch_arm_only && inputs.base_candidate_artifact_id != '' && "
+            "needs.select-release.outputs.macos_input != '' && " + guard + " }}"
+        ),
+    }
