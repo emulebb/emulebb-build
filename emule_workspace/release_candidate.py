@@ -1267,6 +1267,10 @@ def _stable_desktop_runtime(report: dict, result: dict, platform: str, name: str
                 or any(not isinstance(dll, str) or not re.fullmatch(r"[a-z0-9_.-]+\.dll", dll) for dll in imports)
                 or sorted(set(imports)) != imports):
             raise RuntimeError(f"{name} requires the Windows runtime imports")
+        transfer = _object(result.get("localDownload"), f"{name} shared root transfer")
+        units = _positive(transfer.get("sourceRootUtf16Units"), f"{name} shared root length")
+        if units <= 260:
+            raise RuntimeError(f"{name} requires a shared root longer than 260 UTF-16 code units")
     elif platform.startswith("macos-"):
         cpu = {"macos-x64": "x86_64", "macos-arm64": "arm64"}[platform]
         slices = ["arm64", "x86_64"] if universal else [cpu]

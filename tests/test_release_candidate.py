@@ -99,6 +99,7 @@ def evidence(tmp_path, image_runtime_fields, request):
                 "renderedWebui": platform == "windows-x64",
                 **({"runtimeImports": ["kernel32.dll"]} if platform.startswith("windows-") else {}),
                 "localDownload": {
+                    **({"sourceRootUtf16Units": 377} if platform.startswith("windows-") else {}),
                     "payload": {"name": "synthetic.bin", "sizeBytes": 16, "sha256": "a" * 64},
                     "sharedFile": {"displayName": "synthetic.bin", "sizeBytes": 16, "hash": "b" * 32},
                     "jobId": "1", "retainedCompletedJob": True, "sourceDiscovery": "ed2k-link-direct-source",
@@ -903,13 +904,27 @@ def test_stable_macos_requires_installed_native_app_and_system_imports_per_slice
 
 def test_stable_windows_requires_matching_host_and_import_list():
     host = {"nativeMachine": 0xAA64, "build": 26100}
-    result = {"runtimeImports": ["kernel32.dll"]}
+    result = {"runtimeImports": ["kernel32.dll"], "localDownload": {"sourceRootUtf16Units": 261}}
     candidate._stable_desktop_runtime({"windowsHost": host}, result, "windows-arm64", "test")
     with pytest.raises(RuntimeError, match="Windows host"):
         candidate._stable_desktop_runtime({"windowsHost": host}, result, "windows-x64", "test")
     for invalid in (None, [], ["../kernel32.dll"], [[]], ["kernel32.dll", "kernel32.dll"]):
         with pytest.raises(RuntimeError, match="runtime imports"):
-            candidate._stable_desktop_runtime({"windowsHost": host}, {"runtimeImports": invalid}, "windows-arm64", "test")
+            candidate._stable_desktop_runtime({"windowsHost": host}, {**result, "runtimeImports": invalid},
+                                              "windows-arm64", "test")
+
+
+@pytest.mark.parametrize(("platform", "machine"), [
+    ("windows-x86", 0x014C), ("windows-x64", 0x8664), ("windows-arm64", 0xAA64),
+])
+def test_stable_windows_requires_the_transfer_to_use_a_long_shared_root(platform, machine):
+    host = {"nativeMachine": machine, "build": 19044}
+    result = {"runtimeImports": ["kernel32.dll"], "localDownload": {"sourceRootUtf16Units": 261}}
+    candidate._stable_desktop_runtime({"windowsHost": host}, result, platform, "test")
+    for bad in ({}, *({"sourceRootUtf16Units": value} for value in (None, True, -1, 0, 260, "377", 261.0))):
+        with pytest.raises(RuntimeError, match="shared root"):
+            candidate._stable_desktop_runtime({"windowsHost": host}, {**result, "localDownload": bad},
+                                              platform, "test")
 
 
 def test_local_windows_proof_checks_package_sbom_smoke_and_independent_pins(evidence):
