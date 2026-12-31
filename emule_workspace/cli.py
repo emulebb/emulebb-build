@@ -2630,18 +2630,21 @@ def test_public_presence(*, repository: str, workspace_options: WorkspaceOptions
 @click.option("--kad-sample-seed", type=click.IntRange(0, 2**32 - 1),
               help="Unsigned sample seed for lan-startup (default 720).")
 @click.option("--verify-warm-reuse", is_flag=True, help="Require an extra reload proving catalog reuse and bounded staging.")
+@click.option("--measure-webui", is_flag=True, help="For mixed-transfer, compare embedded browser reads during a local transfer.")
 @click.option("--watcher-replay-from", help="Owned verified baseline run ID; excludes initial hashing qualification.")
 @click.option("--resume-run-id", help="Reuse the accepted offline scan for an owned OFFERFILES scale run.")
 @_common_options
 def test_rust_shared_library_io(*, action, allow_non_ssd, timeout_seconds, poll_seconds, watcher_replay_from,
-                                resume_run_id, verify_warm_reuse, kad_observe_seconds, kad_sample_seed,
+                                resume_run_id, verify_warm_reuse, kad_observe_seconds, kad_sample_seed, measure_webui,
                                 workspace_options, layout) -> None:
     """Qualify the synthetic library, transfers, LAN discovery or negotiated server publication."""
+    if measure_webui and action != "mixed-transfer":
+        raise click.UsageError("--measure-webui requires mixed-transfer.")
     _locked("test rust-shared-library-io", lambda **kwargs: invoke_rust_shared_library_io(
         kwargs["layout"], kwargs["workspace_options"], action=action, allow_non_ssd=allow_non_ssd,
         timeout_seconds=timeout_seconds, poll_seconds=poll_seconds,
         watcher_replay_from=watcher_replay_from, resume_run_id=resume_run_id,
-        verify_warm_reuse=verify_warm_reuse, kad_observe_seconds=kad_observe_seconds,
+        verify_warm_reuse=verify_warm_reuse, measure_webui=measure_webui, kad_observe_seconds=kad_observe_seconds,
         kad_sample_seed=kad_sample_seed,
     ))(workspace_options=workspace_options, layout=layout)
 

@@ -1419,7 +1419,8 @@ def invoke_rust_shared_library_io(layout: WorkspaceLayout, options: WorkspaceOpt
                                   kad_sample_seed: int | None = None,
                                   watcher_replay_from: str | None = None,
                                   resume_run_id: str | None = None,
-                                  verify_warm_reuse: bool = False) -> None:
+                                  verify_warm_reuse: bool = False,
+                                  measure_webui: bool = False) -> None:
     """Invoke only the existing synthetic-library campaign with selected sources."""
     from uuid import uuid4
     from .local_checks import _source_snapshot
@@ -1427,6 +1428,10 @@ def invoke_rust_shared_library_io(layout: WorkspaceLayout, options: WorkspaceOpt
 
     if action not in {"describe", "prepare", "run", "mixed-transfer", "offerfiles-scale", "lan-startup"}:
         raise ValueError("Invalid shared-library campaign action")
+    if type(measure_webui) is not bool:
+        raise ValueError("WebUI measurement requires a boolean flag")
+    if measure_webui and action != "mixed-transfer":
+        raise ValueError("--measure-webui requires mixed-transfer")
     lan_startup = action == "lan-startup"
     if not lan_startup and (kad_observe_seconds is not None or kad_sample_seed is not None):
         raise ValueError("--kad-observe-seconds and --kad-sample-seed require lan-startup")
@@ -1514,6 +1519,9 @@ def invoke_rust_shared_library_io(layout: WorkspaceLayout, options: WorkspaceOpt
     if verify_warm_reuse:
         arguments.append("--verify-warm-reuse")
         receipt["verifyWarmReuse"] = True
+    if measure_webui:
+        arguments.append("--measure-webui")
+        receipt["measureWebui"] = True
     try:
         run_native(get_python_invocation().command(arguments), label="Rust shared-library I/O",
                    cwd=harness, env=environment)

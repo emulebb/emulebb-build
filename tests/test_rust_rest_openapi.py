@@ -377,6 +377,7 @@ def test_armv7_resource_distinguishes_media_from_workload(tmp_path, monkeypatch,
 @pytest.mark.parametrize("action,replay,verify,extra", [
     ("describe", None, False, {}), ("prepare", None, False, {}), ("run", None, False, {}),
     ("run", "verified-run", False, {}), ("offerfiles-scale", None, False, {}), ("run", None, True, {}),
+    ("mixed-transfer", None, False, {}), ("mixed-transfer", None, False, {"measure_webui": True}),
     ("lan-startup", None, False, {}),
     ("lan-startup", None, False, {"kad_observe_seconds": 300, "kad_sample_seed": 0,
                                   "timeout_seconds": 180.0, "poll_seconds": 0.5}),
@@ -431,6 +432,8 @@ def test_shared_library_adapter_uses_selected_script_and_bounded_source_payload(
             expected += ["--resume-run-id", resume]
     else:
         assert not checked_addresses and not verified
+    if extra.get("measure_webui"):
+        expected.append("--measure-webui")
     if action == "lan-startup":
         timeout, poll = extra.get("timeout_seconds", 300.0), extra.get("poll_seconds", 1.0)
         seconds, seed = extra.get("kad_observe_seconds", 0), extra.get("kad_sample_seed", 720)
@@ -454,6 +457,7 @@ def test_shared_library_adapter_uses_selected_script_and_bounded_source_payload(
         assert receipt["sources"] == snapshot and receipt["status"] == "passed"
         assert receipt.get("resumeRunId") == resume
         assert receipt.get("verifyWarmReuse") is (True if verify else None)
+        assert receipt.get("measureWebui") is extra.get("measure_webui")
         if action == "lan-startup":
             assert receipt["timeoutSeconds"] == timeout and receipt["pollSeconds"] == poll
             assert receipt["kadObserveSeconds"] == seconds and receipt["kadSampleSeed"] == seed
@@ -463,6 +467,9 @@ def test_shared_library_adapter_uses_selected_script_and_bounded_source_payload(
 
 @pytest.mark.parametrize("action,extra,match", [
     ("run", {"kad_observe_seconds": 0}, "lan-startup"),
+    ("run", {"measure_webui": True}, "requires mixed-transfer"),
+    ("lan-startup", {"measure_webui": True}, "requires mixed-transfer"),
+    ("mixed-transfer", {"measure_webui": 1}, "boolean"),
     ("offerfiles-scale", {"kad_sample_seed": 720}, "lan-startup"),
     ("lan-startup", {"kad_observe_seconds": 299}, "kad-observe-seconds"),
     ("lan-startup", {"kad_observe_seconds": 604801}, "kad-observe-seconds"),
