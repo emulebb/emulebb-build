@@ -10,6 +10,7 @@ import subprocess
 import sys
 from collections.abc import Callable
 from dataclasses import replace
+from datetime import datetime, timezone
 from functools import partial, wraps
 from pathlib import Path
 from typing import Any, TypeVar
@@ -87,6 +88,7 @@ from .test_runs import (
     invoke_rust_upload_wait_recovery,
     invoke_rust_clippy,
     invoke_rust_rest_openapi,
+    invoke_rust_packet_diagnostics_control,
     invoke_rust_profile_imports,
     invoke_rust_windows_vpn,
     invoke_rust_shared_library_io,
@@ -811,26 +813,32 @@ def package_rust_android_apk_ci(*, release_version: str, channel: str,
     _locked("package-rust-android-apk-ci", package)(workspace_options=options, layout=layout)
 
 
+def _android_debug_apk_version(rust: Path, source_sha: str) -> tuple[str, int]:
+    """Derive the debug APK version and code from the selected Rust source and UTC date."""
+    from .release import _emulebb_rust_workspace_version, rust_nightly_version
+
+    day = datetime.now(timezone.utc).strftime("%Y%m%d")
+    base = _emulebb_rust_workspace_version(rust)
+    return rust_nightly_version(base, day, source_sha[:8]), int(day)
+
+
 @main.command("package-rust-android-debug-apk-ci")
 @click.option("--source-sha", required=True)
 @click.option("--github-output", required=True, type=click.Path(path_type=Path, dir_okay=False))
-@click.option("--tv-development", is_flag=True, help="Build an isolated API 28 x86_64 development APK.")
+@click.option("--tv-development", is_flag=True,
+              help="Build an API 28 debug APK for arm64-v8a, x86_64 and armeabi-v7a.")
 def package_rust_android_debug_apk_ci(*, source_sha: str, github_output: Path, tv_development: bool) -> None:
     """Build the requested hosted debug APK and export its smoke-test inputs."""
-    from datetime import datetime, timezone
     from .android_apk import package_apk
     from .python_runtime import sha256
-    from .release import _emulebb_rust_workspace_version, rust_nightly_version
 
     options, layout = _android_ci_layout()
 
     def package(**kwargs):
         selected = kwargs["layout"]
-        day = datetime.now(timezone.utc).strftime("%Y%m%d")
-        version = _emulebb_rust_workspace_version(selected.emulebb_rust_repo_root)
-        apk = package_apk(selected, release_version=rust_nightly_version(version, day, source_sha[:8]),
-                          channel="nightly", expected_source_sha=source_sha,
-                          version_code=int(day), debug=True, debug_abi=None if tv_development else "x86_64",
+        version, version_code = _android_debug_apk_version(selected.emulebb_rust_repo_root, source_sha)
+        apk = package_apk(selected, release_version=version, channel="nightly", expected_source_sha=source_sha,
+                          version_code=version_code, debug=True, debug_abi=None if tv_development else "x86_64",
                           tv_development=tv_development)
         manifest = apk.with_name(apk.name + ".manifest.json")
         data = json.loads(manifest.read_text(encoding="utf-8"))
@@ -1237,15 +1245,17 @@ def provision_rust_android_signing(*, workspace_options, layout) -> None:
 
 
 @main.command("package-rust-android-apk")
-@click.option("--release-version", required=True)
+@click.option("--release-version",
+              help="Numbered stable or source-bound Nightly version, e.g. 0.1.2-nightly.20261230.gabcdef12.")
 @click.option("--channel", type=click.Choice(["nightly", "stable"]), default="nightly", show_default=True)
-@click.option("--expected-source-sha", required=True)
+@click.option("--expected-source-sha", help="Full Git commit SHA of the selected Rust source.")
 @click.option("--expected-cert-sha256", help="Trusted public release certificate SHA-256; required for production.")
-@click.option("--version-code", required=True, type=click.IntRange(1, 2_100_000_000))
+@click.option("--version-code", type=click.IntRange(1, 2_100_000_000), help="Android versionCode.")
 @click.option("--debug", is_flag=True, help="Explicit local test APK; never publication evidence.")
 @click.option("--debug-abi", type=click.Choice(["arm64-v8a", "x86_64", "armeabi-v7a", "x86"]),
               help="Build one ABI for a debug APK. x86 selects the API 28 diagnostic lane.")
-@click.option("--tv-development", is_flag=True, help="Debug only: use API 28 and enable the ARMv7 JNI slice.")
+@click.option("--tv-development", is_flag=True,
+              help="Debug only: use API 28 and build arm64-v8a, x86_64 and armeabi-v7a unless one ABI is selected.")
 @click.option("--universal-api28", is_flag=True, help="Production API 28 universal APK and three standalone APKs.")
 @click.option("--cargo-jobs", type=click.IntRange(min=1), help="Limit Cargo jobs for this APK build.")
 @click.option("--retained-signing", is_flag=True, help="Explicitly use the verified operator-owned retained release identity.")
@@ -1254,17 +1264,40 @@ def provision_rust_android_signing(*, workspace_options, layout) -> None:
 @click.option("--lint-only", is_flag=True, help="Compile and lint the staged app; no native build, APK or runtime proof.")
 @click.option("--reproducibility-input", is_flag=True, help="Retain an unsigned release APK for independent comparison.")
 @_common_options
-def package_rust_android_apk(*, release_version: str, expected_source_sha: str, channel: str,
-                            expected_cert_sha256: str | None, version_code: int, debug: bool, retained_signing: bool,
+def package_rust_android_apk(*, release_version: str | None, expected_source_sha: str | None, channel: str,
+                            expected_cert_sha256: str | None, version_code: int | None, debug: bool,
+                            retained_signing: bool,
                             author_gradle_verification: bool, kotlin_only: bool, lint_only: bool,
                             debug_abi: str | None, tv_development: bool, universal_api28: bool,
                             cargo_jobs: int | None, reproducibility_input: bool,
                             workspace_options, layout) -> None:
-    """Build Android APKs through the selected registered source set."""
+    """Build Android APKs through the selected registered source set.
+
+    Supply --release-version, --expected-source-sha and --version-code together.
+    A Nightly --debug build can omit all three to derive its identity from the
+    selected Rust checkout and the current UTC date.
+    """
+    missing = (release_version, expected_source_sha, version_code).count(None)
+    if missing and (missing != 3 or not debug or channel != "nightly"):
+        raise click.UsageError(
+            "Supply --release-version, --expected-source-sha and --version-code together. "
+            "Omit all three for a Nightly --debug build with automatic source binding."
+        )
+
     from .android_apk import package_apk
+
     def package(**kwargs):
-        print(package_apk(kwargs["layout"], release_version=release_version, channel=channel,
-              expected_source_sha=expected_source_sha, version_code=version_code, debug=debug,
+        selected = kwargs["layout"]
+        version, source_sha, code = release_version, expected_source_sha, version_code
+        if missing:
+            from .release import _git_value
+
+            # WHY: Bind to the selected Rust HEAD while holding the workspace lock.
+            rust = selected.emulebb_rust_repo_root
+            source_sha = _git_value(rust, "rev-parse", "HEAD")
+            version, code = _android_debug_apk_version(rust, source_sha)
+        print(package_apk(selected, release_version=version, channel=channel,
+              expected_source_sha=source_sha, version_code=code, debug=debug,
               retained_signing=retained_signing, author_gradle_verification=author_gradle_verification,
               kotlin_only=kotlin_only, lint_only=lint_only, expected_cert_sha256=expected_cert_sha256,
               debug_abi=debug_abi, tv_development=tv_development, universal_api28=universal_api28,
@@ -1378,13 +1411,15 @@ def test_rust_android_signed_apk(*, workspace_options, layout, **inputs) -> None
 @click.option("--user-home", type=click.Path(path_type=Path, exists=True, file_okay=False),
               help="Isolated emulator home under the workspace output root.")
 @click.option("--avd", help="Select a provisioned AVD from the isolated emulator home.")
-@click.option("--image", type=click.Choice(["min", "apk37", "x86-28"]), default="apk37")
+@click.option("--image", type=click.Choice(["min", "apk30", "apk37", "x86-28"]), default="apk37")
 @click.option("--universal-tv", is_flag=True)
+@click.option("--abi", type=click.Choice(["arm64-v8a", "armeabi-v7a", "x86_64", "x86"]),
+              help="Select the APK ABI. ARM translation requires --image apk30 --universal-tv.")
 @click.option("--schema-149-upgrade", is_flag=True, help="Exercise an upgrade on the owned Android 9 debug guest.")
 @_common_options
 def test_rust_android_debug_apk(*, workspace_options, layout, manifest: Path, sdk_root: Path | None,
                                user_home: Path | None, avd: str | None, image: str, universal_tv: bool,
-                               schema_149_upgrade: bool) -> None:
+                               schema_149_upgrade: bool, abi: str | None) -> None:
     """Boot a local Windows emulator and test a retained debug APK."""
     from uuid import uuid4
     from .android_debug_smoke import boot_and_smoke
@@ -1393,11 +1428,16 @@ def test_rust_android_debug_apk(*, workspace_options, layout, manifest: Path, sd
         selected = kwargs["layout"]
         output = selected.output_root.resolve()
         sdk = (sdk_root or output / "tools/android-windows-smoke").resolve()
-        emulator_home = (user_home or sdk / "user").resolve()
+        home = user_home
+        if home is None and avd is None and image == "apk30":
+            from .android_signed_smoke import _guest_home
+
+            home = _guest_home(output, image)
+        emulator_home = (home or sdk / "user").resolve()
         report = output / "reports/android-debug-apk-smoke" / uuid4().hex / "smoke.json"
         print(boot_and_smoke(selected.tests_repo_root, output=output, sdk=sdk, user_home=emulator_home,
                              avd_home=emulator_home / "avd", manifest=manifest.absolute(), report=report,
-                             image=image, universal_tv=universal_tv, avd=avd,
+                             image=image, universal_tv=universal_tv, avd=avd, abi=abi,
                              schema_149_upgrade=schema_149_upgrade))
 
     _locked("test-rust-android-debug-apk", smoke)(workspace_options=workspace_options, layout=layout)
@@ -2620,6 +2660,14 @@ def test_rust_linux_quality_diagnostics(*, libc: str, architecture: str,
     ))(workspace_options=workspace_options, layout=layout)
 
 
+@test.command("rust-packet-diagnostics-control")
+@_common_options
+def test_rust_packet_diagnostics_control(*, workspace_options: WorkspaceOptions, layout) -> None:
+    """Confirm that the public package check rejects the staged diagnostics client."""
+    _locked("test rust-packet-diagnostics-control", lambda **kwargs: invoke_rust_packet_diagnostics_control(
+        kwargs["layout"]))(workspace_options=workspace_options, layout=layout)
+
+
 @test.command("rust-profile-imports")
 @_common_options
 def test_rust_profile_imports(*, workspace_options: WorkspaceOptions, layout) -> None:
@@ -3821,6 +3869,8 @@ def scan_emulebb_rust_image_child(*, archive: Path, image: str, architecture: st
 @click.option("--wsl-distro", default="Ubuntu", show_default=True)
 @click.option("--require-daemon-shutdown-completion", is_flag=True,
               help="Require daemon SIGTERM, completed teardown and exit zero in the image smoke receipt.")
+@click.option("--verify-startup-retry", is_flag=True,
+              help="Verify repeated invalid settings rejection and s6 recovery without restarting the container.")
 @click.option("--expected-channel", type=click.Choice(["development", "candidate", "beta", "nightly", "stable"]),
               help="Verify the channel and exact source revision reported by the running daemon.")
 @click.option("--controlled-gluetun-lease", is_flag=True,
@@ -3828,7 +3878,8 @@ def scan_emulebb_rust_image_child(*, archive: Path, image: str, architecture: st
 @click.option("--controlled-gluetun-nat-pmp", is_flag=True,
               help="Verify private shared-port NAT-PMP grants and renewals across isolated OpenVPN reconnects.")
 def smoke_emulebb_rust_image(*, archive: Path, image: str, architectures: tuple[str, ...], wsl_distro: str,
-                             require_daemon_shutdown_completion: bool, expected_channel: str | None,
+                             require_daemon_shutdown_completion: bool, verify_startup_retry: bool,
+                             expected_channel: str | None,
                              controlled_gluetun_lease: bool, controlled_gluetun_nat_pmp: bool,
                              workspace_options: WorkspaceOptions, layout) -> None:
     """Validate a source-verified OCI archive through Linux/WSL Docker."""
@@ -3839,6 +3890,7 @@ def smoke_emulebb_rust_image(*, archive: Path, image: str, architectures: tuple[
                              architectures=architectures, wsl_distro=wsl_distro,
                              expected_channel=expected_channel,
                              require_daemon_shutdown_completion=require_daemon_shutdown_completion,
+                             verify_startup_retry=verify_startup_retry,
                              controlled_gluetun_lease=controlled_gluetun_lease,
                              controlled_gluetun_nat_pmp=controlled_gluetun_nat_pmp)
         print(f"Image smoke passed: {report}")

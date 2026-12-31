@@ -778,6 +778,8 @@ def _guest_failure_details(directory: Path, *, apk_case_names: frozenset[str] = 
         "Owned Android emulator did not complete boot within its bound": "guest-boot-timeout",
         "Owned Android emulator exited before boot; inspect the private emulator log": "emulator-exited-before-boot",
         "Owned Android emulator cleanup failed": "owned-emulator-cleanup-failed",
+        "Hosted Android network preparation requires a fresh debuggable guest": "guest-network-owner",
+        "Hosted Android guest lacks stable IPv4 before APK installation": "guest-ipv4-unavailable",
         "Owned Android ADB command failed": "owned-adb-command-failed",
         "Owned Android emulator did not retain the interactive display timeout": "display-timeout-mismatch",
         "Rollback snapshot preflight requires a fresh debuggable API 34 emulator": "rollback-guest-not-debuggable",

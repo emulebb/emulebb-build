@@ -265,12 +265,13 @@ def collect_linux_packages(layout, *, version: str, architectures: tuple[str, ..
 
 def verified_smoke_platforms(result: dict, *, manifest: dict, architectures: tuple[str, ...],
                              expected_channel: str | None = None,
-                             require_daemon_shutdown_completion: bool = False) -> dict[str, dict]:
+                             require_daemon_shutdown_completion: bool = False,
+                             verify_startup_retry: bool = False) -> dict[str, dict]:
     """Require complete fresh lifecycle proof for the exact image and CPU set."""
     items = result.get("platforms")
     variant = manifest["variant"]
     schemas = {"emulebb.rust.image-smoke/5"}
-    if variant == "alpine" and expected_channel is None:
+    if variant == "alpine" and expected_channel is None and not verify_startup_retry:
         schemas.add("emulebb.rust.image-smoke/4")
     if (result.get("schema") not in schemas or result.get("status") != "passed"
             or result.get("image") != manifest["image"] or result.get("archiveSha256") != manifest["archiveSha256"]
@@ -300,6 +301,18 @@ def verified_smoke_platforms(result: dict, *, manifest: dict, architectures: tup
             raise RuntimeError("Fresh image smoke evidence is missing the running release, authentication or isolation contract")
         if variant == "debian":
             _verify_debian_runtime(item.get("debianRuntime"), arch)
+        if verify_startup_retry:
+            retry = item.get("startupRetry")
+            rejected = retry.get("rejectionsBeforeCorrection") if isinstance(retry, dict) else None
+            # WHY: The first rejection is the initial start. Only later failures prove s6 retried.
+            if (type(rejected) is not int or rejected < 2
+                    or type(retry.get("failedRetriesBeforeCorrection")) is not int
+                    or retry["failedRetriesBeforeCorrection"] != rejected - 1
+                    or retry.get("supervisor") != "s6" or retry.get("cause") != "invalid-settings"
+                    or type(retry.get("dockerRestarts")) is not int or retry["dockerRestarts"] != 0
+                    or retry.get("sameContainer") is not True
+                    or retry.get("oneAuthenticatedDaemonAfterCorrection") is not True):
+                raise RuntimeError(f"Missing or invalid s6 startup retry evidence for {item['platform']}")
         if require_daemon_shutdown_completion:
             shutdown = item.get("daemonShutdown")
             if (not isinstance(shutdown, dict) or type(shutdown.get("containerExit")) is not int
@@ -456,6 +469,7 @@ def _verify_vpn_resets(assignments: list[dict], resets: list[dict], *, nat_pmp: 
 
 def smoke_image(layout, *, archive: Path, image: str, architectures: tuple[str, ...], wsl_distro: str = "Ubuntu",
                 expected_channel: str | None = None, require_daemon_shutdown_completion: bool = False,
+                verify_startup_retry: bool = False,
                 controlled_gluetun_lease: bool = False, controlled_gluetun_nat_pmp: bool = False) -> Path:
     """Run the shared image contract against exact bytes through local Linux/WSL."""
     from .release import _sha256
@@ -490,6 +504,7 @@ def smoke_image(layout, *, archive: Path, image: str, architectures: tuple[str, 
               "sourceSha": source_sha, "architectures": architectures,
               "harnessSha": git_output(layout.tests_repo_root, "rev-parse", "HEAD").strip(),
               "expectedChannel": expected_channel,
+              "verifyStartupRetry": verify_startup_retry,
               "requireDaemonShutdownCompletion": require_daemon_shutdown_completion}
     log = reports / "smoke.log"
     with LinuxDocker(wsl_distro) as docker:
@@ -503,6 +518,8 @@ def smoke_image(layout, *, archive: Path, image: str, architectures: tuple[str, 
                             "--expected-source-sha", source_sha])
         if require_daemon_shutdown_completion:
             command.append("--require-daemon-shutdown-completion")
+        if verify_startup_retry:
+            command.append("--verify-startup-retry")
         for arch in architectures:
             command.extend(["--platform", f"linux/{arch}"])
         print(f"Validating {image}; diagnostics: {reports}", flush=True)
@@ -513,6 +530,7 @@ def smoke_image(layout, *, archive: Path, image: str, architectures: tuple[str, 
             verified = verified_smoke_platforms(
                 result, manifest=manifest, architectures=architectures, expected_channel=expected_channel,
                 require_daemon_shutdown_completion=require_daemon_shutdown_completion,
+                verify_startup_retry=verify_startup_retry,
             )
             if controlled_gluetun_lease or controlled_gluetun_nat_pmp:
                 if controlled_gluetun_nat_pmp:

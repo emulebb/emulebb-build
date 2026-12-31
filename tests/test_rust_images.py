@@ -396,23 +396,32 @@ def test_failed_image_build_invalidates_old_sidecars_and_removes_only_its_worker
         assert json.loads(report_path.read_text())["unpackBase"] == selected
 
 
-@pytest.mark.parametrize(("expected_channel", "strict_shutdown", "fault"), [
-    *[(None, False, fault) for fault in (None, "smoke-failed", "invalid-schema", "wrong-version", "root-daemon",
+@pytest.mark.parametrize(("expected_channel", "strict_shutdown", "verify_retry", "fault"), [
+    *[(None, False, False, fault) for fault in (None, "smoke-failed", "invalid-schema", "wrong-version", "root-daemon",
                                         "missing-temp-owner", "wrong-network-fixture", "missing-trust",
                                         "wrong-elf", "newer-glibc")],
-    *[("stable", False, fault) for fault in (None, "missing-channel", "wrong-channel", "wrong-source")],
-    *[(None, True, fault) for fault in (None, "missing-teardown", "missing-signal", "bad-exit")],
+    *[("stable", False, False, fault) for fault in (None, "missing-channel", "wrong-channel", "wrong-source")],
+    *[(None, True, False, fault) for fault in (None, "missing-teardown", "missing-signal", "bad-exit")],
+    (None, True, True, None),
+    *[(None, False, True, fault) for fault in (
+        None, "missing-retry", {"supervisor": "docker"}, {"cause": "other"},
+        {"rejectionsBeforeCorrection": 1, "failedRetriesBeforeCorrection": 0},
+        {"rejectionsBeforeCorrection": 2.0}, {"failedRetriesBeforeCorrection": True},
+        {"failedRetriesBeforeCorrection": 2}, {"dockerRestarts": False}, {"dockerRestarts": 1},
+        {"sameContainer": False}, {"oneAuthenticatedDaemonAfterCorrection": 1},
+    )],
 ])
 def test_fresh_wsl_smoke_requires_current_release_proof_and_removes_only_labeled_workloads(
-        tmp_path, monkeypatch, fault, image_runtime_fields, expected_channel, strict_shutdown):
+        tmp_path, monkeypatch, fault, image_runtime_fields, expected_channel, strict_shutdown, verify_retry):
     output = tmp_path / "output"
     output.mkdir()
     archive = output / "image.oci.tar"
     archive.write_bytes(b"archive")
     version = "1.0.0" if expected_channel else "0.1.0-beta.2"
     image = f"local/test:{version}"
+    architectures = ("amd64", "arm64") if verify_retry else ("amd64",)
     manifest = {"schema": "emulebb.rust.image/2", "image": image, "variant": "debian", "sourceSha": "a" * 40, "version": version,
-                "architectures": ["amd64"], "archiveSha256": hashlib.sha256(b"archive").hexdigest()}
+                "architectures": architectures, "archiveSha256": hashlib.sha256(b"archive").hexdigest()}
     archive.with_name(archive.name + ".manifest.json").write_text(json.dumps(manifest))
     layout = SimpleNamespace(output_root=output, emulebb_rust_repo_root=tmp_path / "rust", tests_repo_root=tmp_path / "harness")
     calls = []
@@ -434,6 +443,7 @@ def test_fresh_wsl_smoke_requires_current_release_proof_and_removes_only_labeled
         calls.append(command)
         assert "timeout" not in kwargs
         assert ("--require-daemon-shutdown-completion" in command) == strict_shutdown
+        assert command.count("--verify-startup-retry") == int(verify_retry)
         identity_flags = ("--release-version", "--expected-channel", "--expected-source-sha")
         if expected_channel:
             assert tuple(command[command.index(flag) + 1] for flag in identity_flags) == (
@@ -482,20 +492,34 @@ def test_fresh_wsl_smoke_requires_current_release_proof_and_removes_only_labeled
             result["platforms"][0]["networkFixture"] = "unproven"
         elif fault == "missing-trust":
             result["platforms"][0]["debianRuntime"]["caCertificates"] = 0
-        elif fault in {"wrong-elf", "newer-glibc"}:
+        elif fault in ("wrong-elf", "newer-glibc"):
             daemon = result["platforms"][0]["debianRuntime"]["binaries"]["emulebb-rust"]
             daemon.update({"elfMachine": "AArch64"} if fault == "wrong-elf" else {"minimumGlibc": "2.42"})
+        if verify_retry:
+            amd64, = result["platforms"]
+            arm64 = {**amd64, **image_runtime_fields("debian", "arm64"), "platform": "linux/arm64", "appPlatform": "arm64"}
+            result["platforms"].append(arm64)
+            amd64["startupRetry"] = {
+                "supervisor": "s6", "cause": "invalid-settings", "rejectionsBeforeCorrection": 3,
+                "failedRetriesBeforeCorrection": 2, "dockerRestarts": 0,
+                "sameContainer": True, "oneAuthenticatedDaemonAfterCorrection": True,
+            }
+            if fault != "missing-retry":
+                arm64["startupRetry"] = {**amd64["startupRetry"], "rejectionsBeforeCorrection": 2,
+                                         "failedRetriesBeforeCorrection": 1, **(fault or {})}
         Path(command[command.index("--report-path") + 1]).write_text(json.dumps(result))
         return subprocess.CompletedProcess(command, 0)
     monkeypatch.setattr(rust_images, "git_output", lambda repo, *args: "" if args[0] == "status" else "a" * 40)
     monkeypatch.setattr(rust_images, "LinuxDocker", Docker)
     monkeypatch.setattr(rust_images.subprocess, "run", run)
     if fault is None:
-        rust_images.smoke_image(layout, archive=archive, image=image, architectures=("amd64",),
+        rust_images.smoke_image(layout, archive=archive, image=image, architectures=architectures,
+                                verify_startup_retry=verify_retry,
                                 expected_channel=expected_channel, require_daemon_shutdown_completion=strict_shutdown)
     else:
         with pytest.raises(RuntimeError, match="Image smoke failed"):
-            rust_images.smoke_image(layout, archive=archive, image=image, architectures=("amd64",),
+            rust_images.smoke_image(layout, archive=archive, image=image, architectures=architectures,
+                                    verify_startup_retry=verify_retry,
                                     expected_channel=expected_channel, require_daemon_shutdown_completion=strict_shutdown)
     owner = calls[0][calls[0].index("--run-id") + 1]
     assert f"label=io.emulebb.ci.image-smoke-owner={owner}" in calls[1]
@@ -503,6 +527,9 @@ def test_fresh_wsl_smoke_requires_current_release_proof_and_removes_only_labeled
     assert calls[-1] == ["network", "rm", "b" * 12]
     report = next((output / "reports/rust-image-smoke").glob("*/inputs.json"))
     assert json.loads(report.read_text())["status"] == ("failed" if fault else "passed")
+    assert json.loads(report.read_text())["verifyStartupRetry"] is verify_retry
+    if fault and verify_retry:
+        assert "startup retry evidence for linux/arm64" in json.loads(report.read_text())["error"]
     assert report.with_name("smoke.log").read_text() == "retained runtime diagnostics\n"
 
 

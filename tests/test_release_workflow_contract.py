@@ -1721,7 +1721,7 @@ def test_gnu_runtime_is_opt_in_and_independently_reads_back_same_attempt_artifac
                 assert checkout["with"]["repository"] == "emulebb/emulebb-build"
                 assert checkout["with"]["ref"] == "${{ env.BUILDER_SHA }}"
     assert runtime["env"]["HARNESS_SHA"] == (
-        "${{ github.repository == 'emulebb/emulebb-build' && '9538b8c38b622e367b5a8df26565873d00c9cc2b' || inputs.harness_sha }}"
+        "${{ github.repository == 'emulebb/emulebb-build' && '7d4bff4dd51f21b67524993d778f61893d1ccd4e' || inputs.harness_sha }}"
     )
     assert readback["env"]["HARNESS_SHA"] == "${{ needs.guest.outputs.harness_sha }}"
     assert readback["env"]["BASE_SHA"] == "${{ needs.guest.outputs.base_sha }}"
