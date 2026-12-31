@@ -584,10 +584,11 @@ def test_signed_upgrade_reports_current_profile_and_delivery_checks(tmp_path, ph
 
 
 @pytest.mark.parametrize("fault", [None, "private-case", "duplicate", "private-enums", "oversize", "malformed", "schema"])
-def test_apk_failure_progress_projects_only_source_owned_completed_cases(tmp_path, fault):
+@pytest.mark.parametrize("phase", ["apk-basic", "apk-lifecycle", "apk-profile-upgrade"])
+def test_apk_failure_progress_projects_only_source_owned_completed_cases(tmp_path, fault, phase):
     (tmp_path / "guest").mkdir()
     (tmp_path / "guest/report.json").write_text(json.dumps({"schema": "emulebb.android.emulator-boot/1",
-        "phase": "apk-lifecycle", "error": "synthetic-private-key-and-ui"}))
+        "phase": phase, "error": "synthetic-private-key-and-ui"}))
     receipt = {"schema": "emulebb.android.apk-lifecycle/1", "status": "failed", "runtimeExecution": "executed",
         "cases": [{"name": "authenticated-rest", "status": "passed"}], "private": "synthetic-private-key-and-ui"}
     if fault == "private-case": receipt["cases"][0]["name"] = "synthetic-private-key-and-ui"
@@ -598,12 +599,38 @@ def test_apk_failure_progress_projects_only_source_owned_completed_cases(tmp_pat
     (tmp_path / "guest/apk-lifecycle.json").write_text(text)
     result = subject._guest_failure_details(tmp_path, apk_case_names=frozenset({"authenticated-rest", "install"}))
     if fault in {"oversize", "malformed", "schema"}:
-        assert result == {"phase": "apk-lifecycle"}
+        assert result == {"phase": phase}
     else:
         expected = {} if fault == "private-enums" else {"status": "failed", "runtimeExecution": "executed"}
         if fault not in {"private-case", "duplicate"}: expected["completedCases"] = ["authenticated-rest"]
-        assert result == {"phase": "apk-lifecycle", "apkProgress": expected}
+        assert result == {"phase": phase, "apkProgress": expected}
     assert "synthetic-private" not in json.dumps(result)
+
+
+@pytest.mark.parametrize("phase, expected", [
+    ("apk-basic", "apk-basic"), ("apk-basic-private", "unknown"),
+    ("apk-upgrade-private", "unknown"), ("apk-display-setup", "apk-display-setup"),
+])
+def test_android_11_boot_keeps_only_the_fixed_phase_and_scoped_progress(tmp_path, phase, expected):
+    guest = tmp_path / "guest"
+    guest.mkdir()
+    observed = {"sdk": "30", "machine": "x86_64", "pageSize": "4096", "qemu": "1"}
+    (guest / "report.json").write_text(json.dumps({
+        "schema": "emulebb.android.emulator-boot/1", "phase": phase,
+        "observedGuest": {**observed, "ui": "private"}, "error": "private",
+    }))
+    details = {"phase": expected, "observedGuest": observed}
+    names = frozenset({"install"})
+    assert subject._guest_failure_details(tmp_path, apk_case_names=names) == details
+    (guest / "apk-lifecycle.json").write_text(json.dumps({
+        "schema": "emulebb.android.apk-lifecycle/1", "status": "failed",
+        "cases": [{"name": "install", "status": "passed"}],
+        "failure": {"stage": "initial-wait-running", "code": "private"},
+    }))
+    assert subject._guest_failure_details(tmp_path) == details
+    if phase == "apk-basic":
+        details["apkProgress"] = {"status": "failed", "completedCases": ["install"]}
+    assert subject._guest_failure_details(tmp_path, apk_case_names=names) == details
 
 
 def test_upgrade_install_failure_projects_its_closed_adb_reason(tmp_path):
@@ -655,10 +682,11 @@ def test_file_link_stop_evidence_keeps_only_closed_adb_operations(tmp_path, oper
 
 
 @pytest.mark.parametrize("fault", [None, "stage", "code", "phase", "control-bool", "control-name"])
-def test_apk_failure_substage_and_ui_facts_are_enum_and_bool_only(tmp_path, fault):
+@pytest.mark.parametrize("phase", ["apk-basic", "apk-lifecycle"])
+def test_apk_failure_substage_and_ui_facts_are_enum_and_bool_only(tmp_path, fault, phase):
     (tmp_path / "guest").mkdir()
     (tmp_path / "guest/report.json").write_text(json.dumps({"schema": "emulebb.android.emulator-boot/1",
-        "phase": "apk-lifecycle", "property": "pageSize", "error": "synthetic-private-key-and-ui"}))
+        "phase": phase, "property": "pageSize", "error": "synthetic-private-key-and-ui"}))
     failure = {"stage": "launch-main", "code": "required-control-missing", "servicePhase": "Stopped",
         "controls": {"api_key": {"present": False, "enabled": False, "text": "synthetic-private-key-and-ui"}},
         "message": "synthetic-private-key-and-ui"}
@@ -671,7 +699,7 @@ def test_apk_failure_substage_and_ui_facts_are_enum_and_bool_only(tmp_path, faul
         "status": "failed", "runtimeExecution": "not-run", "cases": [], "failure": failure}))
     result = subject._guest_failure_details(tmp_path, apk_case_names=frozenset({"install"}),
         apk_failure_stages=frozenset({"launch-main"}), apk_failure_codes=frozenset({"required-control-missing"}))
-    expected = {"phase": "apk-lifecycle", "apkProgress": {"status": "failed", "runtimeExecution": "not-run", "completedCases": []}}
+    expected = {"phase": phase, "apkProgress": {"status": "failed", "runtimeExecution": "not-run", "completedCases": []}}
     if fault not in {"stage", "code"}:
         safe = {"stage": "launch-main", "code": "required-control-missing", "controls": {}}
         if fault != "phase": safe["servicePhase"] = "Stopped"
