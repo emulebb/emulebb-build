@@ -86,7 +86,7 @@ jobs:
       GNU_RUNTIME_PORT: ${{ needs.package.outputs.cpu }}
       GNU_RUNTIME_TARGET: ${{ inputs.target }}
       # Diagnostics retain their reviewed Harness. Stable uses the Rust release pin.
-      HARNESS_SHA: ${{ github.repository == 'emulebb/emulebb-build' && '9538b8c38b622e367b5a8df26565873d00c9cc2b' || inputs.harness_sha }}
+      HARNESS_SHA: ${{ github.repository == 'emulebb/emulebb-build' && '7d4bff4dd51f21b67524993d778f61893d1ccd4e' || inputs.harness_sha }}
       TOOLING_SHA: ${{ needs.package.outputs.tooling }}
       MINIUPNP_SHA: ${{ needs.package.outputs.miniupnp }}
       PCP_SHA: ${{ needs.package.outputs.pcp }}
