@@ -419,10 +419,10 @@ def current_multi_client_inputs(
     return server, current_amule_input(layout, options)
 
 
-def current_amule_input(layout: WorkspaceLayout, options: WorkspaceOptions) -> str:
-    """Select the current official daemon and matching control tool, including for Kad-only suites."""
+def current_amule_input(layout: WorkspaceLayout, options: WorkspaceOptions, *, linux: bool = False) -> str:
+    """Select the current official daemon and matching tools, including for Kad-only suites."""
     revision = fetch_current_amule_revision(layout.amule_repo_root)
-    _ensure_amule_stage(layout, options, revision, linux=False)
+    _ensure_amule_stage(layout, options, revision, linux=linux)
     return revision
 
 
@@ -442,7 +442,7 @@ def _ensure_amule_stage(layout: WorkspaceLayout, options: WorkspaceOptions, revi
         raise RuntimeError("The staged aMule binaries do not match the selected upstream revision.")
 
 
-def _verify_live_rust_stage(layout: WorkspaceLayout, *, linux: bool = False) -> None:
+def _verify_live_rust_stage(layout: WorkspaceLayout, *, linux: bool = False, require_registration: bool = False) -> None:
     """Bind the Harness's checkout-relative Rust lookup to the selected native runtime."""
     from .rust_runtime_stage import verify_stage
     from .workstreams import resolve_workstream
@@ -450,8 +450,8 @@ def _verify_live_rust_stage(layout: WorkspaceLayout, *, linux: bool = False) -> 
     rust = layout.emulebb_rust_repo_root
     registration = resolve_workstream(layout.emule_workspace_root, layout.output_root, repo=rust)
     if registration is None:
-        if linux:
-            raise RuntimeError("The private Linux fixture requires a registered workstream.")
+        if linux or require_registration:
+            raise RuntimeError("The native fixture requires a registered workstream.")
         return
     # WHY: A canonical Harness resolves canonical Rust even when Builder selected a worktree.
     repositories = registration["repositories"]
@@ -523,6 +523,7 @@ def invoke_live_e2e_suite(layout: WorkspaceLayout, options: WorkspaceOptions, li
             if any(
                 name in {"native-kad-buddy-rotation", "native-kad-buddy-rendezvous",
                          "native-kad-buddy-promotion", "native-kad-buddy-fallback",
+                         "native-kad-buddy-mixed-promotion",
                          "native-kad-tcp-check-amule",
                          "native-kad-buddy-crypt-amule", "native-kad-buddy-reask-relay-amule",
                          "native-ed2k-listener-amule", "native-ed2k-smart-id-amule"}
@@ -1180,57 +1181,24 @@ def invoke_rust_network_proof(
     )
 
 
-def invoke_rust_native_peer_browse(
-    layout: WorkspaceLayout,
-    options: WorkspaceOptions,
-    *,
-    ed2k_server_exe: Path,
-    artifacts_dir: Path | None = None,
-    disconnected: bool = False,
-    automatic: bool = False,
-) -> None:
-    """Run the Harness-owned stock eMule and current aMule native browse scenarios."""
-    from .rust_runtime_stage import verify_stage
-    from .workstreams import _safe_path, resolve_workstream
+def _native_lan_browse_args(layout: WorkspaceLayout, options: WorkspaceOptions, ed2k_server_exe: Path, *,
+                            disconnected: bool, automatic: bool) -> list[str | Path]:
+    from .workstreams import _safe_path
 
-    if os.name != "nt" or options.platform != "x64":
-        raise RuntimeError("Rust native peer browse requires Windows x64.")
     lan_ip = os.environ.get(X_LOCAL_IP_ENV, "").strip()
     if not lan_ip:
         raise RuntimeError(f"Rust native peer browse requires inherited {X_LOCAL_IP_ENV}.")
     validate_lan_ip(lan_ip)
 
-    environment = _workspace_env(layout)
-    workspace = layout.emule_workspace_root.resolve()
     output = layout.output_root.resolve()
-    rust = layout.emulebb_rust_repo_root
-    if rust is None:
-        raise RuntimeError("Rust native peer browse requires selected Rust sources.")
-    harness = layout.tests_repo_root
-    script = _safe_path(harness, harness / "scripts" / "multi-client-p2p-matrix.py")
-    if not script.is_file():
-        raise RuntimeError("Selected Harness is missing the multi-client P2P matrix.")
     server = _safe_path(output, ed2k_server_exe)
     receipt = _safe_path(output, server.parent.parent / "build-receipt.json")
     if (server.name != "ed2k-server" or server.parent.name != "bin"
             or not server.is_file() or not receipt.is_file()):
         raise RuntimeError("Rust native peer browse requires a receipt-backed managed ED2K server.")
-    if artifacts_dir is not None:
-        artifacts_dir = _safe_path(output, artifacts_dir)
-        if artifacts_dir.exists():
-            raise RuntimeError("Rust native peer browse requires a new artifacts directory.")
-
-    registration = resolve_workstream(workspace, output, repo=rust)
-    if registration is None:
-        raise RuntimeError("Rust native peer browse requires a registered Rust and Harness workstream.")
-    harness_entry = registration["repositories"].get("emulebb-build-tests")
-    if harness_entry is None or Path(harness_entry["path"]) != harness:
-        raise RuntimeError("The Harness must share the selected registered Rust workstream.")
-    verify_stage(layout, diagnostics=True)
     server, amule_revision = current_multi_client_inputs(layout, options, server)
 
     arguments = [
-        "-B", script, "--configuration", options.configuration,
         "--lan-bind-addr", lan_ip, "--ed2k-server-exe", server,
         "--amule-revision", amule_revision,
         "--require-scenario", "rust-downloads-from-stock-emule",
@@ -1246,10 +1214,52 @@ def invoke_rust_native_peer_browse(
             "--native-browse-buckets", "27", "--native-reverse-browse-buckets", "27",
             "--fixture-size-bytes", "33554432",
         ])
+    return arguments
+
+
+def invoke_rust_native_peer_browse(
+    layout: WorkspaceLayout,
+    options: WorkspaceOptions,
+    *,
+    ed2k_server_exe: Path | None,
+    artifacts_dir: Path | None = None,
+    disconnected: bool = False,
+    automatic: bool = False,
+    linux_publisher: bool = False,
+) -> None:
+    """Run native LAN browsing or the isolated Linux publisher case through the selected Harness."""
+    from .workstreams import _safe_path
+
+    if os.name != "nt" or options.platform != "x64":
+        raise RuntimeError("Rust native peer browse requires a Windows x64 host.")
+    if layout.emulebb_rust_repo_root is None:
+        raise RuntimeError("Rust native peer browse requires selected Rust sources.")
+    harness = layout.tests_repo_root
+    script = _safe_path(harness, harness / "scripts" / "multi-client-p2p-matrix.py")
+    if not script.is_file():
+        raise RuntimeError("Selected Harness is missing the multi-client P2P matrix.")
+    if artifacts_dir is not None:
+        artifacts_dir = _safe_path(layout.output_root, artifacts_dir)
+        if artifacts_dir.exists():
+            raise RuntimeError("Rust native peer browse requires a new artifacts directory.")
+
+    arguments = ["-B", script, "--configuration", options.configuration]
+    if linux_publisher:
+        if ed2k_server_exe is not None or disconnected or automatic:
+            raise ValueError("The isolated Linux publisher does not accept LAN settings.")
+        _verify_live_rust_stage(layout, linux=True)
+        revision = current_amule_input(layout, options, linux=True)
+        arguments.extend(["--amule-revision", revision, "--verify-linux-peer-browse"])
+    else:
+        if ed2k_server_exe is None or (disconnected and automatic):
+            raise ValueError("Select one LAN scenario with a managed server.")
+        _verify_live_rust_stage(layout, require_registration=True)
+        arguments.extend(_native_lan_browse_args(layout, options, ed2k_server_exe,
+                                                 disconnected=disconnected, automatic=automatic))
     if artifacts_dir is not None:
         arguments.extend(["--artifacts-dir", artifacts_dir])
     run_native(get_python_invocation().command(arguments), label="Rust native peer browse",
-               cwd=harness, env=environment)
+               cwd=harness, env=_workspace_env(layout))
 
 
 def invoke_rust_wire_identity(

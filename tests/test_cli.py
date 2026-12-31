@@ -41,6 +41,38 @@ def test_android_replay_pin_output_checks_all_three_before_writing(tmp_path, mon
         )
 
 
+def test_peer_browse_keeps_linux_and_lan_inputs_separate(tmp_path, monkeypatch):
+    options = cli.WorkspaceOptions(workspace_root=tmp_path)
+    monkeypatch.setattr(cli, "resolve_workspace_options", lambda **_: options)
+    monkeypatch.setattr(cli, "load_layout", lambda *args, **kwargs: object())
+    locked, selections = [], []
+
+    def lock(name, operation):
+        locked.append(name)
+        return operation
+
+    monkeypatch.setattr(cli, "_locked", lock)
+    monkeypatch.setattr(cli, "invoke_rust_native_peer_browse", lambda *a, **kw: selections.append(kw))
+    runner = CliRunner()
+    command = ["test", "rust-native-peer-browse"]
+    linux = ["--linux-publisher"]
+    server = ["--ed2k-server-exe", "ed2k-server"]
+    for flags in ([], ["--automatic"], [*linux, *server], [*linux, "--disconnected"], [*linux, "--automatic"],
+                  [*server, "--disconnected", "--automatic"]):
+        result = runner.invoke(cli.main, [*command, *flags])
+        assert result.exit_code == 2, result.output
+    assert not locked and not selections
+    for flags in (linux, server, [*server, "--disconnected"], [*server, "--automatic"]):
+        result = runner.invoke(cli.main, [*command, *flags])
+        assert result.exit_code == 0, result.output
+        assert selections[-1] == {
+            "ed2k_server_exe": None if flags == linux else Path("ed2k-server"),
+            "linux_publisher": flags == linux, "artifacts_dir": None,
+            "automatic": "--automatic" in flags, "disconnected": "--disconnected" in flags,
+        }
+    assert locked == ["test rust-native-peer-browse"] * 4
+
+
 def test_check_sources_requires_one_id_and_preserves_other_workstream_resolution(tmp_path, monkeypatch):
     from emule_workspace import workstreams
 

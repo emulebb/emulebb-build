@@ -2802,19 +2802,24 @@ def test_rust_webui(*, workspace_options: WorkspaceOptions, layout, unit_only: b
 @test.command("rust-native-peer-browse")
 @click.option("--disconnected", is_flag=True, help="Browse one native fixture before starting its download.")
 @click.option("--automatic", is_flag=True, help="Prove an automatic browse on a new native peer connection.")
-@click.option("--ed2k-server-exe", required=True, type=click.Path(path_type=Path, dir_okay=False),
-              help="Receipt-backed managed server executable under the workspace output root.")
+@click.option("--linux-publisher", is_flag=True, help="Browse a Linux aMule share privately in WSL.")
+@click.option("--ed2k-server-exe", type=click.Path(path_type=Path, dir_okay=False),
+              help="Receipt-backed managed server executable required for LAN scenarios.")
 @click.option("--artifacts-dir", type=click.Path(path_type=Path, file_okay=False),
               help="New directory under the workspace output root. Defaults to the Harness run directory.")
 @_common_options
-def test_rust_native_peer_browse(*, ed2k_server_exe: Path, artifacts_dir: Path | None, disconnected: bool, automatic: bool,
-                                 workspace_options: WorkspaceOptions, layout) -> None:
-    """Prove bidirectional peer browsing with stock eMule and current aMule."""
+def test_rust_native_peer_browse(*, ed2k_server_exe: Path | None, artifacts_dir: Path | None, disconnected: bool,
+                                 automatic: bool, linux_publisher: bool, workspace_options: WorkspaceOptions, layout) -> None:
+    """Prove peer browsing with stock eMule and current aMule on LAN, or a private Linux publisher."""
+    if linux_publisher and (ed2k_server_exe is not None or disconnected or automatic):
+        raise click.UsageError("--linux-publisher runs separately from all LAN options.")
+    if not linux_publisher and ed2k_server_exe is None:
+        raise click.UsageError("--ed2k-server-exe is required for LAN browsing.")
     if disconnected and automatic:
         raise click.UsageError("--disconnected and --automatic select separate scenarios.")
     _locked("test rust-native-peer-browse", lambda **kwargs: invoke_rust_native_peer_browse(
         kwargs["layout"], kwargs["workspace_options"], ed2k_server_exe=ed2k_server_exe,
-        artifacts_dir=artifacts_dir, disconnected=disconnected, automatic=automatic,
+        artifacts_dir=artifacts_dir, disconnected=disconnected, automatic=automatic, linux_publisher=linux_publisher,
     ))(workspace_options=workspace_options, layout=layout)
 
 
