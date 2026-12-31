@@ -197,6 +197,63 @@ def test_profile_imports_require_verified_stage_and_complete_windows_matrix(tmp_
         assert json.loads(files["report"].with_name("stage.json").read_text(encoding="utf-8")) == stage
 
 
+@pytest.mark.parametrize("fault", [None, "pytest", "missing", "duplicate", "xml", "sourceSha",
+                                   "target", "executableSha256", "publicationEligible"])
+def test_packet_diagnostics_control_requires_stage_bound_evidence(tmp_path, monkeypatch, fault):
+    import json
+    from emule_workspace import rust_runtime_stage
+
+    layout, _, _ = selected_layout(tmp_path)
+    suite = layout.tests_repo_root / "tests/python/test_smoke_rust_release_package.py"
+    suite.parent.mkdir(parents=True)
+    suite.touch()
+    stage = {"workstream": "sample", "target": "native", "source": {"revision": "a" * 40},
+             "executable": "diagnostics", "files": [{"path": "bin/regular", "sha256": "b" * 64},
+                                                    {"path": "bin/diagnostics", "sha256": "c" * 64}]}
+    proof = {"publicationEligible": False, "sourceSha": "a" * 40, "target": "native", "executableSha256": "c" * 64}
+    if fault in proof:
+        proof[fault] = 0 if fault == "publicationEligible" else "wrong"
+
+    def verify(selected, *, diagnostics):
+        assert selected is layout and diagnostics is True
+        return stage
+
+    def run(command, *, cwd, env, **kwargs):
+        assert cwd == layout.tests_repo_root and env["PYTHONDONTWRITEBYTECODE"] == "1"
+        assert command[:10] == ["python", "-B", "-m", "pytest", "-q", "-p", "no:cacheprovider", "-m", "native", "-s"]
+        assert command[-1] == f"{suite}::test_staged_packet_diagnostics_fails_public_package_check"
+        base = Path(command[command.index("--basetemp") + 1])
+        assert base.parent == env["TEMP"] == env["TMP"] == env["TMPDIR"]
+        assert base.is_relative_to(layout.output_root / "tmp/local-check")
+        if fault == "pytest":
+            raise RuntimeError("pytest failed")
+        if fault != "xml":
+            Path(command[command.index("--junitxml") + 1]).write_text("<testsuite/>", encoding="utf-8")
+        if fault != "missing":
+            for index in range(2 if fault == "duplicate" else 1):
+                folder = base / f"test_control{index}"
+                folder.mkdir(parents=True)
+                (folder / "diagnostics-control.json").write_text(json.dumps(proof), encoding="utf-8")
+
+    monkeypatch.setattr(rust_runtime_stage, "verify_stage", verify)
+    monkeypatch.setattr(test_runs, "_workspace_env", lambda selected: {})
+    monkeypatch.setattr(test_runs, "get_python_invocation", lambda: PythonInvocation(Path("python")))
+    monkeypatch.setattr(test_runs, "run_native", run)
+    if fault:
+        with pytest.raises(RuntimeError, match="pytest failed|[Dd]iagnostics control"):
+            test_runs.invoke_rust_packet_diagnostics_control(layout)
+    else:
+        test_runs.invoke_rust_packet_diagnostics_control(layout)
+    reports, = (layout.output_root / "reports/local-check/emulebb-build").iterdir()
+    assert (layout.output_root / "tmp/local-check" / reports.name).exists() is bool(fault)
+    receipt = reports / "diagnostics-control.json"
+    if fault:
+        assert not receipt.exists()
+    else:
+        assert json.loads(receipt.read_bytes()) == proof
+        assert (reports / "diagnostics-control.xml").is_file()
+
+
 def test_registered_network_adapters_use_selected_harness_and_private_vpn_inputs(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
@@ -344,6 +401,8 @@ def test_shared_library_adapter_uses_selected_script_and_bounded_source_payload(
 
     monkeypatch.setattr(local_checks, "_source_snapshot", source_snapshot)
     monkeypatch.setattr(workstreams, "resolve_workstream", lambda *args, **kwargs: {"id": "sample"})
+    stages = []
+    monkeypatch.setattr("emule_workspace.rust_runtime_stage.verify_stage", stages.append)
     environment = {"fixture-lock": "held", "X_LOCAL_IP": "192.0.2.10"}
     checked_addresses = []
     monkeypatch.setattr(test_runs, "validate_lan_ip", checked_addresses.append)
@@ -361,6 +420,7 @@ def test_shared_library_adapter_uses_selected_script_and_bounded_source_payload(
     resume = "20261224T004412Z-13248" if action == "offerfiles-scale" else None
     test_runs.invoke_rust_shared_library_io(layout, options, action=action, watcher_replay_from=replay,
                                             resume_run_id=resume, verify_warm_reuse=verify, **extra)
+    assert stages == ([layout] if action in {"offerfiles-scale", "lan-startup"} else [])
     expected = ["selected-python", "-B", str(script), "--rust-repo", str(layout.emulebb_rust_repo_root),
                 "--registered-stage", action]
     if action in {"offerfiles-scale", "lan-startup"}:
@@ -452,6 +512,31 @@ def test_shared_library_lan_startup_requires_an_inherited_address_before_staging
         test_runs.invoke_rust_shared_library_io(layout, SimpleNamespace(), action="lan-startup")
 
 
+@pytest.mark.parametrize("action", ["lan-startup", "offerfiles-scale"])
+@pytest.mark.parametrize("error", [FileNotFoundError("missing receipt"), RuntimeError("missing executable flavor")])
+def test_shared_library_rejects_invalid_regular_stage_before_server_refresh(tmp_path, monkeypatch, action, error):
+    from emule_workspace import local_checks
+
+    layout, _, _ = selected_layout(tmp_path)
+    layout.build_repo_root = layout.tests_repo_root.parent / "emulebb-build"
+    (layout.tests_repo_root / "scripts/rust-shared-library-io.py").write_text("fixture", encoding="utf-8")
+    monkeypatch.setattr(local_checks, "_source_snapshot", lambda *args, **kwargs: {})
+    monkeypatch.setattr(workstreams, "resolve_workstream", lambda *args, **kwargs: {"id": "sample"})
+    monkeypatch.setattr(test_runs, "_workspace_env", lambda *args: {"X_LOCAL_IP": "192.0.2.10"})
+    monkeypatch.setattr(test_runs, "validate_lan_ip", lambda address: None)
+    monkeypatch.setattr(test_runs, "current_ed2k_server_input", lambda *args: pytest.fail("refreshed server"))
+
+    def reject(selected):
+        assert selected is layout
+        raise error
+
+    monkeypatch.setattr("emule_workspace.rust_runtime_stage.verify_stage", reject)
+    with pytest.raises(RuntimeError, match="regular Rust runtime") as exc:
+        test_runs.invoke_rust_shared_library_io(layout, SimpleNamespace(), action=action)
+    assert exc.value.__cause__ is error
+    assert "python -B -m emule_workspace build clients --client emulebb-rust --workstream sample" in str(exc.value)
+
+
 @pytest.mark.parametrize("action", ["run", "lan-startup"])
 def test_shared_library_adapter_rejects_source_changes(tmp_path, monkeypatch, action):
     from emule_workspace import local_checks
@@ -466,6 +551,7 @@ def test_shared_library_adapter_rejects_source_changes(tmp_path, monkeypatch, ac
     monkeypatch.setattr(test_runs, "get_python_invocation", lambda: PythonInvocation(Path("selected-python")))
     if action == "lan-startup":
         monkeypatch.setattr(test_runs, "_workspace_env", lambda *args: {"X_LOCAL_IP": "192.0.2.10"})
+        monkeypatch.setattr("emule_workspace.rust_runtime_stage.verify_stage", lambda selected: {})
         monkeypatch.setattr(test_runs, "current_ed2k_server_input", lambda *args: Path("fixture-server"))
     monkeypatch.setattr(test_runs, "run_native", lambda *args, **kwargs: None)
     with pytest.raises(RuntimeError, match="sources changed"):

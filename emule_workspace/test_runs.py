@@ -1480,6 +1480,19 @@ def invoke_rust_shared_library_io(layout: WorkspaceLayout, options: WorkspaceOpt
             campaign = "LAN startup" if lan_startup else "OFFERFILES scale"
             raise RuntimeError(f"{campaign} requires inherited {X_LOCAL_IP_ENV}.")
         validate_lan_ip(address)
+        if registration is not None:
+            from .rust_runtime_stage import verify_stage
+
+            # WHY: Reject a diagnostics-only stage before refreshing the server.
+            # Harness still verifies the regular runtime at launch.
+            try:
+                verify_stage(layout)
+            except (OSError, RuntimeError, ValueError) as error:
+                raise RuntimeError(
+                    f"{action} requires a verified regular Rust runtime ({error}). "
+                    "Run python -B -m emule_workspace build clients --client emulebb-rust "
+                    f"--workstream {registration['id']}"
+                ) from error
         # Keep staging under our existing lock. The Harness rechecks the receipt
         # and current upstream tip before it starts the independent server.
         server = current_ed2k_server_input(layout, options)
@@ -1516,6 +1529,42 @@ def invoke_rust_shared_library_io(layout: WorkspaceLayout, options: WorkspaceOpt
             report.mkdir(parents=True)
             (report / "sources.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
             print(f"Shared-library source evidence: {report}", flush=True)
+
+
+def invoke_rust_packet_diagnostics_control(layout: WorkspaceLayout) -> None:
+    """Bind the Harness package exclusion control to the registered diagnostics stage."""
+    from .artifact_receipts import builder_check_run
+    from .rust_runtime_stage import verify_stage
+    from .workstreams import _safe_path
+
+    stage = verify_stage(layout, diagnostics=True)
+    binary = Path(stage["executable"])
+    digest = next(item["sha256"] for item in stage["files"] if item["path"] == "bin/" + binary.name)
+    harness = _safe_path(layout.emule_workspace_root.resolve(), layout.tests_repo_root)
+    suite = _safe_path(harness, harness / "tests/python/test_smoke_rust_release_package.py")
+    test = "test_staged_packet_diagnostics_fails_public_package_check"
+    with builder_check_run(layout.output_root.resolve(), stage="rust-release-package",
+                           workstream=stage["workstream"]) as (scratch, reports):
+        base = scratch / "pytest"
+        xml = reports / "diagnostics-control.xml"
+        env = {**_workspace_env(layout), "PYTHONDONTWRITEBYTECODE": "1",
+               "TEMP": scratch, "TMP": scratch, "TMPDIR": scratch}
+        run_native(get_python_invocation().command([
+            "-B", "-m", "pytest", "-q", "-p", "no:cacheprovider", "-m", "native", "-s",
+            "--basetemp", base, "--junitxml", xml, f"{suite}::{test}",
+        ]), label="Rust packet diagnostics exclusion control", cwd=harness, env=env)
+        # WHY: pytest can exit successfully on a skip. Require fresh proof from this run.
+        controls = list(base.rglob("diagnostics-control.json"))
+        if len(controls) != 1 or not xml.is_file() or not xml.stat().st_size:
+            raise RuntimeError("Expected one diagnostics control receipt and its JUnit report")
+        receipt = _safe_path(base, controls[0]).read_bytes()
+        proof = json.loads(receipt)
+        if (not isinstance(proof, dict) or proof.get("publicationEligible") is not False
+                or proof.get("sourceSha") != stage["source"]["revision"]
+                or proof.get("target") != stage["target"] or proof.get("executableSha256") != digest):
+            raise RuntimeError("Diagnostics control receipt does not match the non-public diagnostics stage")
+        (reports / "diagnostics-control.json").write_bytes(receipt)
+        print(f"Packet diagnostics control evidence for {stage['source']['revision']}: {reports}")
 
 
 def invoke_rust_profile_imports(layout: WorkspaceLayout) -> None:

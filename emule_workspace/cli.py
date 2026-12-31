@@ -88,6 +88,7 @@ from .test_runs import (
     invoke_rust_upload_wait_recovery,
     invoke_rust_clippy,
     invoke_rust_rest_openapi,
+    invoke_rust_packet_diagnostics_control,
     invoke_rust_profile_imports,
     invoke_rust_windows_vpn,
     invoke_rust_shared_library_io,
@@ -2657,6 +2658,14 @@ def test_rust_linux_quality_diagnostics(*, libc: str, architecture: str,
     _locked("collect Linux quality diagnostics", lambda **kwargs: collect_linux_quality_diagnostics(
         kwargs["layout"], libc=libc, architecture=architecture,
     ))(workspace_options=workspace_options, layout=layout)
+
+
+@test.command("rust-packet-diagnostics-control")
+@_common_options
+def test_rust_packet_diagnostics_control(*, workspace_options: WorkspaceOptions, layout) -> None:
+    """Confirm that the public package check rejects the staged diagnostics client."""
+    _locked("test rust-packet-diagnostics-control", lambda **kwargs: invoke_rust_packet_diagnostics_control(
+        kwargs["layout"]))(workspace_options=workspace_options, layout=layout)
 
 
 @test.command("rust-profile-imports")
