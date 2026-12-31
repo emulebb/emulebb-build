@@ -2066,6 +2066,8 @@ jobs:
 
   macos-universal2-native-smoke:
     needs: [select-release, macos-universal2]
+    # Without an ID this action would download every artifact from the run.
+    if: ${{ needs.macos-universal2.outputs.artifact_id > 0 && needs.macos-universal2.outputs.sha256 != '' }}
     continue-on-error: ${{ inputs.builder_ref != '' }}
     strategy:
       fail-fast: false
@@ -2125,7 +2127,10 @@ jobs:
 
   macos-universal2-publication:
     needs: [select-release, macos-universal2, macos-universal2-native-smoke]
-    if: ${{ !inputs.macos_only && !inputs.arch_arm_only && inputs.base_candidate_artifact_id != '' && needs.select-release.outputs.macos_input != '' }}
+    if: >-
+      ${{ !inputs.macos_only && !inputs.arch_arm_only && inputs.base_candidate_artifact_id != '' &&
+          needs.select-release.outputs.macos_input != '' &&
+          needs.macos-universal2.outputs.artifact_id > 0 && needs.macos-universal2.outputs.sha256 != '' }}
     continue-on-error: true
     runs-on: ubuntu-24.04
     env:
