@@ -37,7 +37,7 @@ def test_universal2_consumers_require_an_exact_artifact_before_downloading():
     identity = "needs.macos-universal2.outputs.artifact_id"
     digest = "needs.macos-universal2.outputs.sha256"
     consumers = {
-        name: job["if"] for name, job in jobs.items()
+        name: " ".join(job["if"].split()) for name, job in jobs.items()
         if any(step.get("with", {}).get("artifact-ids") == "${{ " + identity + " }}"
                for step in job.get("steps", []))
     }
