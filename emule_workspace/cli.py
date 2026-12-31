@@ -2813,6 +2813,8 @@ def test_rust_native_peer_browse(*, ed2k_server_exe: Path | None, artifacts_dir:
     """Prove peer browsing with stock eMule and current aMule on LAN, or a private Linux publisher."""
     if linux_publisher and (ed2k_server_exe is not None or disconnected or automatic):
         raise click.UsageError("--linux-publisher runs separately from all LAN options.")
+    if linux_publisher and workspace_options.configuration != "Release":
+        raise click.UsageError("--linux-publisher requires --config Release.")
     if not linux_publisher and ed2k_server_exe is None:
         raise click.UsageError("--ed2k-server-exe is required for LAN browsing.")
     if disconnected and automatic:

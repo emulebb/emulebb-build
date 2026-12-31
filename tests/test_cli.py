@@ -42,8 +42,10 @@ def test_android_replay_pin_output_checks_all_three_before_writing(tmp_path, mon
 
 
 def test_peer_browse_keeps_linux_and_lan_inputs_separate(tmp_path, monkeypatch):
-    options = cli.WorkspaceOptions(workspace_root=tmp_path)
-    monkeypatch.setattr(cli, "resolve_workspace_options", lambda **_: options)
+    def resolve(*, configuration, **_):
+        return cli.WorkspaceOptions(workspace_root=tmp_path, configuration=configuration)
+
+    monkeypatch.setattr(cli, "resolve_workspace_options", resolve)
     monkeypatch.setattr(cli, "load_layout", lambda *args, **kwargs: object())
     locked, selections = [], []
 
@@ -61,6 +63,8 @@ def test_peer_browse_keeps_linux_and_lan_inputs_separate(tmp_path, monkeypatch):
                   [*server, "--disconnected", "--automatic"]):
         result = runner.invoke(cli.main, [*command, *flags])
         assert result.exit_code == 2, result.output
+    result = runner.invoke(cli.main, [*command, *linux, "--config", "Debug"])
+    assert result.exit_code == 2 and "--config Release" in result.output, result.output
     assert not locked and not selections
     for flags in (linux, server, [*server, "--disconnected"], [*server, "--automatic"]):
         result = runner.invoke(cli.main, [*command, *flags])

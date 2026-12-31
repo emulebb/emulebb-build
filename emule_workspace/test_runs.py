@@ -1247,6 +1247,8 @@ def invoke_rust_native_peer_browse(
     if linux_publisher:
         if ed2k_server_exe is not None or disconnected or automatic:
             raise ValueError("The isolated Linux publisher does not accept LAN settings.")
+        if options.configuration != "Release":
+            raise ValueError("The isolated Linux publisher requires a Release build.")
         _verify_live_rust_stage(layout, linux=True)
         revision = current_amule_input(layout, options, linux=True)
         arguments.extend(["--amule-revision", revision, "--verify-linux-peer-browse"])

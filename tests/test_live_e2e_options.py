@@ -1672,10 +1672,13 @@ def test_linux_peer_browse_uses_the_registered_linux_pair_without_lan_or_server(
     options = WorkspaceOptions(workspace_root=tmp_path, platform="x64")
     result = layout.output_root / "reports/peer-browse"
 
-    def run():
-        test_runs.invoke_rust_native_peer_browse(layout, options, ed2k_server_exe=None, linux_publisher=True,
+    def run(selected=options):
+        test_runs.invoke_rust_native_peer_browse(layout, selected, ed2k_server_exe=None, linux_publisher=True,
                                                  artifacts_dir=result)
 
+    with pytest.raises(ValueError, match="Release"):
+        run(WorkspaceOptions(workspace_root=tmp_path, platform="x64", configuration="Debug"))
+    assert not stages and not calls and not receipts
     run()
     assert stages == [(layout, {"diagnostics": True, "target": "x86_64-unknown-linux-gnu"})]
     assert receipts == [(layout, "a" * 40, True)]
