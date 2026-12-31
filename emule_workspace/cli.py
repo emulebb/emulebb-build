@@ -3869,6 +3869,8 @@ def scan_emulebb_rust_image_child(*, archive: Path, image: str, architecture: st
 @click.option("--wsl-distro", default="Ubuntu", show_default=True)
 @click.option("--require-daemon-shutdown-completion", is_flag=True,
               help="Require daemon SIGTERM, completed teardown and exit zero in the image smoke receipt.")
+@click.option("--verify-startup-retry", is_flag=True,
+              help="Verify repeated invalid settings rejection and s6 recovery without restarting the container.")
 @click.option("--expected-channel", type=click.Choice(["development", "candidate", "beta", "nightly", "stable"]),
               help="Verify the channel and exact source revision reported by the running daemon.")
 @click.option("--controlled-gluetun-lease", is_flag=True,
@@ -3876,7 +3878,8 @@ def scan_emulebb_rust_image_child(*, archive: Path, image: str, architecture: st
 @click.option("--controlled-gluetun-nat-pmp", is_flag=True,
               help="Verify private shared-port NAT-PMP grants and renewals across isolated OpenVPN reconnects.")
 def smoke_emulebb_rust_image(*, archive: Path, image: str, architectures: tuple[str, ...], wsl_distro: str,
-                             require_daemon_shutdown_completion: bool, expected_channel: str | None,
+                             require_daemon_shutdown_completion: bool, verify_startup_retry: bool,
+                             expected_channel: str | None,
                              controlled_gluetun_lease: bool, controlled_gluetun_nat_pmp: bool,
                              workspace_options: WorkspaceOptions, layout) -> None:
     """Validate a source-verified OCI archive through Linux/WSL Docker."""
@@ -3887,6 +3890,7 @@ def smoke_emulebb_rust_image(*, archive: Path, image: str, architectures: tuple[
                              architectures=architectures, wsl_distro=wsl_distro,
                              expected_channel=expected_channel,
                              require_daemon_shutdown_completion=require_daemon_shutdown_completion,
+                             verify_startup_retry=verify_startup_retry,
                              controlled_gluetun_lease=controlled_gluetun_lease,
                              controlled_gluetun_nat_pmp=controlled_gluetun_nat_pmp)
         print(f"Image smoke passed: {report}")
