@@ -719,11 +719,17 @@ def _create_emulebb_rust_macos_package(
     print(f"eMuleBB Rust DMG: {dmg}")
 
 
-def _write_emulebb_rust_dmg(app_root: Path, dmg: Path, *, image_size: str | None = None) -> None:
-    """Retry only the transient disk image creation failure on hosted macOS."""
-    size = ("-size", image_size) if image_size else ()
+def _write_emulebb_rust_dmg(app_root: Path, dmg: Path) -> None:
+    """Create a compressed native or Universal2 disk image from the finished app."""
+    # WHY: hdiutil can underestimate the writable image even with ample host
+    # space. Budget filesystem overhead before compression for every architecture.
+    mib = 1024 * 1024
+    payload_bytes = sum(path.stat().st_size for path in app_root.rglob("*") if path.is_file())
+    image_mib = (payload_bytes + mib - 1) // mib + 64
+    print(f"DMG payload={payload_bytes} bytes, image={image_mib} MiB, "
+          f"output volume free={shutil.disk_usage(dmg.parent).free} bytes", file=sys.stderr, flush=True)
     command = ("hdiutil", "create", "-volname", "eMuleBB Rust", "-srcfolder", str(app_root),
-               "-ov", "-format", "UDZO", *size, str(dmg))
+               "-ov", "-format", "UDZO", "-size", f"{image_mib}m", str(dmg))
     for delay in (2, 5, 0):
         try:
             _run_packaging_tool(command, "hdiutil")

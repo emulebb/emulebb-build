@@ -1816,6 +1816,7 @@ def test_emulebb_rust_macos_package_emits_app_dmg_and_metadata(
     )
 
     def fake_packaging_tool(command: tuple[str, ...], _label: str) -> None:
+        assert command[-3:-1] == ("-size", "65m")
         Path(command[-1]).write_bytes(b"dmg")
 
     monkeypatch.setattr(release, "_run_packaging_tool", fake_packaging_tool)
@@ -1841,8 +1842,30 @@ def test_emulebb_rust_macos_package_emits_app_dmg_and_metadata(
     assert dmg.name in (release_root / "SHA256SUMS").read_text(encoding="ascii")
 
 
+@pytest.mark.parametrize("extra, expected_mib", [(0, 65), (1, 66)])
+def test_dmg_budgets_whole_app_before_compression(tmp_path, monkeypatch, capsys, extra, expected_mib):
+    app = tmp_path / "eMuleBB Rust.app"
+    binary = app / "Contents" / "MacOS" / "emulebb-rust"
+    binary.parent.mkdir(parents=True)
+    binary.write_bytes(bytes(1024 * 1024))
+    (app / "Contents" / "Info.plist").write_bytes(bytes(extra))
+    dmg = tmp_path / "app.dmg"
+    commands = []
+    monkeypatch.setattr(release, "_run_packaging_tool", lambda command, _label: commands.append(command))
+    monkeypatch.setattr(release.shutil, "disk_usage", lambda path: SimpleNamespace(free=123456789))
+
+    release._write_emulebb_rust_dmg(app, dmg)
+
+    assert commands == [("hdiutil", "create", "-volname", "eMuleBB Rust", "-srcfolder", str(app),
+                         "-ov", "-format", "UDZO", "-size", f"{expected_mib}m", str(dmg))]
+    diagnostic = capsys.readouterr().err
+    assert f"payload={1024 * 1024 + extra} bytes" in diagnostic
+    assert "output volume free=123456789 bytes" in diagnostic
+
+
 @pytest.mark.parametrize("failure, expected_delays", [
     ("hdiutil: create failed - Resource busy", [2, 5]),
+    ("hdiutil: create failed - No space left on device", []),
     ("hdiutil: create failed - Permission denied", []),
 ])
 def test_dmg_retry_is_limited_to_resource_contention(tmp_path, monkeypatch, failure, expected_delays):
