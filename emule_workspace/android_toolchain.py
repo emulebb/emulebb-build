@@ -750,8 +750,11 @@ def _guest_failure_details(directory: Path, *, apk_case_names: frozenset[str] = 
         return {"phase": "unknown"}
     if not isinstance(guest, dict) or guest.get("schema") != "emulebb.android.emulator-boot/1":
         return {"phase": "unknown"}
-    phases = {"adb-start", "emulator-start", "guest-boot", "guest-properties", "guest-validation",
-              "tls-execution", "apk-display-setup", "apk-lifecycle", "complete"}
+    # Keep lifecycle admission and progress projection aligned with the three
+    # scopes recorded by the guest. API 28–30 use the basic lifecycle.
+    apk_phases = {"apk-basic", "apk-lifecycle", "apk-profile-upgrade"}
+    phases = apk_phases | {"adb-start", "emulator-start", "guest-boot", "guest-properties", "guest-validation",
+                           "tls-execution", "apk-display-setup", "complete"}
     phases.update("apk-rollback-" + stage for stage in (
         "guest", "adb-root", "install", "private-data", "save", "remove", "load", "readback", "cleanup",
         "restore-adbd", "restore-adbd-after-timeout", "restore-adbd-reconnect", "restore-root", "restore-apk",
@@ -909,7 +912,7 @@ def _guest_failure_details(directory: Path, *, apk_case_names: frozenset[str] = 
             diagnostic = _emulator_exit_diagnostic(directory)
             if diagnostic is not None:
                 value["emulatorDiagnostic"] = diagnostic
-    if apk_case_names and (value["phase"] == "apk-lifecycle" or value["phase"].startswith("apk-upgrade-")):
+    if apk_case_names and (value["phase"] in apk_phases or value["phase"].startswith("apk-upgrade-")):
         # WHY: exercise() retains its receipt even when it raises, before the
         # outer guest can assign its successful result. Publish only contract
         # case names and closed facts, never raw UI, REST or exception contents.
