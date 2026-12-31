@@ -533,6 +533,21 @@ def test_display_setup_failure_is_distinct_from_guest_validation(tmp_path, messa
     assert subject._guest_failure_details(tmp_path) == expected
 
 
+@pytest.mark.parametrize(("message", "reason"), [
+    ("Hosted Android network preparation requires a fresh debuggable guest", "guest-network-owner"),
+    ("Hosted Android guest lacks stable IPv4 before APK installation", "guest-ipv4-unavailable"),
+    ("Hosted Android guest lacks stable IPv4 before APK installation: private route", None),
+])
+def test_guest_network_preparation_keeps_only_public_reason_codes(tmp_path, message, reason):
+    (tmp_path / "guest").mkdir()
+    (tmp_path / "guest/report.json").write_text(json.dumps({
+        "schema": "emulebb.android.emulator-boot/1", "phase": "guest-validation", "error": message}))
+    expected = {"phase": "guest-validation"}
+    if reason:
+        expected["reason"] = reason
+    assert subject._guest_failure_details(tmp_path) == expected
+
+
 def test_upgrade_failure_keeps_only_the_current_owned_stage_and_reason(tmp_path):
     (tmp_path / "guest").mkdir()
     report = tmp_path / "guest/report.json"
