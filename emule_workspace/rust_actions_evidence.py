@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import zipfile
 
 
 REPOSITORY = "emulebb/emulebb-rust"
@@ -25,12 +26,18 @@ WORKFLOW_REPOSITORIES = {
 }
 
 
-def github(resource: str, *, repository: str = REPOSITORY) -> dict:
+def _github_object(endpoint: str) -> dict:
     response = subprocess.run(
-        ["gh", "api", f"repos/{repository}/actions/{resource}"],
-        check=True, capture_output=True, encoding="utf-8", timeout=60,
+        ["gh", "api", endpoint], check=True, capture_output=True, encoding="utf-8", timeout=60,
     )
-    return json.loads(response.stdout)
+    result = json.loads(response.stdout)
+    if not isinstance(result, dict):
+        raise RuntimeError("Expected a GitHub object")
+    return result
+
+
+def github(resource: str, *, repository: str = REPOSITORY) -> dict:
+    return _github_object(f"repos/{repository}/actions/{resource}")
 
 
 def artifact_inventory(run_id: int, *, repository: str = REPOSITORY) -> dict:
@@ -102,15 +109,185 @@ def _observe(run_id: int, attempt: int, source_sha: str, workflow: str) -> dict:
     return run
 
 
+_LOG_LIMIT = 32 * 1024 * 1024
+_TARGETS = {
+    "ubuntu-24.04": "Linux-X64-build-linux", "ubuntu-24.04-arm": "Linux-ARM64-build-test",
+    "windows-latest": "Windows-X64-build-test", "windows-11-arm": "Windows-ARM64-build-test",
+    "macos-26": "macOS-ARM64-build-macos", "macos-15-intel": "macOS-X64-build-macos",
+    "musl-amd64": "musl-amd64", "musl-arm64": "musl-arm64",
+}
+_PREFIX = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z\s+")
+_COLOR = re.compile(r"\x1b\[[\d;]*m")
+_CASE = re.compile(r"test ([A-Za-z_0-9:]+) \.\.\.(?: (.*))?")
+_NATIVE_INFO = re.compile(r"\s*\d+s \d+ms \d+us INFO\s+: .+")
+_SUMMARY = re.compile(r"test result: ok\. (\d+) passed; 0 failed; (\d+) ignored; (\d+) measured; (\d+) filtered out;.*")
+
+
+def _job_log(job_id: int) -> bytes:
+    """Read a bounded log from the selected job. Never print or retain its contents."""
+    with subprocess.Popen(
+        ["gh", "api", "--allow-escape-sequences", f"repos/{REPOSITORY}/actions/jobs/{job_id}/logs"],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    ) as reader:
+        assert reader.stdout is not None
+        log = reader.stdout.read(_LOG_LIMIT + 1)
+        if len(log) > _LOG_LIMIT:
+            reader.kill()
+            raise RuntimeError("The CI job log exceeds the evidence read limit")
+        if reader.wait():
+            raise RuntimeError("The selected CI job log is unavailable")
+    return log
+
+
+def _lines(log: bytes):
+    for raw in log.splitlines():
+        yield _PREFIX.sub("", _COLOR.sub("", raw.decode("utf-8", "replace"))).strip()
+
+
+def _workspace_cases(log: bytes, required: tuple[str, ...]) -> dict[str, str]:
+    """Check unique libtest names in finished suites, with stricter accounting for split native output."""
+    wanted = set(required)
+    results = {}
+    count = None
+    rows = {}
+    selected = {}
+    pending = None
+    for line in _lines(log):
+        if pending:
+            if line != "ok":
+                raise RuntimeError("Ambiguous native test case result")
+            rows[pending] = "split"
+            pending = None
+            continue
+        if start := re.fullmatch(r"running (\d+) tests?", line):
+            if selected:
+                raise RuntimeError("Incomplete required test suite")
+            count = int(start[1])
+            rows.clear()
+        elif case := _CASE.fullmatch(line):
+            name, outcome = case.groups()
+            short = name.rsplit("::", 1)[-1]
+            if short in wanted:
+                if count is None or short in selected or short in results:
+                    raise RuntimeError(f"Duplicate or unscoped required case: {short}")
+                if _NATIVE_INFO.fullmatch(outcome or ""):
+                    pending = name
+                elif outcome != "ok":
+                    raise RuntimeError(f"Required case did not pass: {short}")
+                selected[short] = name
+            rows[name] = outcome if name not in rows else "duplicate"
+        elif line.startswith("test result:"):
+            if selected:
+                summary = _SUMMARY.fullmatch(line)
+                if (not summary or len(rows) != count or sum(map(int, summary.groups()[:3])) != count
+                        or int(summary[1]) < len(selected)):
+                    raise RuntimeError("Missing or inconsistent test suite summary")
+                # Native code can print between libtest's case name and its verdict.
+                # Only associate a split verdict if every distinct member passed.
+                if "split" in rows.values() and (
+                    summary.groups() != (str(count), "0", "0", "0")
+                    or any(value not in {"ok", "split"} for value in rows.values())
+                ):
+                    raise RuntimeError("Cannot attribute a split test case without a complete passing suite")
+                results.update((short, rows[name]) for short, name in selected.items())
+                selected.clear()
+            count = None
+            rows.clear()
+    if missing := wanted.difference(results):
+        raise RuntimeError("Missing or unfinished test cases: " + ", ".join(sorted(missing)))
+    return results
+
+
+def _musl_log(path: Path, target: str) -> bytes:
+    """Read only the verified musl workspace log, with no ZIP extraction."""
+    try:
+        with zipfile.ZipFile(path) as archive:
+            entries = [info for info in archive.infolist() if info.filename.endswith("workspace-tests.log")]
+            if (len(entries) != 1 or not re.fullmatch(target + r"/[a-f0-9]{32}/workspace-tests\.log", entries[0].filename)
+                    or not 0 < entries[0].file_size <= _LOG_LIMIT):
+                raise RuntimeError("Expected one bounded musl workspace test log")
+            return archive.read(entries[0])
+    except zipfile.BadZipFile as error:
+        raise RuntimeError("Invalid CI evidence ZIP") from error
+
+
+def _checkout_pattern(run: dict, tested: str) -> re.Pattern:
+    """Require either a direct checkout or the exact GitHub merge of this PR onto its observed base."""
+    source = run["head_sha"]
+    if run.get("event") == "pull_request":
+        pulls = run.get("pull_requests")
+        if not isinstance(pulls, list) or len(pulls) != 1 or not isinstance(pulls[0], dict):
+            raise RuntimeError("Expected one pull request for the CI checkout")
+        base = pulls[0].get("base") or {}
+        head = pulls[0].get("head") or {}
+        if (not isinstance(base, dict) or not isinstance(head, dict) or head.get("sha") != source
+                or not re.fullmatch("[a-f0-9]{40}", base.get("sha") or "")):
+            raise RuntimeError("Cannot bind test cases to the PR source and base")
+        commit = _github_object(f"repos/{REPOSITORY}/git/commits/{tested}")
+        parents = commit.get("parents")
+        if (commit.get("sha") != tested or not isinstance(parents, list)
+                or not all(isinstance(p, dict) for p in parents)
+                or [p.get("sha") for p in parents] != [base["sha"], source]):
+            raise RuntimeError("The tested merge differs from the PR base and head")
+        message = f"Merge {source} into {base['sha']}"
+    elif tested == source:
+        message = r".+"
+    else:
+        raise RuntimeError("CI checkout differs from the selected source")
+    return re.compile(rf"HEAD is now at ([a-f0-9]{{7,40}}) {message}")
+
+
+def _test_evidence(run: dict, job_id: int, artifact: dict, path: Path, required: tuple[str, ...]) -> dict:
+    """Tie the checked-out revision, upload and named tests to the same successful job and attempt."""
+    job = github(f"jobs/{job_id}", repository=REPOSITORY)
+    attempt, source = run["run_attempt"], run["head_sha"]
+    match = re.fullmatch(r"(?:extra-platforms / )?build\+test \(([\w.-]+)\)", job.get("name") or "")
+    if (any(type(job.get(key)) is not int for key in ("id", "run_id", "run_attempt"))
+            or job.get("id") != job_id or job.get("run_id") != run["id"] or job.get("run_attempt") != attempt
+            or job.get("head_sha") != source or job.get("status") != "completed" or job.get("conclusion") != "success"
+            or not match or match[1] not in _TARGETS):
+        raise RuntimeError("Select a successful Rust build and test job on this exact run attempt")
+    target = match[1]
+    revision = re.fullmatch(rf"ci-evidence-{_TARGETS[target]}-([a-f0-9]{{40}})-{attempt}", artifact["name"])
+    if not revision:
+        raise RuntimeError("Selected archive differs from the CI target or attempt")
+    tested = revision[1]
+    checkout = _checkout_pattern(run, tested)
+    log = _job_log(job_id)
+    checked = uploaded = 0
+    digest = None
+    for line in _lines(log):
+        if head := checkout.fullmatch(line):
+            checked += int(tested.startswith(head[1]))
+        if upload := re.fullmatch(r"SHA256 digest of uploaded artifact is ([a-f0-9]{64})", line):
+            digest = "sha256:" + upload[1]
+        if line.startswith("Artifact ") and " successfully finalized. Artifact ID " in line:
+            if line == f"Artifact {artifact['name']} successfully finalized. Artifact ID {artifact['id']}":
+                if digest != artifact["digest"] or checked != 1:
+                    raise RuntimeError("CI evidence upload differs from the checkout or archive digest")
+                uploaded += 1
+            digest = None
+    if (checked, uploaded) != (1, 1):
+        raise RuntimeError("Missing or ambiguous checkout or CI evidence upload")
+    cases = _workspace_cases(_musl_log(path, target) if target.startswith("musl-") else log, required)
+    return {"jobId": job_id, "target": target, "testedSha": tested, "artifactId": artifact["id"], "cases": cases}
+
+
 def retain(*, output: Path, run_id: int, attempt: int, source_sha: str, workflow: str,
-           artifact_ids: tuple[int, ...]) -> Path:
+           artifact_ids: tuple[int, ...], test_job: int | None = None, required_tests: tuple[str, ...] = ()) -> Path:
     """Index a Rust Actions run and optionally retain specific verified archives, never release proof."""
     if (workflow not in WORKFLOW_REPOSITORIES or not re.fullmatch(r"[a-f0-9]{40}", source_sha)
             or any(type(value) is not int or value < 1 for value in (run_id, attempt, *artifact_ids))
             or len(set(artifact_ids)) != len(artifact_ids)):
         raise ValueError("Require a supported workflow, full source SHA, positive run and attempt, and distinct artifact IDs")
+    if test_job is not None or required_tests:
+        if (workflow not in {"ci.yml", "optional-platforms.yml"} or type(test_job) is not int or test_job < 1
+                or len(artifact_ids) != 1 or not 1 <= len(required_tests) <= 1024
+                or any(not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]{0,255}", name) for name in required_tests)
+                or len(set(required_tests)) != len(required_tests)):
+            raise ValueError("Select one CI artifact, a positive test job and distinct test function names")
     repository = WORKFLOW_REPOSITORIES[workflow]
-    _observe(run_id, attempt, source_sha, workflow)
+    run = _observe(run_id, attempt, source_sha, workflow)
     rows = artifact_inventory(run_id, repository=repository)["artifacts"]
     indexed_at = datetime.now(timezone.utc).isoformat()
     items = {}
@@ -126,6 +303,8 @@ def retain(*, output: Path, run_id: int, attempt: int, source_sha: str, workflow
         if not item or item.get("expired") is not False:
             raise RuntimeError(f"Artifact {identity} is missing or expired")
         _check_metadata(item)
+        if test_job is not None and item["size_in_bytes"] > _LOG_LIMIT:
+            raise RuntimeError("CI test evidence archive exceeds the read limit")
 
     root = output / "reports/rust-actions-evidence" / repository.split("/")[-1] / str(run_id)
     cache = root / "archives"
@@ -134,6 +313,10 @@ def retain(*, output: Path, run_id: int, attempt: int, source_sha: str, workflow
     # independently verified digest identify these bytes. Names are display
     # data and never form a path or establish the attempt of production.
     files = {i: archive(items[i], cache, repository=repository).name for i in artifact_ids}
+    extra = {}
+    if test_job is not None:
+        identity, = artifact_ids
+        extra["workspaceTests"] = _test_evidence(run, test_job, items[identity], cache / files[identity], required_tests)
     observed = _observe(run_id, attempt, source_sha, workflow)
     report = {
         "repository": repository, "workflow": workflow,
@@ -144,6 +327,7 @@ def retain(*, output: Path, run_id: int, attempt: int, source_sha: str, workflow
         "status": observed["status"], "conclusion": observed.get("conclusion"),
         "url": f"https://github.com/{repository}/actions/runs/{run_id}/attempts/{attempt}",
         "publishable": False,
+        **extra,
         "artifacts": [
             {"id": i, "name": item["name"], "sizeBytes": item.get("size_in_bytes"), "digest": item.get("digest"),
              "expired": item.get("expired"), "createdAt": item.get("created_at"), "archive": files.get(i)}
