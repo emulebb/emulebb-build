@@ -3883,7 +3883,7 @@ def scan_emulebb_rust_image_child(*, archive: Path, image: str, architecture: st
 @click.option("--require-daemon-shutdown-completion", is_flag=True,
               help="Require daemon SIGTERM, completed teardown and exit zero in the image smoke receipt.")
 @click.option("--verify-profile-ownership", is_flag=True,
-              help="Verify the active database and exclusive profile lease on each Debian image.")
+              help="Verify the Debian template, database and profile lease. Select one native --architecture.")
 @click.option("--verify-startup-retry", is_flag=True,
               help="Verify repeated invalid settings rejection and s6 recovery without restarting the container.")
 @click.option("--expected-channel", type=click.Choice(["development", "candidate", "beta", "nightly", "stable"]),

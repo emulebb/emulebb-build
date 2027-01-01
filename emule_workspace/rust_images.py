@@ -267,7 +267,7 @@ def verified_smoke_platforms(result: dict, *, manifest: dict, architectures: tup
                              expected_channel: str | None = None,
                              require_daemon_shutdown_completion: bool = False,
                              verify_startup_retry: bool = False,
-                             verify_profile_ownership: bool = False) -> dict[str, dict]:
+                             profile_template_sha256: str | None = None) -> dict[str, dict]:
     """Require complete fresh lifecycle proof for the exact image and CPU set."""
     items = result.get("platforms")
     variant = manifest["variant"]
@@ -302,12 +302,14 @@ def verified_smoke_platforms(result: dict, *, manifest: dict, architectures: tup
             raise RuntimeError("Fresh image smoke evidence is missing the running release, authentication or isolation contract")
         if variant == "debian":
             _verify_debian_runtime(item.get("debianRuntime"), arch)
-        if verify_profile_ownership:
+        if profile_template_sha256 is not None:
             selection = item.get("profileSelection")
             if (variant != "debian" or not isinstance(selection, dict)
                     or selection.get("observedRoot") != "/config/emulebb-rust"
                     or any(selection.get(field) is not True for field in ("databaseOpen", "leaseOpen", "profileBusy"))
-                    or selection.get("outsideProfileFiles") is not False):
+                    or selection.get("outsideProfileFiles") is not False
+                    or not re.fullmatch(r"[a-f0-9]{64}", profile_template_sha256)
+                    or selection.get("packagedTemplateSha256") != profile_template_sha256):
                 raise RuntimeError(f"Missing or invalid profile ownership evidence for {item['platform']}")
         if verify_startup_retry:
             retry = item.get("startupRetry")
@@ -498,8 +500,13 @@ def smoke_image(layout, *, archive: Path, image: str, architectures: tuple[str, 
     if (not architectures or len(set(architectures)) != len(architectures)
             or set(architectures) - set(manifest.get("architectures", []))):
         raise RuntimeError("Image archive does not cover the requested architectures")
-    if verify_profile_ownership and variant != "debian":
-        raise RuntimeError("Profile ownership verification requires the Debian image")
+    template_digest = None
+    if verify_profile_ownership:
+        if variant != "debian" or len(architectures) != 1:
+            raise RuntimeError("Profile ownership requires the Debian image on one native architecture")
+        # Bind the installed bootstrap to the selected source. A second
+        # settings file elsewhere would still fail the image inventory.
+        template_digest = _sha256(layout.emulebb_rust_repo_root / "emulebb-rust-settings.example.toml")
     if controlled_gluetun_lease and controlled_gluetun_nat_pmp:
         raise RuntimeError("Select a single VPN port owner per local run")
     if (controlled_gluetun_lease or controlled_gluetun_nat_pmp) and (
@@ -543,7 +550,7 @@ def smoke_image(layout, *, archive: Path, image: str, architectures: tuple[str, 
             verified = verified_smoke_platforms(
                 result, manifest=manifest, architectures=architectures, expected_channel=expected_channel,
                 require_daemon_shutdown_completion=require_daemon_shutdown_completion,
-                verify_startup_retry=verify_startup_retry, verify_profile_ownership=verify_profile_ownership,
+                verify_startup_retry=verify_startup_retry, profile_template_sha256=template_digest,
             )
             if controlled_gluetun_lease or controlled_gluetun_nat_pmp:
                 if controlled_gluetun_nat_pmp:

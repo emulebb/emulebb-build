@@ -396,6 +396,21 @@ def test_failed_image_build_invalidates_old_sidecars_and_removes_only_its_worker
         assert json.loads(report_path.read_text())["unpackBase"] == selected
 
 
+def test_profile_check_rejects_mixed_architectures_before_opening_docker(tmp_path, monkeypatch):
+    archive = tmp_path / "image.oci.tar"
+    archive.write_bytes(b"test")
+    manifest = {"schema": "emulebb.rust.image/2", "image": "local/fixture", "variant": "debian",
+                "architectures": ["amd64", "arm64"], "version": "1.0.0", "sourceSha": "a" * 40,
+                "archiveSha256": hashlib.sha256(b"test").hexdigest()}
+    archive.with_name(archive.name + ".manifest.json").write_text(json.dumps(manifest))
+    layout = SimpleNamespace(output_root=tmp_path, emulebb_rust_repo_root=tmp_path, tests_repo_root=tmp_path)
+    monkeypatch.setattr(rust_images, "git_output", lambda repo, *args: "" if args[0] == "status" else "a" * 40)
+    monkeypatch.setattr(rust_images, "LinuxDocker", lambda *args, **kw: pytest.fail("unexpected Docker invocation"))
+    with pytest.raises(RuntimeError, match="one native"):
+        rust_images.smoke_image(layout, archive=archive, image=manifest["image"], architectures=("amd64", "arm64"),
+                                verify_profile_ownership=True)
+
+
 @pytest.mark.parametrize(("expected_channel", "strict_shutdown", "verify_retry", "verify_profile", "fault"), [
     *[(None, False, False, False, fault) for fault in (None, "smoke-failed", "invalid-schema", "wrong-version", "root-daemon",
                                         "missing-temp-owner", "wrong-network-fixture", "missing-trust",
@@ -414,7 +429,9 @@ def test_failed_image_build_invalidates_old_sidecars_and_removes_only_its_worker
         ("present", None), ("missing", "missing-selection"), ("different", {"observedRoot": "/tmp"}),
         ("missing-db", {"databaseOpen": False}), ("no-lock", {"leaseOpen": 1}),
         ("contender", {"profileBusy": False}), ("duplicate", {"outsideProfileFiles": True}),
-        ("bad-type", {"outsideProfileFiles": 0}),
+        ("bad-type", {"outsideProfileFiles": 0}), ("absent-template", "missing-template"),
+        ("altered-template", {"packagedTemplateSha256": "c" * 64}),
+        ("bad-template-digest", {"packagedTemplateSha256": False}),
     )],
 ])
 def test_fresh_wsl_smoke_requires_current_release_proof_and_removes_only_labeled_workloads(
@@ -425,11 +442,15 @@ def test_fresh_wsl_smoke_requires_current_release_proof_and_removes_only_labeled
     archive.write_bytes(b"archive")
     version = "1.0.0" if expected_channel else "0.1.0-beta.2"
     image = f"local/test:{version}"
-    architectures = ("amd64", "arm64") if verify_retry or verify_profile else ("amd64",)
+    architectures = ("amd64", "arm64") if verify_retry else ("arm64",) if verify_profile else ("amd64",)
     manifest = {"schema": "emulebb.rust.image/2", "image": image, "variant": "debian", "sourceSha": "a" * 40, "version": version,
                 "architectures": architectures, "archiveSha256": hashlib.sha256(b"archive").hexdigest()}
     archive.with_name(archive.name + ".manifest.json").write_text(json.dumps(manifest))
     layout = SimpleNamespace(output_root=output, emulebb_rust_repo_root=tmp_path / "rust", tests_repo_root=tmp_path / "harness")
+    template = b"# package bootstrap\n"
+    if verify_profile:
+        layout.emulebb_rust_repo_root.mkdir()
+        (layout.emulebb_rust_repo_root / "emulebb-rust-settings.example.toml").write_bytes(template)
     calls = []
     class Docker:
         prefix = ["wsl.exe", "-d", "Ubuntu", "--"]
@@ -505,14 +526,20 @@ def test_fresh_wsl_smoke_requires_current_release_proof_and_removes_only_labeled
         if verify_retry or verify_profile:
             amd64, = result["platforms"]
             arm64 = {**amd64, **image_runtime_fields("debian", "arm64"), "platform": "linux/arm64", "appPlatform": "arm64"}
-            result["platforms"].append(arm64)
-        if verify_profile:
-            amd64["profileSelection"] = {
-                "observedRoot": "/config/emulebb-rust", "databaseOpen": True, "leaseOpen": True,
-                "profileBusy": True, "outsideProfileFiles": False,
-            }
-            if fault != "missing-selection":
-                arm64["profileSelection"] = {**amd64["profileSelection"], **(fault or {})}
+            if verify_retry:
+                result["platforms"].append(arm64)
+            elif verify_profile:
+                result["platforms"] = [arm64]
+                if fault != "missing-selection":
+                    arm64["profileSelection"] = {
+                        "observedRoot": "/config/emulebb-rust", "databaseOpen": True, "leaseOpen": True,
+                        "profileBusy": True, "outsideProfileFiles": False,
+                        "packagedTemplateSha256": hashlib.sha256(template).hexdigest(),
+                    }
+                    if fault == "missing-template":
+                        del arm64["profileSelection"]["packagedTemplateSha256"]
+                    else:
+                        arm64["profileSelection"].update(fault or {})
         if verify_retry:
             amd64["startupRetry"] = {
                 "supervisor": "s6", "cause": "invalid-settings", "rejectionsBeforeCorrection": 3,
