@@ -266,7 +266,8 @@ def collect_linux_packages(layout, *, version: str, architectures: tuple[str, ..
 def verified_smoke_platforms(result: dict, *, manifest: dict, architectures: tuple[str, ...],
                              expected_channel: str | None = None,
                              require_daemon_shutdown_completion: bool = False,
-                             verify_startup_retry: bool = False) -> dict[str, dict]:
+                             verify_startup_retry: bool = False,
+                             verify_profile_ownership: bool = False) -> dict[str, dict]:
     """Require complete fresh lifecycle proof for the exact image and CPU set."""
     items = result.get("platforms")
     variant = manifest["variant"]
@@ -301,6 +302,13 @@ def verified_smoke_platforms(result: dict, *, manifest: dict, architectures: tup
             raise RuntimeError("Fresh image smoke evidence is missing the running release, authentication or isolation contract")
         if variant == "debian":
             _verify_debian_runtime(item.get("debianRuntime"), arch)
+        if verify_profile_ownership:
+            selection = item.get("profileSelection")
+            if (variant != "debian" or not isinstance(selection, dict)
+                    or selection.get("observedRoot") != "/config/emulebb-rust"
+                    or any(selection.get(field) is not True for field in ("databaseOpen", "leaseOpen", "profileBusy"))
+                    or selection.get("outsideProfileFiles") is not False):
+                raise RuntimeError(f"Missing or invalid profile ownership evidence for {item['platform']}")
         if verify_startup_retry:
             retry = item.get("startupRetry")
             rejected = retry.get("rejectionsBeforeCorrection") if isinstance(retry, dict) else None
@@ -469,7 +477,7 @@ def _verify_vpn_resets(assignments: list[dict], resets: list[dict], *, nat_pmp: 
 
 def smoke_image(layout, *, archive: Path, image: str, architectures: tuple[str, ...], wsl_distro: str = "Ubuntu",
                 expected_channel: str | None = None, require_daemon_shutdown_completion: bool = False,
-                verify_startup_retry: bool = False,
+                verify_startup_retry: bool = False, verify_profile_ownership: bool = False,
                 controlled_gluetun_lease: bool = False, controlled_gluetun_nat_pmp: bool = False) -> Path:
     """Run the shared image contract against exact bytes through local Linux/WSL."""
     from .release import _sha256
@@ -490,6 +498,8 @@ def smoke_image(layout, *, archive: Path, image: str, architectures: tuple[str, 
     if (not architectures or len(set(architectures)) != len(architectures)
             or set(architectures) - set(manifest.get("architectures", []))):
         raise RuntimeError("Image archive does not cover the requested architectures")
+    if verify_profile_ownership and variant != "debian":
+        raise RuntimeError("Profile ownership verification requires the Debian image")
     if controlled_gluetun_lease and controlled_gluetun_nat_pmp:
         raise RuntimeError("Select a single VPN port owner per local run")
     if (controlled_gluetun_lease or controlled_gluetun_nat_pmp) and (
@@ -505,6 +515,7 @@ def smoke_image(layout, *, archive: Path, image: str, architectures: tuple[str, 
               "harnessSha": git_output(layout.tests_repo_root, "rev-parse", "HEAD").strip(),
               "expectedChannel": expected_channel,
               "verifyStartupRetry": verify_startup_retry,
+              "verifyProfileOwnership": verify_profile_ownership,
               "requireDaemonShutdownCompletion": require_daemon_shutdown_completion}
     log = reports / "smoke.log"
     with LinuxDocker(wsl_distro) as docker:
@@ -520,6 +531,8 @@ def smoke_image(layout, *, archive: Path, image: str, architectures: tuple[str, 
             command.append("--require-daemon-shutdown-completion")
         if verify_startup_retry:
             command.append("--verify-startup-retry")
+        if verify_profile_ownership:
+            command.append("--verify-profile-ownership")
         for arch in architectures:
             command.extend(["--platform", f"linux/{arch}"])
         print(f"Validating {image}; diagnostics: {reports}", flush=True)
@@ -530,7 +543,7 @@ def smoke_image(layout, *, archive: Path, image: str, architectures: tuple[str, 
             verified = verified_smoke_platforms(
                 result, manifest=manifest, architectures=architectures, expected_channel=expected_channel,
                 require_daemon_shutdown_completion=require_daemon_shutdown_completion,
-                verify_startup_retry=verify_startup_retry,
+                verify_startup_retry=verify_startup_retry, verify_profile_ownership=verify_profile_ownership,
             )
             if controlled_gluetun_lease or controlled_gluetun_nat_pmp:
                 if controlled_gluetun_nat_pmp:

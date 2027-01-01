@@ -41,6 +41,30 @@ def test_android_replay_pin_output_checks_all_three_before_writing(tmp_path, mon
         )
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+def test_debian_image_profile_check_is_opt_in(tmp_path, monkeypatch, enabled):
+    from emule_workspace import rust_images
+
+    def resolve(*, configuration, **_):
+        return cli.WorkspaceOptions(workspace_root=tmp_path, configuration=configuration)
+
+    requests = []
+    monkeypatch.setattr(cli, "resolve_workspace_options", resolve)
+    monkeypatch.setattr(cli, "load_layout", lambda *args, **kwargs: object())
+    monkeypatch.setattr(cli, "_locked", lambda name, action: action)
+    monkeypatch.setattr(rust_images, "smoke_image", lambda layout, **kw: requests.append(kw))
+    arguments = ["smoke-emulebb-rust-image", "--archive", "image.tar", "--image", "local/fixture",
+                 "--expected-channel", "stable", "--architecture", "amd64", "--verify-startup-retry"]
+    if enabled:
+        arguments.append("--verify-profile-ownership")
+    result = CliRunner().invoke(cli.main, arguments)
+    assert result.exit_code == 0, result.output
+    request, = requests
+    assert request["verify_profile_ownership"] is enabled
+    assert request["verify_startup_retry"] is True
+    assert request["expected_channel"] == "stable" and request["architectures"] == ("amd64",)
+
+
 def test_peer_browse_keeps_linux_and_lan_inputs_separate(tmp_path, monkeypatch):
     def resolve(*, configuration, **_):
         return cli.WorkspaceOptions(workspace_root=tmp_path, configuration=configuration)
