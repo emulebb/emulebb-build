@@ -2731,17 +2731,20 @@ def test_rust_windows_vpn(*, inputs: Path, transition_timeout: float, workspace_
 @click.option("--linux-install", type=click.Choice(["deb", "rpm"]), default=None)
 @click.option("--verify-profile-ownership", is_flag=True)
 @click.option("--render-webui", is_flag=True)
+@click.option("--verify-mobile-webui", is_flag=True,
+              help="Check mobile Chromium and WebKit on a fresh archive. Requires --verify-profile-ownership, "
+                   "--render-webui and --expected-channel stable.")
 @click.option("--expected-channel", type=click.Choice(RUST_PACKAGE_SMOKE_CHANNELS), default=None)
 @click.option("--capture-public-webui", is_flag=True, help="Capture neutral Search/About from this fresh strict package proof.")
 def test_rust_release_package(*, release_dir, release_version, target_os, linux_libc, linux_install,
-                              verify_profile_ownership, render_webui, expected_channel, capture_public_webui,
-                              workspace_options, layout) -> None:
+                              verify_profile_ownership, render_webui, verify_mobile_webui, expected_channel,
+                              capture_public_webui, workspace_options, layout) -> None:
     """Smoke exact-source native packages with disposable profiles and the existing lock."""
     _locked("test rust-release-package", lambda **kwargs: invoke_rust_release_package(
         kwargs["layout"], kwargs["workspace_options"], release_dir=release_dir, linux_install=linux_install,
         release_version=release_version, target_os=target_os, linux_libc=linux_libc,
         verify_profile_ownership=verify_profile_ownership, render_webui=render_webui,
-        expected_channel=expected_channel,
+        verify_mobile_webui=verify_mobile_webui, expected_channel=expected_channel,
         capture_public_webui=capture_public_webui,
     ))(workspace_options=workspace_options, layout=layout)
 

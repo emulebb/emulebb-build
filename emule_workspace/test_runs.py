@@ -1747,12 +1747,33 @@ def invoke_rust_armv7_resource(
     finally:
         (report / "sources.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
 
+
+def _complete_mobile_webui(proof: object) -> bool:
+    """Require independent successes for every engine and phone width."""
+    if not isinstance(proof, dict) or proof.get("status") != "passed":
+        return False
+    cases = proof.get("cases")
+    pending = {(engine, width) for engine in ("chromium", "webkit") for width in (320, 390)}
+    if not isinstance(cases, list) or len(cases) != len(pending):
+        return False
+    checks = ("administration", "settingsRestored", "sessionInterrupted", "cleanup")
+    for case in cases:
+        if not isinstance(case, dict):
+            return False
+        engine, width = case.get("engine"), case.get("width")
+        if (not isinstance(engine, str) or type(width) is not int or (engine, width) not in pending
+                or any(case.get(key) is not True for key in checks)):
+            return False
+        pending.remove((engine, width))
+    return True
+
+
 def invoke_rust_release_package(
     layout: WorkspaceLayout, options: WorkspaceOptions, *, release_dir: Path,
     release_version: str, target_os: str, linux_libc: str | None = None, linux_install: str | None = None,
     verify_profile_ownership: bool = False, render_webui: bool = False,
     expected_channel: str | None = None,
-    capture_public_webui: bool = False,
+    capture_public_webui: bool = False, verify_mobile_webui: bool = False,
 ) -> Path:
     """Smoke exact selected-source packages through the existing native Harness owner."""
     from .artifact_receipts import builder_check_run
@@ -1776,6 +1797,14 @@ def invoke_rust_release_package(
         raise ValueError("Package smoke requires a supported expected channel")
     if capture_public_webui and not (render_webui and expected_channel):
         raise ValueError("Public capture requires rendered WebUI and explicit expected channel")
+    if verify_mobile_webui:
+        if not (verify_profile_ownership and render_webui and expected_channel == "stable"):
+            raise ValueError("--verify-mobile-webui requires --verify-profile-ownership, --render-webui "
+                             "and --expected-channel stable")
+        if (options.platform not in ("x64", "ARM64") or linux_install is not None or capture_public_webui
+                or (target_os, linux_libc) not in (("windows", None), ("linux", "gnu"), ("linux", "musl"))):
+            raise ValueError("--verify-mobile-webui requires a fresh x64 or ARM64 Windows ZIP or Linux GNU/musl archive "
+                             "without public capture")
     before = _source_snapshot(sources, clean=True)
     environment = dict(_workspace_env(layout))
     with builder_check_run(output, stage="rust-release-package",
@@ -1793,6 +1822,8 @@ def invoke_rust_release_package(
             arguments.append("--verify-profile-ownership")
         if render_webui:
             arguments.append("--render-webui")
+        if verify_mobile_webui:
+            arguments.append("--verify-mobile-webui")
         if expected_channel is not None:
             arguments.extend(["--expected-channel", expected_channel])
         if capture_public_webui:
@@ -1817,6 +1848,11 @@ def invoke_rust_release_package(
                     or any(not isinstance(row, dict) or row.get("status") != "passed"
                            or row.get("sourceSha") != result["sourceSha"] for row in result["results"])):
                 raise RuntimeError("Native package smoke evidence is incomplete or belongs to another source")
+            # WHY: an older Harness can report a desktop success without exercising either phone browser.
+            if verify_mobile_webui and any(
+                not _complete_mobile_webui(row.get("webuiMobile")) for row in result["results"]
+            ):
+                raise RuntimeError("Packaged mobile WebUI evidence is incomplete")
             receipt["status"] = "passed"
             return report
         finally:
