@@ -411,6 +411,35 @@ def _fixture_junction(parent: Path, link: Path) -> bool:
     return stat.S_ISDIR(info.st_mode) and not _redirected(info)
 
 
+def _pytest_current(link: Path, target: Path, *, allow_missing: bool) -> bool:
+    """Match pytest's current link only to a numbered physical sibling."""
+    prefix = link.name.removesuffix("current")
+    if (not link.name.endswith("current") or target.parent != link.parent
+            or not target.name.startswith(prefix) or not target.name[len(prefix):].isdigit()):
+        return False
+    try:
+        info = target.lstat()
+    except FileNotFoundError:
+        return allow_missing
+    return stat.S_ISDIR(info.st_mode) and not _redirected(info)
+
+
+def _schema_preflight_current(run: Path, link: Path, target: Path) -> bool:
+    # The Harness runs the schema test separately before its regular suites.
+    # Its second pytest root needs no nested links or fixture junctions.
+    from .artifact_receipts import local_check_receipt
+
+    if (run.parent.name != "local-check" or run.parent.parent.name != "tmp"
+            or not link.name.startswith("test_") or _redirected(link.parent.lstat())
+            or not _pytest_current(link, target, allow_missing=False)):
+        return False
+    try:
+        row = local_check_receipt(run.parents[2], run)
+    except ValueError:
+        return False
+    return row["repo"] == "emulebb-build-tests" and row["state"] != "running"
+
+
 def _check_usage(path: Path, *, direct_pytest=False) -> Usage | None:
     redirects = []
     usage = _scan(path, redirects=redirects)
@@ -428,7 +457,8 @@ def _check_usage(path: Path, *, direct_pytest=False) -> Usage | None:
             if not direct_pytest and _fixture_junction(parent, link):
                 links += 1
                 continue
-            if not link.is_relative_to(parent) or not link.is_symlink():
+            schema = not direct_pytest and link.parent == path / "pytest-schema"
+            if not link.is_symlink() or (not schema and not link.is_relative_to(parent)):
                 return None
             target = link.readlink()
             if os.name == "nt" and target.is_absolute():
@@ -437,6 +467,11 @@ def _check_usage(path: Path, *, direct_pytest=False) -> Usage | None:
                 target = Path(str(target).removeprefix("\\\\?\\"))
             if not target.is_absolute():
                 target = link.parent / target
+            if schema:
+                if not _schema_preflight_current(path, link, target):
+                    return None
+                links += 1
+                continue
             if not target.is_relative_to(parent) or target == parent:
                 return None
             if link.parent != parent:
@@ -479,10 +514,7 @@ def _check_usage(path: Path, *, direct_pytest=False) -> Usage | None:
                 if current == parent:
                     return None
                 links += 1
-            elif (link.name.endswith("current") and target.parent == parent
-                    and target.name.startswith(link.name.removesuffix("current"))
-                    and target.name[len(link.name.removesuffix("current")):].isdigit()
-                    and (not os.path.lexists(target) or (not _redirected(target.lstat()) and target.is_dir()))):
+            elif _pytest_current(link, target, allow_missing=True):
                 links += 1
         if links != usage.links:
             return None

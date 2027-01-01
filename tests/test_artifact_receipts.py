@@ -52,6 +52,79 @@ def test_report_survives_scratch_and_uses_terminal_state(tmp_path, error, state,
     assert receipts.read_receipt(tmp_path, reports) == row
 
 
+def schema_current_link(directory, target, request):
+    link = directory / "test_upgrade_fixture_tracks_securrent"
+    try:
+        link.symlink_to(target, target_is_directory=True)
+    except OSError:
+        pytest.skip("Directory symlinks unavailable")
+    request.addfinalizer(lambda: link.unlink(missing_ok=True))
+    return link
+
+
+@pytest.mark.parametrize("relative", [False, True])
+def test_schema_preflight_and_suite_release_their_scratch_together(tmp_path, request, relative):
+    scratch = tmp_path / "tmp/local-check" / RUN
+    reports = tmp_path / "reports/local-check/emulebb-build-tests" / RUN
+    with receipts.local_check_run(tmp_path, repo="emulebb-build-tests", stage="push", run_id=RUN):
+        for directory in ("pytest-schema", "pytest"):
+            base = scratch / directory
+            fixture = base / "test_upgrade_fixture_tracks_se10"
+            fixture.mkdir(parents=True)
+            (fixture / "input.db").write_bytes(b"fixture")
+            schema_current_link(base, fixture.name if relative else fixture, request)
+    assert receipts.read_receipt(tmp_path, reports)["state"] == "passed"
+    assert not scratch.exists()
+
+
+@pytest.mark.parametrize("case", ["unowned", "other-repo", "cross-suite", "elsewhere", "wrong-name",
+                                  "nested", "missing", "redirect", "held", "failed"])
+def test_schema_preflight_preserves_unverified_or_held_runs(tmp_path, request, case):
+    scratch = tmp_path / "tmp/local-check" / RUN
+    schema = scratch / "pytest-schema"
+    suite = scratch / "pytest"
+    outside = tmp_path / "operator" / "test_upgrade_fixture_tracks_se10"
+    outside.mkdir(parents=True)
+    repo = "emulebb-build" if case == "other-repo" else "emulebb-build-tests"
+    run = receipts.local_check_run(tmp_path, repo=repo, stage="push", run_id=RUN)
+    with pytest.raises(RuntimeError, match="schema failure") if case == "failed" else nullcontext():
+        with nullcontext() if case == "unowned" else run:
+            suite.mkdir(parents=True)
+            schema.mkdir()
+            base = schema / "nested" if case == "nested" else schema
+            base.mkdir(exist_ok=True)
+            target = base / outside.name
+            if case == "cross-suite":
+                target = suite / outside.name
+            elif case == "elsewhere":
+                target = outside
+            elif case == "wrong-name":
+                target = base / "test_another0"
+            if case == "redirect":
+                try:
+                    target.symlink_to(outside, target_is_directory=True)
+                except OSError:
+                    pytest.skip("Directory symlinks unavailable")
+                request.addfinalizer(lambda: target.unlink(missing_ok=True))
+            elif case != "missing":
+                target.mkdir(exist_ok=True)
+            link = schema_current_link(base, target, request)
+            if case == "held":
+                hold = schema / ".retain"
+                hold.touch()
+                request.addfinalizer(lambda: hold.unlink(missing_ok=True))
+            if case == "failed":
+                raise RuntimeError("schema failure")
+    if case == "unowned":
+        storage.discard_check_scratch(tmp_path, scratch)
+    elif case == "failed":
+        row = receipts.local_check_receipt(tmp_path, scratch)
+        assert row["state"] == "failed"
+        assert receipts.local_check_retention(tmp_path, scratch, row["finishedAt"] + receipts.DAY * 6) is None
+    assert link.is_symlink()
+    assert outside.is_dir()
+
+
 def test_health_distinguishes_reused_process_ids_and_keeps_unverified_scratch(tmp_path, monkeypatch):
     from emule_workspace import workspace_health
 
