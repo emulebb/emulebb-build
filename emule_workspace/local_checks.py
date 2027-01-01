@@ -163,6 +163,13 @@ def _declared_harness_python_tests(repo: Path, paths: set[str]) -> set[str]:
             raise ValueError(f"Harness local-check configuration section {section!r} must be a TOML table.")
 
     tests = set()
+    # A newly imported helper is absent from the old ownership map. Check
+    # the declaration itself before the next helper edit silently misses it.
+    inventory = "tests/python/test_test_inventory.py"
+    if ("pyproject.toml" in paths or any(
+        path.startswith("tests/python/test_") and path.endswith(".py") for path in paths
+    )) and (repo / inventory).is_file():
+        tests.add(inventory)
     for source, filenames in owners.items():
         if not re.fullmatch(r"(emule_test_harness|scripts)/[a-zA-Z0-9_/-]+\.py", source):
             raise ValueError(f"Invalid Harness local-check Python source: {source!r}")

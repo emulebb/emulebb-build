@@ -262,6 +262,8 @@ def test_registered_network_adapters_use_selected_harness_and_private_vpn_inputs
     script.touch()
     nat_script = layout.tests_repo_root / "scripts/smoke-rust-nat-lease.py"
     nat_script.touch()
+    recheck = layout.tests_repo_root / "scripts/local-ed2k-server-state-campaign.py"
+    recheck.touch()
     wait_script = layout.tests_repo_root / "scripts/rust-upload-wait-recovery.py"
     wait_script.touch()
     inputs = tmp_path / "private.json"
@@ -302,6 +304,35 @@ def test_registered_network_adapters_use_selected_harness_and_private_vpn_inputs
         "env": {"X_LOCAL_IP": "192.0.2.10"},
     })]
     calls.clear()
+    with pytest.raises(ValueError, match="server commit"):
+        test_runs.invoke_rust_server_admission(layout, server_revision="abcd0123")
+    assert calls == []
+    test_runs.invoke_rust_server_admission(layout, server_revision="d3" * 20)
+    assert calls[0][0] == ["selected-python", "-B", str(recheck), "--rust-repo",
+                           str(layout.emulebb_rust_repo_root), "--server-admission", "--server-revision", "d3" * 20]
+    calls.clear()
+    test_runs.invoke_rust_partial_source_exchange(layout)
+    assert calls[0][0] == ["selected-python", "-B", str(nat_script), "--rust-repo",
+                           str(layout.emulebb_rust_repo_root), "--partial-source-exchange"]
+    calls.clear()
+    test_runs.invoke_rust_buddy_keepalive(layout)
+    assert calls[0][0] == ["selected-python", "-B", str(nat_script), "--rust-repo",
+                           str(layout.emulebb_rust_repo_root), "--buddy-keepalive"]
+    calls.clear()
+    test_runs.invoke_rust_server_recheck(layout)
+    assert calls[0][0] == ["selected-python", "-B", str(recheck), "--rust-repo",
+                           str(layout.emulebb_rust_repo_root), "--firewall-recheck"]
+    calls.clear()
+    for protocol in ("both", "pcp_v2", "nat_pmp_v0"):
+        test_runs.invoke_rust_nat_lease(layout, gateway_restart=protocol)
+        assert calls[0][0] == ["selected-python", "-B", str(nat_script), "--rust-repo",
+                               str(layout.emulebb_rust_repo_root), "--gateway-restart", protocol]
+        calls.clear()
+    with pytest.raises(ValueError, match="gateway restart"):
+        test_runs.invoke_rust_nat_lease(layout, gateway_restart="unknown")
+    with pytest.raises(ValueError, match="gateway restart"):
+        test_runs.invoke_rust_nat_lease(layout, gateway_restart="both", gluetun_control=True)
+    assert calls == []
     test_runs.invoke_rust_nat_lease(layout, gluetun_control=True)
     assert calls == [([
         "selected-python", "-B", str(nat_script), "--rust-repo", str(layout.emulebb_rust_repo_root),

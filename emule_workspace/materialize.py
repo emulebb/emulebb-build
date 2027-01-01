@@ -81,9 +81,9 @@ keep bootstrap TOML unchanged.
 Stock eMule v0.72a defines stock wire behavior. Follow official aMule as
 the reference client for interoperability and shared extensions. Use the
 upstream Rust `ed2k-server` for controlled eD2K tests. Consult njMule,
-Ember P2P and eMule Qt for ideas without requiring interoperability. Review
-the latest commits and issues of all five maintained projects. Keep reference
-sources unmodified. For protocol work read
+Ember P2P, eMule Qt, eNode-go and libtorrent for ideas without requiring
+interoperability. Review their latest commits and issues alongside aMule
+and the Rust server. Keep reference sources unmodified. For protocol work read
 `docs/products/emulebb-rust/reference/PROTOCOL-POLICY.md`.
 
 Use the registered checkout for assigned work and its Builder companion

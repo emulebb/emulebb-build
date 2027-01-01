@@ -215,6 +215,21 @@ def test_profile_suites_preflight_the_selected_schema_before_declared_consumers(
     assert "tests/python/test_unrelated.py" in single and "-x" not in single
 
 
+def test_fast_harness_checks_validate_new_imports_against_ownership(tmp_path):
+    repo = tmp_path / "emulebb-build-tests"
+    tests = repo / "tests/python"
+    tests.mkdir(parents=True)
+    (repo / "pyproject.toml").write_text("[tool.emulebb.local-check.python-owners]\n", encoding="utf-8")
+    inventory, peer = "tests/python/test_test_inventory.py", "tests/python/test_peer.py"
+    for name in inventory, peer:
+        (repo / name).touch()
+    assert local_checks._direct_python_tests(repo, {"pyproject.toml"}) == {inventory}
+    assert local_checks._direct_python_tests(repo, {peer}) == {inventory, peer}
+    assert local_checks._direct_python_tests(repo, {inventory, peer}) == {inventory, peer}
+    assert local_checks._direct_python_tests(repo, {"emule_test_harness/peer.py"}) == {peer}
+    assert not local_checks._direct_python_tests(repo, {"README.md"})
+
+
 def test_full_harness_schema_check_preserves_full_suite(tmp_path):
     repo = tmp_path / "repos/emulebb-build-tests"
     (repo / "tests/python").mkdir(parents=True)

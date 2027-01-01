@@ -85,6 +85,10 @@ from .test_runs import (
     invoke_rust_native_peer_browse,
     invoke_rust_network_proof,
     invoke_rust_nat_lease,
+    invoke_rust_server_admission,
+    invoke_rust_server_recheck,
+    invoke_rust_partial_source_exchange,
+    invoke_rust_buddy_keepalive,
     invoke_rust_upload_wait_recovery,
     invoke_rust_clippy,
     invoke_rust_rest_openapi,
@@ -2707,10 +2711,49 @@ def test_rust_upload_wait_recovery(*, workspace_options: WorkspaceOptions, layou
 @_common_options
 @click.option("--gluetun-control", is_flag=True,
               help="Only exercise authenticated forwarded ports on a dedicated loopback port 8000.")
-def test_rust_nat_lease(*, gluetun_control: bool, workspace_options: WorkspaceOptions, layout) -> None:
-    """Check NAT-PMP leases and externally owned assignments on the selected daemon."""
+@click.option("--gateway-restart", type=click.Choice(("both", "pcp_v2", "nat_pmp_v0")),
+              help="Check epoch resets and independent leases on an isolated gateway.")
+def test_rust_nat_lease(*, gluetun_control: bool, gateway_restart: str | None,
+                        workspace_options: WorkspaceOptions, layout) -> None:
+    """Check automatic leases or externally owned assignments on the selected daemon."""
+    if gluetun_control and gateway_restart:
+        raise click.UsageError("Choose either a gateway restart or Gluetun control.")
     _locked("test rust-nat-lease", lambda **kwargs: invoke_rust_nat_lease(
-        kwargs["layout"], gluetun_control=gluetun_control))(workspace_options=workspace_options, layout=layout)
+        kwargs["layout"], gluetun_control=gluetun_control, gateway_restart=gateway_restart
+    ))(workspace_options=workspace_options, layout=layout)
+
+
+@test.command("rust-server-admission")
+@_common_options
+@click.option("--server-revision", required=True, help="Full upstream SHA of the managed server stage.")
+def test_rust_server_admission(*, server_revision: str, workspace_options: WorkspaceOptions, layout) -> None:
+    """Compare verified server probes at idle and at the inbound connection cap."""
+    _locked("test rust-server-admission", lambda **kwargs: invoke_rust_server_admission(
+        kwargs["layout"], server_revision=server_revision))(workspace_options=workspace_options, layout=layout)
+
+
+@test.command("rust-partial-source-exchange")
+@_common_options
+def test_rust_partial_source_exchange(*, workspace_options: WorkspaceOptions, layout) -> None:
+    """Validate partial and complete source replies and read a block on loopback."""
+    _locked("test rust-partial-source-exchange", lambda **kwargs: invoke_rust_partial_source_exchange(
+        kwargs["layout"]))(workspace_options=workspace_options, layout=layout)
+
+
+@test.command("rust-buddy-keepalive")
+@_common_options
+def test_rust_buddy_keepalive(*, workspace_options: WorkspaceOptions, layout) -> None:
+    """Measure kernel keepalives on scripted Buddy links inside the isolated Linux guest."""
+    _locked("test rust-buddy-keepalive", lambda **kwargs: invoke_rust_buddy_keepalive(
+        kwargs["layout"]))(workspace_options=workspace_options, layout=layout)
+
+
+@test.command("rust-server-recheck")
+@_common_options
+def test_rust_server_recheck(*, workspace_options: WorkspaceOptions, layout) -> None:
+    """Verify negotiated and legacy IPv4 listener changes with a scripted loopback server."""
+    _locked("test rust-server-recheck", lambda **kwargs: invoke_rust_server_recheck(
+        kwargs["layout"]))(workspace_options=workspace_options, layout=layout)
 
 
 @test.command("rust-windows-vpn")

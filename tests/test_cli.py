@@ -1920,7 +1920,12 @@ def test_package_campaign_uses_selected_sources_and_existing_lock(tmp_path, monk
                                                ("rust-profile-imports", False),
                                                ("rust-upload-wait-recovery", False),
                                                ("rust-windows-vpn", False),
-                                               ("rust-nat-lease", False), ("rust-nat-lease", True)])
+                                               ("rust-server-recheck", False),
+                                               ("rust-buddy-keepalive", False),
+                                               ("rust-server-admission", False),
+                                               ("rust-partial-source-exchange", False),
+                                               ("rust-nat-lease", False), ("rust-nat-lease", True),
+                                               ("rust-nat-lease", "both")])
 def test_rust_campaign_uses_selected_sources_and_existing_lock(tmp_path, monkeypatch, command, gluetun):
     import os
     from types import SimpleNamespace
@@ -1939,10 +1944,16 @@ def test_rust_campaign_uses_selected_sources_and_existing_lock(tmp_path, monkeyp
         private_inputs.write_text("{}", encoding="utf-8")
         arguments.extend(("--inputs", str(private_inputs), "--transition-timeout", "15"))
         expected_options = {"inputs": private_inputs, "transition_timeout": 15}
+    if command == "rust-server-admission":
+        arguments.extend(("--server-revision", "d3" * 20))
+        expected_options = {"server_revision": "d3" * 20}
     if command == "rust-nat-lease":
-        if gluetun:
+        restart = gluetun if isinstance(gluetun, str) else None
+        if restart:
+            arguments.extend(("--gateway-restart", restart))
+        elif gluetun:
             arguments.append("--gluetun-control")
-        expected_options = {"gluetun_control": gluetun}
+        expected_options = {"gluetun_control": gluetun is True, "gateway_restart": restart}
     before = os.environ.copy()
     for acquired in (True, False):
         events = []

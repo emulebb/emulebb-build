@@ -1687,8 +1687,46 @@ def invoke_rust_upload_wait_recovery(layout: WorkspaceLayout) -> None:
     _invoke_registered_rust_network(layout, "rust-upload-wait-recovery.py", "Rust upload wait recovery")
 
 
-def invoke_rust_nat_lease(layout: WorkspaceLayout, *, gluetun_control: bool = False) -> None:
+def invoke_rust_server_admission(layout: WorkspaceLayout, *, server_revision: str) -> None:
+    """Require the exact managed upstream artifact for listener admission checks."""
+    if not re.fullmatch(r"[a-f0-9]{40}", server_revision):
+        raise ValueError("Expected the full lowercase upstream server commit SHA")
+    _invoke_registered_rust_network(
+        layout, "local-ed2k-server-state-campaign.py", "Rust server admission",
+        "--server-admission", "--server-revision", server_revision,
+    )
+
+
+def invoke_rust_partial_source_exchange(layout: WorkspaceLayout) -> None:
+    """Use the two-client transfer fixture without running the lease campaign."""
+    _invoke_registered_rust_network(
+        layout, "smoke-rust-nat-lease.py", "Rust partial source exchange", "--partial-source-exchange",
+    )
+
+
+def invoke_rust_buddy_keepalive(layout: WorkspaceLayout) -> None:
+    """Run a Linux transport comparison separately from daemon qualification."""
+    _invoke_registered_rust_network(
+        layout, "smoke-rust-nat-lease.py", "Linux Buddy keepalive comparison", "--buddy-keepalive",
+    )
+
+
+def invoke_rust_server_recheck(layout: WorkspaceLayout) -> None:
+    """Keep the scripted recheck isolated from upstream server parity runs."""
+    _invoke_registered_rust_network(
+        layout, "local-ed2k-server-state-campaign.py", "Rust IPv4 firewall recheck", "--firewall-recheck",
+    )
+
+
+def invoke_rust_nat_lease(layout: WorkspaceLayout, *, gluetun_control: bool = False,
+                          gateway_restart: str | None = None) -> None:
     """Run the isolated lease campaign on the selected staged daemon."""
+    if gateway_restart is not None:
+        if gluetun_control or gateway_restart not in {"both", "nat_pmp_v0", "pcp_v2"}:
+            raise ValueError("Select only a supported gateway restart protocol")
+        _invoke_registered_rust_network(layout, "smoke-rust-nat-lease.py", "Rust gateway restart",
+                                        "--gateway-restart", gateway_restart)
+        return
     flags = ("--gluetun-control",) if gluetun_control else ()
     label = "Rust Gluetun control qualification" if gluetun_control else "Rust NAT-PMP lease qualification"
     _invoke_registered_rust_network(layout, "smoke-rust-nat-lease.py", label, *flags)
