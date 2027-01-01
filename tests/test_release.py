@@ -1411,7 +1411,17 @@ def test_emulebb_rust_package_does_not_emit_provenance_after_source_moves_during
     ("platform", "deb_arch", "image_arch"),
     (("x64", "amd64", "x86_64"), ("ARM64", "arm64", "aarch64")),
 )
-@pytest.mark.parametrize("formats", [("deb", "appimage"), ("appimage",)])
+@pytest.mark.parametrize(
+    ("formats", "fault"),
+    [
+        (("deb", "appimage"), None),
+        (("appimage",), None),
+        *[(("appimage",), fault) for fault in (
+            "before-digest", "after-digest", "truncated", "missing-payload", "misplaced-payload",
+            "missing-section", "duplicate-section", "oversize-section", "out-of-range", "changed-input",
+        )],
+    ],
+)
 def test_emulebb_rust_linux_package_emits_deb_appimage_and_metadata(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1419,6 +1429,7 @@ def test_emulebb_rust_linux_package_emits_deb_appimage_and_metadata(
     deb_arch: str,
     image_arch: str,
     formats: tuple[str, ...],
+    fault: str | None,
 ) -> None:
     monkeypatch.setattr(release.sys, "platform", "linux")
     monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
@@ -1443,7 +1454,17 @@ def test_emulebb_rust_linux_package_emits_deb_appimage_and_metadata(
         return dependencies
     monkeypatch.setattr(release, "_emulebb_rust_deb_dependencies", resolve_dependencies)
     runtime = tmp_path / "runtime"
-    runtime.write_bytes(b"verified runtime input")
+    prefix, suffix = b"ELF head", b"sections"
+    runtime.write_bytes(prefix + bytes(16) + suffix)
+    offset = 31 if fault == "out-of-range" else len(prefix)
+    size = 17 if fault == "oversize-section" else 16
+    section = f"  [ 9] .digest_md5 PROGBITS 0000000000000000 {offset:06x} {size:06x} 00 WA 0 0 1\n"
+
+    def read_sections(command, **_kwargs):
+        assert command == ("readelf", "--wide", "--section-headers", str(runtime))
+        return section * {"missing-section": 0, "duplicate-section": 2}.get(fault, 1)
+
+    monkeypatch.setattr(release.subprocess, "check_output", read_sections)
     runtime_info = {"version": "20251108", "sourceRevision": "b" * 40, "architecture": image_arch,
                     "sha256": release._sha256(runtime), "url": "https://example.invalid/runtime"}
     monkeypatch.setattr(release, "_emulebb_rust_appimage_runtime", lambda *_args: (runtime, runtime_info))
@@ -1454,7 +1475,18 @@ def test_emulebb_rust_linux_package_emits_deb_appimage_and_metadata(
             return
         assert "--no-appstream" not in command
         assert command[command.index("--runtime-file") + 1] == str(runtime)
-        Path(command[-1]).write_bytes(b"package")
+        launcher = bytearray(prefix + bytes(range(16)) + suffix)
+        if fault == "before-digest":
+            launcher[len(prefix) - 1] ^= 1
+        elif fault == "after-digest":
+            launcher[len(prefix) + 16] ^= 1
+        elif fault == "truncated":
+            launcher.pop()
+        elif fault == "changed-input":
+            runtime.write_bytes(runtime.read_bytes()[:-1] + b"!")
+            launcher[-1] = ord("!")
+        payload = {"missing-payload": b"", "misplaced-payload": b"_hsqs"}.get(fault, b"hsqs...")
+        Path(command[-1]).write_bytes(launcher + payload)
 
     monkeypatch.setattr(release, "_run_packaging_tool", fake_packaging_tool)
     monkeypatch.setattr(
@@ -1469,18 +1501,20 @@ def test_emulebb_rust_linux_package_emits_deb_appimage_and_metadata(
         platform=platform,
     )
 
-    release.create_emulebb_rust_package(
-        layout,
-        options,
-        EmulebbRustPackageOptions(
-            release_version="0.1.0-beta.1",
-            skip_build=True,
-            target_os="linux",
-            linux_formats=formats,
-        ),
+    package = EmulebbRustPackageOptions(
+        release_version="0.1.0-beta.1",
+        skip_build=True,
+        target_os="linux",
+        linux_formats=formats,
     )
-
     release_root = layout.output_release_root / "rust-v0.1.0-beta.1"
+    if fault:
+        with pytest.raises(RuntimeError, match="AppImage"):
+            release.create_emulebb_rust_package(layout, options, package)
+        assert not list(release_root.glob("*.manifest.json"))
+        assert not (release_root / "SHA256SUMS").exists()
+        return
+    release.create_emulebb_rust_package(layout, options, package)
     deb = release_root / f"emulebb-rust-v0.1.0-beta.1-linux-{deb_arch}.deb"
     appimage = release_root / f"emulebb-rust-v0.1.0-beta.1-linux-{image_arch}.AppImage"
     assert deb.is_file() == ("deb" in formats)

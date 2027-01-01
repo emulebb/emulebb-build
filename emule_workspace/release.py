@@ -521,6 +521,7 @@ def _create_emulebb_rust_linux_packages(
                 (appimagetool, "--runtime-file", str(runtime_path), str(native_appdir), str(appimage_path)),
                 "appimagetool",
             )
+            _verify_appimage_launcher(appimage_path, runtime_path, runtime_info["sha256"])
 
     assets = tuple(
         path
@@ -988,6 +989,38 @@ def _emulebb_rust_appimage_runtime(output: Path, arch: str) -> tuple[Path, dict[
         raise RuntimeError("AppImage runtime must be a 64-bit ELF for the selected architecture")
     return destination, {"version": version, "sourceRevision": revision, "architecture": arch,
                          "sha256": expected, "url": url}
+
+
+def _verify_appimage_launcher(image: Path, runtime: Path, expected_sha256: str) -> None:
+    """Bind the launcher actually packaged to the runtime declared in the SBOM."""
+    if _sha256(runtime) != expected_sha256:
+        raise RuntimeError("AppImage runtime changed during packaging")
+    try:
+        sections = subprocess.check_output(
+            ("readelf", "--wide", "--section-headers", str(runtime)), text=True, stderr=subprocess.PIPE,
+        )
+    except (OSError, subprocess.CalledProcessError) as error:
+        raise RuntimeError("AppImage launcher verification requires readelf on the pinned runtime") from error
+
+    # appimagetool writes the image digest into this one section. Derive its
+    # position from the verified input, never from the output under test.
+    fields = re.findall(
+        r"^\s*\[\s*\d+\]\s+\.digest_md5\s+PROGBITS\s+[\da-fA-F]+\s+([\da-fA-F]+)\s+([\da-fA-F]+)\s",
+        sections, re.MULTILINE,
+    )
+    if len(fields) != 1:
+        raise RuntimeError("AppImage runtime must have one .digest_md5 section")
+    offset, size = (int(value, 16) for value in fields[0])
+    length = runtime.stat().st_size
+    if size != 16 or offset + size > length:
+        raise RuntimeError("AppImage runtime has an invalid .digest_md5 section")
+    with image.open("rb") as stream:
+        launcher = bytearray(stream.read(length))
+        if len(launcher) != length or stream.read(4) != b"hsqs":
+            raise RuntimeError("AppImage launcher must be followed by a SquashFS payload")
+    launcher[offset:offset + size] = bytes(size)
+    if hashlib.sha256(launcher).hexdigest() != expected_sha256:
+        raise RuntimeError("AppImage launcher does not match the pinned runtime")
 
 
 def _validate_emulebb_rust_linux_metadata(root: Path) -> None:
