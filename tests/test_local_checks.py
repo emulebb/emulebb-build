@@ -186,6 +186,44 @@ def test_fast_python_owners_do_not_fall_back_to_a_whole_suite_and_use_unique_scr
     assert commands[0] != commands[1]
 
 
+@pytest.mark.parametrize("stage", ["push", "dev", "full"])
+def test_profile_suites_preflight_the_selected_schema_before_declared_consumers(tmp_path, stage):
+    repo = tmp_path / "repos/emulebb-build-tests"
+    directory = repo / "tests/python"
+    directory.mkdir(parents=True)
+    for name in ("test_rust_metadata.py", "test_fixture.py", "test_rust_shared_library_io.py", "test_unrelated.py"):
+        (directory / name).touch()
+    (repo / "pyproject.toml").write_text(
+        '[tool.emulebb.local-check.python-owners]\n'
+        '"emule_test_harness/fixture.py" = ["test_rust_shared_library_io.py"]\n',
+        encoding="utf-8",
+    )
+    scratch = tmp_path / "current"
+    plans = check_plan(repo, {"emule_test_harness/fixture.py"}, stage, tmp_path, tmp_path / "out",
+                       paths_file=scratch / "paths.json")
+    preflight, suites = [cmd for cwd, cmd in plans if cwd == repo and "pytest" in cmd]
+    assert "tests/python/test_rust_metadata.py::test_upgrade_fixture_tracks_selected_rust_schema" in preflight
+    assert "-x" in preflight and "-x" not in suites
+    assert [path for path in suites if path.startswith("tests/python")] == [
+        "tests/python/test_fixture.py", "tests/python/test_rust_shared_library_io.py",
+    ]
+    for command, subdirectory in ((preflight, "pytest-schema"), (suites, "pytest")):
+        assert command[command.index("--basetemp") + 1] == str(scratch / subdirectory)
+        assert "-B" in command and "no:cacheprovider" in command
+    unrelated = check_plan(repo, {"tests/python/test_unrelated.py"}, stage, tmp_path, tmp_path / "out")
+    single, = [cmd for cwd, cmd in unrelated if cwd == repo and "pytest" in cmd]
+    assert "tests/python/test_unrelated.py" in single and "-x" not in single
+
+
+def test_full_harness_schema_check_preserves_full_suite(tmp_path):
+    repo = tmp_path / "repos/emulebb-build-tests"
+    (repo / "tests/python").mkdir(parents=True)
+    (repo / "tests/python/test_rust_metadata.py").touch()
+    plan = check_plan(repo, {"pyproject.toml"}, "full", tmp_path, tmp_path / "out")
+    first, last = [cmd for cwd, cmd in plan if cwd == repo and "pytest" in cmd]
+    assert "-x" in first and "tests/python" in last and "-x" not in last
+
+
 def test_harness_push_selects_declared_consumers_on_source_only_change(tmp_path):
     repo = tmp_path / "repos/emulebb-build-tests"
     (repo / "tests/python").mkdir(parents=True)

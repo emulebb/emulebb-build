@@ -254,10 +254,26 @@ def require_runtime_stage_capabilities(sources: dict[str, Path]) -> dict[str, st
     return evidence
 
 
-def _pytest_command(tests: set[str], scratch: Path) -> list[str]:
+def _pytest_command(tests: set[str], base_temp: Path) -> list[str]:
     """Keep pytest's destructive basetemp reset inside the current check's scratch."""
     return [sys.executable, "-B", "-m", "pytest", *sorted(tests), "-p", "no:cacheprovider",
-            "--basetemp", str(scratch / "pytest")]
+            "--basetemp", str(base_temp)]
+
+
+def _python_test_plan(repo: Path, tests: set[str], scratch: Path) -> list[tuple[Path, list[str]]]:
+    """Check the selected schema before the suites that build isolated Rust profiles."""
+    commands = []
+    metadata = "tests/python/test_rust_metadata.py"
+    profile_suites = {"tests/python", metadata, "tests/python/test_rust_client.py",
+                      "tests/python/test_rust_shared_library_io.py"}
+    if repo.name == "emulebb-build-tests" and tests & profile_suites and (repo / metadata).is_file():
+        # Reuse the hosted upgrade check. A freshly created workstream may still
+        # select the previous Stable schema until its companion Rust tree is aligned.
+        node = f"{metadata}::test_upgrade_fixture_tracks_selected_rust_schema"
+        commands.append((repo, [*_pytest_command({node}, scratch / "pytest-schema"), "-x"]))
+    if tests:
+        commands.append((repo, _pytest_command(tests, scratch / "pytest")))
+    return commands
 
 
 def _fast_push_plan(repo: Path, paths: set[str], tooling: Path, scratch: Path) -> list[tuple[Path, list[str]]]:
@@ -268,9 +284,7 @@ def _fast_push_plan(repo: Path, paths: set[str], tooling: Path, scratch: Path) -
         gate = "branch-ci" if any(path.startswith(".github/workflows/") for path in paths) else "branch-check"
         commands.append((repo, [py, "tools/rust_quality_gate.py", gate]))
     elif repo.name in {"emulebb-build", "emulebb-build-tests"}:
-        tests = _direct_python_tests(repo, paths)
-        if tests:
-            commands.append((repo, _pytest_command(tests, scratch)))
+        commands.extend(_python_test_plan(repo, _direct_python_tests(repo, paths), scratch))
     elif repo.name == "emulebb-tooling":
         for path in sorted(paths):
             if not path.endswith(".py"):
@@ -381,7 +395,7 @@ def check_plan(repo: Path, paths: set[str], stage: str, root: Path, output: Path
             elif path in {"pyproject.toml", "deps.json"}:
                 tests = {"tests"}
                 break
-        commands.append((repo, _pytest_command(tests, scratch)))
+        commands.extend(_python_test_plan(repo, tests, scratch))
     if stage == "full" and repo.name == "emulebb-build-tests" and implementation:
         tests: set[str] = set()
         for path in paths:
@@ -399,8 +413,9 @@ def check_plan(repo: Path, paths: set[str], stage: str, root: Path, output: Path
             elif path in {"pyproject.toml", "requirements.txt"} or path.startswith(".github/workflows/"):
                 tests = {"tests/python"}
                 break
-        if tests:
-            commands.append((repo, _pytest_command(tests, scratch)))
+        if tests != {"tests/python"}:
+            tests.update(_declared_harness_python_tests(repo, paths))
+        commands.extend(_python_test_plan(repo, tests, scratch))
     linux_owners = {
         "emulebb-build": ("emule_workspace/linux_containers.py", "emule_workspace/linux_validation.py",
                           "emule_workspace/release_assets/rust_linux/"),
