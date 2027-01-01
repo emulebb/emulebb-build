@@ -419,10 +419,10 @@ def current_multi_client_inputs(
     return server, current_amule_input(layout, options)
 
 
-def current_amule_input(layout: WorkspaceLayout, options: WorkspaceOptions) -> str:
-    """Select the current official daemon and matching control tool, including for Kad-only suites."""
+def current_amule_input(layout: WorkspaceLayout, options: WorkspaceOptions, *, linux: bool = False) -> str:
+    """Select the current official daemon and matching tools, including for Kad-only suites."""
     revision = fetch_current_amule_revision(layout.amule_repo_root)
-    _ensure_amule_stage(layout, options, revision, linux=False)
+    _ensure_amule_stage(layout, options, revision, linux=linux)
     return revision
 
 
@@ -442,7 +442,7 @@ def _ensure_amule_stage(layout: WorkspaceLayout, options: WorkspaceOptions, revi
         raise RuntimeError("The staged aMule binaries do not match the selected upstream revision.")
 
 
-def _verify_live_rust_stage(layout: WorkspaceLayout, *, linux: bool = False) -> None:
+def _verify_live_rust_stage(layout: WorkspaceLayout, *, linux: bool = False, require_registration: bool = False) -> None:
     """Bind the Harness's checkout-relative Rust lookup to the selected native runtime."""
     from .rust_runtime_stage import verify_stage
     from .workstreams import resolve_workstream
@@ -450,8 +450,8 @@ def _verify_live_rust_stage(layout: WorkspaceLayout, *, linux: bool = False) -> 
     rust = layout.emulebb_rust_repo_root
     registration = resolve_workstream(layout.emule_workspace_root, layout.output_root, repo=rust)
     if registration is None:
-        if linux:
-            raise RuntimeError("The private Linux fixture requires a registered workstream.")
+        if linux or require_registration:
+            raise RuntimeError("The native fixture requires a registered workstream.")
         return
     # WHY: A canonical Harness resolves canonical Rust even when Builder selected a worktree.
     repositories = registration["repositories"]
@@ -523,6 +523,7 @@ def invoke_live_e2e_suite(layout: WorkspaceLayout, options: WorkspaceOptions, li
             if any(
                 name in {"native-kad-buddy-rotation", "native-kad-buddy-rendezvous",
                          "native-kad-buddy-promotion", "native-kad-buddy-fallback",
+                         "native-kad-buddy-mixed-promotion",
                          "native-kad-tcp-check-amule",
                          "native-kad-buddy-crypt-amule", "native-kad-buddy-reask-relay-amule",
                          "native-ed2k-listener-amule", "native-ed2k-smart-id-amule"}
@@ -1180,57 +1181,24 @@ def invoke_rust_network_proof(
     )
 
 
-def invoke_rust_native_peer_browse(
-    layout: WorkspaceLayout,
-    options: WorkspaceOptions,
-    *,
-    ed2k_server_exe: Path,
-    artifacts_dir: Path | None = None,
-    disconnected: bool = False,
-    automatic: bool = False,
-) -> None:
-    """Run the Harness-owned stock eMule and current aMule native browse scenarios."""
-    from .rust_runtime_stage import verify_stage
-    from .workstreams import _safe_path, resolve_workstream
+def _native_lan_browse_args(layout: WorkspaceLayout, options: WorkspaceOptions, ed2k_server_exe: Path, *,
+                            disconnected: bool, automatic: bool) -> list[str | Path]:
+    from .workstreams import _safe_path
 
-    if os.name != "nt" or options.platform != "x64":
-        raise RuntimeError("Rust native peer browse requires Windows x64.")
     lan_ip = os.environ.get(X_LOCAL_IP_ENV, "").strip()
     if not lan_ip:
         raise RuntimeError(f"Rust native peer browse requires inherited {X_LOCAL_IP_ENV}.")
     validate_lan_ip(lan_ip)
 
-    environment = _workspace_env(layout)
-    workspace = layout.emule_workspace_root.resolve()
     output = layout.output_root.resolve()
-    rust = layout.emulebb_rust_repo_root
-    if rust is None:
-        raise RuntimeError("Rust native peer browse requires selected Rust sources.")
-    harness = layout.tests_repo_root
-    script = _safe_path(harness, harness / "scripts" / "multi-client-p2p-matrix.py")
-    if not script.is_file():
-        raise RuntimeError("Selected Harness is missing the multi-client P2P matrix.")
     server = _safe_path(output, ed2k_server_exe)
     receipt = _safe_path(output, server.parent.parent / "build-receipt.json")
     if (server.name != "ed2k-server" or server.parent.name != "bin"
             or not server.is_file() or not receipt.is_file()):
         raise RuntimeError("Rust native peer browse requires a receipt-backed managed ED2K server.")
-    if artifacts_dir is not None:
-        artifacts_dir = _safe_path(output, artifacts_dir)
-        if artifacts_dir.exists():
-            raise RuntimeError("Rust native peer browse requires a new artifacts directory.")
-
-    registration = resolve_workstream(workspace, output, repo=rust)
-    if registration is None:
-        raise RuntimeError("Rust native peer browse requires a registered Rust and Harness workstream.")
-    harness_entry = registration["repositories"].get("emulebb-build-tests")
-    if harness_entry is None or Path(harness_entry["path"]) != harness:
-        raise RuntimeError("The Harness must share the selected registered Rust workstream.")
-    verify_stage(layout, diagnostics=True)
     server, amule_revision = current_multi_client_inputs(layout, options, server)
 
     arguments = [
-        "-B", script, "--configuration", options.configuration,
         "--lan-bind-addr", lan_ip, "--ed2k-server-exe", server,
         "--amule-revision", amule_revision,
         "--require-scenario", "rust-downloads-from-stock-emule",
@@ -1246,10 +1214,54 @@ def invoke_rust_native_peer_browse(
             "--native-browse-buckets", "27", "--native-reverse-browse-buckets", "27",
             "--fixture-size-bytes", "33554432",
         ])
+    return arguments
+
+
+def invoke_rust_native_peer_browse(
+    layout: WorkspaceLayout,
+    options: WorkspaceOptions,
+    *,
+    ed2k_server_exe: Path | None,
+    artifacts_dir: Path | None = None,
+    disconnected: bool = False,
+    automatic: bool = False,
+    linux_publisher: bool = False,
+) -> None:
+    """Run native LAN browsing or the isolated Linux publisher case through the selected Harness."""
+    from .workstreams import _safe_path
+
+    if os.name != "nt" or options.platform != "x64":
+        raise RuntimeError("Rust native peer browse requires a Windows x64 host.")
+    if layout.emulebb_rust_repo_root is None:
+        raise RuntimeError("Rust native peer browse requires selected Rust sources.")
+    harness = layout.tests_repo_root
+    script = _safe_path(harness, harness / "scripts" / "multi-client-p2p-matrix.py")
+    if not script.is_file():
+        raise RuntimeError("Selected Harness is missing the multi-client P2P matrix.")
+    if artifacts_dir is not None:
+        artifacts_dir = _safe_path(layout.output_root, artifacts_dir)
+        if artifacts_dir.exists():
+            raise RuntimeError("Rust native peer browse requires a new artifacts directory.")
+
+    arguments = ["-B", script, "--configuration", options.configuration]
+    if linux_publisher:
+        if ed2k_server_exe is not None or disconnected or automatic:
+            raise ValueError("The isolated Linux publisher does not accept LAN settings.")
+        if options.configuration != "Release":
+            raise ValueError("The isolated Linux publisher requires a Release build.")
+        _verify_live_rust_stage(layout, linux=True)
+        revision = current_amule_input(layout, options, linux=True)
+        arguments.extend(["--amule-revision", revision, "--verify-linux-peer-browse"])
+    else:
+        if ed2k_server_exe is None or (disconnected and automatic):
+            raise ValueError("Select one LAN scenario with a managed server.")
+        _verify_live_rust_stage(layout, require_registration=True)
+        arguments.extend(_native_lan_browse_args(layout, options, ed2k_server_exe,
+                                                 disconnected=disconnected, automatic=automatic))
     if artifacts_dir is not None:
         arguments.extend(["--artifacts-dir", artifacts_dir])
     run_native(get_python_invocation().command(arguments), label="Rust native peer browse",
-               cwd=harness, env=environment)
+               cwd=harness, env=_workspace_env(layout))
 
 
 def invoke_rust_wire_identity(
@@ -1419,7 +1431,8 @@ def invoke_rust_shared_library_io(layout: WorkspaceLayout, options: WorkspaceOpt
                                   kad_sample_seed: int | None = None,
                                   watcher_replay_from: str | None = None,
                                   resume_run_id: str | None = None,
-                                  verify_warm_reuse: bool = False) -> None:
+                                  verify_warm_reuse: bool = False,
+                                  measure_webui: bool = False) -> None:
     """Invoke only the existing synthetic-library campaign with selected sources."""
     from uuid import uuid4
     from .local_checks import _source_snapshot
@@ -1427,6 +1440,10 @@ def invoke_rust_shared_library_io(layout: WorkspaceLayout, options: WorkspaceOpt
 
     if action not in {"describe", "prepare", "run", "mixed-transfer", "offerfiles-scale", "lan-startup"}:
         raise ValueError("Invalid shared-library campaign action")
+    if type(measure_webui) is not bool:
+        raise ValueError("WebUI measurement requires a boolean flag")
+    if measure_webui and action != "mixed-transfer":
+        raise ValueError("--measure-webui requires mixed-transfer")
     lan_startup = action == "lan-startup"
     if not lan_startup and (kad_observe_seconds is not None or kad_sample_seed is not None):
         raise ValueError("--kad-observe-seconds and --kad-sample-seed require lan-startup")
@@ -1514,6 +1531,9 @@ def invoke_rust_shared_library_io(layout: WorkspaceLayout, options: WorkspaceOpt
     if verify_warm_reuse:
         arguments.append("--verify-warm-reuse")
         receipt["verifyWarmReuse"] = True
+    if measure_webui:
+        arguments.append("--measure-webui")
+        receipt["measureWebui"] = True
     try:
         run_native(get_python_invocation().command(arguments), label="Rust shared-library I/O",
                    cwd=harness, env=environment)
@@ -1747,12 +1767,33 @@ def invoke_rust_armv7_resource(
     finally:
         (report / "sources.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
 
+
+def _complete_mobile_webui(proof: object) -> bool:
+    """Require independent successes for every engine and phone width."""
+    if not isinstance(proof, dict) or proof.get("status") != "passed":
+        return False
+    cases = proof.get("cases")
+    pending = {(engine, width) for engine in ("chromium", "webkit") for width in (320, 390)}
+    if not isinstance(cases, list) or len(cases) != len(pending):
+        return False
+    checks = ("administration", "settingsRestored", "sessionInterrupted", "cleanup")
+    for case in cases:
+        if not isinstance(case, dict):
+            return False
+        engine, width = case.get("engine"), case.get("width")
+        if (not isinstance(engine, str) or type(width) is not int or (engine, width) not in pending
+                or any(case.get(key) is not True for key in checks)):
+            return False
+        pending.remove((engine, width))
+    return True
+
+
 def invoke_rust_release_package(
     layout: WorkspaceLayout, options: WorkspaceOptions, *, release_dir: Path,
     release_version: str, target_os: str, linux_libc: str | None = None, linux_install: str | None = None,
     verify_profile_ownership: bool = False, render_webui: bool = False,
     expected_channel: str | None = None,
-    capture_public_webui: bool = False,
+    capture_public_webui: bool = False, verify_mobile_webui: bool = False,
 ) -> Path:
     """Smoke exact selected-source packages through the existing native Harness owner."""
     from .artifact_receipts import builder_check_run
@@ -1776,6 +1817,14 @@ def invoke_rust_release_package(
         raise ValueError("Package smoke requires a supported expected channel")
     if capture_public_webui and not (render_webui and expected_channel):
         raise ValueError("Public capture requires rendered WebUI and explicit expected channel")
+    if verify_mobile_webui:
+        if not (verify_profile_ownership and render_webui and expected_channel == "stable"):
+            raise ValueError("--verify-mobile-webui requires --verify-profile-ownership, --render-webui "
+                             "and --expected-channel stable")
+        if (options.platform not in ("x64", "ARM64") or linux_install is not None or capture_public_webui
+                or (target_os, linux_libc) not in (("windows", None), ("linux", "gnu"), ("linux", "musl"))):
+            raise ValueError("--verify-mobile-webui requires a fresh x64 or ARM64 Windows ZIP or Linux GNU/musl archive "
+                             "without public capture")
     before = _source_snapshot(sources, clean=True)
     environment = dict(_workspace_env(layout))
     with builder_check_run(output, stage="rust-release-package",
@@ -1793,6 +1842,8 @@ def invoke_rust_release_package(
             arguments.append("--verify-profile-ownership")
         if render_webui:
             arguments.append("--render-webui")
+        if verify_mobile_webui:
+            arguments.append("--verify-mobile-webui")
         if expected_channel is not None:
             arguments.extend(["--expected-channel", expected_channel])
         if capture_public_webui:
@@ -1817,6 +1868,11 @@ def invoke_rust_release_package(
                     or any(not isinstance(row, dict) or row.get("status") != "passed"
                            or row.get("sourceSha") != result["sourceSha"] for row in result["results"])):
                 raise RuntimeError("Native package smoke evidence is incomplete or belongs to another source")
+            # WHY: an older Harness can report a desktop success without exercising either phone browser.
+            if verify_mobile_webui and any(
+                not _complete_mobile_webui(row.get("webuiMobile")) for row in result["results"]
+            ):
+                raise RuntimeError("Packaged mobile WebUI evidence is incomplete")
             receipt["status"] = "passed"
             return report
         finally:

@@ -1181,6 +1181,7 @@ def test_linux_cargo_stage_reports_progress_without_cutting_off_cargo(tmp_path, 
         assert timeout is None
         lines = ["   Compiling project-core v0.1.0 (/workspace/private)\n",
                  "    Checking dependency v1.0.0\n",
+                 "test ignored::example ... FAILED\n",
                  "test result: ok. 18 passed; 0 failed; 2 ignored\n", private_output]
         log.write_text("".join(lines))
         for line in lines:
@@ -1194,6 +1195,66 @@ def test_linux_cargo_stage_reports_progress_without_cutting_off_cargo(tmp_path, 
         "Linux amd64/musl workspace-tests checking dependency",
         "Linux amd64/musl workspace-tests test suite ok: 18 passed, 0 failed",
     ]
+
+
+@pytest.mark.parametrize("stage", ["workspace-tests", "vpn-egress-tests"])
+def test_linux_cargo_failure_reports_only_bounded_libtest_identities(tmp_path, monkeypatch, capsys, stage):
+    log = tmp_path / f"{stage}.log"
+    name = "tests::download_endgame::original_endgame_copy_wins_and_drains_replacement_peer"
+    panic = f"thread '{name}' (13263) panicked at "
+    invalid = [
+        "tests::bad:name", "tests::9bad", "tests::bad\x1b[0m", "tests::bad\x00name", "tests::caf\u00e9",
+        "tests::ghp_example", "github_pat_example", "tests::NPM_example", "x" * 193, "x" * 1100,
+    ]
+    lines = [
+        *(f"test {identity} ... FAILED\n" for identity in invalid),
+        *(f"test suite::passing_{index} ... ok\n" for index in range(1155)),
+        f"test {name} ... FAILED\n", f"test {name} ... FAILED\n",
+        *(f"test suite::case_{index} ... FAILED\n" for index in range(9)),
+        "thread 'worker' panicked at crates/core/src/private.rs:1:2:\n",
+        panic + "/workspace/private/source.rs:1:2:\n",
+        panic + "crates/core/src/ghs_example.rs:1:2:\n",
+        panic + "crates/core/src/unsafe.rs:1:2: private reason\n",
+        panic + "crates/core/src/unsafe.rs:1:2:\x1b[0m\n",
+        "thread 'suite::case_6' panicked at crates/core/tests/final.rs:20:3:\n",
+        panic + "crates/emulebb-core/src/tests/download_endgame.rs:419:35:\n",
+        panic + "crates/core/src/secondary.rs:11:2:\n",
+        "private bind error\n",
+        "test result: FAILED. 1155 passed; 10 failed; 0 ignored\n",
+    ]
+    failure = RuntimeError("Linux container check failed")
+
+    def run(engine, arguments, path, *, timeout, observe):
+        assert timeout is None
+        path.write_text("".join(lines), encoding="utf-8")
+        for line in lines:
+            observe(line)
+        raise failure
+
+    monkeypatch.setattr(linux_containers, "run_owned_container", run)
+    with pytest.raises(RuntimeError) as caught:
+        linux_containers.run_linux_cargo_stage(object(), ["test"], log, lane="Linux amd64/musl")
+    assert caught.value is failure
+    assert log.read_text(encoding="utf-8") == "".join(lines)
+    label = f"Linux amd64/musl {stage}"
+    assert capsys.readouterr().out.splitlines() == [
+        f"{label} test suite failed: 1155 passed, 10 failed",
+        f"error: {label} test {name} failed at download_endgame.rs:419",
+        *(f"error: {label} test suite::case_{index} failed" for index in range(6)),
+        f"error: {label} test suite::case_6 failed at final.rs:20",
+    ]
+
+
+@pytest.mark.parametrize("stage,exception", [("workspace-tests", KeyboardInterrupt), ("build", RuntimeError)])
+def test_linux_cargo_skips_failure_summary_on_cancel_or_non_test_stage(tmp_path, monkeypatch, capsys, stage, exception):
+    def run(engine, arguments, path, *, timeout, observe):
+        observe("test example ... FAILED\n")
+        raise exception()
+
+    monkeypatch.setattr(linux_containers, "run_owned_container", run)
+    with pytest.raises(exception):
+        linux_containers.run_linux_cargo_stage(object(), [], tmp_path / f"{stage}.log", lane="Linux amd64/musl")
+    assert capsys.readouterr().out == ""
 
 
 @pytest.mark.parametrize("outcome", ["success", "failed", "timeout", "remaining"])

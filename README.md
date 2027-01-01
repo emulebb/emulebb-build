@@ -470,6 +470,23 @@ router against the intended contract and refresh the provider revisions and
 OpenAPI digest together. The check needs no network, runtime or compilation.
 Hosted CI still verifies checkout access and actual daemon responses.
 
+To check individual regressions in a completed Rust CI job, select its
+`ci-evidence-*` ZIP by ID. Use the workflow head as the source, including
+on a PR. The receipt separately identifies the tested merge revision.
+
+```text
+python -B -m emule_workspace retain-rust-actions-evidence --workflow ci.yml --run-id <run> --attempt <attempt> --source-sha <head> --artifact-id <archive> --test-job <job> --require-test <function>
+```
+
+Repeat `--require-test` with distinct Rust function names without module
+prefixes. Select only tests available on that platform. For standalone macOS
+jobs use `--workflow optional-platforms.yml`. The reader matches the checkout,
+job, attempt and uploaded digest. It checks native job output or the musl
+workspace log. Missing, repeated and ignored cases fail the check. A separate
+`ok` after an interleaved native diagnostic requires a complete, passing
+suite with all names accounted for. The report retains the case verdicts
+without copying raw job logs. It grants no publication authority.
+
 Headless Rust client build example:
 
 - `python -B -m emule_workspace build clients --client emulebb-rust --config Release --platform x64` builds `repos\emulebb-rust` through Cargo and stages `emulebb-rust.exe` under `EMULEBB_WORKSPACE_OUTPUT_ROOT\tools\emulebb-rust\bin`.

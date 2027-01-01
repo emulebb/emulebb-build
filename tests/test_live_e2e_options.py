@@ -1527,6 +1527,8 @@ def test_native_transfer_selects_the_current_server_and_only_requested_reader(tm
     (("native-kad-buddy-rotation",), True),
     (("native-kad-buddy-rendezvous",), True),
     (("native-kad-buddy-promotion",), True),
+    (("native-kad-buddy-mixed-promotion",), True),
+    (("native-kad-stock-buddy-promotion", "native-kad-buddy-mixed-promotion"), True),
     (("native-kad-buddy-fallback",), True),
     (("native-kad-tcp-check-stock",), False),
     (("native-kad-tcp-check-amule",), True),
@@ -1610,6 +1612,89 @@ def test_two_private_translators_admit_only_the_required_binaries(tmp_path, monk
     with pytest.raises(RuntimeError, match="registered workstream"):
         test_runs.invoke_live_e2e_suite(layout, options, live)
     assert not calls
+
+
+@pytest.mark.parametrize("mode", ["connected", "disconnected", "automatic"])
+def test_lan_peer_browse_keeps_both_readers_and_the_selected_server(tmp_path, monkeypatch, mode):
+    from emule_workspace import rust_runtime_stage, workstreams
+
+    layout = replace(make_layout(tmp_path), emulebb_rust_repo_root=tmp_path / "repos/emulebb-rust")
+    script = layout.tests_repo_root / "scripts/multi-client-p2p-matrix.py"
+    script.touch()
+    server = layout.output_root / "managed/bin/ed2k-server"
+    server.parent.mkdir(parents=True)
+    server.touch()
+    (server.parent.parent / "build-receipt.json").touch()
+    repositories = {name: {"path": str(tmp_path / "repos" / name)} for name in ("emulebb-rust", "emulebb-build-tests")}
+    monkeypatch.setattr(workstreams, "resolve_workstream", lambda *a, **kw: {"repositories": repositories})
+    monkeypatch.setattr(test_runs, "os", SimpleNamespace(name="nt", environ={"X_LOCAL_IP": "192.0.2.11"}))
+    stages, calls, validated = [], [], []
+    monkeypatch.setattr(test_runs, "validate_lan_ip", validated.append)
+    monkeypatch.setattr(rust_runtime_stage, "verify_stage", lambda current, **kw: stages.append((current, kw)))
+    monkeypatch.setattr(test_runs, "current_multi_client_inputs", lambda _, options, path: (path, "c" * 40))
+    monkeypatch.setattr(test_runs, "run_native", lambda command, **kw: calls.append(command))
+    options = WorkspaceOptions(workspace_root=tmp_path, platform="x64")
+    test_runs.invoke_rust_native_peer_browse(layout, options, ed2k_server_exe=server,
+                                             disconnected=mode == "disconnected", automatic=mode == "automatic")
+    assert stages == [(layout, {"diagnostics": True})]
+    assert validated == ["192.0.2.11"]
+    command, = calls
+    assert option_values(command, "--ed2k-server-exe") == [str(server)]
+    assert option_values(command, "--lan-bind-addr") == validated
+    assert option_values(command, "--amule-revision") == ["c" * 40]
+    assert option_values(command, "--require-scenario") == ["rust-downloads-from-stock-emule", "rust-downloads-from-amule"]
+    assert "--verify-peer-browse" in command and "--verify-linux-peer-browse" not in command
+    assert ("--verify-disconnected-peer-browse" in command) == (mode == "disconnected")
+    assert ("--verify-automatic-peer-browse" in command) == (mode == "automatic")
+    for flag in ("--native-browse-buckets", "--native-reverse-browse-buckets"):
+        assert option_values(command, flag) == (["27"] if mode == "connected" else [])
+    assert option_values(command, "--fixture-size-bytes") == ([] if mode == "disconnected" else ["33554432"])
+
+
+def test_linux_peer_browse_uses_the_registered_linux_pair_without_lan_or_server(tmp_path, monkeypatch):
+    from emule_workspace import rust_runtime_stage, workstreams
+
+    root = tmp_path / "workspaces/agents/selected"
+    layout = replace(make_layout(tmp_path), emulebb_rust_repo_root=root / "emulebb-rust",
+                     tests_repo_root=root / "emulebb-build-tests")
+    script = layout.tests_repo_root / "scripts/multi-client-p2p-matrix.py"
+    script.parent.mkdir(parents=True)
+    script.touch()
+    repositories = {name: {"path": str(root / name)} for name in ("emulebb-rust", "emulebb-build-tests")}
+    monkeypatch.setattr(workstreams, "resolve_workstream", lambda *a, **kw: {"repositories": repositories})
+    stages, calls, receipts = [], [], []
+    monkeypatch.setattr(test_runs, "os", SimpleNamespace(name="nt", environ=os.environ))
+    monkeypatch.setattr(rust_runtime_stage, "verify_stage", lambda current, **kw: stages.append((current, kw)))
+    monkeypatch.setattr(test_runs, "amule_stage_matches",
+                        lambda current, rev, *, linux: receipts.append((current, rev, linux)) is None)
+    monkeypatch.setattr(test_runs, "run_native", lambda command, **kw: calls.append((command, kw["cwd"])))
+    monkeypatch.setattr(test_runs, "current_multi_client_inputs", lambda *a: pytest.fail("unexpected LAN inputs"))
+    options = WorkspaceOptions(workspace_root=tmp_path, platform="x64")
+    result = layout.output_root / "reports/peer-browse"
+
+    def run(selected=options):
+        test_runs.invoke_rust_native_peer_browse(layout, selected, ed2k_server_exe=None, linux_publisher=True,
+                                                 artifacts_dir=result)
+
+    with pytest.raises(ValueError, match="Release"):
+        run(WorkspaceOptions(workspace_root=tmp_path, platform="x64", configuration="Debug"))
+    assert not stages and not calls and not receipts
+    run()
+    assert stages == [(layout, {"diagnostics": True, "target": "x86_64-unknown-linux-gnu"})]
+    assert receipts == [(layout, "a" * 40, True)]
+    (command, cwd), = calls
+    assert cwd == layout.tests_repo_root
+    assert command[command.index(str(script)) - 1:] == [
+        "-B", str(script), "--configuration", options.configuration, "--amule-revision", "a" * 40,
+        "--verify-linux-peer-browse", "--artifacts-dir", str(result),
+    ]
+    repositories.pop("emulebb-build-tests")
+    with pytest.raises(RuntimeError, match="registered workstream"):
+        run()
+    result.mkdir(parents=True)
+    with pytest.raises(RuntimeError, match="new artifacts directory"):
+        run()
+    assert len(calls) == len(stages) == len(receipts) == 1
 
 
 def test_rendezvous_builds_only_the_missing_reader_and_rechecks_its_pair(tmp_path, monkeypatch):

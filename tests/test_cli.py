@@ -41,6 +41,42 @@ def test_android_replay_pin_output_checks_all_three_before_writing(tmp_path, mon
         )
 
 
+def test_peer_browse_keeps_linux_and_lan_inputs_separate(tmp_path, monkeypatch):
+    def resolve(*, configuration, **_):
+        return cli.WorkspaceOptions(workspace_root=tmp_path, configuration=configuration)
+
+    monkeypatch.setattr(cli, "resolve_workspace_options", resolve)
+    monkeypatch.setattr(cli, "load_layout", lambda *args, **kwargs: object())
+    locked, selections = [], []
+
+    def lock(name, operation):
+        locked.append(name)
+        return operation
+
+    monkeypatch.setattr(cli, "_locked", lock)
+    monkeypatch.setattr(cli, "invoke_rust_native_peer_browse", lambda *a, **kw: selections.append(kw))
+    runner = CliRunner()
+    command = ["test", "rust-native-peer-browse"]
+    linux = ["--linux-publisher"]
+    server = ["--ed2k-server-exe", "ed2k-server"]
+    for flags in ([], ["--automatic"], [*linux, *server], [*linux, "--disconnected"], [*linux, "--automatic"],
+                  [*server, "--disconnected", "--automatic"]):
+        result = runner.invoke(cli.main, [*command, *flags])
+        assert result.exit_code == 2, result.output
+    result = runner.invoke(cli.main, [*command, *linux, "--config", "Debug"])
+    assert result.exit_code == 2 and "--config Release" in result.output, result.output
+    assert not locked and not selections
+    for flags in (linux, server, [*server, "--disconnected"], [*server, "--automatic"]):
+        result = runner.invoke(cli.main, [*command, *flags])
+        assert result.exit_code == 0, result.output
+        assert selections[-1] == {
+            "ed2k_server_exe": None if flags == linux else Path("ed2k-server"),
+            "linux_publisher": flags == linux, "artifacts_dir": None,
+            "automatic": "--automatic" in flags, "disconnected": "--disconnected" in flags,
+        }
+    assert locked == ["test rust-native-peer-browse"] * 4
+
+
 def test_check_sources_requires_one_id_and_preserves_other_workstream_resolution(tmp_path, monkeypatch):
     from emule_workspace import workstreams
 
@@ -1754,7 +1790,7 @@ def test_rest_campaign_help_uses_the_fixed_persisted_runner():
 @pytest.mark.parametrize("action,replay,verify", [
     ("describe", None, False), ("prepare", None, False), ("run", None, False),
     ("run", "verified-run", False), ("offerfiles-scale", None, False), ("run", None, True),
-    ("lan-startup", None, False),
+    ("lan-startup", None, False), ("mixed-transfer", None, False),
 ])
 def test_shared_library_campaign_selects_workstream_under_existing_lock(tmp_path, monkeypatch, action, replay, verify):
     from types import SimpleNamespace
@@ -1775,6 +1811,9 @@ def test_shared_library_campaign_selects_workstream_under_existing_lock(tmp_path
                             lambda layout, options, **kwargs: events.append((layout, options.workspace_root, kwargs)))
         arguments = ["test", "rust-shared-library-io", action, "--workstream", "alpha"]
         lan = action == "lan-startup"
+        measure = action == "mixed-transfer"
+        if measure:
+            arguments.append("--measure-webui")
         if lan:
             arguments += ["--kad-observe-seconds", "300", "--kad-sample-seed", "0",
                           "--timeout-seconds", "180", "--poll-seconds", "0.5"]
@@ -1792,7 +1831,7 @@ def test_shared_library_campaign_selects_workstream_under_existing_lock(tmp_path
                 "action": action, "allow_non_ssd": False, "timeout_seconds": 180.0 if lan else None,
                 "poll_seconds": 0.5 if lan else None, "watcher_replay_from": replay, "resume_run_id": resume,
                 "verify_warm_reuse": verify, "kad_observe_seconds": 300 if lan else None,
-                "kad_sample_seed": 0 if lan else None,
+                "kad_sample_seed": 0 if lan else None, "measure_webui": measure,
             }), "release"]
         else:
             assert result.exit_code != 0 and "Workspace busy" in result.output
@@ -1806,6 +1845,13 @@ def test_shared_library_campaign_selects_workstream_under_existing_lock(tmp_path
 def test_shared_library_cli_rejects_invalid_kad_bounds(flag, value):
     result = CliRunner().invoke(cli.main, ["test", "rust-shared-library-io", "lan-startup", flag, value])
     assert result.exit_code != 0 and "Invalid value" in result.output and flag in result.output
+
+
+def test_shared_library_ui_measurement_rejects_non_transfer_before_lock(tmp_path, monkeypatch):
+    _workstream_cli_fixture(tmp_path, monkeypatch)
+    monkeypatch.setattr(cli, "_locked", lambda *a, **kw: pytest.fail("invalid selector reached lock"))
+    result = CliRunner().invoke(cli.main, ["test", "rust-shared-library-io", "run", "--measure-webui"])
+    assert result.exit_code == 2 and "requires mixed-transfer" in result.output
 
 
 @pytest.mark.parametrize("action", ["media-run", "cleanup"])

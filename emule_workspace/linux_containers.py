@@ -221,11 +221,44 @@ def report_linux_cargo_progress(line: str, label: str, *, fetching: bool = False
         print(f"{label} test suite {result[1].lower()}: {result[2]} passed, {result[3]} failed", flush=True)
 
 
+def _observe_linux_test_failure(line: str, failures: dict[str, str]) -> None:
+    """@brief Keep up to eight distinct libtest failures and their first matching source locations."""
+    if len(line) > 1024 or not line.startswith(("test ", "thread '")):
+        return
+    # WHY: Captured output may contain credentials, private paths and arbitrary panic messages.
+    if re.search(r"gh[pousr]_|github_pat_|glpat[-_]|npm_", line, re.IGNORECASE):
+        return
+    failed = re.fullmatch(r"test ([A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*) \.\.\. FAILED(?:\r?\n)?", line)
+    if failed and len(failed[1]) <= 192 and len(failures) < 8:
+        failures.setdefault(failed[1], "")
+    elif failures and line.startswith("thread '"):
+        panic = re.fullmatch(
+            r"thread '([A-Za-z0-9_:]{1,192})' (?:\([0-9]{1,10}\) )?panicked at "
+            r"crates/[A-Za-z0-9_-]+/(?:src|tests)/(?:[A-Za-z0-9_-]+/)*"
+            r"([A-Za-z0-9_-]{1,96}\.rs):([1-9][0-9]{0,5}):[1-9][0-9]{0,5}:(?:\r?\n)?", line,
+        )
+        if panic and failures.get(panic[1]) == "":
+            failures[panic[1]] = f" at {panic[2]}:{panic[3]}"
+
+
 def run_linux_cargo_stage(docker, arguments: list[str], log: Path, *, lane: str, fetching: bool = False) -> None:
     """Expose Cargo progress and let the caller manage cancellation."""
-    # WHY: Cold Cargo stages can still make progress beyond a fixed wall-clock limit.
-    run_owned_container(docker, arguments, log, timeout=None,
-                        observe=lambda line: report_linux_cargo_progress(line, f"{lane} {log.stem}", fetching=fetching))
+    label = f"{lane} {log.stem}"
+    test_stage = log.stem in {"workspace-tests", "vpn-egress-tests"}
+    failures: dict[str, str] = {}
+
+    def observe(line: str) -> None:
+        report_linux_cargo_progress(line, label, fetching=fetching)
+        if test_stage:
+            _observe_linux_test_failure(line, failures)
+
+    try:
+        # WHY: Cold Cargo stages can still make progress beyond a fixed wall-clock limit.
+        run_owned_container(docker, arguments, log, timeout=None, observe=observe)
+    except RuntimeError:
+        for name, location in failures.items():
+            print(f"error: {label} test {name} failed{location}", flush=True)
+        raise
 
 
 def verify_linux_package_webui_tools(rust: Path) -> None:

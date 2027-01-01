@@ -241,19 +241,21 @@ def test_linux_transport_build_only_disables_the_other_supported_option(tmp_path
             build._amule_transport_recipe(archive, only)
 
 
-def test_linux_amule_pair_is_separate_and_requires_both_current_elfs(tmp_path):
+def test_linux_amule_stage_requires_three_current_elfs(tmp_path):
     layout = make_layout(tmp_path)
     revision = "1" * 40
     export = tmp_path / "export"
     export.mkdir()
-    for name in ("amuled", "amulecmd"):
+    tools = ("amuled", "amulecmd", "amule-media-probe")
+    for name in tools:
         (export / name).write_bytes(b"\x7fELF\x02\x01" + bytes(12) + b"\x3e\x00" + name.encode())
     build._stage_amule_linux(layout, revision, export)
     assert build.amule_stage_matches(layout, revision, linux=True)
     assert not build.amule_stage_matches(layout, revision)
     assert not build.amule_stage_matches(layout, "0" * 40, linux=True)
     stage = layout.output_tools_root / "amule-linux/bin"
-    for name in ("amuled", "amulecmd"):
+    for name in tools:
+        assert (stage / name).read_bytes() == (export / name).read_bytes()
         (stage / name).write_bytes(b"other")
         assert not build.amule_stage_matches(layout, revision, linux=True)
         build._stage_amule_linux(layout, revision, export)
@@ -267,10 +269,19 @@ def test_linux_amule_pair_is_separate_and_requires_both_current_elfs(tmp_path):
     assert not build.amule_stage_matches(layout, revision, linux=True, only="quic")
     with pytest.raises(ValueError, match="Linux"):
         build.amule_stage_matches(layout, revision, only="quic")
-    (export / "amulecmd").write_bytes(b"MZ")
-    with pytest.raises(RuntimeError, match="x86-64"):
-        build._stage_amule_linux(layout, revision, export)
-    assert build.amule_stage_matches(layout, revision, linux=True)
+    # Rejected exports must leave the entire usable stage at the previous revision.
+    (export / "amuled").write_bytes((export / "amuled").read_bytes() + b"new")
+    for name in reversed(tools[1:]):
+        source = export / name
+        original = source.read_bytes()
+        source.unlink()
+        with pytest.raises(RuntimeError, match="Missing regular"):
+            build._stage_amule_linux(layout, "2" * 40, export)
+        source.write_bytes(b"MZ")
+        with pytest.raises(RuntimeError, match="x86-64"):
+            build._stage_amule_linux(layout, "2" * 40, export)
+        assert build.amule_stage_matches(layout, revision, linux=True)
+        source.write_bytes(original)
 
 
 @pytest.mark.parametrize("os_name", ["windows", "linux"])

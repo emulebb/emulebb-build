@@ -2630,18 +2630,21 @@ def test_public_presence(*, repository: str, workspace_options: WorkspaceOptions
 @click.option("--kad-sample-seed", type=click.IntRange(0, 2**32 - 1),
               help="Unsigned sample seed for lan-startup (default 720).")
 @click.option("--verify-warm-reuse", is_flag=True, help="Require an extra reload proving catalog reuse and bounded staging.")
+@click.option("--measure-webui", is_flag=True, help="For mixed-transfer, compare embedded browser reads during a local transfer.")
 @click.option("--watcher-replay-from", help="Owned verified baseline run ID; excludes initial hashing qualification.")
 @click.option("--resume-run-id", help="Reuse the accepted offline scan for an owned OFFERFILES scale run.")
 @_common_options
 def test_rust_shared_library_io(*, action, allow_non_ssd, timeout_seconds, poll_seconds, watcher_replay_from,
-                                resume_run_id, verify_warm_reuse, kad_observe_seconds, kad_sample_seed,
+                                resume_run_id, verify_warm_reuse, kad_observe_seconds, kad_sample_seed, measure_webui,
                                 workspace_options, layout) -> None:
     """Qualify the synthetic library, transfers, LAN discovery or negotiated server publication."""
+    if measure_webui and action != "mixed-transfer":
+        raise click.UsageError("--measure-webui requires mixed-transfer.")
     _locked("test rust-shared-library-io", lambda **kwargs: invoke_rust_shared_library_io(
         kwargs["layout"], kwargs["workspace_options"], action=action, allow_non_ssd=allow_non_ssd,
         timeout_seconds=timeout_seconds, poll_seconds=poll_seconds,
         watcher_replay_from=watcher_replay_from, resume_run_id=resume_run_id,
-        verify_warm_reuse=verify_warm_reuse, kad_observe_seconds=kad_observe_seconds,
+        verify_warm_reuse=verify_warm_reuse, measure_webui=measure_webui, kad_observe_seconds=kad_observe_seconds,
         kad_sample_seed=kad_sample_seed,
     ))(workspace_options=workspace_options, layout=layout)
 
@@ -2731,17 +2734,20 @@ def test_rust_windows_vpn(*, inputs: Path, transition_timeout: float, workspace_
 @click.option("--linux-install", type=click.Choice(["deb", "rpm"]), default=None)
 @click.option("--verify-profile-ownership", is_flag=True)
 @click.option("--render-webui", is_flag=True)
+@click.option("--verify-mobile-webui", is_flag=True,
+              help="Check mobile Chromium and WebKit on a fresh archive. Requires --verify-profile-ownership, "
+                   "--render-webui and --expected-channel stable.")
 @click.option("--expected-channel", type=click.Choice(RUST_PACKAGE_SMOKE_CHANNELS), default=None)
 @click.option("--capture-public-webui", is_flag=True, help="Capture neutral Search/About from this fresh strict package proof.")
 def test_rust_release_package(*, release_dir, release_version, target_os, linux_libc, linux_install,
-                              verify_profile_ownership, render_webui, expected_channel, capture_public_webui,
-                              workspace_options, layout) -> None:
+                              verify_profile_ownership, render_webui, verify_mobile_webui, expected_channel,
+                              capture_public_webui, workspace_options, layout) -> None:
     """Smoke exact-source native packages with disposable profiles and the existing lock."""
     _locked("test rust-release-package", lambda **kwargs: invoke_rust_release_package(
         kwargs["layout"], kwargs["workspace_options"], release_dir=release_dir, linux_install=linux_install,
         release_version=release_version, target_os=target_os, linux_libc=linux_libc,
         verify_profile_ownership=verify_profile_ownership, render_webui=render_webui,
-        expected_channel=expected_channel,
+        verify_mobile_webui=verify_mobile_webui, expected_channel=expected_channel,
         capture_public_webui=capture_public_webui,
     ))(workspace_options=workspace_options, layout=layout)
 
@@ -2802,19 +2808,26 @@ def test_rust_webui(*, workspace_options: WorkspaceOptions, layout, unit_only: b
 @test.command("rust-native-peer-browse")
 @click.option("--disconnected", is_flag=True, help="Browse one native fixture before starting its download.")
 @click.option("--automatic", is_flag=True, help="Prove an automatic browse on a new native peer connection.")
-@click.option("--ed2k-server-exe", required=True, type=click.Path(path_type=Path, dir_okay=False),
-              help="Receipt-backed managed server executable under the workspace output root.")
+@click.option("--linux-publisher", is_flag=True, help="Browse a Linux aMule share privately in WSL.")
+@click.option("--ed2k-server-exe", type=click.Path(path_type=Path, dir_okay=False),
+              help="Receipt-backed managed server executable required for LAN scenarios.")
 @click.option("--artifacts-dir", type=click.Path(path_type=Path, file_okay=False),
               help="New directory under the workspace output root. Defaults to the Harness run directory.")
 @_common_options
-def test_rust_native_peer_browse(*, ed2k_server_exe: Path, artifacts_dir: Path | None, disconnected: bool, automatic: bool,
-                                 workspace_options: WorkspaceOptions, layout) -> None:
-    """Prove bidirectional peer browsing with stock eMule and current aMule."""
+def test_rust_native_peer_browse(*, ed2k_server_exe: Path | None, artifacts_dir: Path | None, disconnected: bool,
+                                 automatic: bool, linux_publisher: bool, workspace_options: WorkspaceOptions, layout) -> None:
+    """Prove peer browsing with stock eMule and current aMule on LAN, or a private Linux publisher."""
+    if linux_publisher and (ed2k_server_exe is not None or disconnected or automatic):
+        raise click.UsageError("--linux-publisher runs separately from all LAN options.")
+    if linux_publisher and workspace_options.configuration != "Release":
+        raise click.UsageError("--linux-publisher requires --config Release.")
+    if not linux_publisher and ed2k_server_exe is None:
+        raise click.UsageError("--ed2k-server-exe is required for LAN browsing.")
     if disconnected and automatic:
         raise click.UsageError("--disconnected and --automatic select separate scenarios.")
     _locked("test rust-native-peer-browse", lambda **kwargs: invoke_rust_native_peer_browse(
         kwargs["layout"], kwargs["workspace_options"], ed2k_server_exe=ed2k_server_exe,
-        artifacts_dir=artifacts_dir, disconnected=disconnected, automatic=automatic,
+        artifacts_dir=artifacts_dir, disconnected=disconnected, automatic=automatic, linux_publisher=linux_publisher,
     ))(workspace_options=workspace_options, layout=layout)
 
 
@@ -4362,15 +4375,18 @@ def create_release_pr(*, workspace_options: WorkspaceOptions, layout, **options)
 @click.option("--source-sha", required=True, help="Full workflow head SHA. For Builder runs use the Builder commit.")
 @click.option("--artifact-id", "artifact_ids", type=click.IntRange(min=1), multiple=True,
               help="Archive to retain by ID. Repeat for more. Omit to index only.")
+@click.option("--test-job", type=click.IntRange(min=1), help="Successful CI build and test job for one evidence ZIP.")
+@click.option("--require-test", "required_tests", multiple=True, help="Require this Rust test once. Repeat for more.")
 def retain_rust_actions_evidence(workflow: str, run_id: int, attempt: int, source_sha: str,
-                                 artifact_ids: tuple[int, ...]) -> None:
+                                 artifact_ids: tuple[int, ...], test_job: int | None,
+                                 required_tests: tuple[str, ...]) -> None:
     """Index Actions evidence and verify selected ZIPs. Never publish or extract."""
     from .rust_actions_evidence import retain
 
     _, output = resolve_required_workspace_roots()
     try:
         path = retain(output=output, workflow=workflow, run_id=run_id, attempt=attempt, source_sha=source_sha,
-                      artifact_ids=artifact_ids)
+                      artifact_ids=artifact_ids, test_job=test_job, required_tests=required_tests)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         raise click.ClickException(str(error)) from error
     click.echo(path)

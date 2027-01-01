@@ -183,3 +183,174 @@ def test_builder_diagnostics_bind_every_read_and_never_claim_a_rust_revision(hos
     run["head_repository"]["full_name"] = evidence.REPOSITORY
     with pytest.raises(RuntimeError, match="same-repository"):
         evidence.retain(**options)
+
+
+@pytest.mark.parametrize("split", [False, True])
+def test_required_case_in_complete_suite(split):
+    row = "test tests::mapping ... ok"
+    if split:
+        row = "test tests::mapping ...   0s 002ms 515us INFO   : Added new flow\nok"
+    lines = [
+        "2026-12-31T20:00:44.0757351Z running 2 tests", "test udp::expiry ... ok",
+        row, "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.75s",
+    ]
+    report = evidence._workspace_cases("\n".join(lines).encode(), ("mapping", "expiry"))
+    assert report == {"mapping": "split" if split else "ok", "expiry": "ok"}
+
+
+@pytest.mark.parametrize("fault", [
+    "missing", "ignored", "failure", "pending", "duplicate", "also_ignored", "bad_summary",
+    "split_missing_ok", "split_failed", "split_other", "split_duplicate", "split_ignored", "split_filtered",
+    "split_missing_peer", "split_repeat_peer", "split_late", "missing_start", "missing_peer",
+])
+def test_incomplete_or_ambiguous_required_case_never_passes(fault):
+    summary = "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;"
+    first, second = "test tests::mapping ... ok", "test other::expiry ... ok"
+    split = "test tests::mapping ...   0s 002ms 515us INFO   : Added new flow"
+    cases = {
+        "missing": [second, summary],
+        "ignored": [first[:-2] + "ignored", second, summary],
+        "failure": [first[:-2] + "FAILED", second, summary],
+        "pending": [first, second],
+        "duplicate": [first, second, summary, "running 2 tests", first, second, summary],
+        "also_ignored": [first, "test other::mapping ... ignored", summary],
+        "bad_summary": [first, second, summary.replace("0 failed", "1 failed")],
+        "split_missing_ok": [split, second, summary],
+        "split_failed": [split, "FAILED", second, summary],
+        "split_other": ["test tests::mapping ... unexpected", "ok", second, summary],
+        "split_duplicate": [split, "ok", first, summary],
+        "split_ignored": [split, "ok", second.replace("ok", "ignored"), summary.replace(
+            "2 passed; 0 failed; 0 ignored", "1 passed; 0 failed; 1 ignored")],
+        "split_filtered": [split, "ok", second, summary.replace("0 filtered", "1 filtered")],
+        "split_missing_peer": [split, "ok", summary],
+        "split_repeat_peer": [split, "ok", second, second, summary.replace("2 passed", "3 passed")],
+        "split_late": [split, second, "ok", summary],
+        "missing_start": [first, second, summary],
+        "missing_peer": [first, summary],
+    }
+    lines = cases[fault]
+    if fault != "missing_start":
+        lines.insert(0, "running 3 tests" if fault == "split_repeat_peer" else "running 2 tests")
+    with pytest.raises(RuntimeError, match="case|suite"):
+        evidence._workspace_cases("\n".join(lines).encode(), ("mapping",))
+
+
+@pytest.mark.parametrize("lane", ["musl-arm64", "windows-latest"])
+@pytest.mark.parametrize("fault", [None, "old_attempt", "wrong_head", "wrong_lane", "failed_job", "other_digest",
+                                   "old_zip", "other_upload", "missing_checkout", "no_tests", "changed_attempt"])
+def test_require_named_test_binds_the_job_to_the_retained_bytes(tmp_path, monkeypatch, lane, fault):
+    import io
+    import zipfile
+
+    head = "a" * 40
+    target = "Windows-X64-build-test" if lane == "windows-latest" else lane
+    name = f"ci-evidence-{target}-{head}-{1 if fault == 'old_zip' else 2}"
+    run = {"repository": {"full_name": evidence.REPOSITORY}, "head_repository": {"full_name": evidence.REPOSITORY},
+           "id": 9, "run_attempt": 2, "head_sha": head, "status": "completed", "conclusion": "success",
+           "event": "push", "path": ".github/workflows/ci.yml"}
+    data = b"running 1 test\ntest tests::mapping ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n"
+    if fault == "no_tests":
+        data = b""
+    payload = io.BytesIO()
+    with zipfile.ZipFile(payload, "w") as z:
+        if lane.startswith("musl-"):
+            z.writestr(f"{lane}/{'9' * 32}/workspace-tests.log", data)
+    blob = payload.getvalue()
+    digest = hashlib.sha256(blob).hexdigest()
+    artifact = {"id": 17, "name": name, "workflow_run": {"id": 9, "head_sha": head}, "expired": False,
+                "size_in_bytes": len(blob), "digest": "sha256:" + digest}
+    job = {"id": 22, "run_id": 9, "head_sha": "f" * 40 if fault == "wrong_head" else head,
+           "run_attempt": 1 if fault == "old_attempt" else 2, "status": "completed",
+           "name": f"build+test ({'macos-26' if fault == 'wrong_lane' else lane})",
+           "conclusion": "failure" if fault == "failed_job" else "success"}
+
+    def github(endpoint, *, repository):
+        assert repository == evidence.REPOSITORY
+        result = {"runs/9": run, "runs/9/artifacts?per_page=100": {"total_count": 1, "artifacts": [artifact]},
+                  "jobs/22": job}
+        return result[endpoint].copy()
+
+    def transfer(command, **kwargs):
+        assert command[-1] == "repos/emulebb/emulebb-rust/actions/artifacts/17/zip"
+        kwargs["stdout"].write(blob)
+
+    def log(job_id):
+        assert job_id == 22
+        if fault == "changed_attempt":
+            run["run_attempt"] = 3
+        checkout = "" if fault == "missing_checkout" else f"HEAD is now at {head[:8]} changes\n"
+        upload = (f"SHA256 digest of uploaded artifact is {digest if fault != 'other_digest' else 'c' * 64}\n"
+                  f"Artifact {name} successfully finalized. Artifact ID {19 if fault == 'other_upload' else 17}\n")
+        return checkout.encode() + (b"" if lane.startswith("musl-") else data) + upload.encode()
+
+    monkeypatch.setattr(evidence, "github", github)
+    monkeypatch.setattr(evidence, "_job_log", log)
+    monkeypatch.setattr(evidence.subprocess, "run", transfer)
+    options = dict(output=tmp_path, workflow="ci.yml", run_id=9, attempt=2, source_sha=head,
+                   artifact_ids=(17,), test_job=22, required_tests=("mapping",))
+    if fault:
+        with pytest.raises(RuntimeError):
+            evidence.retain(**options)
+        assert not list(tmp_path.rglob("inventory.json"))
+    else:
+        receipt = json.loads(evidence.retain(**options).read_bytes())
+        assert receipt["publishable"] is False
+        assert receipt["workspaceTests"] == {"jobId": 22, "artifactId": 17, "target": lane, "testedSha": head,
+                                             "cases": {"mapping": "ok"}}
+        assert "HEAD is now" not in json.dumps(receipt)
+
+
+@pytest.mark.parametrize("args", [
+    {"required_tests": ()}, {"test_job": None}, {"artifact_ids": ()}, {"artifact_ids": (3, 4)},
+    {"workflow": "nightly.yml"}, {"required_tests": ("a", "a")}, {"required_tests": ("a::b",)},
+    {"test_job": 0}, {"required_tests": ("in\nvalid",)},
+])
+def test_invalid_workspace_test_selection_never_contacts_github(hosted, args):
+    options, _, _, calls = hosted
+    with pytest.raises(ValueError, match="test"):
+        evidence.retain(**(options | {"test_job": 1, "workflow": "ci.yml", "required_tests": ("single",)} | args))
+    assert not calls
+
+
+def test_checkout_requires_a_single_pr_and_both_parents_in_git_order(monkeypatch):
+    base, head, merge = "a" * 40, "b" * 40, "c" * 40
+    pull = {"head": {"sha": head}, "base": {"sha": base}}
+    run = {"head_sha": head, "event": "pull_request", "pull_requests": [pull]}
+    commit = {"sha": merge, "parents": [{"sha": base}, {"sha": head}]}
+
+    def read(endpoint):
+        assert endpoint == f"repos/{evidence.REPOSITORY}/git/commits/{merge}"
+        return commit
+
+    monkeypatch.setattr(evidence, "_github_object", read)
+    pattern = evidence._checkout_pattern(run, merge)
+    assert pattern.fullmatch(f"HEAD is now at {merge[:7]} Merge {head} into {base}")
+    assert not pattern.fullmatch(f"HEAD is now at {merge[:7]} Merge {base} into {head}")
+    for bad in ([], [pull, pull], [{}], [dict(pull, head={"sha": base})]):
+        with pytest.raises(RuntimeError):
+            evidence._checkout_pattern(dict(run, pull_requests=bad), merge)
+    commit["parents"].reverse()
+    with pytest.raises(RuntimeError, match="merge"):
+        evidence._checkout_pattern(run, merge)
+    with pytest.raises(RuntimeError, match="checkout"):
+        evidence._checkout_pattern(dict(run, event="push"), merge)
+
+
+@pytest.mark.parametrize("fault", ["other_target", "ambiguous", "empty", "oversize", "not_zip"])
+def test_musl_reader_never_selects_an_ambiguous_or_oversized_log(tmp_path, monkeypatch, fault):
+    import zipfile
+
+    path = tmp_path / "evidence.zip"
+    monkeypatch.setattr(evidence, "_LOG_LIMIT", 16)
+    lane = "musl-arm64" if fault == "other_target" else "musl-amd64"
+    if fault == "not_zip":
+        path.write_bytes(b"not a ZIP")
+    else:
+        with zipfile.ZipFile(path, "w") as z:
+            payload = b"" if fault == "empty" else b"t" * (17 if fault == "oversize" else 8)
+            z.writestr(f"{lane}/{'1' * 32}/workspace-tests.log", payload)
+            if fault == "ambiguous":
+                z.writestr(f"{lane}/{'2' * 32}/workspace-tests.log", b"second log")
+    with pytest.raises(RuntimeError, match="musl|ZIP"):
+        evidence._musl_log(path, "musl-amd64")
+    assert list(tmp_path.iterdir()) == [path]

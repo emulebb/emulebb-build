@@ -1103,6 +1103,7 @@ AMULE_MSYS2_PACKAGE_SNAPSHOT = (
 AMULE_BUILD_TARGET = "x86_64-pc-windows-gnu"
 AMULE_MEDIA_PROBE = "amule-media-probe.exe"
 AMULE_LINUX_TARGET = "x86_64-unknown-linux-musl"
+AMULE_LINUX_BINARIES = ("amuled", "amulecmd", "amule-media-probe")
 AMULE_EXPERIMENTAL_CMAKE_FLAGS = (
     "-DENABLE_ALL_EXPERIMENTAL=ON",
     "-DBUILD_FILEVIEW=ON",
@@ -1187,10 +1188,14 @@ def amule_stage_matches(layout: WorkspaceLayout, revision: str, *, linux: bool =
                 or receipt.get("target") != (AMULE_LINUX_TARGET if linux else AMULE_BUILD_TARGET)
                 or not isinstance(binaries, dict)):
             return False
-        names = ["amuled", "amulecmd"] if linux else ["amuled.exe", "amulecmd.exe", AMULE_MEDIA_PROBE]
+        names = list(AMULE_LINUX_BINARIES) if linux else ["amuled.exe", "amulecmd.exe", AMULE_MEDIA_PROBE]
         if not linux and ("amule.exe" in binaries or (root / "amule.exe").exists()):
             names.append("amule.exe")
-        return all(binaries.get(name) == _executable_digest(root / name) for name in names)
+        return all(
+            (root / name).is_file() and not (root / name).is_symlink()
+            and binaries.get(name) == _executable_digest(root / name)
+            for name in names
+        )
     except (OSError, RuntimeError, ValueError):
         return False
 
@@ -1218,11 +1223,11 @@ def _amule_static_inputs(versions: str, wrapper: str, dockerfile: str) -> dict[s
 
 
 def _stage_amule_linux(layout: WorkspaceLayout, revision: str, export: Path, *, only: str | None = None) -> None:
-    """Stage the paired daemon and control tool. An interrupted stage cannot validate stale bytes."""
+    """Check the daemon, control tool and media probe before replacing any staged executable."""
     stage = _amule_linux_bin(layout, only)
     stage.mkdir(parents=True, exist_ok=True)
     binaries = {}
-    for name in ("amuled", "amulecmd"):
+    for name in AMULE_LINUX_BINARIES:
         source = export / name
         if source.is_symlink() or not source.is_file():
             raise RuntimeError(f"Missing regular Linux aMule executable: {name}")
