@@ -283,6 +283,49 @@ def test_native_diagnostics_in_unselected_peer_require_immediate_ok(verdict):
             evidence._workspace_cases(data, ("required",))
 
 
+@pytest.mark.parametrize("fault", [
+    None, "foreign", "other_message", "space", "suffix", "failed", "ignored", "missing_ok",
+    "no_terminator", "delayed_terminator", "missing_peer", "duplicate", "filtered", "ignored_peer",
+])
+@pytest.mark.parametrize("selected", ["mapping", "expiry"])
+def test_joined_loopback_pcp_result_requires_both_newlines_and_a_complete_suite(selected, fault):
+    # A native write lost the race for its newline to libtest on musl.
+    prefix = "0s 002ms 515us INFO   : Received PCP packet from server at 127.0.0.1, size 12, result_code 0, epoch 1"
+    peer = "test tests::expiry ... ok"
+    summary = "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;"
+    row = prefix + "test tests::mapping ... ok"
+    lines = [row, "", peer, summary]
+    if fault == "foreign":
+        lines[0] = row.replace("127.0.0.1", "192.0.2.1")
+    elif fault == "other_message":
+        lines[0] = row.replace("Received PCP packet", "Unexpected")
+    elif fault == "space":
+        lines[0] = row.replace("1test", "1 test")
+    elif fault == "suffix":
+        lines[0] += " extra"
+    elif fault in ("failed", "ignored", "missing_ok"):
+        lines[0] = row.removesuffix("ok") + {"failed": "FAILED", "ignored": "ignored", "missing_ok": ""}[fault]
+    elif fault == "no_terminator":
+        lines.pop(1)
+    elif fault == "delayed_terminator":
+        lines.insert(1, "unexpected")
+    elif fault == "missing_peer":
+        lines.remove(peer)
+    elif fault == "duplicate":
+        lines.insert(2, "test tests::mapping ... ok")
+    elif fault == "filtered":
+        lines[-1] = summary.replace("0 filtered", "1 filtered")
+    elif fault == "ignored_peer":
+        lines[2:] = [peer.replace("ok", "ignored"), summary.replace("2 passed", "1 passed").replace(
+            "0 ignored", "1 ignored")]
+    log = "\n".join(["running 2 tests", *lines]).encode()
+    if fault:
+        with pytest.raises(RuntimeError):
+            evidence._workspace_cases(log, (selected,))
+    else:
+        assert evidence._workspace_cases(log, (selected,)) == {selected: "split" if selected == "mapping" else "ok"}
+
+
 def test_unrelated_native_diagnostic_does_not_own_the_next_suite():
     data = (
         "running 1 test\ntest unrelated::other ...   0s 002ms 515us INFO   : Added new flow\n"

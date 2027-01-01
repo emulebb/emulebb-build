@@ -122,6 +122,12 @@ _PREFIX = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z\s+")
 _COLOR = re.compile(r"\x1b\[[\d;]*m")
 _CASE = re.compile(r"test ([A-Za-z_0-9:]+) \.\.\.(?: (.*))?")
 _NATIVE_INFO = re.compile(r"\s*\d+s \d+ms \d+us INFO\s+: .+")
+# A loopback PCP trace and libtest can write before either emits its newline.
+# Anchor the whole diagnostic. Arbitrary test text in a message is not a result.
+_PCP_TEST = re.compile(
+    r"\d+s \d+ms \d+us INFO\s+: Received PCP packet from server at 127\.0\.0\.1, "
+    r"size \d{1,5}, result_code \d{1,3}, epoch \d{1,10}(test .+)"
+)
 _SUMMARY = re.compile(r"test result: ok\. (\d+) passed; 0 failed; (\d+) ignored; (\d+) measured; (\d+) filtered out;.*")
 
 
@@ -159,16 +165,18 @@ def _workspace_cases(log: bytes, required: tuple[str, ...], *, window: tuple[int
         lines = islice(lines, *window)
     for line in lines:
         if pending is not None:
-            name, pending = pending, None
-            if line == "ok":
+            name, terminator = pending
+            pending = None
+            if line == terminator:
                 rows[name] = "split"
                 continue
+        joined = _PCP_TEST.fullmatch(line)
         if start := re.fullmatch(r"running (\d+) tests?", line):
             if selected:
                 raise RuntimeError("Incomplete required test suite")
             count = int(start[1])
             rows.clear()
-        elif case := _CASE.fullmatch(line):
+        elif case := _CASE.fullmatch(joined[1] if joined else line):
             name, outcome = case.groups()
             short = name.rsplit("::", 1)[-1]
             if short in wanted:
@@ -178,6 +186,10 @@ def _workspace_cases(log: bytes, required: tuple[str, ...], *, window: tuple[int
             # Preserve an invalid or repeated row even when the required name comes later.
             if name in rows:
                 rows[name] = None
+            elif joined:
+                rows[name] = None
+                if outcome == "ok":
+                    pending = name, ""
             elif outcome == "ok":
                 rows[name] = "ok"
             elif re.fullmatch(r"ignored(?:, .+)?", outcome or ""):
@@ -185,7 +197,7 @@ def _workspace_cases(log: bytes, required: tuple[str, ...], *, window: tuple[int
             else:
                 rows[name] = None
                 if _NATIVE_INFO.fullmatch(outcome or ""):
-                    pending = name
+                    pending = name, "ok"
         elif line.startswith("test result:"):
             if selected:
                 summary = _SUMMARY.fullmatch(line)
