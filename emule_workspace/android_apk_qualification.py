@@ -18,7 +18,8 @@ import zipfile
 from . import android_package, release
 from .android_apk import (APK_PACKAGE_SCHEMA, MIN_SDK, UNIVERSAL_API28_ABIS, public_names,
                           standalone_names, verify_standalones)
-from .android_apk_candidate import OLDER_APIS, apk_contract, qualification_apis, validate_guest, validate_guest_identity
+from .android_apk_candidate import (OLDER_APIS, apk_contract, qualification_apis, require_guest_attempt,
+                                    validate_guest, validate_guest_identity)
 from .android_inputs import APK_IMAGES, tool_inputs
 from .android_validation import MIN_API, TARGETS
 from .image_security import _material_commits
@@ -635,6 +636,10 @@ def assemble(layout, *, payload: Path, manifest_name: str, manifest_sha256: str,
         version_code=version_code, build_ref=build_ref, harness_ref=harness_ref, universal_api28=universal_api28,
         channel=channel)
     metadata = admitted_apk(payload, manifest_name=manifest_name, manifest_sha256=manifest_sha256, context=context)
+    # Both workflow identities have already been checked on admission. A
+    # rerun can mix emulator attempts without changing the APK bytes.
+    producer_attempt = int(metadata["workflow"]["runAttempt"])
+    qualification_attempt = int(context.workflow["runAttempt"])
     if channel == "stable" or profile_upgrade_evidence is not None or stable_baseline is not None:
         if (channel != "stable" or profile_upgrade_evidence is None or stable_baseline is None
                 or not universal_api28 or profile_upgrade_evidence.is_symlink()
@@ -645,7 +650,8 @@ def assemble(layout, *, payload: Path, manifest_name: str, manifest_sha256: str,
         if target_schema < baseline["schema"]:
             raise RuntimeError("Stable Android profile target is below the previous release schema")
         receipt = _read(profile_upgrade_evidence)
-        _hosted(receipt, context, "APK profile upgrade guest receipt")
+        attempt = _hosted(receipt, context, "APK profile upgrade guest receipt")
+        require_guest_attempt(attempt, producer=producer_attempt, qualification=qualification_attempt)
         validate_guest_identity(receipt, identity=metadata["buildIdentity"], apk_sha256=metadata["apk"]["sha256"],
             manifest_sha256=manifest_sha256, api=34, source=context.apk_sources, signer_sha256=signer_sha256,
             version_code=version_code, scope="apk-profile-upgrade")
@@ -661,8 +667,11 @@ def assemble(layout, *, payload: Path, manifest_name: str, manifest_sha256: str,
     if {proof.get("guest", {}).get("sdk") for proof in proofs} != apis:
         raise RuntimeError("APK assembly requires separate receipts for the complete selected API matrix")
     for proof in proofs:
-        validate_guest(proof, context=context, identity=metadata["buildIdentity"], apk_sha256=metadata["apk"]["sha256"],
-            manifest_sha256=manifest_sha256, api=proof["guest"]["sdk"], contract=contract)
+        attempt = validate_guest(
+            proof, context=context, identity=metadata["buildIdentity"], apk_sha256=metadata["apk"]["sha256"],
+            manifest_sha256=manifest_sha256, api=proof["guest"]["sdk"], contract=contract,
+        )
+        require_guest_attempt(attempt, producer=producer_attempt, qualification=qualification_attempt)
     if not release_dir.resolve().is_relative_to(layout.output_root.resolve()):
         raise RuntimeError("APK qualification assembly must remain below the inherited output root")
     release_dir.mkdir(parents=True, exist_ok=True)

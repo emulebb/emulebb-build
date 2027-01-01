@@ -303,6 +303,50 @@ def test_ci_outputs_bind_actual_verified_apk_and_never_echo_signing_credentials(
         write_github_outputs(root / names["apk"], destination, signer_sha256="b" * 64, **arguments)
 
 
+def set_apk_attempts(evidence, *, producer=1, retry=2, qualification=2, assembly=3):
+    """Bind nine guest receipts to the original attempt and vary only API 32."""
+    root, context, metadata, proof, save = evidence
+
+    def workflow(number):
+        return {**context.workflow, "runAttempt": str(number)}
+
+    names = public_names(context.version)
+    metadata["workflow"] = workflow(producer)
+    save(names["manifest"], metadata)
+    # Keep every digest correct even when testing impossible chronology.
+    digest = release._sha256(root / names["manifest"])
+    proof.update(workflow=workflow(qualification), apkManifestSha256=digest)
+    for guest in proof["proofs"]:
+        attempt = retry if guest["guest"]["sdk"] == 32 else producer
+        guest.update(workflow=workflow(attempt), apkManifestSha256=digest)
+    save(names["proof"], proof)
+    return replace(context, workflow=workflow(assembly))
+
+
+@pytest.mark.parametrize("evidence", ["stable"], indirect=True)
+@pytest.mark.parametrize("fault", [
+    None, "pre-producer", "post-qualification", "post-assembly", "other-run", "other-revision", "missing",
+])
+def test_stable_api32_retry_must_belong_to_the_qualified_attempt_range(evidence, fault):
+    root, context, _metadata, proof, save = evidence
+    context = set_apk_attempts(evidence, producer=2, retry={
+        "pre-producer": 1, "post-qualification": 4, "post-assembly": 5,
+    }.get(fault, 3), qualification=3, assembly=4)
+    api32, = (guest for guest in proof["proofs"] if guest["guest"]["sdk"] == 32)
+    if fault is None:
+        assert apk.verify_apk(root, context)["androidApis"] == list(range(28, 38))
+        return
+    if fault == "other-run":
+        api32["workflow"]["runId"] = "500"
+    if fault == "other-revision":
+        api32["workflow"]["workflowSha"] = "a" * 40
+    if fault == "missing":
+        proof["proofs"].remove(api32)
+    save(public_names(context.version)["proof"], proof)
+    with pytest.raises(RuntimeError, match="APK (guest|requires separate)"):
+        apk.verify_apk(root, context)
+
+
 @pytest.mark.parametrize("evidence", ["stable"], indirect=True)
 @pytest.mark.parametrize("wrong_guest_field", [None, "version", "channel", "sourceRevision"])
 def test_stable_candidate_requires_the_exact_universal_build_on_all_ten_apis(evidence, wrong_guest_field):

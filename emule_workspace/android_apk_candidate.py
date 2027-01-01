@@ -126,14 +126,22 @@ def guest_inputs(api: int) -> dict:
     return emulator_subset(emulator_inputs(), ("apk" + str(api),))
 
 
+def require_guest_attempt(attempt: int, *, producer: int, qualification: int) -> None:
+    """A targeted retry can reuse earlier results only for the same APK."""
+    if not producer <= attempt <= qualification:
+        raise RuntimeError(f"APK guest attempt {attempt} outside producer and qualification attempts "
+                           f"{producer} through {qualification}")
+
+
 def validate_guest(receipt: dict, *, context: CandidateContext, identity: dict,
-                   apk_sha256: str, manifest_sha256: str, api: int, contract: dict) -> None:
-    """Bind a guest receipt to the caller's source, run, signer and exact APK bytes."""
-    _hosted(receipt, context, "APK guest receipt")
+                   apk_sha256: str, manifest_sha256: str, api: int, contract: dict) -> int:
+    """Bind the guest to its exact APK and source and return the verified workflow attempt."""
+    attempt = _hosted(receipt, context, "APK guest receipt")
     validate_guest_execution(receipt, identity=identity, apk_sha256=apk_sha256, manifest_sha256=manifest_sha256,
                              api=api, contract=contract, source=context.apk_sources,
                              signer_sha256=context.apk_signer_sha256, version_code=context.apk_version_code,
                              universal_api28=context.apk_universal_api28)
+    return attempt
 
 
 def validate_guest_execution(receipt: dict, *, identity: dict, apk_sha256: str, manifest_sha256: str,
@@ -225,7 +233,7 @@ def verify_apk(root: Path, context: CandidateContext) -> dict:
     apk = root / names["apk"]
     apk_hash, manifest_hash = _sha256(apk), _sha256(root / names["manifest"])
     identity = {"sourceRevision": context.source["emulebbRust"], "version": context.version, "channel": context.channel}
-    _hosted(metadata, context, "APK producer")
+    producer_attempt = _hosted(metadata, context, "APK producer")
     if "experimental" in metadata:
         raise RuntimeError("APK producer receipt uses retired qualification metadata")
     _fields(metadata, {"schema": APK_PACKAGE_SCHEMA, "status": "passed", "debug": False,
@@ -297,7 +305,7 @@ def verify_apk(root: Path, context: CandidateContext) -> dict:
                 raise RuntimeError("APK native runtime NOTICE differs from packaged bytes")
     _sbom(_read(root / names["sbom"]), metadata, context)
     qualification = _read(root / names["proof"])
-    _hosted(qualification, context, "APK qualification")
+    qualification_attempt = _hosted(qualification, context, "APK qualification")
     _fields(qualification, {"schema": "emulebb.android.apk-qualification/1", "status": "passed",
         "apkSha256": apk_hash, "apkManifestSha256": manifest_hash, "signerSha256": context.apk_signer_sha256,
         "buildIdentity": identity, "versionCode": context.apk_version_code,
@@ -311,8 +319,9 @@ def verify_apk(root: Path, context: CandidateContext) -> dict:
     if any(type(api) is not int for api in actual_apis) or set(actual_apis) != apis:
         raise RuntimeError("APK requires separate guest proofs for every selected Android API")
     for proof in proofs:
-        validate_guest(proof, context=context, identity=identity, apk_sha256=apk_hash,
-                       manifest_sha256=manifest_hash, api=proof["guest"]["sdk"], contract=contract)
+        attempt = validate_guest(proof, context=context, identity=identity, apk_sha256=apk_hash,
+                                 manifest_sha256=manifest_hash, api=proof["guest"]["sdk"], contract=contract)
+        require_guest_attempt(attempt, producer=producer_attempt, qualification=qualification_attempt)
     _checked_checkout(context.apk_harness_root, context.apk_sources.harness_sha, "APK Harness")
     _checked_reader(context)
     return {"asset": names["apk"], "sha256": apk_hash, "manifest": names["manifest"],

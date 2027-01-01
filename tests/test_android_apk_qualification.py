@@ -10,7 +10,7 @@ from android_package_fixtures import SOURCE, VERSION, synthetic_bundle
 from emule_workspace import android_apk_qualification as qualification, cli, release
 from emule_workspace import android_apk_candidate as candidate_apk
 from emule_workspace.android_apk import public_names
-from test_android_apk_candidate import evidence as apk_evidence
+from test_android_apk_candidate import evidence as apk_evidence, set_apk_attempts
 
 
 def test_stable_profile_baseline_binds_version_schema_and_signer(tmp_path):
@@ -104,10 +104,15 @@ def test_peer_exports_only_canonically_verified_same_source_native_bytes_and_tar
             source_sha=SOURCE["emulebbRust"], peer_build_ref="a" * 40, channel=channel)
 
 
-@pytest.mark.parametrize("missing", [False, True])
-@pytest.mark.parametrize("apk_evidence", ["nightly", "stable"], indirect=True)
-def test_aggregation_requires_all_selected_source_bound_api_receipts(apk_evidence, monkeypatch, missing):
+@pytest.mark.parametrize("case,apk_evidence", [
+    ("complete", "nightly"), ("missing", "nightly"), ("complete", "stable"), ("missing", "stable"),
+    ("retry", "stable"), ("early-guest", "stable"), ("early-upgrade", "stable"),
+], indirect=["apk_evidence"])
+def test_aggregation_requires_all_selected_source_bound_api_receipts(apk_evidence, monkeypatch, case):
     root, context, metadata, proof, _save = apk_evidence
+    if case in {"retry", "early-guest", "early-upgrade"}:
+        context = set_apk_attempts(apk_evidence, producer=2, retry=1 if case == "early-guest" else 3,
+                                   qualification=3, assembly=3)
     def selected_context(*args, **kwargs):
         assert kwargs["channel"] == context.channel
         return context
@@ -117,7 +122,7 @@ def test_aggregation_requires_all_selected_source_bound_api_receipts(apk_evidenc
     path = root / public_names(context.version)["proof"]
     path.unlink()
     evidence = root.parent / "evidence"
-    for item in proof["proofs"][:-1] if missing else proof["proofs"]:
+    for item in proof["proofs"][:-1] if case == "missing" else proof["proofs"]:
         directory = evidence / str(item["guest"]["sdk"])
         directory.mkdir(parents=True)
         (directory / "validation.json").write_text(json.dumps(item))
@@ -140,15 +145,23 @@ def test_aggregation_requires_all_selected_source_bound_api_receipts(apk_evidenc
         receipt = {**receipt, "scope": "apk-profile-upgrade", "applicationQualification": "apk-profile-upgrade",
                    "baseline": {**baseline_values, "manifestName": public_names("0.1.0")["manifest"]}, "profileUpgrade": {}}
         upgrade = root.parent / "apk-profile-upgrade.json"
+        if case == "early-upgrade":
+            receipt["workflow"] = {**receipt["workflow"], "runAttempt": "1"}
         upgrade.write_text(json.dumps(receipt), encoding="utf-8")
         monkeypatch.setattr(qualification, "_target_profile_schema", lambda _path: 150)
         # Receipt provenance is verified before considering guest-specific state.
+        if case == "early-upgrade":
+            with pytest.raises(RuntimeError, match="APK guest attempt"):
+                qualification.assemble(layout, **parameters, stable_baseline=baseline, profile_upgrade_evidence=upgrade)
+            assert not path.exists()
+            return
         with pytest.raises(RuntimeError, match="exact signed profile transition"):
             qualification.assemble(layout, **parameters, stable_baseline=baseline, profile_upgrade_evidence=upgrade)
         monkeypatch.setattr(qualification, "validate_profile_upgrade", lambda *args: None)
         parameters.update(stable_baseline=baseline, profile_upgrade_evidence=upgrade)
-    if missing:
-        with pytest.raises(RuntimeError, match="one owned guest receipt file per selected Android API"):
+    if case in {"missing", "early-guest"}:
+        error = "APK guest attempt" if case == "early-guest" else "one owned guest receipt file per selected Android API"
+        with pytest.raises(RuntimeError, match=error):
             qualification.assemble(layout, **parameters)
         assert not path.exists()
     else:
