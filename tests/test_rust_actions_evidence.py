@@ -235,9 +235,69 @@ def test_incomplete_or_ambiguous_required_case_never_passes(fault):
         evidence._workspace_cases("\n".join(lines).encode(), ("mapping",))
 
 
+@pytest.mark.parametrize(("peer", "summary", "verdict"), [
+    ("ok", (2, 0), "ok"),
+    ("ignored", (1, 1), "ok"),
+    ("ignored, unsupported host", (1, 1), "ok"),
+    ("ok", (1, 1), None),
+    ("ignored", (2, 0), None),
+    ("ignored, unsupported host", (2, 0), None),
+    ("FAILED", (2, 0), None),
+    ("split", (2, 0), None),
+    ("unknown", (2, 0), None),
+    ("ok\ntest other::peer ... ok", (2, 0), None),
+    ("ok\ntest other::peer ... FAILED", (2, 0), None),
+])
+def test_selected_suite_accounts_for_each_distinct_verdict(peer, summary, verdict):
+    passed, ignored = summary
+    lines = [
+        "running 2 tests", "test tests::required ... ok", f"test other::peer ... {peer}",
+        f"test result: ok. {passed} passed; 0 failed; {ignored} ignored; 0 measured; 0 filtered out;",
+    ]
+    data = "\n".join(lines).encode()
+    if verdict is None:
+        with pytest.raises(RuntimeError, match="suite"):
+            evidence._workspace_cases(data, ("required",))
+    else:
+        assert evidence._workspace_cases(data, ("required",)) == {"required": verdict}
+
+
+@pytest.mark.parametrize("verdict", ["ok", "FAILED", "missing", "late", "duplicate"])
+def test_native_diagnostics_in_unselected_peer_require_immediate_ok(verdict):
+    info = "   0s 002ms 515us INFO   : Added new flow"
+    peer = "test other::peer ..." + info
+    lines = ["running 2 tests", peer]
+    if verdict in {"ok", "FAILED", "duplicate"}:
+        lines.append("FAILED" if verdict == "FAILED" else "ok")
+    if verdict == "duplicate":
+        lines.extend([peer, "ok"])
+    lines.extend(["test tests::required ..." + info, "ok"])
+    if verdict == "late":
+        lines.append("ok")
+    lines.append("test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;")
+    data = "\n".join(lines).encode()
+    if verdict == "ok":
+        assert evidence._workspace_cases(data, ("required",)) == {"required": "split"}
+    else:
+        with pytest.raises(RuntimeError, match="suite"):
+            evidence._workspace_cases(data, ("required",))
+
+
+def test_unrelated_native_diagnostic_does_not_own_the_next_suite():
+    data = (
+        "running 1 test\ntest unrelated::other ...   0s 002ms 515us INFO   : Added new flow\n"
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n"
+        "running 1 test\ntest tests::required ... ok\n"
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 8 filtered out;\n"
+    )
+    assert evidence._workspace_cases(data.encode(), ("required",)) == {"required": "ok"}
+
+
 @pytest.mark.parametrize("lane", ["musl-arm64", "windows-latest"])
 @pytest.mark.parametrize("fault", [None, "old_attempt", "wrong_head", "wrong_lane", "failed_job", "other_digest",
-                                   "old_zip", "other_upload", "missing_checkout", "no_tests", "changed_attempt"])
+                                   "old_zip", "other_upload", "missing_checkout", "no_tests", "changed_attempt",
+                                   "early_digest", "early_suite", "late_suite", "after_digest", "duplicate_checkout",
+                                   "duplicate_upload"])
 def test_require_named_test_binds_the_job_to_the_retained_bytes(tmp_path, monkeypatch, lane, fault):
     import io
     import zipfile
@@ -281,14 +341,32 @@ def test_require_named_test_binds_the_job_to_the_retained_bytes(tmp_path, monkey
         checkout = "" if fault == "missing_checkout" else f"HEAD is now at {head[:8]} changes\n"
         upload = (f"SHA256 digest of uploaded artifact is {digest if fault != 'other_digest' else 'c' * 64}\n"
                   f"Artifact {name} successfully finalized. Artifact ID {19 if fault == 'other_upload' else 17}\n")
-        return checkout.encode() + (b"" if lane.startswith("musl-") else data) + upload.encode()
+        first, last = upload.encode().splitlines(keepends=True)
+        prefix = checkout.encode()
+        before = prefix + b"HEAD is now at bbbbbbb provider\n"
+        prior = (b"SHA256 digest of uploaded artifact is " + b"d" * 64 + b"\n"
+                 b"Artifact notes successfully finalized. Artifact ID 10\n")
+        if fault == "early_digest":
+            return first + prefix + data + last
+        if fault == "duplicate_checkout":
+            return prefix * 2 + data + first + last
+        if fault == "duplicate_upload":
+            return prefix + data + (first + last) * 2
+        if fault == "early_suite":
+            return data + prefix + first + last
+        if fault == "late_suite":
+            return prefix + first + last + data
+        if fault == "after_digest":
+            return prefix + first + data + last
+        return before + prior + (b"" if lane.startswith("musl-") else data) + first + last
 
     monkeypatch.setattr(evidence, "github", github)
     monkeypatch.setattr(evidence, "_job_log", log)
     monkeypatch.setattr(evidence.subprocess, "run", transfer)
     options = dict(output=tmp_path, workflow="ci.yml", run_id=9, attempt=2, source_sha=head,
                    artifact_ids=(17,), test_job=22, required_tests=("mapping",))
-    if fault:
+    archive_only = lane.startswith("musl-") and fault in {"early_suite", "late_suite", "after_digest"}
+    if fault and not archive_only:
         with pytest.raises(RuntimeError):
             evidence.retain(**options)
         assert not list(tmp_path.rglob("inventory.json"))

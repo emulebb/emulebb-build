@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from datetime import datetime, timezone
 import hashlib
+from itertools import islice
 import json
 from pathlib import Path
 import re
@@ -144,21 +146,23 @@ def _lines(log: bytes):
         yield _PREFIX.sub("", _COLOR.sub("", raw.decode("utf-8", "replace"))).strip()
 
 
-def _workspace_cases(log: bytes, required: tuple[str, ...]) -> dict[str, str]:
-    """Check unique libtest names in finished suites, with stricter accounting for split native output."""
+def _workspace_cases(log: bytes, required: tuple[str, ...], *, window: tuple[int, int] | None = None) -> dict[str, str]:
+    """Validate each selected suite independently, ignoring unrelated output."""
     wanted = set(required)
     results = {}
     count = None
     rows = {}
     selected = {}
     pending = None
-    for line in _lines(log):
-        if pending:
-            if line != "ok":
-                raise RuntimeError("Ambiguous native test case result")
-            rows[pending] = "split"
-            pending = None
-            continue
+    lines = _lines(log)
+    if window is not None:
+        lines = islice(lines, *window)
+    for line in lines:
+        if pending is not None:
+            name, pending = pending, None
+            if line == "ok":
+                rows[name] = "split"
+                continue
         if start := re.fullmatch(r"running (\d+) tests?", line):
             if selected:
                 raise RuntimeError("Incomplete required test suite")
@@ -170,26 +174,32 @@ def _workspace_cases(log: bytes, required: tuple[str, ...]) -> dict[str, str]:
             if short in wanted:
                 if count is None or short in selected or short in results:
                     raise RuntimeError(f"Duplicate or unscoped required case: {short}")
+                selected[short] = name
+            # Preserve an invalid or repeated row even when the required name comes later.
+            if name in rows:
+                rows[name] = None
+            elif outcome == "ok":
+                rows[name] = "ok"
+            elif re.fullmatch(r"ignored(?:, .+)?", outcome or ""):
+                rows[name] = "ignored"
+            else:
+                rows[name] = None
                 if _NATIVE_INFO.fullmatch(outcome or ""):
                     pending = name
-                elif outcome != "ok":
-                    raise RuntimeError(f"Required case did not pass: {short}")
-                selected[short] = name
-            rows[name] = outcome if name not in rows else "duplicate"
         elif line.startswith("test result:"):
             if selected:
                 summary = _SUMMARY.fullmatch(line)
-                if (not summary or len(rows) != count or sum(map(int, summary.groups()[:3])) != count
-                        or int(summary[1]) < len(selected)):
+                totals = Counter(rows.values())
+                passed = totals["ok"] + totals["split"]
+                if (not summary or len(rows) != count or totals[None]
+                        or tuple(map(int, summary.groups()[:3])) != (passed, totals["ignored"], 0)):
                     raise RuntimeError("Missing or inconsistent test suite summary")
-                # Native code can print between libtest's case name and its verdict.
-                # Only associate a split verdict if every distinct member passed.
-                if "split" in rows.values() and (
-                    summary.groups() != (str(count), "0", "0", "0")
-                    or any(value not in {"ok", "split"} for value in rows.values())
-                ):
+                if totals["split"] and (passed != count or int(summary[4])):
                     raise RuntimeError("Cannot attribute a split test case without a complete passing suite")
-                results.update((short, rows[name]) for short, name in selected.items())
+                for short, name in selected.items():
+                    if rows[name] == "ignored":
+                        raise RuntimeError(f"Required case did not pass: {short}")
+                    results[short] = rows[name]
                 selected.clear()
             count = None
             rows.clear()
@@ -254,22 +264,28 @@ def _test_evidence(run: dict, job_id: int, artifact: dict, path: Path, required:
     tested = revision[1]
     checkout = _checkout_pattern(run, tested)
     log = _job_log(job_id)
-    checked = uploaded = 0
-    digest = None
-    for line in _lines(log):
-        if head := checkout.fullmatch(line):
-            checked += int(tested.startswith(head[1]))
-        if upload := re.fullmatch(r"SHA256 digest of uploaded artifact is ([a-f0-9]{64})", line):
-            digest = "sha256:" + upload[1]
+    first = upload = window = None
+    for index, line in enumerate(_lines(log)):
+        if (head := checkout.fullmatch(line)) and tested.startswith(head[1]):
+            if first is not None:
+                raise RuntimeError("Ambiguous CI checkout")
+            first = index + 1
+        if digest := re.fullmatch(r"SHA256 digest of uploaded artifact is ([a-f0-9]{64})", line):
+            upload = (index, "sha256:" + digest[1])
         if line.startswith("Artifact ") and " successfully finalized. Artifact ID " in line:
             if line == f"Artifact {artifact['name']} successfully finalized. Artifact ID {artifact['id']}":
-                if digest != artifact["digest"] or checked != 1:
+                if (window is not None or first is None or upload is None
+                        or upload[0] < first or upload[1] != artifact["digest"]):
                     raise RuntimeError("CI evidence upload differs from the checkout or archive digest")
-                uploaded += 1
-            digest = None
-    if (checked, uploaded) != (1, 1):
-        raise RuntimeError("Missing or ambiguous checkout or CI evidence upload")
-    cases = _workspace_cases(_musl_log(path, target) if target.startswith("musl-") else log, required)
+                window = (first, upload[0])
+            upload = None
+    if window is None:
+        raise RuntimeError("Missing checkout or CI evidence upload")
+    # Native output belongs between checkout and upload. musl writes to the verified archive.
+    if target.startswith("musl-"):
+        cases = _workspace_cases(_musl_log(path, target), required)
+    else:
+        cases = _workspace_cases(log, required, window=window)
     return {"jobId": job_id, "target": target, "testedSha": tested, "artifactId": artifact["id"], "cases": cases}
 
 
