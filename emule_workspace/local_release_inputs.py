@@ -299,6 +299,52 @@ def _release_workflow(content: bytes) -> dict:
     return release
 
 
+def _release_pin(repos: Path, env: dict, key: str) -> str:
+    sha = env.get(key)
+    if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
+        raise RuntimeError(f"Release requires an immutable {key}")
+    if _git(repos / PIN_REPOS[key], "cat-file", "-t", sha).strip() != b"commit":
+        raise RuntimeError(f"{key} must name a commit")
+    return sha
+
+
+def _check_profile_fixtures(repos: Path, rust_sha: str, pins: dict, *, replay: bool = False) -> None:
+    """Check the pinned reverse fixtures before starting package qualification."""
+    rust = repos / "emulebb-rust"
+    key = "EMULEBB_BUILD_TESTS_REF"
+    if replay:
+        # WHY: a plain receipt skips full input qualification. Its recorded pin cannot select the fixture.
+        release = _release_workflow(_git(rust, "show", f"{rust_sha}:.github/workflows/release.yml"))
+        if not isinstance(pins, dict) or pins.get(key) != _release_pin(repos, release["env"], key):
+            raise RuntimeError("Local release receipt differs from the pinned profile Harness")
+    harness_sha = pins[key]
+    schema = _git(rust, "show", f"{rust_sha}:crates/emulebb-metadata/src/schema.rs")
+    version = re.search(rb"^pub const SCHEMA_VERSION: i64 = ([0-9]{1,19});$", schema, re.M)
+    if (not version or not 150 <= int(version[1]) <= 2**63 - 1
+            or len(re.findall(rb"\bconst\s+SCHEMA_VERSION\b", schema)) != 1):
+        raise RuntimeError("Expected one supported Rust profile SCHEMA_VERSION")
+    target = int(version[1])
+    source = _git(repos / PIN_REPOS[key], "show", f"{harness_sha}:emule_test_harness/rust_metadata.py")
+    try:
+        tree = ast.parse(source)
+        values = {}
+        for name in ("UPGRADE_FIXTURE_SCHEMA", "UPGRADE_FIXTURE_SOURCES"):
+            binding, = (node for node in ast.walk(tree) if isinstance(node, ast.Name)
+                        and node.id == name and isinstance(node.ctx, ast.Store))
+            declaration, = (node for node in tree.body if isinstance(node, ast.Assign) and node.targets == [binding])
+            values[name] = ast.literal_eval(declaration.value)
+    except (SyntaxError, TypeError, ValueError, RecursionError) as error:
+        raise RuntimeError(f"Expected unique literal profile fixture declarations in Harness {harness_sha}") from error
+    fixture = values["UPGRADE_FIXTURE_SCHEMA"]
+    sources = values["UPGRADE_FIXTURE_SOURCES"]
+    if type(fixture) is not int or fixture != target:
+        raise RuntimeError(f"Rust profile schema {target} differs from Harness {harness_sha} fixture {fixture!r}")
+    # Published Nightly covers 147 and Rust migration tests cover 148. Bound work by the actual tuple.
+    if (not isinstance(sources, tuple) or len(sources) != target - 149
+            or any(type(n) is not int or not 149 <= n < target for n in sources) or len(set(sources)) != len(sources)):
+        raise RuntimeError(f"Harness {harness_sha} must cover profile schemas 149 through {target - 1} exactly once")
+
+
 def _check_inputs(workspace: Path, output: Path, rust_sha: str, *, local_image: Path | None = None,
                   local_apk_signer: str | None = None) -> dict:
     """Check Git objects and the existing immutable image without invoking Actions."""
@@ -314,14 +360,8 @@ def _check_inputs(workspace: Path, output: Path, rust_sha: str, *, local_image: 
     nightly_bytes = _git(rust, "show", f"{rust_sha}:.github/workflows/nightly.yml")
     nightly = yaml.safe_load(nightly_bytes)
     env = release["env"]
-    pins = {}
-    for key, repo in sorted(PIN_REPOS.items()):
-        sha = env.get(key)
-        if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
-            raise RuntimeError(f"Release requires an immutable {key}")
-        if _git(repos / repo, "cat-file", "-t", sha).strip() != b"commit":
-            raise RuntimeError(f"{key} must name a commit")
-        pins[key] = sha
+    pins = {key: _release_pin(repos, env, key) for key in sorted(PIN_REPOS)}
+    _check_profile_fixtures(repos, rust_sha, pins)
 
     signer = env.get("EMULEBB_ANDROID_SIGNER_SHA256")
     if not isinstance(signer, str) or not re.fullmatch(r"[0-9a-f]{64}", signer):
@@ -751,6 +791,8 @@ def verify_receipt(workspace: Path, output: Path, rust_sha: str, report: Path, p
             options["local_apk_signer"] = local_apk_signer
         if _check_inputs(workspace, output, rust_sha, **options) != input_evidence:
             raise RuntimeError("Local release input evidence differs from the selected sources and pins")
+    else:
+        _check_profile_fixtures(workspace / "repos", rust_sha, input_evidence.get("pins", {}), replay=True)
     if plan is not None and plan["proposals"]:
         _verify_proposal_pins(_changed_providers(plan["proposals"]), stages["inputs"]["evidence"]["pins"])
     android_shells = stages.get("android-native-shells")

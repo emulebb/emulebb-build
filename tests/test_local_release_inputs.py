@@ -118,7 +118,14 @@ def test_coordinated_provider_gate_rejects_omissions(coordinated_callers, fault,
                                                  builder=expected[0], harness=expected[1], image=expected[2])
 
 
-def test_coordinated_refresh_binds_expected_intent_and_both_caller_blobs(tmp_path, monkeypatch, coordinated_callers):
+@pytest.fixture
+def matched_profiles(monkeypatch):
+    """Isolate artifact tests whose Git doubles omit the profile blobs."""
+    monkeypatch.setattr(local, "_check_profile_fixtures", lambda *args, **kwargs: None)
+
+
+def test_coordinated_refresh_binds_expected_intent_and_both_caller_blobs(
+        tmp_path, monkeypatch, coordinated_callers, matched_profiles):
     expected, callers = coordinated_callers
     sha = "1" * 40
 
@@ -449,6 +456,72 @@ def test_download_renderer_checks_exact_public_links_and_previous_renderers(monk
             local._check_download_renderer(*pins, output=tmp_path, stable=True)
 
 
+@pytest.fixture
+def profile_blobs(monkeypatch):
+    rust, harness = "a" * 40, "b" * 40
+    pins = dict.fromkeys(local.PIN_REPOS, "c" * 40)
+    pins["EMULEBB_BUILD_TESTS_REF"] = harness
+    blobs = {
+        ("emulebb-rust", f"{rust}:.github/workflows/release.yml"): yaml.safe_dump({"env": pins}).encode(),
+        ("emulebb-rust", "refs/remotes/origin/main:.github/workflows/release.yml"): b"{}",
+        ("emulebb-rust", f"{rust}:.github/workflows/nightly.yml"): b"{}",
+        ("emulebb-rust", f"{rust}:crates/emulebb-metadata/src/schema.rs"): b"pub const SCHEMA_VERSION: i64 = 162;",
+        ("emulebb-build-tests", f"{harness}:emule_test_harness/rust_metadata.py"): (
+            b"UPGRADE_FIXTURE_SCHEMA = 162\nUPGRADE_FIXTURE_SOURCES = (161, 160, 159, 158, 157, 156, 155, "
+            b"154, 153, 152, 151, 150, 149)\n"
+        ),
+    }
+
+    def git(repo, command, *args):
+        if command == "show":
+            return blobs[repo.name, args[0]]
+        return {"cat-file": b"commit", "rev-parse": b"d" * 40, "merge-base": b""}[command]
+
+    monkeypatch.setattr(local, "_git", git)
+    return rust, pins, blobs, ("emulebb-build-tests", f"{harness}:emule_test_harness/rust_metadata.py")
+
+
+@pytest.mark.parametrize("old, new, message", [
+    (b"162", b"160", "schema 162.*fixture 160"),
+    (b"161, 160, ", b"", "exactly once"),
+    (b"161, 160", b"160, 160", "exactly once"),
+    (b"161, 160", b"162, 160", "exactly once"),
+    (b"162", b"162\nUPGRADE_FIXTURE_SCHEMA = 162", "unique literal"),
+    (b"162", b"int('162')", "unique literal"),
+])
+def test_profile_drift_stops_input_qualification(tmp_path, profile_blobs, old, new, message):
+    rust, _, blobs, path = profile_blobs
+    blobs[path] = blobs[path].replace(old, new)
+    with pytest.raises(RuntimeError, match=message):
+        local.check_inputs(tmp_path, tmp_path, rust, windows=lambda *_: pytest.fail("started qualification"))
+
+
+@pytest.mark.parametrize("declaration", [
+    b"", b"pub const SCHEMA_VERSION: i64 = 162;\npub const SCHEMA_VERSION: i64 = 161;",
+])
+def test_profile_target_requires_one_rust_declaration(tmp_path, profile_blobs, declaration):
+    rust, pins, blobs, _ = profile_blobs
+    blobs["emulebb-rust", f"{rust}:crates/emulebb-metadata/src/schema.rs"] = declaration
+    with pytest.raises(RuntimeError, match="SCHEMA_VERSION"):
+        local._check_profile_fixtures(tmp_path, rust, pins)
+
+
+def test_plain_receipt_rechecks_pinned_profile_blobs(tmp_path, monkeypatch, profile_blobs):
+    rust, pins, blobs, path = profile_blobs
+    with monkeypatch.context() as mock:
+        mock.setattr(local, "_check_inputs", lambda *_: {"pins": pins})
+        report = local.check_inputs(tmp_path, tmp_path, rust)
+    local.verify_receipt(tmp_path, tmp_path, rust, report, None)
+    blobs[path] = blobs[path].replace(b"162", b"160")
+    with pytest.raises(RuntimeError, match="schema 162.*fixture 160"):
+        local.verify_receipt(tmp_path, tmp_path, rust, report, None)
+    receipt = json.loads(report.read_bytes())
+    receipt["stages"]["inputs"]["evidence"]["pins"]["EMULEBB_BUILD_TESTS_REF"] = "e" * 40
+    local._write_receipt(report, receipt)
+    with pytest.raises(RuntimeError, match="pinned profile Harness"):
+        local.verify_receipt(tmp_path, tmp_path, rust, report, None)
+
+
 @pytest.mark.parametrize("error, status", [
     (RuntimeError("smoke failed"), "failed"),
     (KeyboardInterrupt(), "interrupted"),
@@ -472,7 +545,7 @@ def test_release_receipt_never_passes_when_requested_runtime_did_not_pass(tmp_pa
     assert saved["publicationEligible"] is False
 
 
-def test_receipt_requires_requested_proof_and_rejects_stale_policy_or_bytes(tmp_path, monkeypatch):
+def test_receipt_requires_requested_proof_and_rejects_stale_policy_or_bytes(tmp_path, monkeypatch, matched_profiles):
     monkeypatch.setattr(local, "_git", lambda *args: b"b" * 40)
     monkeypatch.setattr(local, "_check_inputs", lambda *args: {"pins": {"selected": "c" * 40}})
     policy = tmp_path / "policy.md"
@@ -654,7 +727,8 @@ def test_pr_intake_requires_the_same_pushed_batch_and_remote_base(tmp_path, monk
 
 
 @pytest.mark.parametrize("separate", [False, True])
-def test_native_inventory_is_reverified_and_does_not_stand_for_candidate_assembly(tmp_path, monkeypatch, separate):
+def test_native_inventory_is_reverified_and_does_not_stand_for_candidate_assembly(
+        tmp_path, monkeypatch, separate, matched_profiles):
     sha = "a" * 40
     version = f"1.2.3-nightly.20000101.g{sha}"
     release = tmp_path / "release" / f"rust-v{version}"
@@ -729,7 +803,7 @@ def test_local_prepared_inventory_requires_each_native_cpu_execution(tmp_path, m
                                                 "linux-arm64": {"executionSha256": "arm64"}}
 
 
-def test_oci_receipt_requires_native_inventory_and_rechecks_the_retained_paths(tmp_path, monkeypatch):
+def test_oci_receipt_requires_native_inventory_and_rechecks_the_retained_paths(tmp_path, monkeypatch, matched_profiles):
     sha = "a" * 40
     native = {"releaseDirs": {"linux-x64": "native"}, "version": "1.2.3", "platforms": {}}
     native_dir = tmp_path / "native"
@@ -763,7 +837,7 @@ def test_oci_receipt_requires_native_inventory_and_rechecks_the_retained_paths(t
         local.verify_receipt(tmp_path, tmp_path, sha, report, None)
 
 
-def test_linux_receipt_requires_gnu_and_musl_and_rechecks_artifacts(tmp_path, monkeypatch):
+def test_linux_receipt_requires_gnu_and_musl_and_rechecks_artifacts(tmp_path, monkeypatch, matched_profiles):
     sha = "a" * 40
     pins = dict.fromkeys(("EMULEBB_BUILD_REF", "EMULEBB_BUILD_TESTS_REF", "EMULEBB_TOOLING_REF",
                          "MINIUPNP_REF", "PCPNATPMP_REF"), "b" * 40)
@@ -811,7 +885,7 @@ def test_pr_receipt_rejects_changed_static_pin_evidence(tmp_path, monkeypatch):
         local.verify_receipt(tmp_path, tmp_path, "c" * 40, receipt, None, for_pr=True)
 
 
-def test_android_native_shell_receipt_rechecks_retained_paths(tmp_path, monkeypatch):
+def test_android_native_shell_receipt_rechecks_retained_paths(tmp_path, monkeypatch, matched_profiles):
     sha = "a" * 40
     directories = tuple((abi, tmp_path / abi) for abi in local.android_package.TARGETS)
     for _abi, directory in directories:
@@ -834,7 +908,7 @@ def test_android_native_shell_receipt_rechecks_retained_paths(tmp_path, monkeypa
 
 
 @pytest.fixture
-def staged_apk(tmp_path, monkeypatch):
+def staged_apk(tmp_path, monkeypatch, matched_profiles):
     output = tmp_path / "output"
     rust_sha = "a" * 40
     version = "0.1.0-beta.2.nightly.20000101.gaaaaaaa"
