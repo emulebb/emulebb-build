@@ -1721,8 +1721,14 @@ def invoke_rust_server_recheck(layout: WorkspaceLayout) -> None:
 
 
 def invoke_rust_nat_lease(layout: WorkspaceLayout, *, gluetun_control: bool = False,
-                          gateway_restart: str | None = None) -> None:
+                          gateway_restart: str | None = None, port_restart: bool = False) -> None:
     """Run the isolated lease campaign on the selected staged daemon."""
+    if port_restart:
+        if gluetun_control or gateway_restart is not None:
+            raise ValueError("Port restart requires a separate isolated guest")
+        _invoke_registered_rust_network(layout, "smoke-rust-nat-lease.py", "Rust automatic port restart",
+                                        "--port-restart")
+        return
     if gateway_restart is not None:
         if gluetun_control or gateway_restart not in {"both", "nat_pmp_v0", "pcp_v2"}:
             raise ValueError("Select only a supported gateway restart protocol")

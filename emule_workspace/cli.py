@@ -2713,13 +2713,16 @@ def test_rust_upload_wait_recovery(*, workspace_options: WorkspaceOptions, layou
               help="Only exercise authenticated forwarded ports on a dedicated loopback port 8000.")
 @click.option("--gateway-restart", type=click.Choice(("both", "pcp_v2", "nat_pmp_v0")),
               help="Check epoch resets and independent leases on an isolated gateway.")
-def test_rust_nat_lease(*, gluetun_control: bool, gateway_restart: str | None,
+@click.option("--port-restart", is_flag=True,
+              help="Check automatic UPnP suggestions across private Linux guest restarts.")
+def test_rust_nat_lease(*, gluetun_control: bool, gateway_restart: str | None, port_restart: bool,
                         workspace_options: WorkspaceOptions, layout) -> None:
     """Check automatic leases or externally owned assignments on the selected daemon."""
-    if gluetun_control and gateway_restart:
-        raise click.UsageError("Choose either a gateway restart or Gluetun control.")
+    if sum((gluetun_control, bool(gateway_restart), port_restart)) > 1:
+        raise click.UsageError("Choose one of gateway restart, port restart or Gluetun control.")
     _locked("test rust-nat-lease", lambda **kwargs: invoke_rust_nat_lease(
-        kwargs["layout"], gluetun_control=gluetun_control, gateway_restart=gateway_restart
+        kwargs["layout"], gluetun_control=gluetun_control, gateway_restart=gateway_restart,
+        port_restart=port_restart,
     ))(workspace_options=workspace_options, layout=layout)
 
 

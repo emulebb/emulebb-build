@@ -1925,7 +1925,7 @@ def test_package_campaign_uses_selected_sources_and_existing_lock(tmp_path, monk
                                                ("rust-server-admission", False),
                                                ("rust-partial-source-exchange", False),
                                                ("rust-nat-lease", False), ("rust-nat-lease", True),
-                                               ("rust-nat-lease", "both")])
+                                               ("rust-nat-lease", "both"), ("rust-nat-lease", "port")])
 def test_rust_campaign_uses_selected_sources_and_existing_lock(tmp_path, monkeypatch, command, gluetun):
     import os
     from types import SimpleNamespace
@@ -1948,12 +1948,16 @@ def test_rust_campaign_uses_selected_sources_and_existing_lock(tmp_path, monkeyp
         arguments.extend(("--server-revision", "d3" * 20))
         expected_options = {"server_revision": "d3" * 20}
     if command == "rust-nat-lease":
-        restart = gluetun if isinstance(gluetun, str) else None
-        if restart:
+        port_restart = gluetun == "port"
+        restart = gluetun if isinstance(gluetun, str) and not port_restart else None
+        if port_restart:
+            arguments.append("--port-restart")
+        elif restart:
             arguments.extend(("--gateway-restart", restart))
         elif gluetun:
             arguments.append("--gluetun-control")
-        expected_options = {"gluetun_control": gluetun is True, "gateway_restart": restart}
+        expected_options = {"gluetun_control": gluetun is True, "gateway_restart": restart,
+                            "port_restart": port_restart}
     before = os.environ.copy()
     for acquired in (True, False):
         events = []

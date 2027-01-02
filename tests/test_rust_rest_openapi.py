@@ -323,6 +323,14 @@ def test_registered_network_adapters_use_selected_harness_and_private_vpn_inputs
     assert calls[0][0] == ["selected-python", "-B", str(recheck), "--rust-repo",
                            str(layout.emulebb_rust_repo_root), "--firewall-recheck"]
     calls.clear()
+    test_runs.invoke_rust_nat_lease(layout, port_restart=True)
+    assert calls[0][0] == ["selected-python", "-B", str(nat_script), "--rust-repo",
+                           str(layout.emulebb_rust_repo_root), "--port-restart"]
+    calls.clear()
+    for other in ({"gluetun_control": True}, {"gateway_restart": "both"}):
+        with pytest.raises(ValueError, match="separate isolated guest"):
+            test_runs.invoke_rust_nat_lease(layout, port_restart=True, **other)
+    assert not calls
     for protocol in ("both", "pcp_v2", "nat_pmp_v0"):
         test_runs.invoke_rust_nat_lease(layout, gateway_restart=protocol)
         assert calls[0][0] == ["selected-python", "-B", str(nat_script), "--rust-repo",
