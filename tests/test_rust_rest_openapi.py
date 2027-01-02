@@ -254,6 +254,36 @@ def test_packet_diagnostics_control_requires_stage_bound_evidence(tmp_path, monk
         assert (reports / "diagnostics-control.xml").is_file()
 
 
+def test_port_restart_selects_current_linux_reader_only_when_requested(tmp_path, monkeypatch):
+    layout, _, _ = selected_layout(tmp_path)
+    layout.amule_repo_root = tmp_path / "amule"
+    options = object()
+    revision = "a3" * 20
+    events = []
+    monkeypatch.setattr(test_runs, "_verify_live_rust_stage", lambda selected, *, linux:
+                        events.append(("verify", selected, linux)))
+    monkeypatch.setattr(test_runs, "fetch_current_amule_revision", lambda path:
+                        events.append(("current", path)) or revision)
+    monkeypatch.setattr(test_runs, "_ensure_amule_stage", lambda selected, opts, pin, *, linux:
+                        events.append(("stage", selected, opts, pin, linux)))
+    monkeypatch.setattr(test_runs, "_invoke_registered_rust_network", lambda selected, script, label, *args:
+                        events.append(("run", selected, script, *args)))
+    with pytest.raises(ValueError, match="requires port restart"):
+        test_runs.invoke_rust_nat_lease(layout, cached_reader_options=options)
+    with pytest.raises(ValueError, match="separate isolated guest"):
+        test_runs.invoke_rust_nat_lease(layout, port_restart=True, cached_reader_options=options, gateway_restart="both")
+    assert not events
+    call = ("run", layout, "smoke-rust-nat-lease.py", "--port-restart")
+    test_runs.invoke_rust_nat_lease(layout, port_restart=True)
+    assert events == [call]
+    events.clear()
+    test_runs.invoke_rust_nat_lease(layout, port_restart=True, cached_reader_options=options)
+    assert events == [
+        ("verify", layout, True), ("current", layout.amule_repo_root),
+        ("stage", layout, options, revision, True), (*call, "--amule-revision", revision),
+    ]
+
+
 def test_registered_network_adapters_use_selected_harness_and_private_vpn_inputs(tmp_path, monkeypatch):
     from types import SimpleNamespace
 

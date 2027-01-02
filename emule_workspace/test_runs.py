@@ -1721,13 +1721,21 @@ def invoke_rust_server_recheck(layout: WorkspaceLayout) -> None:
 
 
 def invoke_rust_nat_lease(layout: WorkspaceLayout, *, gluetun_control: bool = False,
-                          gateway_restart: str | None = None, port_restart: bool = False) -> None:
-    """Run the isolated lease campaign on the selected staged daemon."""
+                          gateway_restart: str | None = None, port_restart: bool = False,
+                          cached_reader_options: WorkspaceOptions | None = None) -> None:
+    """Run the selected lease campaign, optionally with a native reader across restarts."""
+    if cached_reader_options is not None and not port_restart:
+        raise ValueError("The cached reader requires port restart")
     if port_restart:
         if gluetun_control or gateway_restart is not None:
             raise ValueError("Port restart requires a separate isolated guest")
+        reader_flags: tuple[str, ...] = ()
+        if cached_reader_options is not None:
+            _verify_live_rust_stage(layout, linux=True)
+            revision = current_amule_input(layout, cached_reader_options, linux=True)
+            reader_flags = ("--amule-revision", revision)
         _invoke_registered_rust_network(layout, "smoke-rust-nat-lease.py", "Rust automatic port restart",
-                                        "--port-restart")
+                                        "--port-restart", *reader_flags)
         return
     if gateway_restart is not None:
         if gluetun_control or gateway_restart not in {"both", "nat_pmp_v0", "pcp_v2"}:

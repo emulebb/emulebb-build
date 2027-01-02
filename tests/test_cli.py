@@ -1925,7 +1925,8 @@ def test_package_campaign_uses_selected_sources_and_existing_lock(tmp_path, monk
                                                ("rust-server-admission", False),
                                                ("rust-partial-source-exchange", False),
                                                ("rust-nat-lease", False), ("rust-nat-lease", True),
-                                               ("rust-nat-lease", "both"), ("rust-nat-lease", "port")])
+                                               ("rust-nat-lease", "both"), ("rust-nat-lease", "port"),
+                                               ("rust-nat-lease", "cached")])
 def test_rust_campaign_uses_selected_sources_and_existing_lock(tmp_path, monkeypatch, command, gluetun):
     import os
     from types import SimpleNamespace
@@ -1948,16 +1949,18 @@ def test_rust_campaign_uses_selected_sources_and_existing_lock(tmp_path, monkeyp
         arguments.extend(("--server-revision", "d3" * 20))
         expected_options = {"server_revision": "d3" * 20}
     if command == "rust-nat-lease":
-        port_restart = gluetun == "port"
+        port_restart = gluetun in ("port", "cached")
         restart = gluetun if isinstance(gluetun, str) and not port_restart else None
         if port_restart:
             arguments.append("--port-restart")
+            if gluetun == "cached":
+                arguments.append("--cached-reader")
         elif restart:
             arguments.extend(("--gateway-restart", restart))
         elif gluetun:
             arguments.append("--gluetun-control")
         expected_options = {"gluetun_control": gluetun is True, "gateway_restart": restart,
-                            "port_restart": port_restart}
+                            "port_restart": port_restart, "cached_reader_options": None}
     before = os.environ.copy()
     for acquired in (True, False):
         events = []
@@ -1967,6 +1970,10 @@ def test_rust_campaign_uses_selected_sources_and_existing_lock(tmp_path, monkeyp
         monkeypatch.setattr(cli, "WorkspaceLock", lambda **kwargs: lock)
         def campaign(layout, **kwargs):
             assert os.environ[cli.WORKSPACE_LOCK_TOKEN_ENV] == "fixture-delegation"
+            if gluetun == "cached":
+                options = kwargs["cached_reader_options"]
+                assert options.workspace_root == root and options.output_root == output
+                expected_options["cached_reader_options"] = options
             assert kwargs == expected_options
             events.append(("campaign", layout))
         monkeypatch.setattr(cli, adapter, campaign)
@@ -1978,6 +1985,19 @@ def test_rust_campaign_uses_selected_sources_and_existing_lock(tmp_path, monkeyp
             assert result.exit_code != 0 and "Workspace busy" in result.output
             assert events == ["acquire"]
         assert os.environ == before
+
+
+@pytest.mark.parametrize("extra, message", [
+    ([], "--cached-reader requires --port-restart"),
+    (["--gateway-restart", "both"], "--cached-reader requires --port-restart"),
+    (["--port-restart", "--gluetun-control"], "Choose one"),
+    (["--port-restart", "--amule-revision", "a" * 40], "No such option"),
+])
+def test_cached_reader_rejects_other_modes_and_manual_revisions(tmp_path, monkeypatch, extra, message):
+    _workstream_cli_fixture(tmp_path, monkeypatch)
+    monkeypatch.setattr(cli, "_locked", lambda *args: pytest.fail("invalid selection acquired the lock"))
+    result = CliRunner().invoke(cli.main, ["test", "rust-nat-lease", "--cached-reader", *extra])
+    assert result.exit_code == 2 and message in result.output, result.output
 
 
 @pytest.mark.parametrize("action", ["prepare", "start", "observe", "stop", "status", "inspect-failed-prepare", "resume-failed-prepare"])

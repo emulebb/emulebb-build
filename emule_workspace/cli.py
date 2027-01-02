@@ -2715,14 +2715,18 @@ def test_rust_upload_wait_recovery(*, workspace_options: WorkspaceOptions, layou
               help="Check epoch resets and independent leases on an isolated gateway.")
 @click.option("--port-restart", is_flag=True,
               help="Check automatic UPnP suggestions across private Linux guest restarts.")
+@click.option("--cached-reader", is_flag=True,
+              help="Require a current Linux aMule client to reuse the first mapping with --port-restart.")
 def test_rust_nat_lease(*, gluetun_control: bool, gateway_restart: str | None, port_restart: bool,
-                        workspace_options: WorkspaceOptions, layout) -> None:
+                        cached_reader: bool, workspace_options: WorkspaceOptions, layout) -> None:
     """Check automatic leases or externally owned assignments on the selected daemon."""
     if sum((gluetun_control, bool(gateway_restart), port_restart)) > 1:
         raise click.UsageError("Choose one of gateway restart, port restart or Gluetun control.")
+    if cached_reader and not port_restart:
+        raise click.UsageError("--cached-reader requires --port-restart.")
     _locked("test rust-nat-lease", lambda **kwargs: invoke_rust_nat_lease(
         kwargs["layout"], gluetun_control=gluetun_control, gateway_restart=gateway_restart,
-        port_restart=port_restart,
+        port_restart=port_restart, cached_reader_options=kwargs["workspace_options"] if cached_reader else None,
     ))(workspace_options=workspace_options, layout=layout)
 
 
