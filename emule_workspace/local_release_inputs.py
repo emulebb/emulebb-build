@@ -51,11 +51,32 @@ FULL_RELEASE_EVIDENCE = {*CANDIDATE_COMPONENTS.values(), "candidate-assembly"}
 PREPARED_LINUX_PLATFORMS = {"linux-x64": "amd64", "linux-arm64": "arm64"}
 
 
-def _git(repo: Path, *args: str) -> bytes:
-    result = subprocess.run(
+def _git_result(repo: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
+    return subprocess.run(
         ["git", "-C", str(repo), *args], env=git_environment(),
         capture_output=True, timeout=30,
     )
+
+
+def _git(repo: Path, *args: str) -> bytes:
+    result = _git_result(repo, *args)
+    if result.returncode == 1 and len(args) == 4 and args[:2] == ("merge-base", "--is-ancestor"):
+        # A merged companion can have identical files and still be behind main.
+        # Only suggest fast-forwarding after checking ancestry in reverse.
+        base, head = args[2:]
+        reverse = _git_result(repo, "merge-base", "--is-ancestor", head, base)
+        if reverse.returncode == 0:
+            raise RuntimeError(
+                f"{repo.name}: base {base} already contains proposal {head}. "
+                "Verify the merge, fast-forward the clean proposal branch and its remote, "
+                "then generate a new release input receipt. Check the workflow pins separately."
+            )
+        if reverse.returncode == 1:
+            raise RuntimeError(
+                f"{repo.name}: proposal {head} diverged from base {base}. "
+                "Preserve both histories and reconcile the branch before planning release checks."
+            )
+        args, result = ("merge-base", "--is-ancestor", head, base), reverse
     if result.returncode:
         raise RuntimeError(f"{repo.name}: git {' '.join(args)} failed: "
                            f"{result.stderr.decode(errors='replace').strip()}")

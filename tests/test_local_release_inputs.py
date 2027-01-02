@@ -681,6 +681,56 @@ def test_provider_selection_fails_before_receipt_and_accepts_split_roles(tmp_pat
     assert set(plan["requiredEvidence"]) == {"inputs"} | COMPLETE_RELEASE
 
 
+@pytest.mark.parametrize(("command", "code"), [
+    (("merge-base", "--is-ancestor", "base", "head"), 128),
+    (("diff", "--exit-code"), 1),
+    (("merge-base", "--is-ancestor", "missing-head"), 1),
+])
+def test_proposal_git_errors_keep_their_original_diagnostics(tmp_path, monkeypatch, command, code):
+    result = SimpleNamespace(returncode=code, stderr=b"fixture error", stdout=b"")
+    calls = []
+
+    def run(repo, *args):
+        calls.append(args)
+        return result
+
+    monkeypatch.setattr(local, "_git_result", run)
+    with pytest.raises(RuntimeError, match="fixture error"):
+        local._git(tmp_path, *command)
+    assert calls == [command]
+
+
+def test_release_planning_distinguishes_merged_companions_from_divergent_topics(tmp_path):
+    repo = tmp_path / "emulebb-build-tests"
+    repo.mkdir()
+
+    def git(*args):
+        return local._git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                          *args).decode().strip()
+
+    git("init", "--quiet")
+    tree = git("write-tree")
+    base = git("commit-tree", tree, "-m", "Base")
+    topic = git("commit-tree", tree, "-p", base, "-m", "Proposal")
+    other = git("commit-tree", tree, "-p", base, "-m", "Separate work")
+    merged = git("commit-tree", tree, "-p", base, "-p", topic, "-m", "Merge proposal")
+
+    # Identical file content does not establish ancestry in either direction.
+    with pytest.raises(RuntimeError, match="already contains proposal") as failure:
+        local._paths_between(repo, merged, topic)
+    assert all(value in str(failure.value) for value in
+               (repo.name, merged, topic, "fast-forward", "new release input receipt"))
+    with pytest.raises(RuntimeError, match="diverged from base"):
+        local._paths_between(repo, merged, other)
+    unrelated = git("commit-tree", tree, "-m", "Unrelated history")
+    with pytest.raises(RuntimeError, match="diverged from base"):
+        local._paths_between(repo, merged, unrelated)
+    with pytest.raises(RuntimeError, match="git merge-base --is-ancestor"):
+        local._paths_between(repo, merged, "f" * 40)
+    assert local._paths_between(repo, merged, merged) == []
+    assert local._paths_between(repo, base, topic) == []
+
+
 def test_pr_intake_requires_the_same_pushed_batch_and_remote_base(tmp_path, monkeypatch):
     rust_sha, base_sha, harness_sha = (digit * 40 for digit in "abc")
     branch = "refs/heads/chore/release-gate"
