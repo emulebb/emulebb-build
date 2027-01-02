@@ -326,6 +326,65 @@ def test_joined_loopback_pcp_result_requires_both_newlines_and_a_complete_suite(
         assert evidence._workspace_cases(log, (selected,)) == {selected: "split" if selected == "mapping" else "ok"}
 
 
+@pytest.mark.parametrize("selected", ["mapping", "expiry"])
+@pytest.mark.parametrize("joined", [False, True])
+@pytest.mark.parametrize("fault", [
+    None, "immediate", "foreign", "foreign_flow", "port", "bucket", "unknown", "extra",
+    "missing", "late", "duplicate", "failed", "filtered", "ignored_peer", "suffix",
+])
+def test_windows_pcp_writes_cannot_hide_another_verdict(selected, joined, fault):
+    info = "  0s 781ms 472us INFO   : "
+    flow = ("Added new flow(PCP server: ::ffff:127.0.0.1; Int. addr: [::ffff:127.0.0.1]:41000; "
+            "ScopeId: 0; Dest. addr: [::]:0; Key bucket: 23)")
+    row = "test tests::mapping ... " + info
+    peer = "test other::expiry ... ok"
+    summary = "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;"
+    if joined:
+        lines = [row + "Sent PCP MSG (flow bucket:23)", info + "Added PCP server 127.0.0.1", "ok" + info + flow, ""]
+        address, details, verdict = 1, 2, 2
+    else:
+        lines = [row + flow, info + "Initialized wait for result of flow: 23, wait timeout 300 ms",
+                 info + "Pinging PCP server at address 127.0.0.1", "ok"]
+        address, details, verdict = 2, 0, 3
+    if fault == "immediate":
+        lines[1:] = ["ok"]
+    elif fault == "foreign":
+        lines[address] = lines[address].replace("127.0.0.1", "192.0.2.4")
+    elif fault == "foreign_flow":
+        lines[details] = lines[details].replace("127.0.0.1", "192.0.2.4")
+    elif fault == "port":
+        lines[details] = lines[details].replace("41000", "41001")
+    elif fault == "bucket":
+        lines[details] = lines[details].replace("bucket: 23", "bucket: 4")
+    elif fault == "unknown":
+        lines[1] = info + "unrelated"
+    elif fault == "extra":
+        lines.insert(2, lines[1])
+    elif fault == "missing":
+        lines.pop()
+    elif fault == "late":
+        lines.insert(verdict, peer)
+        peer = ""
+    elif fault == "duplicate":
+        lines.append("test tests::mapping ... ok")
+    elif fault == "failed":
+        lines[verdict] = lines[verdict].replace("ok", "FAILED")
+    elif fault == "filtered":
+        summary = summary.replace("0 filtered", "1 filtered")
+    elif fault == "ignored_peer":
+        peer = peer.replace("ok", "ignored")
+        summary = summary.replace("2 passed", "1 passed").replace("0 ignored", "1 ignored")
+    elif fault == "suffix":
+        lines[verdict] += " trailing"
+    log = "\r\n".join(["running 2 tests", *lines, peer, summary]).encode()
+    if fault in (None, "immediate"):
+        expected = "split" if selected == "mapping" else "ok"
+        assert evidence._workspace_cases(log, (selected,)) == {selected: expected}
+    else:
+        with pytest.raises(RuntimeError):
+            evidence._workspace_cases(log, (selected,))
+
+
 def test_unrelated_native_diagnostic_does_not_own_the_next_suite():
     data = (
         "running 1 test\ntest unrelated::other ...   0s 002ms 515us INFO   : Added new flow\n"

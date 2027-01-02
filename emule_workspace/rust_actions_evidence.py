@@ -128,6 +128,11 @@ _PCP_TEST = re.compile(
     r"\d+s \d+ms \d+us INFO\s+: Received PCP packet from server at 127\.0\.0\.1, "
     r"size \d{1,5}, result_code \d{1,3}, epoch \d{1,10}(test .+)"
 )
+_PCP_INFO = r"\d+s \d+ms \d+us INFO\s+: "
+_PCP_FLOW = (
+    _PCP_INFO + r"Added new flow\(PCP server: ::ffff:127\.0\.0\.1; Int\. addr: \[::ffff:127\.0\.0\.1\]:41000; "
+    r"ScopeId: 0; Dest\. addr: \[::\]:0; Key bucket: %s\)"
+)
 _SUMMARY = re.compile(r"test result: ok\. (\d+) passed; 0 failed; (\d+) ignored; (\d+) measured; (\d+) filtered out;.*")
 
 
@@ -152,6 +157,26 @@ def _lines(log: bytes):
         yield _PREFIX.sub("", _COLOR.sub("", raw.decode("utf-8", "replace"))).strip()
 
 
+def _native_verdicts(outcome: str) -> tuple[tuple[str, ...], ...]:
+    """Only the two observed loopback sequences may delay a Windows libtest verdict."""
+    immediate = (("ok",),)
+    diagnostic = outcome.lstrip()
+    if sent := re.fullmatch(_PCP_INFO + r"Sent PCP MSG \(flow bucket:(\d{1,3})\)", diagnostic):
+        # The native flow write shares the ok line. Require its second newline too.
+        return (*immediate, (
+            _PCP_INFO + r"Added PCP server 127\.0\.0\.1",
+            r"ok[ ]+" + _PCP_FLOW % sent[1],
+            "",
+        ))
+    if flow := re.fullmatch(_PCP_FLOW % r"(\d{1,3})", diagnostic):
+        return (*immediate, (
+            _PCP_INFO + rf"Initialized wait for result of flow: {flow[1]}, wait timeout (?:300|500) ms",
+            _PCP_INFO + r"Pinging PCP server at address 127\.0\.0\.1",
+            "ok",
+        ))
+    return immediate
+
+
 def _workspace_cases(log: bytes, required: tuple[str, ...], *, window: tuple[int, int] | None = None) -> dict[str, str]:
     """Validate each selected suite independently, ignoring unrelated output."""
     wanted = set(required)
@@ -165,11 +190,16 @@ def _workspace_cases(log: bytes, required: tuple[str, ...], *, window: tuple[int
         lines = islice(lines, *window)
     for line in lines:
         if pending is not None:
-            name, terminator = pending
+            name, endings = pending
             pending = None
-            if line == terminator:
-                rows[name] = "split"
+            matched = next((seq for seq in endings if re.fullmatch(seq[0], line)), None)
+            if matched:
+                if len(matched) == 1:
+                    rows[name] = "split"
+                else:
+                    pending = name, (matched[1:],)
                 continue
+            # A mismatch leaves this verdict invalid. Process a new test or suite normally.
         joined = _PCP_TEST.fullmatch(line)
         if start := re.fullmatch(r"running (\d+) tests?", line):
             if selected:
@@ -189,7 +219,7 @@ def _workspace_cases(log: bytes, required: tuple[str, ...], *, window: tuple[int
             elif joined:
                 rows[name] = None
                 if outcome == "ok":
-                    pending = name, ""
+                    pending = name, (("",),)
             elif outcome == "ok":
                 rows[name] = "ok"
             elif re.fullmatch(r"ignored(?:, .+)?", outcome or ""):
@@ -197,7 +227,7 @@ def _workspace_cases(log: bytes, required: tuple[str, ...], *, window: tuple[int
             else:
                 rows[name] = None
                 if _NATIVE_INFO.fullmatch(outcome or ""):
-                    pending = name, "ok"
+                    pending = name, _native_verdicts(outcome)
         elif line.startswith("test result:"):
             if selected:
                 summary = _SUMMARY.fullmatch(line)
