@@ -106,6 +106,21 @@ def _declared_license(pom: Path, group: str, name: str, version: str, parents: l
     return "Apache-2.0"
 
 
+def runtime_coordinates(component: dict) -> tuple[str, str, str]:
+    group, name, version = (component.get(key) for key in ("group", "name", "version"))
+    if any(not isinstance(item, str) or re.fullmatch(r"[A-Za-z0-9_.+-]+", item) is None for item in (group, name, version)):
+        raise RuntimeError("Runtime component has invalid Maven coordinates")
+    return group, name, version
+
+
+def embedded_notice_name(coordinate: str, source: str) -> str:
+    """Stable flat asset name for a notice in one selected Maven component."""
+    if not source or "\\" in source or ".." in PurePosixPath(source).parts or PurePosixPath(source).is_absolute():
+        raise RuntimeError("APK embedded notice source is invalid")
+    key = hashlib.sha256(f"{coordinate}/{source}".encode()).hexdigest()[:16]
+    return f"runtime-{key}.txt"
+
+
 def stage_runtime_notices(inventory: Path, destination: Path, cache: Path, *, variant: str) -> dict:
     """Bind notices to actual runtimeClasspath artifacts, never Gradle's plugin cache."""
     value = json.loads((inventory / "report.json").read_text(encoding="utf-8"))
@@ -119,9 +134,7 @@ def stage_runtime_notices(inventory: Path, destination: Path, cache: Path, *, va
     shutil.copyfile(apache, destination / apache.name)
     result, coordinates = [], set()
     for component in components:
-        group, name, version = (component.get(key) for key in ("group", "name", "version"))
-        if any(not isinstance(item, str) or re.fullmatch(r"[A-Za-z0-9_.+-]+", item) is None for item in (group, name, version)):
-            raise RuntimeError("Runtime component has invalid Maven coordinates")
+        group, name, version = runtime_coordinates(component)
         coordinate = f"{group}:{name}:{version}"
         if coordinate in coordinates:
             raise RuntimeError("Runtime graph repeats a component identity")
@@ -164,7 +177,9 @@ def stage_runtime_notices(inventory: Path, destination: Path, cache: Path, *, va
                         raise RuntimeError("Runtime artifact contains an unsafe notice")
                     content = archive.read(entry)
                     source_name = prefix + entry.filename
-                    target = "runtime-" + hashlib.sha256((coordinate + "/" + source_name).encode()).hexdigest()[:16] + ".txt"
+                    target = embedded_notice_name(coordinate, source_name)
+                    if (destination / target).exists():
+                        raise RuntimeError("APK embedded notice path is repeated")
                     (destination / target).write_bytes(content)
                     embedded.append({"source": source_name, "path": target, "sha256": hashlib.sha256(content).hexdigest()})
             with zipfile.ZipFile(artifact) as archive:

@@ -10,7 +10,9 @@ import tempfile
 from .android_apk import (APK_PACKAGE_SCHEMA, APPLICATION_ID, MIN_SDK, TARGET_SDK, UNIVERSAL_API28_ABIS,
                           public_names, verify_standalones)
 from .android_apk_fresh_guest import validate_recovery
-from .android_apk_notices import APACHE_SHA, KOTLIN_NOTICES, audit_packaged_notices, spdx_components
+from .android_apk_notices import (
+    APACHE_SHA, KOTLIN_NOTICES, audit_packaged_notices, embedded_notice_name, runtime_coordinates, spdx_components,
+)
 from .android_inputs import emulator_inputs, emulator_subset, tool_inputs
 from .android_validation import MIN_API, TARGETS, SYSTEM_LIBRARIES, audit_android_elf, needed_libraries
 from .image_security import _material_commits
@@ -221,6 +223,36 @@ def _sbom(sbom: dict, metadata: dict, context: CandidateContext) -> None:
             raise RuntimeError("APK SPDX must bind each distributed APK name to its exact bytes")
 
 
+def _embedded_notices(runtime: dict, notices: dict) -> None:
+    # WHY: the APK and its license inventory can agree while both omit a notice
+    # recorded by the runtime artifact scan. Reconcile that independent list here.
+    components = runtime.get("components")
+    if not isinstance(components, list) or not 1 <= len(components) <= 128:
+        raise RuntimeError("APK embedded notices require the selected runtime graph")
+    expected = {}
+    for component in components:
+        component = _object(component, "APK runtime component")
+        coordinate = ":".join(runtime_coordinates(component))
+        artifacts = component.get("artifacts")
+        if not isinstance(artifacts, list) or not 1 <= len(artifacts) <= 16:
+            raise RuntimeError("APK embedded notices require runtime artifacts")
+        for artifact in artifacts:
+            records = _object(artifact, "APK runtime artifact").get("embeddedNotices")
+            if not isinstance(records, list) or len(records) > len(notices):
+                raise RuntimeError("APK embedded notice list is missing or malformed")
+            for record in records:
+                record = _object(record, "APK embedded notice")
+                source, digest = record.get("source"), record.get("sha256")
+                if not isinstance(source, str) or not source or not isinstance(digest, str) or HASH.fullmatch(digest) is None:
+                    raise RuntimeError("APK embedded notice requires a source and SHA-256")
+                name = embedded_notice_name(coordinate, source)
+                if record.get("path") != name or name in expected:
+                    raise RuntimeError("APK embedded notice path is inconsistent or repeated")
+                expected[name] = digest
+    if expected != {name: digest for name, digest in notices.items() if name.startswith("runtime-")}:
+        raise RuntimeError("APK embedded notices differ from the packaged license inventory")
+
+
 def verify_apk(root: Path, context: CandidateContext) -> dict:
     """Require independently bound emulator proofs for the selected APK contract."""
     context.checked()
@@ -293,7 +325,9 @@ def verify_apk(root: Path, context: CandidateContext) -> dict:
             or any(not isinstance(name, str) or Path(name).name != name or "\\" in name
                    or not isinstance(value, str) or HASH.fullmatch(value) is None for name, value in notices.items())):
         raise RuntimeError("APK must include its exact complete source/runtime license assets")
-    for component in metadata.get("runtimeClasspath", {}).get("components", []):
+    graph = _object(metadata.get("runtimeClasspath"), "APK runtime inventory")
+    _embedded_notices(graph, notices)
+    for component in graph["components"]:
         if component.get("group") == "org.jetbrains.kotlin" and component.get("name") == "kotlin-stdlib":
             for name, (_source, digest) in KOTLIN_NOTICES.items():
                 if notices.get(name) != digest:

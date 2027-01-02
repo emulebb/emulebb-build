@@ -22,9 +22,12 @@ WORKFLOW = {"repository": "example/project", "runId": "101", "runAttempt": "1", 
 
 @pytest.fixture
 def evidence(tmp_path, monkeypatch, request):
+    return _evidence(tmp_path, monkeypatch, getattr(request, "param", "nightly"))
+
+
+def _evidence(tmp_path, monkeypatch, channel, *, notice_fault=None):
     root = tmp_path / "release"
     root.mkdir()
-    channel = getattr(request, "param", "nightly")
     stable = channel == "stable"
     version = "1.0.0" if stable else VERSION
     abis = apk.UNIVERSAL_API28_ABIS if stable else tuple(apk.TARGETS)
@@ -42,6 +45,24 @@ def evidence(tmp_path, monkeypatch, request):
     license_hash = hashlib.sha256(license_bytes).hexdigest()
     monkeypatch.setattr(apk, "APACHE_SHA", license_hash)
     notices = {name: license_hash for name in ("eMuleBB-LICENSE", "MiniUPnPc-LICENSE", "libpcpnatpmp-COPYING", "Apache-2.0-LICENSE")}
+    key = hashlib.sha256(b"org.jetbrains:annotations:13.0/META-INF/NOTICE").hexdigest()[:16]
+    embedded = {"source": "META-INF/NOTICE", "path": f"runtime-{key}.txt", "sha256": license_hash}
+    # Change the inputs *before* producing the APK and its proofs. All digests
+    # must agree so the test isolates the missing runtime inventory check.
+    if notice_fault != "missing-asset":
+        notices[embedded["path"]] = license_hash
+    records = [embedded]
+    if notice_fault == "duplicate":
+        records.append(embedded.copy())
+    elif notice_fault == "wrong-source":
+        embedded["source"] = "META-INF/OTHER"
+    elif notice_fault == "wrong-digest":
+        embedded["sha256"] = "0" * 64
+    elif notice_fault == "orphan":
+        records.clear()
+    artifact = {"path": "annotations.jar", "sha256": "b" * 64, "sizeBytes": 100}
+    if notice_fault != "missing-list":
+        artifact["embeddedNotices"] = records
     native = {}
     with zipfile.ZipFile(root / names["apk"], "w") as archive:
         archive.writestr("AndroidManifest.xml", b"synthetic binary manifest")
@@ -81,7 +102,7 @@ def evidence(tmp_path, monkeypatch, request):
     monkeypatch.setattr(apk, "guest_inputs", lambda api: {"api": api})
     runtime = {"schema": "emulebb.android.runtime-notices/1", "configuration": "releaseRuntimeClasspath", "components": [
         {"group": "org.jetbrains", "name": "annotations", "version": "13.0", "license": "Apache-2.0",
-         "artifacts": [{"path": "annotations.jar", "sha256": "b" * 64, "sizeBytes": 100}]}]}
+         "artifacts": [artifact]}]}
     identity = {"sourceRevision": SOURCE["emulebbRust"], "version": version, "channel": channel}
     metadata = {"schema": "emulebb.android.apk-package/2", "status": "passed", "debug": False,
         "applicationId": apk.APPLICATION_ID, "minSdk": 28 if stable else 31, "targetSdk": 37, "versionCode": 2,
@@ -147,6 +168,13 @@ def evidence(tmp_path, monkeypatch, request):
         "runtimeExecution": "executed", "deviceQualification": "emulator-only", "proofs": proofs}
     save(names["proof"], qualification)
     return root, context, metadata, qualification, save
+
+
+@pytest.mark.parametrize("fault", ["missing-list", "missing-asset", "duplicate", "wrong-source", "wrong-digest", "orphan"])
+def test_candidate_reconciles_embedded_notices_with_license_assets(tmp_path, monkeypatch, fault):
+    root, context, *_ = _evidence(tmp_path, monkeypatch, "nightly", notice_fault=fault)
+    with pytest.raises(RuntimeError, match="APK embedded notice"):
+        apk.verify_apk(root, context)
 
 
 def test_apk_binds_seven_guest_proofs_to_distinct_producer_and_native_authorities(evidence):
