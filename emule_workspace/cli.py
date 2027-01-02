@@ -3938,10 +3938,13 @@ def scan_emulebb_rust_image_child(*, archive: Path, image: str, architecture: st
               help="Exercise a local single-platform Debian development image through isolated OpenVPN port changes.")
 @click.option("--controlled-gluetun-nat-pmp", is_flag=True,
               help="Verify private shared-port NAT-PMP grants and renewals across isolated OpenVPN reconnects.")
+@click.option("--controlled-gluetun-shared", type=click.Choice(["ipv4", "kad-index"]),
+              help="Use local helpers to exercise either private shared-exit transfers or Kad index replay.")
 def smoke_emulebb_rust_image(*, archive: Path, image: str, architectures: tuple[str, ...], wsl_distro: str,
                              require_daemon_shutdown_completion: bool, verify_startup_retry: bool,
                              verify_profile_ownership: bool, expected_channel: str | None,
                              controlled_gluetun_lease: bool, controlled_gluetun_nat_pmp: bool,
+                             controlled_gluetun_shared: str | None,
                              workspace_options: WorkspaceOptions, layout) -> None:
     """Validate a source-verified OCI archive through Linux/WSL Docker."""
     from .rust_images import smoke_image
@@ -3954,7 +3957,8 @@ def smoke_emulebb_rust_image(*, archive: Path, image: str, architectures: tuple[
                              verify_startup_retry=verify_startup_retry,
                              verify_profile_ownership=verify_profile_ownership,
                              controlled_gluetun_lease=controlled_gluetun_lease,
-                             controlled_gluetun_nat_pmp=controlled_gluetun_nat_pmp)
+                             controlled_gluetun_nat_pmp=controlled_gluetun_nat_pmp,
+                             controlled_gluetun_shared=controlled_gluetun_shared)
         print(f"Image smoke passed: {report}")
 
     _locked("smoke emulebb-rust image", smoke)(workspace_options=workspace_options, layout=layout)

@@ -361,128 +361,14 @@ def _verify_debian_runtime(runtime: object, architecture: str) -> None:
             raise RuntimeError("Debian image smoke has inconsistent GNU ELF, glibc or library evidence")
 
 
-def _smoke_controlled_lease(layout, docker, python, archive, reports, manifest, platform_proof, stream, *, nat_pmp=False):
-    """Apply the published Compose topology to the exact local Debian image just exercised."""
-    from zipfile import ZipFile
-    from .ci_linux_images import PYTHON_IMAGE
-    from .release import _sha256
-
-    root = layout.emulebb_rust_repo_root / "packaging/docker"
-    bundle = reports / "local-gluetun.zip"
-    with ZipFile(bundle, "x") as staged:
-        for name in ("compose.gluetun.example.yaml", "SETUP.md"):
-            staged.writestr(name, (root / name).read_bytes())
-        staged.writestr(".env", f"EMULEBB_IMAGE={manifest['image']}\n".encode("ascii"))
-    output = docker.path(reports)
-    filename = "gluetun-nat-pmp.json" if nat_pmp else "gluetun-lease.json"
-    mode = "--local-nat-pmp" if nat_pmp else "--local-lease"
-    command = [*docker.prefix, python, "-B", docker.path(layout.tests_repo_root) + "/scripts/smoke-rust-gluetun-controlled.py",
-               "--image", manifest["image"], "--test-image", manifest["image"], "--bundle", output + "/" + bundle.name,
-               "--report-path", output + "/" + filename, "--scratch-root", "/tmp",
-               "--release-version", manifest["version"], "--expected-channel", "development",
-               "--expected-source-sha", manifest["sourceSha"], "--platform", platform_proof["platform"],
-               "--vpn-guard-mode", "block", mode, docker.path(archive.parent) + "/" + archive.name, PYTHON_IMAGE]
-    subprocess.run(command, stdout=stream, stderr=subprocess.STDOUT, check=True)
-    proof = json.loads((reports / filename).read_text(encoding="utf-8"))
-    schema = "emulebb.rust.local-gluetun-nat-pmp/1" if nat_pmp else "emulebb.rust.local-gluetun-lease/2"
-    expected = {"schema": schema, "status": "passed", "cleanup": "passed",
-                "publicationEligible": False, "archiveSha256": manifest["archiveSha256"], "bundleSha256": _sha256(bundle),
-                "image": manifest["image"], "appSourceRevision": manifest["sourceSha"], "appChannel": "development",
-                "appVersion": manifest["version"], "vpnGuardMode": "block", "peerImage": PYTHON_IMAGE,
-                "tunnelIsolation": True, "tunnelRecovery": True, "manualDisconnectPreserved": True,
-                "kadColdRestoreFromSqlite": True, "kadClearedContactsPreserved": True,
-                **{key: platform_proof[key] for key in ("imageManifestDigest", "imageConfigDigest", "platform")}}
-    observations = proof.get("assignments")
-    resets = proof.get("tunnelResets")
-    if (any(proof.get(key) != value or type(proof[key]) is not type(value) for key, value in expected.items())
-            or not isinstance(resets, list) or len(resets) != 2
-            or not isinstance(observations, list) or len(observations) != (3 if nat_pmp else 4)):
-        raise RuntimeError("Controlled lease evidence differs from the local image or recovery contract")
-    if nat_pmp:
-        _verify_gateway_assignments(observations, resets, proof.get("withdrawals"))
-    else:
-        _verify_local_assignments(observations, resets)
-        _verify_local_transfer(proof.get("transfer"), observations)
-
-
-def _verify_local_transfer(receipt: dict | None, assignments: list[dict]) -> None:
-    """Correlate the two grants and verified bytes with the exact known file across a cold restart."""
-    digest = "7dc3b40b760e472c7c318322356cb81c19ce0f7e263ad22bb4a3b3569fbfbc9e"
-    expected = [
-        {"kind": kind, "sentBytes": size, "source": row["address"], "port": row["port"]}
-        for kind, size, row in (("heldTail", 9_728_000, assignments[1]), ("transferTail", 184_320, assignments[2]))
-    ]
-    if (not isinstance(receipt, dict) or receipt.get("legs") != expected
-            or not isinstance(receipt.get("jobId"), str) or not re.fullmatch(r"[1-9][0-9]{0,18}", receipt["jobId"])
-            or receipt.get("fileHash") != "0dc7dd1252a06aaeb375715468c17bf4"
-            or receipt.get("fileBytes") != 9_912_320 or receipt.get("lastState") != "completed"
-            or receipt.get("initialVerifiedBytes") != 9_728_000 or receipt.get("offlineVerifiedBytes") != 9_728_000
-            or receipt.get("deliveredSha256") != digest or receipt.get("coldSha256") != digest):
-        raise RuntimeError("Incomplete download evidence across a controlled VPN reassignment")
-
-
-def _verify_local_assignments(assignments: list[dict], resets: list[dict]) -> None:
-    """Do not accept counters or an old address as proof of a replacement grant."""
-    if len(assignments) != 4 or len(resets) != 2:
-        raise RuntimeError("Missing stages in the local VPN port trial")
-    _verify_vpn_witnesses(assignments)
-    first, warm, changed, reused = assignments
-    if ([item["address"] for item in assignments] != ["10.77.0.240", "10.77.0.240", "10.77.0.241", "10.77.0.242"]
-            or len({first["port"], warm["port"], changed["port"]}) != 3 or changed["port"] != reused["port"]):
-        raise RuntimeError("Expected a warm port change followed by changed and repeated tunnel ports")
-    _verify_vpn_resets(assignments[1:], resets, nat_pmp=False)
-
-
-def _verify_gateway_assignments(assignments: list[dict], resets: list[dict], withdrawals: list[dict] | None) -> None:
-    """Reject a lease file, a listener-only proof or a grant with just one protocol refreshed."""
-    if len(assignments) != 3 or len(resets) != 2:
-        raise RuntimeError("Missing private gateway evidence")
-    _verify_vpn_witnesses(assignments)
-    _verify_vpn_resets(assignments, resets, nat_pmp=True)
-    for index, row in enumerate(assignments):
-        if (row["address"] != f"10.77.0.{240 + index}" or row["port"] != (45679 if index == 0 else 45680)
-                or row.get("public") != f"198.51.100.{7 + index}" or row.get("listener") != 45678
-                or row.get("matchingListeners") is not True or type(row.get("kadContacts")) is not int
-                or row["kadContacts"] < 10 or any(type(row.get(field)) is not int or row[field] < 1
-                                                  for field in ("tcpRenewals", "udpRenewals"))):
-            raise RuntimeError("Missing protocol-specific renewal or changed gateway assignment")
-    indices = [row["beforeIfindex"] for row in resets] + [resets[-1]["afterIfindex"]]
-    if withdrawals != [{"index": i, "address": row["address"]} for i, row in zip(indices, assignments, strict=True)]:
-        raise RuntimeError("Missing withdrawal on a retired tunnel")
-
-
-def _verify_vpn_witnesses(assignments: list[dict]) -> None:
-    for item in assignments:
-        if (not isinstance(item, dict) or item.get("ed2kHighId") is not True or item.get("kadConnected") is not True
-                or not isinstance(item.get("matchedPort"), list)
-                or not all(isinstance(kind, str) for kind in item["matchedPort"])
-                or not {"ed2kLogin", "helloAnswer", "inboundPong", "kadExchange"} <= set(item["matchedPort"])
-                or type(item.get("port")) is not int or not 1 <= item["port"] <= 65535
-                or not isinstance(item.get("address"), str) or not item["address"]):
-            raise RuntimeError("Missing matched inbound transport evidence for a local VPN port")
-
-
-def _verify_vpn_resets(assignments: list[dict], resets: list[dict], *, nat_pmp: bool) -> None:
-    last_index = None
-    for row, before, after in zip(resets, assignments[:2], assignments[1:], strict=True):
-        if (not isinstance(row, dict) or row.get("beforeIpv4") != before["address"] or row.get("afterIpv4") != after["address"]
-                or any(type(row.get(name)) is not int or row[name] <= 0 for name in ("beforeIfindex", "afterIfindex"))
-                or row.get("ipv4Changed") is not True or row.get("kadExchange") is not True or row.get("ed2kHighId") is not True
-                or (last_index is not None and row["beforeIfindex"] != last_index)
-                or row["beforeIfindex"] == row["afterIfindex"] or row.get("sameDaemon") is not True
-                or row.get("authenticatedRestContinuous") is not True
-                or type(row.get("offTunnelPeerDnsPackets")) is not int or row["offTunnelPeerDnsPackets"] != 0
-                or row.get("tcpNatPmp") is not nat_pmp or row.get("udpNatPmp") is not nat_pmp):
-            raise RuntimeError("The tunnel reset does not prove isolated same-daemon recovery")
-        last_index = row["afterIfindex"]
-
-
 def smoke_image(layout, *, archive: Path, image: str, architectures: tuple[str, ...], wsl_distro: str = "Ubuntu",
                 expected_channel: str | None = None, require_daemon_shutdown_completion: bool = False,
                 verify_startup_retry: bool = False, verify_profile_ownership: bool = False,
-                controlled_gluetun_lease: bool = False, controlled_gluetun_nat_pmp: bool = False) -> Path:
+                controlled_gluetun_lease: bool = False, controlled_gluetun_nat_pmp: bool = False,
+                controlled_gluetun_shared: str | None = None) -> Path:
     """Run the shared image contract against exact bytes through local Linux/WSL."""
     from .release import _sha256
+    from .rust_image_vpn import controlled_case, smoke_controlled
 
     archive, output = archive.resolve(), layout.output_root.resolve()
     if not archive.is_relative_to(output) or not archive.is_file():
@@ -507,9 +393,8 @@ def smoke_image(layout, *, archive: Path, image: str, architectures: tuple[str, 
         # Bind the installed bootstrap to the selected source. A second
         # settings file elsewhere would still fail the image inventory.
         template_digest = _sha256(layout.emulebb_rust_repo_root / "emulebb-rust-settings.example.toml")
-    if controlled_gluetun_lease and controlled_gluetun_nat_pmp:
-        raise RuntimeError("Select a single VPN port owner per local run")
-    if (controlled_gluetun_lease or controlled_gluetun_nat_pmp) and (
+    case = controlled_case(controlled_gluetun_lease, controlled_gluetun_nat_pmp, controlled_gluetun_shared)
+    if case and (
         variant != "debian" or len(architectures) != 1 or expected_channel != "development"
         or image != f"local/emulebb-rust:{manifest['version']}-debian"
     ):
@@ -552,15 +437,12 @@ def smoke_image(layout, *, archive: Path, image: str, architectures: tuple[str, 
                 require_daemon_shutdown_completion=require_daemon_shutdown_completion,
                 verify_startup_retry=verify_startup_retry, profile_template_sha256=template_digest,
             )
-            if controlled_gluetun_lease or controlled_gluetun_nat_pmp:
-                if controlled_gluetun_nat_pmp:
-                    report["controlledGateway"] = "gluetun-nat-pmp.json"
-                else:
-                    report["controlledLease"] = "gluetun-lease.json"
+            if case:
+                key = {"lease": "controlledLease", "nat-pmp": "controlledGateway"}.get(case, "controlledShared")
+                report[key] = f"gluetun-{case}.json"
                 with log.open("a", encoding="utf-8") as stream:
-                    _smoke_controlled_lease(layout, docker, python, archive, reports, manifest,
-                                            verified[f"linux/{architectures[0]}"], stream,
-                                            nat_pmp=controlled_gluetun_nat_pmp)
+                    smoke_controlled(layout, docker, python, archive, reports, manifest,
+                                     verified[f"linux/{architectures[0]}"], stream, case=case)
             report["status"] = "passed"
         except BaseException as error:
             report.update(status="failed", error=str(error))

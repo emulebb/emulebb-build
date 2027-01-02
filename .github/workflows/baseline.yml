@@ -26,7 +26,7 @@ jobs:
         python -B -m pytest tests/test_build_clients.py tests/test_live_e2e_options.py tests/test_rust_actions_evidence.py
         python -B -m pytest tests/test_cleanup.py tests/test_bytecode_cleanup.py tests/test_artifact_audit.py
         python -B -m pytest tests/test_android_validation.py tests/test_android_guest.py tests/test_android_signed_smoke.py tests/test_rust_source_cache.py::test_hosted_android_tls_compile_root_uses_the_real_cache_fence
-        python -m pytest tests -o "python_files=test_platform_profiles.py test_release_candidate.py test_release.py test_rust_images.py test_builder_unit.py test_artifact_receipts.py test_android_package.py test_rust_runtime_stage.py test_runtime_stage_activation.py test_rust_rest_openapi.py test_rust_source_symlinks.py test_rust_release_package.py"
+        python -m pytest tests -o "python_files=test_platform_profiles.py test_release_candidate.py test_release.py test_rust_images.py test_rust_image_vpn.py test_builder_unit.py test_artifact_receipts.py test_android_package.py test_rust_runtime_stage.py test_runtime_stage_activation.py test_rust_rest_openapi.py test_rust_source_symlinks.py test_rust_release_package.py"
         python -B -m pytest tests/test_scoop_distribution.py tests/test_nas_distribution.py tests/test_rust_distribution.py tests/test_windows_x86_runner.py
       tooling_ref: 85831c8d6c310fc5a739dd528baaba995bfa1147
 
@@ -70,5 +70,5 @@ jobs:
       - name: Exercise profile and runtime unit owners
         run: >-
           python -B -m pytest tests
-          -o "python_files=test_platform_profiles.py test_release_candidate.py test_release.py test_rust_images.py test_builder_unit.py test_artifact_receipts.py test_android_package.py test_rust_runtime_stage.py test_runtime_stage_activation.py test_rust_rest_openapi.py test_rust_source_symlinks.py test_rust_release_package.py"
+          -o "python_files=test_platform_profiles.py test_release_candidate.py test_release.py test_rust_images.py test_rust_image_vpn.py test_builder_unit.py test_artifact_receipts.py test_android_package.py test_rust_runtime_stage.py test_runtime_stage_activation.py test_rust_rest_openapi.py test_rust_source_symlinks.py test_rust_release_package.py"
           -p no:cacheprovider --basetemp "${{ runner.temp }}/provider-runtime-tests"
