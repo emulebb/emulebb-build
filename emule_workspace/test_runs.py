@@ -484,6 +484,7 @@ def invoke_live_e2e_suite(layout: WorkspaceLayout, options: WorkspaceOptions, li
     dual_input_suites = {
         "multi-client-p2p-matrix", "native-ed2k-file-metadata",
         "native-ed2k-secure-ident-amule", "native-ed2k-queued-grant-amule", "native-ed2k-late-file-amule",
+        "native-ed2k-id-change-control-amule", "native-ed2k-id-change-high-amule",
     }
     needs_both_inputs = bool(
         dual_input_suites.intersection(live_options.suites)
@@ -496,6 +497,7 @@ def invoke_live_e2e_suite(layout: WorkspaceLayout, options: WorkspaceOptions, li
         needs_local_server = packet_suites or {
             "native-ed2k-queued-grant-stock", "native-ed2k-secure-ident-stock", "native-ed2k-sx2-clock-stock",
             "native-ed2k-late-file-stock",
+            "native-ed2k-id-change-control-stock", "native-ed2k-id-change-high-stock",
         }.intersection(live_options.suites)
         native_suite = (
             any(suite.startswith("native-") for suite in live_options.suites)

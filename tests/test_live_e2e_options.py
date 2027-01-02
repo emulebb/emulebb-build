@@ -1395,6 +1395,9 @@ def test_live_native_validates_pair_and_diagnostics_before_launch(tmp_path, monk
     {"profile": "multi-client-p2p", "plan_only": True},
     {"suites": ("native-kad-ingress-admission",), "test_network": "offline"},
     {"suites": ("native-ed2k-legacy-offers",), "test_network": "vpn"},
+    {"suites": ("native-ed2k-id-change-high-stock",), "test_network": "offline"},
+    {"suites": ("native-ed2k-id-change-control-amule",), "test_network": "vpn"},
+    {"suites": ("native-ed2k-id-change-high-amule",), "test_network": "lan", "plan_only": True},
 ])
 def test_unrelated_or_preview_live_selection_skips_native_stage(tmp_path, monkeypatch, selection):
     layout = replace(make_layout(tmp_path), emulebb_rust_repo_root=tmp_path / "workspaces/agents/selected/emulebb-rust")
@@ -1468,6 +1471,12 @@ def test_kad_only_live_e2e_does_not_resolve_ed2k_server(tmp_path: Path, monkeypa
     (("native-ed2k-secure-ident-amule",), True),
     (("native-ed2k-queued-grant-amule",), True),
     (("native-ed2k-queued-grant-stock",), False),
+    (("native-ed2k-id-change-control-stock",), False),
+    (("native-ed2k-id-change-high-stock",), False),
+    (("native-ed2k-id-change-control-amule",), True),
+    (("native-ed2k-id-change-high-amule",), True),
+    (("native-ed2k-id-change-control-stock", "native-ed2k-id-change-high-stock",
+      "native-ed2k-id-change-control-amule", "native-ed2k-id-change-high-amule"), True),
     (("native-ed2k-late-file-amule",), True),
     (("native-ed2k-late-file-stock",), False),
     (("native-ed2k-late-file-stock", "native-ed2k-late-file-amule"), True),
